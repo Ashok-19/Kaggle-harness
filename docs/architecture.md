@@ -1,10 +1,19 @@
-# Kaggle-harness architecture (draft v0.2)
+# Kaggle-harness architecture (draft v0.3)
 
-Status: draft for review, 2026-11-28. Evidence: [docs/research/00-summary.md](research/00-summary.md). v0.2 applies an independent design review; see §19 for what changed and what was rejected.
+Status: draft for review, 2026-11-28. Evidence: [docs/research/00-summary.md](research/00-summary.md). v0.2 applied an independent design review (§19); v0.3 makes ML research a first-class lane (§5.4) and routes Kaggle lookups through the CLI.
 
 ## 1. Purpose
 
 Win Kaggle competitions (target: top-3) by letting Claude work autonomously for weeks without drifting from the real objective. It runs 2–3 competitions at once on the user's existing Claude subscription and free Kaggle compute.
+
+The harness must be excellent at **ML research**, the core of winning. That means:
+- reading the literature and past winning solutions
+- forming hypotheses
+- designing experiments and ablations
+- reproducing methods
+- recording negative results honestly
+
+Research is a first-class lane (§5.4), not an add-on.
 
 Non-goals:
 - A general coding assistant.
@@ -66,6 +75,8 @@ Three properties are non-negotiable:
   ideas.jsonl      # Idea queue (user ideas flagged, reserved share).
   tombstones.jsonl # Falsified paths + evidence; enforced server-side.
   intel/           # Public notebook/forum digests; each item answered adopt/reject.
+  research/        # papers.jsonl (paper → method → claimed gain → applicability), notes/ (one
+                   # question per note), claims.jsonl (observation vs inference, source or evidence id).
   phases/          # One structured summary per finished phase.
   events.jsonl     # Append-only event log (audit, replay, later the UI).
   raw/             # Bounded log tails. Never loaded whole.
@@ -95,7 +106,7 @@ The contract is generated at onboarding and approved by the user. Its fields:
 - the definition of progress (§8.3)
 - an explicit out-of-scope list
 
-The user's ideas don't live here. They go to the idea queue (§5.4).
+The user's ideas don't live here. They go to the idea queue (§5.5).
 
 ### 4.2 The single live plan (`plan.json`)
 
@@ -186,6 +197,7 @@ scheduler picks idea (reserved share for user ideas; tombstone gate already pass
 | experimenter | sonnet / medium (opus / medium for hard tasks, per config) | Read/Edit/Write/Bash in `work/` (sandboxed), hk-mcp | one experiment + its debug loop |
 | auditor | sonnet / medium; opus / medium for champions and flags | Read (`work/` + result artifacts), hk-mcp read | one audit; per-phase drift review |
 | intel | sonnet / medium | hk-mcp (`kaggle_read`, `intel_record`), web search/fetch | one daily sweep |
+| researcher | sonnet / medium for gathering; opus / medium for synthesis and method design | hk-mcp (`paper_search`, `paper_read`, `kaggle_read`, `research_record`, `analysis_run`), web search/fetch | one research question |
 
 The strategist runs at onboarding, at phase boundaries, on wake triggers, and in **diverge mode** every N experiments. In diverge mode it must propose ideas from *outside* the champion family.
 
@@ -196,7 +208,52 @@ The auditor's per-phase drift review answers a fixed set of headings:
 - assumptions nobody has challenged
 - the next step
 
-### 5.4 Your ideas
+### 5.4 Research lane (first-class)
+
+The research lane turns literature and past solutions into tested hypotheses. It runs from onboarding to the end.
+
+**1. Priors at onboarding.**
+- The researcher pulls winning writeups for similar past competitions through the Kaggle CLI: `competitions topics list/show`, `search -t discussion`.
+- It also uses the harness's priors library of recurring winning techniques by domain, which comes from research report 02.
+- Out of these come the first ideas, each with a source attached.
+
+**2. Literature review per open question.**
+- The strategist asks questions such as "best known methods for X under shift Y".
+- The researcher searches papers (arXiv API, Hugging Face papers, Papers with Code mirrors), GitHub implementations and Kaggle discussions.
+- Results are recorded in `research/papers.jsonl`. Each entry records:
+  - the method
+  - the claimed gain and its setting
+  - the evidence strength
+  - whether it fits this competition: data, metric, compute, rules
+- Paper fetching runs on the harness side and returns bounded sections, so a 40-page PDF never floods a worker's context.
+
+**3. From method to hypothesis.**
+- An adopted method becomes an idea that states:
+  - the expected effect
+  - the mechanism, meaning why it should work here
+  - a pre-registered test
+  - its ablation plan
+- An idea without a stated mechanism is rejected at `idea_propose`.
+
+**4. Reproduction first.**
+- Before stacking a borrowed method onto the champion, run a minimal reproduction of it against the current baseline.
+- A failed reproduction becomes a tombstone that carries the paper reference.
+
+**5. Ablations and negative results.**
+- Every champion promotion records which components carry the gain, via a leave-one-out ablation when it fits the compute.
+- Negative results are written up as tombstones with the reason. They count as research output, not as waste.
+
+**6. Research memory.**
+- Claims separate observation from inference, and every claim cites a paper, a writeup or a ledger id.
+- Workers are briefed from the notes, never from raw papers.
+- At competition end, the researcher distills cross-competition lessons into `global/priors/`. That's M2, with user approval.
+
+**Budget.** The research lane has a reserved share of worker slots, kept from being crowded out by experiments.
+- default: about 20%
+- higher during Onboard and early Explore
+- lower during Endgame
+
+### 5.5 Your ideas
 
 - **Adding an idea.** `hk idea "<text>"` (and a box in the M2 app) adds it to the queue, flagged `user`.
 - **Reserved slots.** User ideas get a reserved share of experiment slots, 1 in 4 by default.
@@ -243,7 +300,13 @@ env: ANTHROPIC_API_KEY unset · CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 · CLAUDE_CODE_
      CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1 · DISABLE_AUTOUPDATER=1 · CLI version pinned
 ```
 
-**Fail closed.** If the `system/init` event lists any hook, plugin, MCP server or tool the harness didn't configure, the worker is killed and an alert is raised. Example: the user's global RTK Bash-rewrite hook leaking in.
+**M0 results:**
+- This shape works on the subscription (`apiKeySource: none`), with about 1k tokens of base context.
+- Our `--settings` hooks apply under `--setting-sources ""`.
+- Don't use `--safe-mode`: it drops our hooks.
+- `rate_limit_event` reports five-hour and seven-day utilization, which feeds the governor.
+
+**Fail closed.** If the `system/init` event lists any hook, plugin, MCP server or tool the harness didn't configure, the worker is killed and an alert is raised. Built-in plugins, bundled skills and built-in agents are allow-listed, since they're inert without the Skill and Agent tools. Example: the user's global RTK Bash-rewrite hook leaking in.
 
 **Usage.** It's read from `result` events. Rate-limit and usage-limit events drive the scheduler (§11).
 
@@ -260,7 +323,9 @@ This is a subcommand of the same binary. It's launched per worker with that work
 | `experiment_submit` | Hand a finished `work/<exp>/` to the harness (lint → smoke → run). |
 | `analysis_run` | Strategist/intel: run a short Python analysis on competition data as a CPU kernel; returns concise output. |
 | `job_status` | Own jobs, concise. |
-| `kaggle_read`, `intel_record` | Read public notebooks (via `kernels pull`, diffed by the harness), discussions and writeups; record adopt/reject with reason. |
+| `kaggle_read`, `intel_record` | Read public notebooks (via `kernels pull`, diffed by the harness), discussions, rules pages and writeups. Read-only Kaggle CLI, run by the harness: `competitions pages --content`, `competitions topics list/show`, `search`, `leaderboard`. Record adopt/reject with reason. |
+| `paper_search`, `paper_read` | Search papers (arXiv API, HF papers) and read bounded sections (abstract, method, results, specific section) fetched harness-side. |
+| `research_record` | Record a paper entry, research note or claim (observation vs inference, source required). |
 | `verdict_submit` | Auditor verdicts in a fixed schema. |
 
 There's no tool to edit the mission, scores, split, rules or submissions.
@@ -326,8 +391,14 @@ Deferred to M2:
 
 ## 9. Sandboxing and permissions
 
+M0 finding ([spikes](spikes/m0-results.md)): Claude Code's built-in sandbox fails closed on Ubuntu 24.04, because AppArmor restricts nested user namespaces. A harness-level bubblewrap jail around the whole worker process works.
+
 **Experimenters:**
-- The Claude Code sandbox (bubblewrap) is on.
+- Each worker runs inside a **harness-owned bubblewrap jail**:
+  - root filesystem read-only
+  - `tmpfs` over the harness data dir, `~/.kaggle` and `split/`
+  - `work/<exp>/` and `~/.claude` writable
+- Claude Code's own sandbox stays off.
 - Writes are allowed only in `work/<exp>/`.
 - **Explicit permission `deny` rules for Read, Edit and Write** on the harness data dir, `~/.kaggle`, `~/.claude` credentials and `split/`. The sandbox covers Bash only, so these rules are needed.
 - Network is limited by config.
@@ -350,8 +421,10 @@ Deferred to M2:
 
 **Polling:**
 - One poller, backing off from 30 s to 60 s to 300 s.
-- Batch sweeps with `kernels list --mine`.
-- `Retry-After` is honored.
+- Status is checked per kernel. In M0, `kernels list --mine` had no status field.
+- Every Kaggle call goes through one client with a modest concurrency cap, to avoid bursts. Normal use wasn't rate limited in M0. One transient 429 window was seen, cause unconfirmed.
+- Transient errors (429, 5xx) are retried with backoff and classified apart from kernel failures.
+- T4×2 time bills at about 1× wall-clock (M0).
 - When a job finishes: whitelisted small outputs plus the result card, and a wake event.
 
 **Quota:**
@@ -460,6 +533,7 @@ Kaggle-harness/
 - Banking and promotion, the transfer tracker, and LB probes per family.
 - The single plan with plan diffs and veto timeout, the server-side tombstone gate, and `hk idea` with reserved slots.
 - The strategist with `analysis_run`, writeup seeding and diverge mode. The daily intel lane.
+- The research lane (§5.4): priors from past writeups via the Kaggle CLI, a literature review for each open question, ideas that must state a mechanism and an ablation plan, reproduce-first, and research memory.
 - **Success test:** 5+ unattended days with no idle gaps. Every score in the ledger comes from harness scoring. CV/LB transfer is tracked. The goal is never lost (judged from the drift reviews).
 
 **M2:**

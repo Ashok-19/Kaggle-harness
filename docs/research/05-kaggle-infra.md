@@ -35,7 +35,7 @@ Useful facts:
 
 ```json
 {
-  "id": "ashok205/comp-exp-017",
+  "id": "<user>/comp-exp-017",
   "title": "comp exp 017",
   "code_file": "train.py",
   "language": "python",
@@ -44,7 +44,7 @@ Useful facts:
   "enable_gpu": true,
   "enable_internet": false,
   "machine_shape": "NvidiaTeslaT4",
-  "dataset_sources": ["ashok205/comp-features-v3"],
+  "dataset_sources": ["<user>/comp-features-v3"],
   "competition_sources": ["<competition-slug>"],
   "kernel_sources": [],
   "model_sources": []
@@ -200,3 +200,26 @@ Feasible with the CLI:
 - Whether a kernel-completion webhook exists; numeric API rate limits.
 - Whether Kaggle has a site-wide policy on AI agents beyond the per-competition rules; whether the "private sharing" clause is in the current Kaggle rules/FAQ.
 - `kernels list --mine --format json` includes status for batch polling; JSON fields of `submission-limits --json`.
+
+---
+
+## Code-competition limits (from CLI)
+
+Read 2026-11-28 with `kaggle competitions pages <comp> list <comp> --content` (the competition name must be given twice; with only one it silently falls back to the configured default competition). All rows [verified] from the "Code Requirements", "Upgraded ..." and "rules" pages. They are per-competition, so the harness must parse the Code Requirements page of each competition rather than assume one limit.
+
+| Competition | CPU notebook | GPU notebook | Internet at rerun | Hardware at rerun / notes |
+|---|---|---|---|---|
+| AIMO Progress Prize 3 (ended Apr 2026) | <= 9 h | <= 5 h | disabled | H100 pool, usable only by notebooks attached to this competition, internet off. Private set is run twice; score is penalized accuracy. Runtime is obfuscated (+/- up to 30 min). |
+| ARC Prize 2025 | <= 12 h | <= 12 h | disabled | L4x4 (96 GB) pool, competition-only, consumes GPU quota at 2x the T4x2/P100 rate (may rise). Obfuscation about 10 min. |
+| RSNA Intracranial Aneurysm (2025) | <= 12 h | <= 12 h | disabled | Page names no hardware. The 2nd-place writeup says it ran on 2x T4 in about 9 h (`kaggle competitions topics show 611867`). |
+| BirdCLEF 2026 | <= 90 min | disabled (a GPU notebook gets 1 min) | disabled | CPU-only inference, so any GPU work happens before submission. |
+| NVIDIA Nemotron Reasoning (2026) | n/a | n/a | n/a | Not a notebook rerun. You submit a `submission.zip` with a LoRA adapter (rank <= 32) for Nemotron-3-Nano-30B. The host scores it with vLLM at fixed settings (temperature 0, max_tokens 7680, max_model_len 8192). Training compute is the participant's own; the host offers Google Cloud G4 (RTX PRO 6000 Blackwell). |
+| NeuroGolf 2026 | n/a | n/a | n/a | Submit a zip of up to 400 ONNX files, each <= 1.44 MB, static shapes, `Loop/Scan/NonZero/Unique/Script/Function` banned. Score `max(1, 25 - ln(cost))` per task. |
+
+Findings:
+- **9 h vs 12 h resolved:** it is not one number. 12 h CPU/GPU is the common default (ARC 2025, RSNA aneurysm), but AIMO3 set CPU 9 h and GPU 5 h, and BirdCLEF 2026 set CPU 90 min with no GPU. The harness needs a per-competition limits record, parsed from the Code Requirements page at competition start.
+- **Internet:** disabled at rerun in all four notebook competitions. Freely and publicly available external data and pretrained models are allowed in all four. Weights and dependencies must therefore be uploaded as Kaggle datasets or models beforehand.
+- **Special hardware pools** (AIMO3 H100, ARC L4x4) are restricted to competition notebooks; using them elsewhere risks moderation action (account ban). The harness must never route non-competition jobs there.
+- **Submission API and file names** differ (`submission.json` for ARC 2025, `submission.csv` for RSNA and BirdCLEF, API-generated for AIMO3). Read them from the page.
+- **AI / LLM assistance rules:** none of the five rules pages restricts using coding assistants. They contain a generic "Automated Machine Learning Tools" clause that permits AMLTs with a valid license, and a clause that external data and models must be "reasonably accessible to all" at "minimal cost" (a small LLM subscription is given as acceptable). AIMO3 is stricter: any LLM used at runtime must be open-weight and released before 15 Mar 2026, commercial LLMs may be used offline to generate data, winners must publish models/data and list licenses, and the host disqualified rule violators after the fact (`kaggle competitions topics show 702188`). Hand labeling of test data is banned, and private code/data sharing outside a team is banned (public sharing on the forum is allowed). The last clause matters for any multi-agent design that shares artifacts across competitions or accounts.
+- **Observed enforcement:** one BirdCLEF 2026 participant's fully automated Claude Code solver (human approval required for each submission) finished 101st and is titled "Got Removed from Competition"; the post does not say why (`kaggle competitions topics show 704391`). Treat automation visibility as a compliance risk and keep the human submit-approval gate.

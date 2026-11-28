@@ -12,10 +12,15 @@ Date: 2026-11-28. This file summarizes nine research reports in this folder (01â
    - A harness-owned, frozen scorer on a fixed split that agents cannot see or edit added +13 to +18 percentile points in Meta's AIRAâ‚‚ [verified] ([01](01-agent-systems.md), [03](03-validation-and-eval.md)).
    - Search sophistication (greedy vs MCTS vs evolution) was within noise [verified] ([01](01-agent-systems.md)).
 3. **Own the outer loop, rent the inner agent.** A Rust daemon owns the objective, state, ledger, scorer, Kaggle jobs and guards. Workers are the unmodified `claude` CLI, run headless on your subscription with our own system prompt and tool list ([06](06-claude-engine-and-harnesses.md)).
-4. **Top-3 comes from two regimes** ([02](02-how-top3-is-won.md)):
-   - Tabular: experiment throughput plus big, careful ensembles.
-   - LLM and science: one pipeline-level data lever, such as synthetic or distilled data, external data, or test-time methods.
-   - Shake-ups are lost on validation and final picks, not ideas. Hackathons are a separate game judged on impact, story and demo.
+4. **Top-3 wins have no single dominant lever** ([02](02-how-top3-is-won.md), rewritten from 42 podium writeups read through the Kaggle CLI). The deciding margins split roughly evenly:
+   - **Clusters:** architecture or problem formulation (7), pseudo-labels, distillation or synthetic data (7), ensemble scale or compute (7), and data insight (6).
+   - **Smaller categories:** external data or pretrained models (4), then paper ideas, post-processing and CV design.
+   - **Paper ideas:** about 1 in 3 writeups cite a paper-level method, usually by adopting its released code or checkpoints, but only 3 used one as *the* deciding lever.
+   - **Leaks and CV design matter.**
+   - **Coding agents on the podium:** four 2026 podium wins (S6E3, NeuroGolf, Rogii, Orbit Wars) say coding agents wrote most of the code, all steered by humans. There is no verified unattended win.
+   - **Shake-ups** are lost on validation and final picks, not on ideas.
+   - **Hackathons** are a separate game, judged on impact, story and demo.
+   - **Code-competition limits vary per competition:** 5 h GPU and 9 h CPU, 12 h, or 90 min CPU-only. Internet is off at rerun. The harness reads each competition's own limits via `kaggle competitions pages`.
 
 ## What the evidence says, by theme
 
