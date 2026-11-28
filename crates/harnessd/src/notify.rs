@@ -315,6 +315,11 @@ fn curl_config(token: &str, method: &str, params: &[(&str, String)]) -> String {
     for (k, v) in params {
         s.push_str(&format!("data-urlencode = {}\n", cq(&format!("{k}={v}"))));
     }
+    if params.is_empty() {
+        // Always POST: without data curl sends a GET, and POST-only methods such as
+        // apps.connections.open answer `insecure_request` (seen live).
+        s.push_str("data = \"\"\n");
+    }
     s
 }
 
@@ -894,6 +899,12 @@ mod tests {
         let t = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
         assert!(in_quiet(&q, t(23, 0)) && in_quiet(&q, t(6, 59)));
         assert!(!in_quiet(&q, t(7, 0)) && !in_quiet(&q, t(12, 0)) && !in_quiet(&q, t(21, 59)));
+    }
+
+    #[test]
+    fn curl_config_posts_without_params() {
+        let c = curl_config("xapp-1-x", "apps.connections.open", &[]);
+        assert!(c.contains("data = \"\""), "{c}");
     }
 
     #[test]
