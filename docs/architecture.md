@@ -527,6 +527,8 @@ Kaggle-harness/
 3. **Sandbox and deny rules.** Confirm a worker can't read the harness directories with Bash, Read or Edit.
 
 **M1, the core loop with the CLI, on one feasible competition:**
+
+M1 is built in two slices. S1, the shortest end-to-end path, is specified in [m1-thin-slice.md](m1-thin-slice.md); it is developed on Titanic and first run live on Google Quantum Circuit Compilation. S2 adds the rest of the list below.
 - Feasibility check, then onboarding: rules gate, EDA kernel, shift-mimicking holdout, contract and CV gates.
 - Day-1 foreign baseline submitted through the package job, plus the daily frontier scrape.
 - The step cycle: experimenter with the debug-resume loop, CPU smoke run, score cell, spot checks, Sonnet auditor.

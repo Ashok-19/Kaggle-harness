@@ -1,0 +1,966 @@
+//! kjobs: the only code that talks to the Kaggle CLI. OWNER: worker agent C.
+//! Contract: private-only pushes with read-back, a command allowlist (no delete, no --public,
+//! no forum posting), one client with a concurrency cap, transient errors (429/5xx/network)
+//! retried with backoff and classified apart from kernel failures, per-kernel polling
+//! 30s -> 60s -> 300s.
+//!
+//! Environment knobs (mostly for tests):
+//! - `HK_POLL_SCHEDULE`: comma list of seconds for `wait` (last value repeats).
+//! - `HK_RETRY_SCHEDULE`: comma list of seconds between transient-error retries.
+//! - `HK_KAGGLE_BIN`: path of the kaggle executable (default `kaggle`).
+//! - `KAGGLE_USERNAME` / `KAGGLE_CONFIG_DIR`: account lookup (else `~/.kaggle/kaggle.json`).
+
+use anyhow::{anyhow, bail, Context, Result};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Accel {
+    Cpu,
+    T4x2,
+    P100,
+}
+
+#[derive(Clone, Debug)]
+pub struct JobSpec {
+    /// Kernel slug (without username), e.g. "hk-titanic-e0003-full". Lowercase, <= 50 chars.
+    pub slug: String,
+    pub title: String,
+    /// Full Python script source.
+    pub code: String,
+    pub competition_sources: Vec<String>,
+    pub dataset_sources: Vec<String>,
+    pub kernel_sources: Vec<String>,
+    pub accel: Accel,
+    pub internet: bool,
+    /// Pinned docker image (digest form) if known.
+    pub docker_image: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KStatus {
+    Queued,
+    Running,
+    Complete,
+    Error,
+    Cancelled,
+    Unknown(String),
+}
+
+impl KStatus {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, KStatus::Complete | KStatus::Error | KStatus::Cancelled)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct JobOutcome {
+    pub kernel_ref: String,
+    pub status: KStatus,
+    /// Plain-text tail of the kernel's stdout/stderr (bounded, ~8 KB).
+    pub log_tail: String,
+    /// Full plain-text log (stdout+stderr in order), for parsing HK_RESULT lines.
+    pub log_text: String,
+    pub out_dir: PathBuf,
+    pub files: Vec<PathBuf>,
+    pub elapsed_s: f64,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Error classification (pure)
+// ---------------------------------------------------------------------------------------------
+
+/// How a failed CLI call should be treated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailClass {
+    /// Retry later: HTTP 429, 5xx, connection problems, timeouts, DNS failures.
+    Transient,
+    /// Do not retry: other 4xx, bad arguments, unknown errors.
+    Permanent,
+}
+
+/// Typed error carried inside `anyhow::Error` so callers can tell CLI trouble from kernel failure.
+#[derive(Debug, Clone)]
+pub enum KError {
+    Transient(String),
+    Permanent(String),
+}
+
+impl std::fmt::Display for KError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KError::Transient(m) => write!(f, "transient kaggle CLI error: {m}"),
+            KError::Permanent(m) => write!(f, "kaggle CLI error: {m}"),
+        }
+    }
+}
+impl std::error::Error for KError {}
+
+/// Is this error a transient CLI problem (never a statement about the kernel itself)?
+pub fn is_transient_err(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<KError>(), Some(KError::Transient(_)))
+}
+
+/// Classify CLI failure output (stdout+stderr combined). Pure.
+pub fn classify_failure(text: &str) -> FailClass {
+    use std::sync::OnceLock;
+    static HTTP: OnceLock<Regex> = OnceLock::new();
+    let http = HTTP.get_or_init(|| {
+        Regex::new(r"(?i)\b([1-5]\d\d)\s+(?:client|server)\s+error\b|\bHTTP(?:/\d(?:\.\d)?)?\s+([1-5]\d\d)\b|\bstatus(?:\s+code)?[:=\s]+([45]\d\d)\b").unwrap()
+    });
+    if let Some(c) = http.captures(text) {
+        let code: u16 = c
+            .iter()
+            .skip(1)
+            .flatten()
+            .next()
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
+        return if code == 429 || (500..600).contains(&code) {
+            FailClass::Transient
+        } else {
+            FailClass::Permanent
+        };
+    }
+    let l = text.to_lowercase();
+    const MARKERS: &[&str] = &[
+        "too many requests",
+        "rate limit",
+        "bad gateway",
+        "service unavailable",
+        "gateway time",
+        "internal server error",
+        "connection reset",
+        "connection refused",
+        "connection aborted",
+        "connection error",
+        "connectionerror",
+        "remotedisconnected",
+        "remote end closed",
+        "broken pipe",
+        "timed out",
+        "timeout",
+        "temporary failure in name resolution",
+        "name or service not known",
+        "nameresolutionerror",
+        "failed to resolve",
+        "max retries exceeded",
+        "network is unreachable",
+        "ssl: ",
+        "sslerror",
+        "eof occurred in violation",
+        "chunkedencodingerror",
+        "incompleteread",
+    ];
+    if MARKERS.iter().any(|m| l.contains(m)) {
+        FailClass::Transient
+    } else {
+        FailClass::Permanent
+    }
+}
+
+/// True when the failure proves the request never reached/was processed by the server, so even a
+/// non-idempotent call (push, submit) can be retried safely.
+pub fn definitely_unprocessed(text: &str) -> bool {
+    let l = text.to_lowercase();
+    l.contains("429")
+        || l.contains("too many requests")
+        || l.contains("connection refused")
+        || l.contains("name resolution")
+        || l.contains("name or service not known")
+        || l.contains("failed to resolve")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure helpers: allowlist, slug, status, logs, metadata, JSON
+// ---------------------------------------------------------------------------------------------
+
+/// The command allowlist. Anything else is refused in code.
+pub fn check_allowed(args: &[&str]) -> Result<()> {
+    if args.iter().any(|a| a.starts_with("--public")) {
+        bail!("kjobs: --public is never allowed");
+    }
+    let a0 = args.first().copied().unwrap_or("");
+    let a1 = args.get(1).copied().unwrap_or("");
+    let ok = match a0 {
+        "kernels" => matches!(a1, "push" | "status" | "output" | "pull"),
+        "competitions" => matches!(a1, "submit" | "submissions" | "leaderboard" | "files" | "list"),
+        "quota" => true,
+        _ => false,
+    };
+    if !ok {
+        bail!("kjobs: command not allowed: {} {}", a0, a1);
+    }
+    Ok(())
+}
+
+/// Lowercase letters, digits and '-', 5..=50 chars (Kaggle needs a title of >= 5), no edge dashes.
+pub fn validate_slug(slug: &str) -> Result<()> {
+    if slug.len() < 5 || slug.len() > 50 {
+        bail!("invalid kernel slug {slug:?}: length must be 5..=50");
+    }
+    if !slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        bail!("invalid kernel slug {slug:?}: only lowercase letters, digits and '-'");
+    }
+    if slug.starts_with('-') || slug.ends_with('-') {
+        bail!("invalid kernel slug {slug:?}: must not start or end with '-'");
+    }
+    Ok(())
+}
+
+/// Parse `kaggle kernels status` output, e.g. `<user>/<slug> has status "KernelWorkerStatus.COMPLETE"`.
+/// Returns None when the output has no recognizable status line (never guesses from the word "error").
+pub fn parse_status(text: &str) -> Option<KStatus> {
+    let re = Regex::new(r#"has status "([^"]+)""#).unwrap();
+    let raw = re.captures(text)?.get(1)?.as_str().to_string();
+    let name = raw.rsplit('.').next().unwrap_or(&raw).trim().to_uppercase();
+    Some(match name.as_str() {
+        "QUEUED" | "NEW_SCRIPT" => KStatus::Queued,
+        "RUNNING" | "CANCEL_REQUESTED" => KStatus::Running,
+        "COMPLETE" => KStatus::Complete,
+        "ERROR" => KStatus::Error,
+        "CANCEL_ACKNOWLEDGED" => KStatus::Cancelled,
+        _ => KStatus::Unknown(raw),
+    })
+}
+
+/// Kernel log (JSON array of {stream_name, time, data}) to plain text, in time order.
+/// Tolerates a truncated file by parsing line by line.
+pub fn log_json_to_text(raw: &str) -> String {
+    let mut entries: Vec<(f64, String)> = Vec::new();
+    let mut push = |v: &Value| {
+        if let Some(d) = v.get("data").and_then(|d| d.as_str()) {
+            let t = v.get("time").and_then(|t| t.as_f64()).unwrap_or(f64::MAX);
+            entries.push((t, d.to_string()));
+        }
+    };
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Array(a)) => a.iter().for_each(&mut push),
+        _ => {
+            for line in raw.lines() {
+                let l = line.trim().trim_start_matches(|c| c == '[' || c == ',').trim_end_matches(|c| c == ']' || c == ',');
+                if let Ok(v) = serde_json::from_str::<Value>(l) {
+                    push(&v);
+                }
+            }
+        }
+    }
+    // Stable sort keeps file order for equal/missing times.
+    let in_order = entries.windows(2).all(|w| w[0].0 <= w[1].0);
+    if !in_order {
+        entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    entries.into_iter().map(|e| e.1).collect()
+}
+
+/// Last `max` bytes of `s`, cut on a char boundary.
+pub fn tail(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut start = s.len() - max;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    s[start..].to_string()
+}
+
+/// Generate `kernel-metadata.json` content. Always private.
+pub fn build_metadata(user: &str, spec: &JobSpec) -> Value {
+    let gpu = spec.accel != Accel::Cpu;
+    let mut m = json!({
+        "id": format!("{user}/{}", spec.slug),
+        "title": spec.slug,
+        "code_file": "main.py",
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": true,
+        "enable_gpu": gpu,
+        "enable_tpu": false,
+        "enable_internet": spec.internet,
+        "dataset_sources": spec.dataset_sources,
+        "competition_sources": spec.competition_sources,
+        "kernel_sources": spec.kernel_sources,
+    });
+    if let Some(img) = &spec.docker_image {
+        m["docker_image"] = Value::String(img.clone());
+    }
+    m
+}
+
+fn accel_flag(a: Accel) -> Option<&'static str> {
+    match a {
+        Accel::Cpu => None,
+        Accel::T4x2 => Some("NvidiaTeslaT4"),
+        Accel::P100 => Some("NvidiaTeslaP100"),
+    }
+}
+
+/// The CLI prints noise (e.g. "Next Page Token = ...") around JSON; parse the first JSON value
+/// that starts at the beginning of a line.
+pub fn parse_json_output(text: &str) -> Result<Option<Value>> {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let t = line.trim_start();
+        if t.starts_with('[') || t.starts_with('{') {
+            let rest = &text[offset + (line.len() - t.len())..];
+            let mut it = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+            return match it.next() {
+                Some(Ok(v)) => Ok(Some(v)),
+                Some(Err(e)) => Err(anyhow!("unparseable JSON from kaggle CLI: {e}")),
+                None => Ok(None),
+            };
+        }
+        offset += line.len();
+    }
+    Ok(None)
+}
+
+fn parse_schedule(var: &str, default: &[u64]) -> Vec<Duration> {
+    let v: Vec<Duration> = std::env::var(var)
+        .ok()
+        .map(|s| s.split(',').filter_map(|p| p.trim().parse::<f64>().ok()).map(Duration::from_secs_f64).collect())
+        .unwrap_or_default();
+    if v.is_empty() {
+        default.iter().map(|s| Duration::from_secs(*s)).collect()
+    } else {
+        v
+    }
+}
+
+fn read_username() -> Result<String> {
+    if let Ok(u) = std::env::var("KAGGLE_USERNAME") {
+        if !u.trim().is_empty() {
+            return Ok(u.trim().to_string());
+        }
+    }
+    let dir = match std::env::var("KAGGLE_CONFIG_DIR") {
+        Ok(d) => PathBuf::from(d),
+        Err(_) => PathBuf::from(std::env::var("HOME").context("HOME not set")?).join(".kaggle"),
+    };
+    let raw = std::fs::read_to_string(dir.join("kaggle.json")).context("cannot read kaggle.json")?;
+    let v: Value = serde_json::from_str(&raw).context("kaggle.json is not valid JSON")?;
+    // Only the username field is ever read out of this file.
+    v.get("username")
+        .and_then(|u| u.as_str())
+        .filter(|u| !u.is_empty())
+        .map(|s| s.to_string())
+        .ok_or_else(|| anyhow!("no username in kaggle.json (set KAGGLE_USERNAME)"))
+}
+
+/// Keep only the kernel log and whitelisted files under `dest`; delete everything else.
+/// Returns (log file path if any, kept whitelisted files).
+pub fn prune_output(dest: &Path, allow: &[&str]) -> Result<(Option<PathBuf>, Vec<PathBuf>)> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let p = e?.path();
+            if p.is_dir() {
+                walk(&p, out)?;
+            } else {
+                out.push(p);
+            }
+        }
+        Ok(())
+    }
+    let mut all = Vec::new();
+    if dest.exists() {
+        walk(dest, &mut all)?;
+    }
+    let mut log = None;
+    let mut files = Vec::new();
+    for p in all {
+        let rel = p.strip_prefix(dest).unwrap_or(&p).to_string_lossy().to_string();
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if allow.iter().any(|a| *a == rel || *a == name) {
+            files.push(p);
+        } else if log.is_none() && name.ends_with(".log") {
+            log = Some(p);
+        } else {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    // Remove now-empty directories (deepest first).
+    fn rm_empty(dir: &Path, root: &Path) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                if e.path().is_dir() {
+                    rm_empty(&e.path(), root);
+                }
+            }
+        }
+        if dir != root {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+    rm_empty(dest, dest);
+    files.sort();
+    Ok((log, files))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    /// Idempotent call: retry every transient failure.
+    Always,
+    /// Non-idempotent: retry only when the request provably wasn't processed.
+    SafeOnly,
+}
+
+struct ExecOut {
+    stdout: String,
+    stderr: String,
+}
+
+pub struct Kaggle {
+    username: String,
+    bin: String,
+    sem: Arc<Semaphore>,
+    call_timeout: Duration,
+    backoff: Vec<Duration>,
+    images: Mutex<HashMap<String, String>>,
+}
+
+impl Kaggle {
+    pub fn new() -> Result<Self> {
+        Ok(Self::with_username(read_username()?))
+    }
+
+    fn with_username(username: String) -> Self {
+        Kaggle {
+            username,
+            bin: std::env::var("HK_KAGGLE_BIN").unwrap_or_else(|_| "kaggle".to_string()),
+            sem: Arc::new(Semaphore::new(2)),
+            call_timeout: Duration::from_secs(180),
+            backoff: parse_schedule("HK_RETRY_SCHEDULE", &[5, 15, 45, 120, 120]),
+            images: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    /// Docker image digest recorded from the read-back of a pushed kernel (key "<user>/<slug>").
+    pub fn docker_image(&self, kernel_ref: &str) -> Option<String> {
+        self.images.lock().unwrap().get(kernel_ref).cloned()
+    }
+
+    /// The single choke point for CLI calls: allowlist, semaphore, timeout, retry.
+    async fn exec(&self, args: &[&str]) -> Result<ExecOut> {
+        self.exec_with(args, self.call_timeout, Retry::Always).await
+    }
+
+    async fn exec_with(&self, args: &[&str], timeout: Duration, retry: Retry) -> Result<ExecOut> {
+        check_allowed(args)?;
+        let mut attempt = 0usize;
+        loop {
+            let res = self.exec_once(args, timeout).await;
+            let err = match res {
+                Ok(o) => return Ok(o),
+                Err(e) => e,
+            };
+            let (class, text) = match &err {
+                KError::Transient(t) => (FailClass::Transient, t.clone()),
+                KError::Permanent(t) => (FailClass::Permanent, t.clone()),
+            };
+            let retriable = class == FailClass::Transient
+                && (retry == Retry::Always || definitely_unprocessed(&text));
+            if !retriable || attempt >= self.backoff.len() {
+                return Err(err.into());
+            }
+            tokio::time::sleep(self.backoff[attempt]).await;
+            attempt += 1;
+        }
+    }
+
+    async fn exec_once(&self, args: &[&str], timeout: Duration) -> std::result::Result<ExecOut, KError> {
+        let _permit = self.sem.acquire().await.map_err(|e| KError::Permanent(e.to_string()))?;
+        let mut cmd = tokio::process::Command::new(&self.bin);
+        cmd.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
+        let fut = cmd.output();
+        let out = match tokio::time::timeout(timeout, fut).await {
+            Err(_) => return Err(KError::Transient(format!("timed out after {timeout:?}: kaggle {}", args.first().copied().unwrap_or("")))),
+            Ok(Err(e)) => return Err(KError::Permanent(format!("cannot run kaggle: {e}"))),
+            Ok(Ok(o)) => o,
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        if out.status.success() {
+            return Ok(ExecOut { stdout, stderr });
+        }
+        let combined = format!("{}\n{}", stderr.trim(), stdout.trim());
+        let msg = tail(combined.trim(), 600);
+        match classify_failure(&combined) {
+            FailClass::Transient => Err(KError::Transient(msg)),
+            FailClass::Permanent => Err(KError::Permanent(msg)),
+        }
+    }
+
+    /// Write code + generated kernel-metadata.json into `build_dir`, push, verify private by read-back.
+    /// Returns "<user>/<slug>".
+    pub async fn push(&self, spec: &JobSpec, build_dir: &Path) -> Result<String> {
+        Ok(self.push_inner(spec, build_dir, None).await?.0)
+    }
+
+    /// Like `push`, also returning the docker image digest seen in the read-back.
+    pub async fn push_with_image(&self, spec: &JobSpec, build_dir: &Path) -> Result<(String, Option<String>)> {
+        self.push_inner(spec, build_dir, None).await
+    }
+
+    async fn push_inner(&self, spec: &JobSpec, build_dir: &Path, kernel_timeout: Option<u64>) -> Result<(String, Option<String>)> {
+        validate_slug(&spec.slug)?;
+        std::fs::create_dir_all(build_dir)?;
+        std::fs::write(build_dir.join("main.py"), &spec.code)?;
+        let meta = build_metadata(&self.username, spec);
+        std::fs::write(build_dir.join("kernel-metadata.json"), serde_json::to_string_pretty(&meta)?)?;
+        let kref = format!("{}/{}", self.username, spec.slug);
+
+        let dir = build_dir.to_string_lossy().to_string();
+        let mut args: Vec<String> = vec!["kernels".into(), "push".into(), "-p".into(), dir];
+        if let Some(a) = accel_flag(spec.accel) {
+            args.push("--accelerator".into());
+            args.push(a.into());
+        }
+        if let Some(t) = kernel_timeout {
+            args.push("-t".into());
+            args.push(t.max(60).to_string());
+        }
+        let argv: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let out = self.exec_with(&argv, Duration::from_secs(600), Retry::SafeOnly).await?;
+        let text = format!("{}\n{}", out.stdout, out.stderr);
+        let lt = text.to_lowercase();
+        if lt.contains("push error") || lt.contains("invalid") && lt.contains("error") {
+            bail!("kaggle push rejected: {}", tail(text.trim(), 500));
+        }
+
+        // Read back and verify privacy. The kernel can take a moment to become visible.
+        let tmp = std::env::temp_dir().join(format!("hk-kjobs-pull-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp)?;
+        let tmps = tmp.to_string_lossy().to_string();
+        let mut last: Option<anyhow::Error> = None;
+        let mut meta_back: Option<Value> = None;
+        for i in 0..4 {
+            match self.exec(&["kernels", "pull", &kref, "-m", "-p", &tmps]).await {
+                Ok(_) => match std::fs::read_to_string(tmp.join("kernel-metadata.json"))
+                    .map_err(anyhow::Error::from)
+                    .and_then(|s| serde_json::from_str::<Value>(&s).map_err(Into::into))
+                {
+                    Ok(v) => {
+                        meta_back = Some(v);
+                        break;
+                    }
+                    Err(e) => last = Some(e),
+                },
+                Err(e) => last = Some(e),
+            }
+            if i < 3 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mb = meta_back.ok_or_else(|| anyhow!("could not read back pushed kernel {kref}: {}", last.map(|e| e.to_string()).unwrap_or_default()))?;
+        if mb.get("is_private").and_then(|p| p.as_bool()) != Some(true) {
+            bail!("SAFETY: kernel {kref} is NOT private after push (is_private={:?}); refusing to continue. Fix visibility manually on kaggle.com.", mb.get("is_private"));
+        }
+        let image = mb.get("docker_image").and_then(|d| d.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
+        if let Some(i) = &image {
+            self.images.lock().unwrap().insert(kref.clone(), i.clone());
+        }
+        Ok((kref, image))
+    }
+
+    /// Single status query. A transient CLI problem is an `Err` (see `is_transient_err`), never `Error`.
+    pub async fn status(&self, kernel_ref: &str) -> Result<KStatus> {
+        let out = self.exec(&["kernels", "status", kernel_ref]).await?;
+        let text = format!("{}\n{}", out.stdout, out.stderr);
+        match parse_status(&text) {
+            Some(s) => Ok(s),
+            None => match classify_failure(&text) {
+                FailClass::Transient => Err(KError::Transient(tail(text.trim(), 300)).into()),
+                FailClass::Permanent => Ok(KStatus::Unknown(tail(text.trim(), 200))),
+            },
+        }
+    }
+
+    /// Poll until a terminal status or `timeout` (then `Err`). Transient CLI errors never end the
+    /// wait; a few consecutive permanent errors do (kernel not found / no access).
+    pub async fn wait(&self, kernel_ref: &str, timeout: Duration) -> Result<KStatus> {
+        let schedule = parse_schedule("HK_POLL_SCHEDULE", &[30, 60, 300]);
+        let start = Instant::now();
+        let mut i = 0usize;
+        let mut perm_fails = 0;
+        loop {
+            let step = schedule[i.min(schedule.len() - 1)];
+            i += 1;
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                bail!("timed out after {timeout:?} waiting for {kernel_ref}");
+            }
+            tokio::time::sleep(step.min(remaining)).await;
+            match self.status(kernel_ref).await {
+                Ok(s) if s.is_terminal() => return Ok(s),
+                Ok(_) => perm_fails = 0,
+                Err(e) if is_transient_err(&e) => {}
+                Err(e) => {
+                    perm_fails += 1;
+                    if perm_fails >= 3 {
+                        return Err(e.context(format!("status of {kernel_ref} failed permanently")));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Download the log and whitelisted output files (exact names) into `dest`.
+    /// Returns (plain-text log, downloaded files).
+    pub async fn output(&self, kernel_ref: &str, dest: &Path, allow: &[&str]) -> Result<(String, Vec<PathBuf>)> {
+        std::fs::create_dir_all(dest)?;
+        let mut alts: Vec<String> = allow.iter().map(|a| regex::escape(a)).collect();
+        alts.push(r"[^/]*\.log".to_string());
+        let pattern = format!("^(?:.*/)?(?:{})$", alts.join("|"));
+        let d = dest.to_string_lossy().to_string();
+        self.exec_with(
+            &["kernels", "output", kernel_ref, "-p", &d, "--file-pattern", &pattern, "-q"],
+            Duration::from_secs(300),
+            Retry::Always,
+        )
+        .await?;
+        let (log, files) = prune_output(dest, allow)?;
+        let text = match log {
+            Some(p) => log_json_to_text(&std::fs::read_to_string(p).unwrap_or_default()),
+            None => String::new(),
+        };
+        Ok((text, files))
+    }
+
+    /// push + wait + output.
+    pub async fn run(&self, spec: &JobSpec, build_dir: &Path, out_dir: &Path, timeout: Duration, allow: &[&str]) -> Result<JobOutcome> {
+        let t0 = Instant::now();
+        let (kref, _img) = self.push_inner(spec, build_dir, Some(timeout.as_secs())).await?;
+        let status = self.wait(&kref, timeout.saturating_sub(t0.elapsed())).await?;
+        let (log_text, files) = self.output(&kref, out_dir, allow).await?;
+        Ok(JobOutcome {
+            kernel_ref: kref,
+            status,
+            log_tail: tail(&log_text, 8 * 1024),
+            log_text,
+            out_dir: out_dir.to_path_buf(),
+            files,
+            elapsed_s: t0.elapsed().as_secs_f64(),
+        })
+    }
+
+    pub async fn quota(&self) -> Result<Value> {
+        let out = self.exec(&["quota", "--format", "json"]).await?;
+        parse_json_output(&out.stdout)?.ok_or_else(|| anyhow!("quota: no JSON in output: {}", tail(out.stdout.trim(), 200)))
+    }
+
+    pub async fn submit(&self, competition: &str, file: &Path, message: &str) -> Result<()> {
+        let f = file.to_string_lossy().to_string();
+        let out = self
+            .exec_with(&["competitions", "submit", competition, "-f", &f, "-m", message], Duration::from_secs(300), Retry::SafeOnly)
+            .await?;
+        let text = format!("{}\n{}", out.stdout, out.stderr).to_lowercase();
+        if text.contains("could not submit") || text.contains("submission failed") {
+            bail!("submit rejected: {}", tail(text.trim(), 300));
+        }
+        Ok(())
+    }
+
+    /// Own submissions for a competition, newest first, as JSON objects.
+    pub async fn submissions(&self, competition: &str) -> Result<Vec<Value>> {
+        let out = self.exec(&["competitions", "submissions", competition, "--format", "json"]).await?;
+        let mut v: Vec<Value> = match parse_json_output(&out.stdout)? {
+            Some(Value::Array(a)) => a,
+            _ => Vec::new(),
+        };
+        // Sort newest first by ISO date string (the CLI already does, this makes it a guarantee).
+        v.sort_by(|a, b| {
+            let d = |x: &Value| x.get("date").and_then(|d| d.as_str()).unwrap_or("").to_string();
+            d(b).cmp(&d(a))
+        });
+        Ok(v)
+    }
+
+    /// Top-n public leaderboard scores (best first as listed by Kaggle).
+    pub async fn leaderboard_top(&self, competition: &str, n: usize) -> Result<Vec<f64>> {
+        let ps = n.clamp(1, 200).to_string();
+        let out = self
+            .exec(&["competitions", "leaderboard", competition, "-s", "--format", "json", "--page-size", &ps])
+            .await?;
+        let arr = match parse_json_output(&out.stdout)? {
+            Some(Value::Array(a)) => a,
+            _ => bail!("leaderboard: no JSON in output: {}", tail(out.stdout.trim(), 200)),
+        };
+        Ok(arr
+            .iter()
+            .filter_map(|r| match r.get("score")? {
+                Value::String(s) => s.trim().parse::<f64>().ok(),
+                Value::Number(n) => n.as_f64(),
+                _ => None,
+            })
+            .take(n)
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> JobSpec {
+        JobSpec {
+            slug: "hk-unit-test".into(),
+            title: "t".into(),
+            code: "print(1)".into(),
+            competition_sources: vec!["titanic".into()],
+            dataset_sources: vec!["a/b".into()],
+            kernel_sources: vec![],
+            accel: Accel::T4x2,
+            internet: false,
+            docker_image: None,
+        }
+    }
+
+    #[test]
+    fn classify_transient_cases() {
+        // The exact M0 case: "429 Client Error" contains "Error" but is NOT a kernel failure.
+        let m0 = "429 Client Error: Too Many Requests for url: https://api.kaggle.com/v1/kernels.KernelsApiService/GetKernelSessionStatus";
+        assert_eq!(classify_failure(m0), FailClass::Transient);
+        assert_eq!(classify_failure("500 Server Error: Internal Server Error for url: x"), FailClass::Transient);
+        assert_eq!(classify_failure("503 Server Error"), FailClass::Transient);
+        assert_eq!(classify_failure("HTTPSConnectionPool: Max retries exceeded with url"), FailClass::Transient);
+        assert_eq!(classify_failure("('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))"), FailClass::Transient);
+        assert_eq!(classify_failure("Temporary failure in name resolution"), FailClass::Transient);
+        assert_eq!(classify_failure("Read timed out."), FailClass::Transient);
+        assert_eq!(classify_failure("connection refused"), FailClass::Transient);
+    }
+
+    #[test]
+    fn classify_permanent_cases() {
+        assert_eq!(classify_failure("403 Client Error: Forbidden for url: https://api.kaggle.com/x"), FailClass::Permanent);
+        assert_eq!(classify_failure("404 Client Error: Not Found"), FailClass::Permanent);
+        assert_eq!(classify_failure("400 Client Error: Bad Request"), FailClass::Permanent);
+        assert_eq!(classify_failure("usage: kaggle kernels push [-h]\nkaggle: error: unrecognized arguments: --bogus"), FailClass::Permanent);
+        assert_eq!(classify_failure("Cannot access kernel 'u/x' (Permission 'kernels.get' was denied)."), FailClass::Permanent);
+    }
+
+    #[test]
+    fn unprocessed_detection() {
+        assert!(definitely_unprocessed("429 Client Error: Too Many Requests"));
+        assert!(!definitely_unprocessed("500 Server Error"));
+        assert!(!definitely_unprocessed("Read timed out"));
+    }
+
+    #[test]
+    fn status_parsing() {
+        let p = |s: &str| parse_status(&format!("u/k has status \"{s}\""));
+        assert_eq!(p("KernelWorkerStatus.COMPLETE"), Some(KStatus::Complete));
+        assert_eq!(p("KernelWorkerStatus.RUNNING"), Some(KStatus::Running));
+        assert_eq!(p("KernelWorkerStatus.QUEUED"), Some(KStatus::Queued));
+        assert_eq!(p("KernelWorkerStatus.ERROR"), Some(KStatus::Error));
+        assert_eq!(p("KernelWorkerStatus.CANCEL_ACKNOWLEDGED"), Some(KStatus::Cancelled));
+        assert_eq!(p("KernelWorkerStatus.CANCEL_REQUESTED"), Some(KStatus::Running));
+        assert_eq!(p("KernelWorkerStatus.WEIRD"), Some(KStatus::Unknown("KernelWorkerStatus.WEIRD".into())));
+        // An error message is not a status, even though it contains "Error".
+        assert_eq!(parse_status("429 Client Error: Too Many Requests"), None);
+        assert!(KStatus::Complete.is_terminal() && !KStatus::Running.is_terminal());
+    }
+
+    #[test]
+    fn log_conversion() {
+        let raw = "[{\"stream_name\":\"stdout\",\"time\":1.0,\"data\":\"a\\n\"}\n,{\"stream_name\":\"stderr\",\"time\":2.5,\"data\":\"b\\n\"}\n]";
+        assert_eq!(log_json_to_text(raw), "a\nb\n");
+        // Out-of-order times get sorted.
+        let raw2 = "[{\"time\":3.0,\"data\":\"c\"},{\"time\":1.0,\"data\":\"a\"}]";
+        assert_eq!(log_json_to_text(raw2), "ac");
+        // Truncated file still yields the complete entries.
+        let raw3 = "[{\"time\":1.0,\"data\":\"x\\n\"}\n,{\"time\":2.0,\"data\":\"y";
+        assert_eq!(log_json_to_text(raw3), "x\n");
+        assert_eq!(log_json_to_text(""), "");
+    }
+
+    #[test]
+    fn tail_is_char_safe() {
+        let s = "aé".repeat(10);
+        let t = tail(&s, 5);
+        assert!(t.len() <= 5 && s.ends_with(&t));
+        assert_eq!(tail("abc", 10), "abc");
+    }
+
+    #[test]
+    fn metadata_generation() {
+        let m = build_metadata("me", &spec());
+        assert_eq!(m["id"], "me/hk-unit-test");
+        assert_eq!(m["title"], "hk-unit-test");
+        assert_eq!(m["code_file"], "main.py");
+        assert_eq!(m["is_private"], true);
+        assert_eq!(m["enable_gpu"], true);
+        assert_eq!(m["enable_tpu"], false);
+        assert_eq!(m["enable_internet"], false);
+        assert_eq!(m["competition_sources"][0], "titanic");
+        assert_eq!(m["dataset_sources"][0], "a/b");
+        assert!(m.get("docker_image").is_none());
+        let mut s = spec();
+        s.accel = Accel::Cpu;
+        s.docker_image = Some("gcr.io/x@sha256:abc".into());
+        let m = build_metadata("me", &s);
+        assert_eq!(m["enable_gpu"], false);
+        assert_eq!(m["docker_image"], "gcr.io/x@sha256:abc");
+    }
+
+    #[test]
+    fn slug_validation() {
+        assert!(validate_slug("hk-titanic-e0003-full").is_ok());
+        assert!(validate_slug("Hk-Upper").is_err());
+        assert!(validate_slug("has_underscore").is_err());
+        assert!(validate_slug("has space").is_err());
+        assert!(validate_slug("abcd").is_err());
+        assert!(validate_slug(&"a".repeat(51)).is_err());
+        assert!(validate_slug(&"a".repeat(50)).is_ok());
+        assert!(validate_slug("-leading").is_err());
+        assert!(validate_slug("").is_err());
+    }
+
+    #[test]
+    fn allowlist() {
+        assert!(check_allowed(&["kernels", "push", "-p", "x"]).is_ok());
+        assert!(check_allowed(&["kernels", "status", "a/b"]).is_ok());
+        assert!(check_allowed(&["kernels", "output", "a/b"]).is_ok());
+        assert!(check_allowed(&["kernels", "pull", "a/b", "-m"]).is_ok());
+        assert!(check_allowed(&["competitions", "submit", "c"]).is_ok());
+        assert!(check_allowed(&["competitions", "leaderboard", "c"]).is_ok());
+        assert!(check_allowed(&["quota"]).is_ok());
+        assert!(check_allowed(&["kernels", "delete", "a/b"]).is_err());
+        assert!(check_allowed(&["datasets", "create"]).is_err());
+        assert!(check_allowed(&["config", "view"]).is_err());
+        assert!(check_allowed(&["kernels", "push", "--public"]).is_err());
+        assert!(check_allowed(&[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn exec_refuses_disallowed_before_spawning() {
+        let k = Kaggle::with_username("me".into());
+        let e = k.exec(&["kernels", "delete", "me/x"]).await.err().unwrap();
+        assert!(e.to_string().contains("not allowed"));
+    }
+
+    #[test]
+    fn json_noise_and_prune() {
+        let t = "Next Page Token = abc\n[\n {\"score\": \"0.5\"}\n]\n";
+        assert!(matches!(parse_json_output(t).unwrap(), Some(Value::Array(a)) if a.len() == 1));
+        assert!(parse_json_output("No submissions found").unwrap().is_none());
+
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("k.log"), "[]").unwrap();
+        std::fs::write(d.path().join("out.txt"), "x").unwrap();
+        std::fs::create_dir(d.path().join("sub")).unwrap();
+        std::fs::write(d.path().join("sub/model.bin"), "x").unwrap();
+        let (log, files) = prune_output(d.path(), &["out.txt"]).unwrap();
+        assert!(log.unwrap().ends_with("k.log"));
+        assert_eq!(files.len(), 1);
+        assert!(!d.path().join("sub").exists());
+    }
+
+    /// Fake CLI: 429 twice, then a normal status line. A transient error must not surface as a
+    /// kernel failure and must be retried.
+    #[tokio::test]
+    async fn retries_transient_then_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let counter = d.path().join("n");
+        let script = d.path().join("fake-kaggle");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nn=$(cat {c} 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > {c}\nif [ $n -le 2 ]; then echo '429 Client Error: Too Many Requests for url: x' >&2; exit 1; fi\necho 'u/k has status \"KernelWorkerStatus.RUNNING\"'\n",
+                c = counter.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut k = Kaggle::with_username("u".into());
+        k.bin = script.to_string_lossy().to_string();
+        k.backoff = vec![Duration::from_millis(5); 5];
+        assert_eq!(k.status("u/k").await.unwrap(), KStatus::Running);
+        assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "3");
+
+        // Permanent errors are not retried.
+        std::fs::write(&script, "#!/bin/sh\necho '403 Client Error: Forbidden' >&2\nexit 1\n").unwrap();
+        let e = k.status("u/k").await.err().unwrap();
+        assert!(!is_transient_err(&e));
+
+        // Exhausted transient retries stay transient (never a kernel Error status).
+        std::fs::write(&script, "#!/bin/sh\necho '429 Client Error: Too Many Requests' >&2\nexit 1\n").unwrap();
+        k.backoff = vec![Duration::from_millis(1); 2];
+        let e = k.status("u/k").await.err().unwrap();
+        assert!(is_transient_err(&e));
+    }
+
+    // ---- real-call tests: cargo test -p harnessd -- --ignored kjobs ----
+
+    #[tokio::test]
+    #[ignore]
+    async fn kjobs_real_quota() {
+        let k = Kaggle::new().unwrap();
+        let q = k.quota().await.unwrap();
+        assert!(q.is_array() && q[0]["resource"].is_string());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn kjobs_real_status_spike() {
+        let k = Kaggle::new().unwrap();
+        let r = format!("{}/hk-spike-cpu", k.username());
+        assert_eq!(k.status(&r).await.unwrap(), KStatus::Complete);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn kjobs_real_submissions_and_leaderboard() {
+        let k = Kaggle::new().unwrap();
+        let s = k.submissions("titanic").await.unwrap();
+        for x in &s {
+            assert!(x.get("date").is_some() && x.get("status").is_some() && x.get("publicScore").is_some());
+        }
+        let lb = k.leaderboard_top("titanic", 5).await.unwrap();
+        assert_eq!(lb.len(), 5);
+        assert!(lb.iter().all(|v| (0.0..=1.0).contains(v)));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn kjobs_real_run_end_to_end() {
+        std::env::set_var("HK_POLL_SCHEDULE", "10,15,20");
+        let k = Kaggle::new().unwrap();
+        let spec = JobSpec {
+            slug: "hk-test-kjobs".into(),
+            title: "hk-test-kjobs".into(),
+            code: "print('HK_KJOBS_TEST_OK 42')\nimport sys\nprint('to-stderr', file=sys.stderr)\nopen('/kaggle/working/out.txt','w').write('hello')\nopen('/kaggle/working/junk.bin','w').write('x'*100)\n".into(),
+            competition_sources: vec![],
+            dataset_sources: vec![],
+            kernel_sources: vec![],
+            accel: Accel::Cpu,
+            internet: false,
+            docker_image: None,
+        };
+        let build = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let o = k.run(&spec, build.path(), out.path(), Duration::from_secs(600), &["out.txt"]).await.unwrap();
+        assert_eq!(o.status, KStatus::Complete, "log: {}", o.log_tail);
+        assert!(o.log_text.contains("HK_KJOBS_TEST_OK 42"), "log: {}", o.log_text);
+        assert!(o.log_tail.contains("HK_KJOBS_TEST_OK 42"));
+        assert_eq!(o.files.len(), 1);
+        assert_eq!(std::fs::read_to_string(&o.files[0]).unwrap(), "hello");
+        assert!(!out.path().join("junk.bin").exists());
+                eprintln!("elapsed {:.1}s, image {:?}", o.elapsed_s, k.docker_image(&o.kernel_ref));
+    }
+}
