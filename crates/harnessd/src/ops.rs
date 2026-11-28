@@ -10,6 +10,43 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+// ---------- hooks: the seams the main thread wires git / Slack / usage into ----------
+
+/// Things that happened in the loop. Fired synchronously right after the fact is persisted.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(tag = "happening", rename_all = "snake_case")]
+pub enum Happening {
+    /// A ledger row was appended (once per exp).
+    LedgerRow { exp: String, idea_id: Option<String>, status: ExpStatus, holdout: Option<f64>, champion: bool },
+    NewChampion { exp: String, holdout: f64, previous: Option<String> },
+    ChampionRevoked { exp: String, restored: Option<String> },
+    /// A file went to Kaggle. `via`: "user" | "auto" | "final_default" | "final_user".
+    Submitted { exp: String, gate: String, via: String, message: String },
+    LbScore { exp: String, holdout: Option<f64>, lb: f64 },
+    GateOpened { id: String, kind: String, summary: String },
+    GateDecided { id: String, kind: String, status: GateStatus },
+    PlanApplied { gate: Option<String>, via: String },
+    PhaseChanged { from: Option<String>, to: String },
+    FinalPicks { gate: String, picks: Vec<String>, due: chrono::DateTime<chrono::Utc> },
+    BankPruned { exps: Vec<String>, freed_bytes: u64 },
+}
+
+pub type Hook = Box<dyn Fn(&Ws, &Happening) + Send + Sync>;
+
+static HOOKS: std::sync::Mutex<Vec<Hook>> = std::sync::Mutex::new(Vec::new());
+
+/// Register a hook (git commit, Slack post, ...). Hooks must not block for long.
+#[allow(dead_code)]
+pub fn add_hook(h: Hook) {
+    HOOKS.lock().unwrap().push(h);
+}
+
+pub fn fire(ws: &Ws, h: &Happening) {
+    for f in HOOKS.lock().unwrap().iter() {
+        f(ws, h);
+    }
+}
+
 pub fn load_comp(ws: &Ws) -> Result<Comp> {
     store::load_json(&ws.comp_json())
 }
@@ -19,6 +56,48 @@ pub fn event(ws: &Ws, kind: &str, data: Value) -> Result<()> {
 }
 
 pub fn mission_md(c: &Comp) -> String {
+    if let Some(o) = &c.objective {
+        return format!(
+            "# Mission: {slug}\n\n\
+             Objective contract. Approved by the user; agents cannot edit it.\n\n\
+             | Field | Value |\n|---|---|\n\
+             | Competition | `{comp}` |\n\
+             | Target | {target} |\n\
+             | Scorer | exact_objective (evaluator `{ev}`, sha {esha}) |\n\
+             | Metric | {metric} ({dir:?}): geomean over tasks of reference / cost |\n\
+             | Tasks | {tasks} |\n\
+             | Reference costs | {refs} |\n\
+             | Data sha | {dsha} |\n\
+             | Docker image | {img} |\n\
+             | Verification | desktop: {desk}; Kaggle: the rest. Smoke, full if smoke < {gate}x champion, then {na} hidden audit salts |\n\
+             | Promotion | all audit salts pass at full shots; worst-salt cost beats the champion by > {mg:e} relative and the salt spread |\n\
+             | Lanes | {lanes} build kernels + 1 verify kernel |\n\
+             | Daily submission cap | {cap} (2 kept in reserve; the first probe and the finals are user gates) |\n\
+             | Deadline | {deadline} |\n\n\
+             ## Definition of progress\n\n\
+             A lower verified cost on some task, at every hidden salt, that the leaderboard confirms (one-task-delta probes).\n\n\
+             ## Out of scope\n\n{oos}\n",
+            slug = c.slug,
+            comp = c.competition,
+            target = c.target,
+            ev = o.evaluator,
+            esha = &o.evaluator_sha[..12.min(o.evaluator_sha.len())],
+            metric = c.metric,
+            dir = c.direction,
+            tasks = o.tasks.join(", "),
+            refs = o.reference_costs.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join("; "),
+            dsha = o.data_sha.as_deref().map(|s| &s[..12.min(s.len())]).unwrap_or("not measured yet"),
+            img = o.docker_image.as_deref().unwrap_or("default (not pinned)"),
+            desk = o.desktop_tasks.join(", "),
+            gate = o.smoke_gate,
+            na = o.audit_salts.max(8),
+            mg = o.min_rel_gain,
+            lanes = o.build_lanes,
+            cap = c.daily_submission_cap,
+            deadline = c.final_deadline.as_deref().or(c.deadline.as_deref()).unwrap_or("not set"),
+            oos = if c.out_of_scope.is_empty() { "- none listed".to_string() } else { c.out_of_scope.iter().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n") },
+        );
+    }
     format!(
         "# Mission: {slug}\n\n\
          Objective contract. Approved by the user; agents cannot edit it.\n\n\
@@ -92,15 +171,18 @@ pub fn open_gate(ws: &Ws, kind: &str, summary: &str, data: Value) -> Result<Stri
         &Gate { id: id.clone(), kind: kind.into(), status: GateStatus::Open, ts: now(), summary: summary.into(), data },
     )?;
     event(ws, "gate_open", json!({"id": id, "kind": kind}))?;
+    fire(ws, &Happening::GateOpened { id: id.clone(), kind: kind.into(), summary: summary.into() });
     Ok(id)
 }
 
-fn decide(ws: &Ws, g: &Gate, status: GateStatus, data: Value) -> Result<()> {
+pub fn decide(ws: &Ws, g: &Gate, status: GateStatus, data: Value) -> Result<()> {
     store::append_jsonl(
         &ws.gates(),
         &Gate { id: g.id.clone(), kind: g.kind.clone(), status, ts: now(), summary: g.summary.clone(), data },
     )?;
-    event(ws, "gate_decided", json!({"id": g.id, "kind": g.kind, "status": status}))
+    event(ws, "gate_decided", json!({"id": g.id, "kind": g.kind, "status": status}))?;
+    fire(ws, &Happening::GateDecided { id: g.id.clone(), kind: g.kind.clone(), status });
+    Ok(())
 }
 
 pub fn gate_list(ws: &Ws, all: bool) -> Result<()> {
@@ -138,7 +220,7 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
             println!("mission approved. Next: `hk split {}`", ws.slug);
         }
         "submit" => {
-            let r = do_submit(ws, &g).await;
+            let r = do_submit(ws, &g, "user").await;
             match r {
                 Ok(data) => {
                     decide(ws, &g, GateStatus::Approved, data)?;
@@ -149,7 +231,13 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
                 }
             }
         }
+        "final_pick" => {
+            let data = submit_finals(ws, &g, "final_user").await?;
+            decide(ws, &g, GateStatus::Approved, data)?;
+        }
         "plan_diff" => apply_plan_diff(ws, &g, "approved by user")?,
+        // Acknowledged by the user (the revocation already happened).
+        "audit_review" => decide(ws, &g, GateStatus::Approved, g.data.clone())?,
         other => bail!("unknown gate kind {other}"),
     }
     Ok(())
@@ -161,17 +249,50 @@ fn submission_file(ws: &Ws, exp: &str) -> std::path::PathBuf {
     ws.jobs_dir().join(exp).join("full").join("out").join("submission.csv")
 }
 
-fn approved_submissions_today(ws: &Ws) -> Result<usize> {
-    let rows: Vec<Gate> = store::read_jsonl(&ws.gates())?;
-    let today = now().date_naive();
-    Ok(rows
-        .iter()
-        .filter(|g| g.kind == "submit" && g.status == GateStatus::Approved && g.ts.date_naive() == today)
-        .count())
+fn submissions_log(ws: &Ws) -> std::path::PathBuf {
+    ws.root.join("submissions.jsonl")
 }
 
-pub fn submit_request(ws: &Ws, exp: &str) -> Result<String> {
-    let comp = load_comp(ws)?;
+/// Submissions the harness made today (UTC day, Kaggle's reset), from its own log and from
+/// approved submit gates of older workspaces.
+fn harness_submissions_today(ws: &Ws) -> Result<usize> {
+    let today = now().date_naive();
+    let logged: Vec<Value> = store::read_jsonl(&submissions_log(ws))?;
+    let n_log = logged
+        .iter()
+        .filter(|v| v.get("ts").and_then(|t| serde_json::from_value::<chrono::DateTime<chrono::Utc>>(t.clone()).ok()).map(|t| t.date_naive() == today).unwrap_or(false))
+        .count();
+    let rows: Vec<Gate> = store::read_jsonl(&ws.gates())?;
+    let n_gates = rows.iter().filter(|g| g.kind == "submit" && g.status == GateStatus::Approved && g.ts.date_naive() == today).count();
+    Ok(n_log.max(n_gates))
+}
+
+/// Submissions Kaggle lists for today (counts ones made outside the harness too).
+pub fn kaggle_submissions_today(subs: &[Value], today: chrono::NaiveDate) -> usize {
+    let d = today.format("%Y-%m-%d").to_string();
+    subs.iter().filter(|s| s.get("date").and_then(|x| x.as_str()).map(|x| x.starts_with(&d)).unwrap_or(false)).count()
+}
+
+/// Daily budget. The harness itself keeps `reserve` submissions for the user; the user (and
+/// the finals) may use the whole cap.
+pub fn budget_allows(cap: u32, reserve: u32, used: usize, n: usize, automatic: bool) -> bool {
+    let limit = if automatic { cap.saturating_sub(reserve) } else { cap } as usize;
+    used + n <= limit
+}
+
+async fn used_today(ws: &Ws, comp: &Comp, kg: Option<&Kaggle>) -> Result<usize> {
+    let mine = harness_submissions_today(ws)?;
+    let theirs = match kg {
+        Some(k) => match k.submissions(&comp.competition).await {
+            Ok(s) => kaggle_submissions_today(&s, now().date_naive()),
+            Err(_) => 0,
+        },
+        None => 0,
+    };
+    Ok(mine.max(theirs))
+}
+
+fn submit_gate_data(ws: &Ws, exp: &str) -> Result<(String, Value)> {
     let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
     let row = rows.iter().rev().find(|r| r.exp == exp).with_context(|| format!("{exp} not in ledger"))?;
     if row.status != ExpStatus::Scored {
@@ -189,21 +310,80 @@ pub fn submit_request(ws: &Ws, exp: &str) -> Result<String> {
             bail!("an identical file was already submitted or is pending ({})", g.id);
         }
     }
-    let used = approved_submissions_today(ws)?;
-    let reserve = 1;
-    if used + reserve >= comp.daily_submission_cap as usize {
-        bail!("daily submission budget used: {used} of {} (reserve {reserve})", comp.daily_submission_cap);
-    }
-    let id = open_gate(
-        ws,
-        "submit",
-        &format!("LB probe {exp} (holdout {:.5})", row.holdout.unwrap_or(f64::NAN)),
-        json!({"exp": exp, "file": f, "sha256": hash, "holdout": row.holdout}),
-    )?;
-    Ok(id)
+    let summary = format!("LB probe {exp} (holdout {:.5})", row.holdout.unwrap_or(f64::NAN));
+    Ok((summary, json!({"exp": exp, "file": f, "sha256": hash, "holdout": row.holdout})))
 }
 
-async fn do_submit(ws: &Ws, g: &Gate) -> Result<Value> {
+/// Open a submit gate for the user.
+pub fn submit_request(ws: &Ws, exp: &str) -> Result<String> {
+    let comp = load_comp(ws)?;
+    let (summary, data) = submit_gate_data(ws, exp)?;
+    let used = harness_submissions_today(ws)?;
+    if !budget_allows(comp.daily_submission_cap, comp.autonomy.submission_reserve, used, 1, false) {
+        bail!("daily submission budget used: {used} of {}", comp.daily_submission_cap);
+    }
+    open_gate(ws, "submit", &summary, data)
+}
+
+/// Result of an LB-probe attempt for a new champion.
+#[derive(Clone, Debug)]
+pub enum Probe {
+    /// Submitted automatically (gate opened and approved by the harness, `via: auto`).
+    Submitted { gate: String, lb: Option<f64> },
+    /// Left for the user: budget, autonomy off, or the auto submit failed.
+    Gate { gate: String, why: String },
+}
+
+/// LB probe for an audited new champion: automatic within (daily cap - reserve), else a user gate.
+pub async fn auto_probe(ws: &Ws, exp: &str) -> Result<Probe> {
+    let comp = load_comp(ws)?;
+    let (summary, data) = submit_gate_data(ws, exp)?;
+    let kg = Kaggle::new().ok();
+    let used = used_today(ws, &comp, kg.as_ref()).await?;
+    let auto_ok = comp.autonomy.auto_lb_probe && budget_allows(comp.daily_submission_cap, comp.autonomy.submission_reserve, used, 1, true);
+    if !auto_ok {
+        let why = if !comp.autonomy.auto_lb_probe {
+            "automatic LB probes are off".to_string()
+        } else {
+            format!("daily budget: {used} used of {} (reserve {})", comp.daily_submission_cap, comp.autonomy.submission_reserve)
+        };
+        let id = open_gate(ws, "submit", &summary, data)?;
+        return Ok(Probe::Gate { gate: id, why });
+    }
+    let mut data = data;
+    data["via"] = json!("auto");
+    let id = open_gate(ws, "submit", &format!("{summary} [auto]"), data)?;
+    let g = gates(ws)?.get(&id).cloned().context("gate vanished")?;
+    match do_submit(ws, &g, "auto").await {
+        Ok(mut out) => {
+            out["via"] = json!("auto");
+            let lb = out.get("lb").and_then(|v| v.as_f64());
+            decide(ws, &g, GateStatus::Approved, out)?;
+            Ok(Probe::Submitted { gate: id, lb })
+        }
+        Err(e) => {
+            event(ws, "submit_failed", json!({"gate": id, "via": "auto", "error": format!("{e:#}")}))?;
+            Ok(Probe::Gate { gate: id, why: format!("automatic submit failed: {e:#}") })
+        }
+    }
+}
+
+fn public_score(s: &Value) -> Option<f64> {
+    s.get("publicScore")
+        .or_else(|| s.get("public_score"))
+        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|x| x.trim().parse().ok())))
+}
+
+/// Submit one file and log it. Shared by LB probes and finals.
+async fn submit_file(ws: &Ws, kg: &Kaggle, comp: &Comp, exp: &str, gate: &str, file: &std::path::Path, msg: &str, via: &str) -> Result<()> {
+    kg.submit(&comp.competition, file, msg).await?;
+    store::append_jsonl(&submissions_log(ws), &json!({"ts": now(), "exp": exp, "gate": gate, "via": via, "message": msg}))?;
+    event(ws, "submitted", json!({"exp": exp, "message": msg, "via": via, "gate": gate}))?;
+    fire(ws, &Happening::Submitted { exp: exp.into(), gate: gate.into(), via: via.into(), message: msg.into() });
+    Ok(())
+}
+
+async fn do_submit(ws: &Ws, g: &Gate, via: &str) -> Result<Value> {
     let comp = load_comp(ws)?;
     let exp = g.data["exp"].as_str().context("gate without exp")?.to_string();
     let file = std::path::PathBuf::from(g.data["file"].as_str().context("gate without file")?);
@@ -211,33 +391,147 @@ async fn do_submit(ws: &Ws, g: &Gate) -> Result<Value> {
     if Some(store::sha256_hex(&bytes).as_str()) != g.data["sha256"].as_str() {
         bail!("submission file changed since the gate opened");
     }
-    let holdout = g.data["holdout"].as_f64();
+    let objective_zip = g.data.get("kind").and_then(|k| k.as_str()) == Some("objective_zip");
+    if objective_zip {
+        if let Some(d) = crate::objective::load_state(ws)?.drift {
+            bail!("LB probes are blocked until the bank is re-verified after a data change ({})", d.reason);
+        }
+    }
     let kg = Kaggle::new()?;
+    let used = used_today(ws, &comp, Some(&kg)).await?;
+    if !budget_allows(comp.daily_submission_cap, reserve_for(&comp), used, 1, via == "auto") {
+        bail!("daily submission budget used: {used} of {}", comp.daily_submission_cap);
+    }
+    let holdout = g.data["holdout"].as_f64();
     let msg = format!("hk {} {exp} holdout {}", ws.slug, holdout.map(|h| format!("{h:.5}")).unwrap_or("-".into()));
-    kg.submit(&comp.competition, &file, &msg).await?;
+    submit_file(ws, &kg, &comp, &exp, &g.id, &file, &msg, via).await?;
     println!("submitted {exp}; waiting for the public score ...");
-    event(ws, "submitted", json!({"exp": exp, "message": msg}))?;
     let mut lb = None;
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_secs(15)).await;
         let subs = kg.submissions(&comp.competition).await?;
         if let Some(s) = subs.iter().find(|s| s.get("description").and_then(|d| d.as_str()) == Some(msg.as_str())) {
-            let score = s
-                .get("publicScore")
-                .or_else(|| s.get("public_score"))
-                .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|x| x.parse().ok())));
-            if score.is_some() {
-                lb = score;
+            if let Some(score) = public_score(s) {
+                lb = Some(score);
                 break;
             }
         }
     }
     let Some(lb) = lb else {
         println!("no public score yet; re-run `hk lb {} {exp}` later", ws.slug);
-        return Ok(json!({"exp": exp, "submitted": true, "lb": null}));
+        return Ok(json!({"exp": exp, "submitted": true, "lb": null, "via": via}));
     };
     record_lb(ws, &exp, holdout, lb)?;
-    Ok(json!({"exp": exp, "submitted": true, "lb": lb}))
+    if objective_zip {
+        crate::objective::record_scored(ws, g, lb)?;
+    }
+    Ok(json!({"exp": exp, "submitted": true, "lb": lb, "via": via}))
+}
+
+/// Daily submissions the harness keeps for the user: exact-objective competitions keep 2.
+pub fn reserve_for(comp: &Comp) -> u32 {
+    if comp.objective.is_some() {
+        comp.autonomy.submission_reserve.max(2)
+    } else {
+        comp.autonomy.submission_reserve
+    }
+}
+
+/// Automatic one-task-delta probe for exact-objective competitions after a task promotion:
+/// only once a calibration probe has scored, within (cap - 2); otherwise the gate waits for you.
+pub async fn auto_probe_objective(ws: &Ws) -> Result<Probe> {
+    let comp = load_comp(ws)?;
+    let kg = Kaggle::new()?;
+    let calibrated = crate::objective::load_state(ws)?.last_scored.is_some();
+    let gate = match crate::objective::probe(ws, &comp, &kg).await? {
+        crate::objective::ProbeOutcome::Gate { gate, .. } => gate,
+        crate::objective::ProbeOutcome::Nothing(why) => bail!("{why}"),
+    };
+    let used = used_today(ws, &comp, Some(&kg)).await?;
+    let auto_ok = calibrated && comp.autonomy.auto_lb_probe && budget_allows(comp.daily_submission_cap, reserve_for(&comp), used, 1, true);
+    if !auto_ok {
+        let why = if !calibrated { "the first probe is an LB calibration probe and needs your go-ahead".to_string() } else if !comp.autonomy.auto_lb_probe { "automatic LB probes are off".into() } else { format!("daily budget: {used} used of {} (reserve {})", comp.daily_submission_cap, reserve_for(&comp)) };
+        return Ok(Probe::Gate { gate, why });
+    }
+    let g = gates(ws)?.get(&gate).cloned().context("gate vanished")?;
+    match do_submit(ws, &g, "auto").await {
+        Ok(mut out) => {
+            out["via"] = json!("auto");
+            let lb = out.get("lb").and_then(|v| v.as_f64());
+            decide(ws, &g, GateStatus::Approved, out)?;
+            Ok(Probe::Submitted { gate, lb })
+        }
+        Err(e) => {
+            event(ws, "submit_failed", json!({"gate": gate, "via": "auto", "error": format!("{e:#}")}))?;
+            Ok(Probe::Gate { gate, why: format!("automatic submit failed: {e:#}") })
+        }
+    }
+}
+
+/// Make the final picks the LAST submissions on Kaggle. The CLI (2.2.5) has no way to select
+/// final submissions, so the user must tick them on the website; this says so loudly.
+pub async fn submit_finals(ws: &Ws, g: &Gate, via: &str) -> Result<Value> {
+    let comp = load_comp(ws)?;
+    let picks: Vec<String> = g.data.get("picks").and_then(|p| serde_json::from_value(p.clone()).ok()).context("final_pick gate without picks")?;
+    let kg = Kaggle::new()?;
+    let tag = |e: &str| format!("hk {} {e} final-pick", ws.slug);
+    let subs = kg.submissions(&comp.competition).await.unwrap_or_default();
+    let newest: Vec<String> = subs.iter().take(picks.len()).filter_map(|s| s.get("description").and_then(|d| d.as_str()).map(String::from)).collect();
+    let already = picks.iter().all(|p| newest.iter().any(|d| d.starts_with(&tag(p))));
+    let mut submitted = vec![];
+    if !already {
+        let used = used_today(ws, &comp, Some(&kg)).await?;
+        if !budget_allows(comp.daily_submission_cap, 0, used, picks.len(), false) {
+            bail!("not enough submissions left today for the finals ({used} used of {})", comp.daily_submission_cap);
+        }
+        // Submit in reverse so the best-holdout pick is the newest.
+        for e in picks.iter().rev() {
+            let f = submission_file(ws, e);
+            let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
+            let h = rows.iter().rev().find(|r| &r.exp == e).and_then(|r| r.holdout);
+            let msg = format!("{} holdout {}", tag(e), h.map(|h| format!("{h:.5}")).unwrap_or("-".into()));
+            submit_file(ws, &kg, &comp, e, &g.id, &f, &msg, via).await?;
+            submitted.push(e.clone());
+        }
+    }
+    let body = format!(
+        "ACTION NEEDED: open https://www.kaggle.com/competitions/{}/submissions and tick these as your 2 final submissions: {}. The Kaggle CLI cannot select finals; if you don't tick them, Kaggle picks by public score.",
+        comp.competition,
+        picks.iter().map(|p| tag(p)).collect::<Vec<_>>().join(" and ")
+    );
+    event(ws, "finals_ready", json!({"picks": picks, "submitted": submitted, "via": via}))?;
+    notify(&format!("hk {}: SELECT YOUR FINAL SUBMISSIONS", ws.slug), &body);
+    println!("{body}");
+    Ok(json!({"picks": picks, "submitted": submitted, "via": via, "user_must_select": true}))
+}
+
+/// Entry check: reading our own submissions fails with 403 until the user has joined the
+/// competition and accepted its rules. Never tries to join automatically.
+pub async fn entry_check(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<()> {
+    let mut st = context::load_state(ws)?;
+    if st.entry_ok.is_some() {
+        return Ok(());
+    }
+    match kg.submissions(&comp.competition).await {
+        Ok(_) => {
+            st.entry_ok = Some(now());
+            store::save_json(&ws.state_json(), &st)?;
+            event(ws, "entry_ok", json!({}))
+        }
+        Err(e) if crate::kjobs::is_not_entered(&format!("{e:#}")) => {
+            let msg = format!(
+                "You have not entered '{c}' or not accepted its rules. Join and accept the rules at https://www.kaggle.com/competitions/{c}/rules (the harness never does this for you), then run the harness again.",
+                c = comp.competition
+            );
+            event(ws, "not_entered", json!({"error": format!("{e:#}")}))?;
+            notify(&format!("hk {}: competition not entered", ws.slug), &msg);
+            bail!("{msg}")
+        }
+        Err(e) => {
+            println!("entry check skipped (will retry): {e:#}");
+            Ok(())
+        }
+    }
 }
 
 pub fn record_lb(ws: &Ws, exp: &str, holdout: Option<f64>, lb: f64) -> Result<()> {
@@ -252,6 +546,7 @@ pub fn record_lb(ws: &Ws, exp: &str, holdout: Option<f64>, lb: f64) -> Result<()
     }
     store::save_json(&ws.state_json(), &st)?;
     event(ws, "lb_score", json!({"exp": exp, "holdout": holdout, "lb": lb}))?;
+    fire(ws, &Happening::LbScore { exp: exp.into(), holdout, lb });
     println!("{exp}: LB {lb:.5}{}", holdout.map(|h| format!(" (holdout {h:.5})")).unwrap_or_default());
     Ok(())
 }
@@ -266,14 +561,19 @@ pub async fn lb_fetch(ws: &Ws, exp: &str) -> Result<()> {
         .iter()
         .find(|s| s.get("description").and_then(|d| d.as_str()).map(|d| d.starts_with(&tag)).unwrap_or(false))
         .with_context(|| format!("no submission found for {exp}"))?;
-    let score = s
-        .get("publicScore")
-        .or_else(|| s.get("public_score"))
-        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|x| x.parse().ok())))
-        .context("submission has no public score yet")?;
+    let score = public_score(s).context("submission has no public score yet")?;
     let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
-    let holdout = rows.iter().rev().find(|r| r.exp == exp).and_then(|r| r.holdout);
-    record_lb(ws, exp, holdout, score)
+    let mut holdout = rows.iter().rev().find(|r| r.exp == exp).and_then(|r| r.holdout);
+    // An exact-objective zip probe: its gate carries the expected score and the task hashes.
+    let zgate = gates(ws)?.into_values().find(|g| g.kind == "submit" && g.data.get("kind").and_then(|k| k.as_str()) == Some("objective_zip") && g.data["exp"].as_str() == Some(exp));
+    if let Some(g) = &zgate {
+        holdout = g.data["holdout"].as_f64();
+    }
+    record_lb(ws, exp, holdout, score)?;
+    if let Some(g) = zgate {
+        crate::objective::record_scored(ws, &g, score)?;
+    }
+    Ok(())
 }
 
 /// Refresh the frontier (top-3 public LB score).
@@ -357,6 +657,7 @@ pub fn jobs(ws: &Ws, n: usize) -> Result<()> {
 /// Desktop notification (best effort) plus stderr.
 pub fn notify(title: &str, body: &str) {
     eprintln!("[notify] {title}: {body}");
+    crate::wire::slack_text(format!("*{title}*\n{body}"));
     let _ = std::process::Command::new("notify-send")
         .arg("--app-name=hk")
         .arg(title)
@@ -371,6 +672,7 @@ pub fn apply_plan_diff(ws: &Ws, g: &Gate, via: &str) -> Result<()> {
     store::save_json(&ws.plan_json(), &diff.proposed)?;
     decide(ws, g, GateStatus::Approved, g.data.clone())?;
     event(ws, "plan_applied", json!({"gate": g.id, "via": via}))?;
+    fire(ws, &Happening::PlanApplied { gate: Some(g.id.clone()), via: via.into() });
     notify(&format!("hk {}: plan updated", ws.slug), &diff.proposed.bet);
     Ok(())
 }
@@ -417,4 +719,60 @@ pub fn tombstones_print(ws: &Ws) -> Result<()> {
         println!("{} {} — {} [{}]", x.id, x.claim, x.reason.chars().take(100).collect::<String>(), x.evidence.join(","));
     }
     Ok(())
+}
+
+/// `hk comp allow`: add (or replace) an external source on the allowlist.
+pub fn allow_source(ws: &Ws, src: AllowedSource) -> Result<()> {
+    if src.reference.trim().is_empty() || src.licence.trim().is_empty() {
+        bail!("a source needs a ref and a licence");
+    }
+    let mut c = load_comp(ws)?;
+    c.allowed_sources.retain(|a| a.reference != src.reference);
+    event(ws, "source_allowed", json!({"ref": src.reference, "kind": src.kind, "licence": src.licence}))?;
+    println!("allowed {:?} {} ({})", src.kind, src.reference, src.licence);
+    c.allowed_sources.push(src);
+    store::save_json(&ws.comp_json(), &c)
+}
+
+#[cfg(test)]
+mod s3_tests {
+    use super::*;
+
+    #[test]
+    fn auto_probe_budget_keeps_the_reserve() {
+        // cap 5, reserve 1: the harness may use 4 a day on its own, the user all 5.
+        assert!(budget_allows(5, 1, 0, 1, true));
+        assert!(budget_allows(5, 1, 3, 1, true));
+        assert!(!budget_allows(5, 1, 4, 1, true));
+        assert!(budget_allows(5, 1, 4, 1, false));
+        assert!(!budget_allows(5, 1, 5, 1, false));
+        // Finals need room for both picks.
+        assert!(!budget_allows(5, 0, 4, 2, false));
+        assert!(budget_allows(5, 0, 3, 2, false));
+        // Reserve >= cap: never automatic.
+        assert!(!budget_allows(1, 1, 0, 1, true));
+        assert!(!budget_allows(2, 5, 0, 1, true));
+    }
+
+    #[test]
+    fn kaggle_submissions_counted_by_utc_day() {
+        let subs = vec![json!({"date": "2026-11-28T01:02:03"}), json!({"date": "2026-11-28 23:00:00"}), json!({"date": "2026-11-27T23:59:59"}), json!({})];
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 11, 28).unwrap();
+        assert_eq!(kaggle_submissions_today(&subs, d), 2);
+    }
+
+    #[test]
+    fn old_comp_json_loads_with_s3_defaults() {
+        let old = json!({"slug": "t", "competition": "titanic", "metric": "accuracy", "direction": "max", "scorer": "holdout",
+            "task": "binary", "id_col": "id", "target_cols": ["y"], "train_file": "a", "test_file": "b", "sample_submission": "c",
+            "holdout_frac": 0.2, "n_folds": 5, "seed": 1, "smoke_rows": 10, "daily_submission_cap": 5, "target": "x",
+            "deadline": null, "out_of_scope": []});
+        let c: Comp = serde_json::from_value(old).unwrap();
+        assert!(c.autonomy.auto_lb_probe);
+        assert_eq!(c.autonomy.submission_reserve, 1);
+        assert_eq!(c.workspace_cap_gb, 2.0);
+        assert!(c.allowed_sources.is_empty() && c.public_code_policy.is_none());
+        let s: State = serde_json::from_value(json!({"phase": "explore", "champion": null, "next_exp_seq": 3, "split_sha": null})).unwrap();
+        assert!(s.deadline_phase.is_none() && s.last_idle_notify.is_none());
+    }
 }

@@ -42,6 +42,9 @@ fn dir_word(d: Direction) -> &'static str {
 
 /// Full goal block (multi-line): objective, champion, frontier, gap, phase, next acceptance criterion.
 pub fn goal_block(ws: &Ws, comp: &Comp) -> Result<String> {
+    if crate::objective::is_objective(comp) {
+        return crate::objective::goal_block(ws, comp);
+    }
     let st = load_state(ws)?;
     let champ_holdout = st.champion.as_ref().map(|c| c.holdout);
     let champ_lb = st.champion.as_ref().and_then(|c| c.lb);
@@ -73,9 +76,9 @@ pub fn goal_block(ws: &Ws, comp: &Comp) -> Result<String> {
     Ok(format!(
         "GOAL BLOCK\n\
          - Objective: {target} in Kaggle competition `{c}`. Metric: {m} ({d}).\n\
-         - Real progress = holdout gain that transfers to the leaderboard. A strong local score with a large LB gap is an alarm, not success.\n\
+         - Real progress = holdout gain that transfers to the leaderboard. Selection is by holdout only; the public LB is noisy calibration. Public notebooks are ideas only: their scores fit the public split and are not a target.\n\
          - Champion: {champ} | holdout {h} | LB {lb}\n\
-         - Frontier: top-3 LB {t3} | best public notebook {bp}\n\
+         - Frontier: top-3 LB {t3}{alarm}\n\
          - Gap to top-3: {gap}\n\
          - CV→LB transfer: {transfer}\n\
          - Phase: {phase}\n\
@@ -88,7 +91,12 @@ pub fn goal_block(ws: &Ws, comp: &Comp) -> Result<String> {
         h = fmt(champ_holdout),
         lb = fmt(champ_lb),
         t3 = fmt(top3),
-        bp = fmt(st.frontier.best_public),
+        alarm = match (st.frontier.best_public, champ_lb) {
+            (Some(p), Some(l)) if comp.direction.better(p, l) => format!(
+                "\n- ALARM: the public floor {p:.5} beats our LB {l:.5}: a known mechanism is missing (find it and re-implement it; never fork public code)"
+            ),
+            _ => String::new(),
+        },
         phase = st.phase,
     ))
 }
@@ -150,18 +158,305 @@ pub fn contract_digest(comp: &Comp) -> String {
     )
 }
 
-fn parent_slice(ws: &Ws, parent: Option<&str>) -> Result<String> {
+// ---------------------------------------------------------------------------------------------
+// Stable competition context (goes into the cached system-prompt file)
+// ---------------------------------------------------------------------------------------------
+
+/// Python modules probed for the environment line (import specs only; nothing is imported).
+const PROBE_PKGS: &[&str] = &["numpy", "pandas", "sklearn", "scipy", "lightgbm", "xgboost", "catboost", "torch", "statsmodels", "optuna", "polars"];
+
+/// The interpreter for local checks: `$HK_PY` if set, else `python3`.
+pub fn local_python() -> String {
+    std::env::var("HK_PY").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "python3".into())
+}
+
+fn probe_env() -> String {
+    let py = local_python();
+    let script = format!(
+        "import sys, importlib.util as u\nm={PROBE_PKGS:?}\nprint(sys.version.split()[0])\nprint(' '.join(x for x in m if u.find_spec(x)))\nprint(' '.join(x for x in m if not u.find_spec(x)))"
+    );
+    let out = std::process::Command::new(&py).args(["-I", "-c", &script]).output();
+    let (ver, have, miss) = match out {
+        Ok(o) if o.status.success() => {
+            let t = String::from_utf8_lossy(&o.stdout).to_string();
+            let mut l = t.lines();
+            (l.next().unwrap_or("?").to_string(), l.next().unwrap_or("").to_string(), l.next().unwrap_or("").to_string())
+        }
+        _ => ("unavailable".into(), String::new(), PROBE_PKGS.join(" ")),
+    };
+    format!(
+        "ENVIRONMENT\n\
+         - Local checks: `{py}` (Python {ver}{hkpy}). Installed: {have}. Not installed locally: {miss}. Guard imports of the missing ones (try/except) so local checks still run.\n\
+         - Kaggle kernels: the standard Kaggle Python image (numpy, pandas, scikit-learn, scipy, lightgbm, xgboost, catboost, torch, statsmodels and more); internet off.",
+        hkpy = if py != "python3" { ", from $HK_PY" } else { "" },
+        have = if have.trim().is_empty() { "-".to_string() } else { have.trim().to_string() },
+        miss = if miss.trim().is_empty() { "none of the probed packages".to_string() } else { miss.trim().to_string() },
+    )
+}
+
+/// Environment line (probed once per process, so it is byte-stable across spawns).
+pub fn env_line() -> String {
+    static E: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    E.get_or_init(probe_env).clone()
+}
+
+fn cell(s: &str, max: usize) -> String {
+    let t: String = s.chars().take(max).collect();
+    if s.chars().count() > max { format!("{t}…") } else { t }
+}
+
+/// Data card from `split/profile.json` and 3 rows of `work/_sample/train.csv`.
+pub fn data_card(ws: &Ws, comp: &Comp) -> String {
+    let p: Option<serde_json::Value> = std::fs::read_to_string(ws.split_dir().join("profile.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+    let mut out = String::from("DATA CARD (harness profile of the full data; holdout rows are hidden from you)\n");
+    match &p {
+        None => out.push_str("- (no data profile yet)\n"),
+        Some(p) => {
+            let g = |k: &str| p.get(k).and_then(|v| v.as_u64());
+            out.push_str(&format!(
+                "- Rows: train {} (holdout {} of them, hidden; {} visible to fit), test {}. Id `{}`.\n",
+                g("n_train").map_or("?".into(), |n| n.to_string()),
+                g("n_holdout").map_or("?".into(), |n| n.to_string()),
+                match (g("n_train"), g("n_holdout")) {
+                    (Some(a), Some(b)) => (a.saturating_sub(b)).to_string(),
+                    _ => "?".into(),
+                },
+                g("n_test").map_or("?".into(), |n| n.to_string()),
+                comp.id_col
+            ));
+            if let Some(td) = p.get("target_distribution").and_then(|v| v.as_object()) {
+                for (t, d) in td {
+                    if let Some(o) = d.as_object() {
+                        let total: f64 = o.values().filter_map(|v| v.as_f64()).sum();
+                        let parts: Vec<String> = o
+                            .iter()
+                            .take(12)
+                            .map(|(k, v)| {
+                                let n = v.as_f64().unwrap_or(0.0);
+                                format!("{k}: {} ({:.1}%)", crate::cards::num(v), if total > 0.0 { 100.0 * n / total } else { 0.0 })
+                            })
+                            .collect();
+                        out.push_str(&format!("- Target `{t}`: {}{}\n", parts.join(", "), if o.len() > 12 { format!(" … {} classes", o.len()) } else { String::new() }));
+                    }
+                }
+            }
+            let nt = p.get("null_counts_train").and_then(|v| v.as_object());
+            let ns = p.get("null_counts_test").and_then(|v| v.as_object());
+            if let Some(cols) = p.get("columns").and_then(|v| v.as_array()) {
+                out.push_str("- Columns (name dtype nunique [nulls train/test]):");
+                for (i, c) in cols.iter().enumerate() {
+                    if i >= 200 {
+                        out.push_str(&format!(" … {} more", cols.len() - 200));
+                        break;
+                    }
+                    let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                    let a = nt.and_then(|m| m.get(name)).and_then(|v| v.as_u64()).unwrap_or(0);
+                    let b = ns.and_then(|m| m.get(name)).and_then(|v| v.as_u64()).unwrap_or(0);
+                    out.push_str(&format!(
+                        "{} {} {} {}",
+                        if i == 0 { " " } else { " | " },
+                        name,
+                        c.get("dtype").and_then(|v| v.as_str()).unwrap_or("?"),
+                        c.get("nunique").map(crate::cards::num).unwrap_or_else(|| "?".into())
+                    ));
+                    if a > 0 || b > 0 {
+                        out.push_str(&format!(" [{a}/{b}]"));
+                    }
+                }
+                out.push('\n');
+            }
+            if let Some(m) = p.get("test_cols_missing_vs_train").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+                out.push_str(&format!("- Train-only columns (absent from test): {}\n", m.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+        }
+    }
+    let sample = ws.sample_dir().join("train.csv");
+    if let Ok(t) = std::fs::read_to_string(&sample) {
+        let n = t.lines().count().saturating_sub(1);
+        let nt = std::fs::read_to_string(ws.sample_dir().join("test.csv")).map(|s| s.lines().count().saturating_sub(1)).unwrap_or(0);
+        out.push_str(&format!("- Local sample: `_sample/train.csv` {n} labelled rows (holdout excluded), `_sample/test.csv` {nt} rows. First 3 rows:\n"));
+        for l in t.lines().take(4) {
+            out.push_str("    ");
+            out.push_str(&cell(l, 400));
+            out.push('\n');
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Competition-stable context for a role's system-prompt file: contract digest + data card
+/// (+ environment for the experimenter). No experiment ids, scores or other volatile values,
+/// so the prompt prefix stays byte-identical across spawns (prompt cache).
+#[allow(dead_code)] // integration: engine/step
+pub fn stable_system_suffix(ws: &Ws, comp: &Comp, role: &str) -> String {
+    let mut s = format!("\n\n---\nCOMPETITION CONTEXT (stable for this competition)\n\n{}\n\n{}", contract_digest(comp), data_card(ws, comp));
+    if comp.scorer == crate::model::ScorerType::ExactObjective {
+        let extra = match role {
+            "experimenter" => include_str!("../../../prompts/objective_experimenter.md"),
+            "auditor" => include_str!("../../../prompts/objective_auditor.md"),
+            _ => include_str!("../../../prompts/objective_strategist.md"),
+        };
+        s.push_str("\n\n");
+        s.push_str(extra.trim_end());
+    }
+    if role == "experimenter" {
+        s.push_str("\n\n");
+        s.push_str(&env_line());
+    }
+    s
+}
+
+/// The full system prompt of a role: its instructions plus [`stable_system_suffix`].
+#[allow(dead_code)] // integration: engine/step
+pub fn system_prompt(ws: &Ws, comp: &Comp, role: &str) -> String {
+    let base = match role {
+        "experimenter" => EXPERIMENTER_SYSTEM,
+        "auditor" => AUDITOR_SYSTEM,
+        _ => STRATEGIST_SYSTEM,
+    };
+    format!("{}{}", base.trim_end(), stable_system_suffix(ws, comp, role))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Code maps (AST only; the code is never executed)
+// ---------------------------------------------------------------------------------------------
+
+const OUTLINE_PY: &str = r#"
+import ast, json, sys
+src = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+try:
+    t = ast.parse(src)
+except SyntaxError as e:
+    print(json.dumps({"error": "syntax error line %s: %s" % (e.lineno, e.msg)})); sys.exit(0)
+funcs, cols, imps = [], [], []
+def args(n):
+    a = [x.arg for x in n.args.args]
+    if n.args.vararg: a.append("*" + n.args.vararg.arg)
+    if n.args.kwarg: a.append("**" + n.args.kwarg.arg)
+    return a
+for n in t.body:
+    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        funcs.append([n.name, n.lineno, getattr(n, "end_lineno", n.lineno), args(n)])
+    elif isinstance(n, ast.ClassDef):
+        funcs.append(["class " + n.name, n.lineno, getattr(n, "end_lineno", n.lineno), []])
+        for m in n.body:
+            if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                funcs.append([n.name + "." + m.name, m.lineno, getattr(m, "end_lineno", m.lineno), args(m)[1:]])
+def addcol(s):
+    if isinstance(s, ast.Constant) and isinstance(s.value, str) and s.value not in cols and len(s.value) <= 60:
+        cols.append(s.value)
+for n in ast.walk(t):
+    tg = []
+    if isinstance(n, ast.Assign): tg = n.targets
+    elif isinstance(n, (ast.AugAssign, ast.AnnAssign)): tg = [n.target]
+    for x in tg:
+        for s in ast.walk(x):
+            if isinstance(s, ast.Subscript):
+                sl = s.slice
+                if isinstance(sl, ast.Tuple):
+                    for e in sl.elts: addcol(e)
+                else:
+                    addcol(sl)
+    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "assign":
+        for k in n.keywords:
+            if k.arg and k.arg not in cols: cols.append(k.arg)
+    if isinstance(n, ast.Import):
+        for a in n.names:
+            if a.name.split(".")[0] not in imps: imps.append(a.name.split(".")[0])
+    if isinstance(n, ast.ImportFrom) and n.module and n.level == 0:
+        if n.module.split(".")[0] not in imps: imps.append(n.module.split(".")[0])
+print(json.dumps({"functions": funcs, "columns": cols, "imports": imps, "lines": len(src.splitlines())}))
+"#;
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct Outline {
+    #[serde(default)]
+    pub functions: Vec<(String, u32, u32, Vec<String>)>,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub imports: Vec<String>,
+    #[serde(default)]
+    pub lines: u32,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl Outline {
+    pub fn function_lines(&self) -> Vec<String> {
+        self.functions.iter().map(|(n, a, b, args)| format!("{n}({}) L{a}-{b}", args.join(", "))).collect()
+    }
+}
+
+/// Parse a Python file with `python3 -I` + `ast` (never executed): top-level functions and
+/// methods with line ranges, engineered column names (string subscripts assigned to, `.assign`
+/// keywords) and imported top-level modules.
+pub fn py_outline(path: &std::path::Path) -> Result<Outline> {
+    let out = std::process::Command::new("python3").arg("-I").arg("-c").arg(OUTLINE_PY).arg(path).output()?;
+    anyhow::ensure!(out.status.success(), "outline failed: {}", String::from_utf8_lossy(&out.stderr).chars().take(300).collect::<String>());
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+/// Compact code map of a solution file.
+pub fn code_map(path: &std::path::Path) -> String {
+    match py_outline(path) {
+        Err(e) => format!("(code map unavailable: {e:#})"),
+        Ok(o) if o.error.is_some() => format!("(code map unavailable: {})", o.error.unwrap_or_default()),
+        Ok(o) => {
+            let mut s = format!("{} lines. Functions: {}", o.lines, if o.functions.is_empty() { "none".into() } else { o.function_lines().join("; ") });
+            if !o.columns.is_empty() {
+                s.push_str(&format!("\nColumns it creates: {}", o.columns.iter().take(80).cloned().collect::<Vec<_>>().join(", ")));
+            }
+            if !o.imports.is_empty() {
+                s.push_str(&format!("\nImports: {}", o.imports.join(", ")));
+            }
+            s
+        }
+    }
+}
+
+/// Copy the parent's modules (`work/<parent>/*.py`) into `work/<exp>/` so the experimenter edits
+/// instead of re-reading and re-typing. Existing files in `<exp>/` are never overwritten.
+#[allow(dead_code)] // integration: engine/step
+pub fn prepare_parent_copy(ws: &Ws, exp: &str, parent: &str) -> Result<()> {
+    let src = ws.exp_dir(parent);
+    anyhow::ensure!(src.join("solution.py").exists(), "parent {parent} has no solution.py");
+    let dst = ws.exp_dir(exp);
+    crate::paths::ensure_dir(&dst)?;
+    for e in std::fs::read_dir(&src)?.flatten() {
+        let p = e.path();
+        if p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("py") {
+            let to = dst.join(e.file_name());
+            if !to.exists() {
+                std::fs::copy(&p, &to)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::read(a), std::fs::read(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn parent_slice(ws: &Ws, exp: &str, parent: Option<&str>) -> Result<String> {
     let Some(p) = parent else {
         return Ok("PARENT: none (fresh solution).".into());
     };
-    let card = ws.cards_dir().join(format!("{p}.json"));
-    let body = if card.exists() {
-        store::tail(&std::fs::read_to_string(card)?, 3000)
+    let psol = ws.exp_dir(p).join("solution.py");
+    let mine = ws.exp_dir(exp).join("solution.py");
+    let where_ = if same_file(&psol, &mine) {
+        format!("`{exp}/solution.py` already contains a copy of {p}'s code (and its sibling modules): edit it in place; the code map below is accurate, so read only the parts you change.")
     } else {
-        "(no result card)".into()
+        format!("its code is at `{p}/solution.py`; copy it into `{exp}/` and build on it (don't restart).")
     };
     Ok(format!(
-        "PARENT {p}: its code is at `{p}/solution.py` (read it first; build on it, don't restart).\nResult card:\n{body}"
+        "PARENT {p}: {where_}\nCode map of {p}/solution.py:\n{map}\nResult card of {p}:\n{card}",
+        map = code_map(&psol),
+        card = crate::cards::render_file(&ws.cards_dir().join(format!("{p}.json")), crate::cards::BRIEF_CARD_CHARS),
     ))
 }
 
@@ -170,59 +465,165 @@ fn recent_ledger(ws: &Ws, n: usize) -> Result<String> {
     if rows.is_empty() {
         return Ok("LEDGER: empty.".into());
     }
-    let mut out = String::from("RECENT LEDGER (newest first):\n");
+    let mut out = format!("RECENT LEDGER (newest first, {} of {}):\n", n.min(rows.len()), rows.len());
     for r in rows.iter().rev().take(n) {
-        let idea: String = r.idea.chars().take(90).collect();
-        out.push_str(&format!(
-            "- {} {:?} holdout {} {}: {}\n",
-            r.exp,
-            r.status,
-            r.holdout.map(|h| format!("{h:.5}")).unwrap_or("-".into()),
-            if r.champion { "[champion]" } else { "" },
-            idea
-        ));
+        out.push_str(&ledger_line(r));
+        out.push('\n');
     }
-    Ok(out)
+    Ok(out.trim_end().to_string())
 }
 
-/// The experimenter's first message: stable context → goal → brief → state slice → closing restatement.
-pub fn experimenter_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, parent: Option<&str>) -> Result<String> {
+fn status_str(s: crate::model::ExpStatus) -> String {
+    serde_json::to_value(s).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+}
+
+fn ledger_line(r: &LedgerRow) -> String {
+    let idea: String = r.idea.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut flags = vec![];
+    if r.champion {
+        flags.push("champion".to_string());
+    }
+    if r.banked {
+        flags.push("banked".into());
+    }
+    if let Some(f) = &r.family {
+        flags.push(format!("family {}", crate::cards::cut_head(f, 30)));
+    }
+    if let Some(p) = &r.parent {
+        flags.push(format!("parent {p}"));
+    }
+    format!(
+        "- {} {} holdout {}{}: {}",
+        r.exp,
+        status_str(r.status),
+        r.holdout.map(|h| format!("{h:.5}")).unwrap_or("-".into()),
+        if flags.is_empty() { String::new() } else { format!(" [{}]", flags.join(", ")) },
+        crate::cards::cut_head(&idea, 90)
+    )
+}
+
+/// Ledger rollup for the strategist: counts per status and family, champion history and lineage.
+pub fn ledger_rollup(ws: &Ws) -> Result<String> {
+    let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
+    if rows.is_empty() {
+        return Ok("LEDGER ROLLUP: no experiments yet.".into());
+    }
+    let mut by_status: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut by_family: std::collections::BTreeMap<String, (usize, Option<f64>)> = Default::default();
+    for r in &rows {
+        *by_status.entry(status_str(r.status)).or_default() += 1;
+        let e = by_family.entry(r.family.clone().unwrap_or_else(|| "unlabelled".into())).or_default();
+        e.0 += 1;
+        if let Some(h) = r.holdout {
+            e.1 = Some(e.1.map_or(h, |b: f64| b.max(h)));
+        }
+    }
+    let champs: Vec<String> = rows.iter().filter(|r| r.champion).map(|r| format!("{} {}", r.exp, r.holdout.map(|h| format!("{h:.5}")).unwrap_or("-".into()))).collect();
+    let st = load_state(ws)?;
+    let lineage = match &st.champion {
+        None => "none".to_string(),
+        Some(c) => {
+            let mut chain = vec![format!("{} ({:.5})", c.exp, c.holdout)];
+            let mut cur = rows.iter().rev().find(|r| r.exp == c.exp).and_then(|r| r.parent.clone());
+            let mut guard = 0;
+            while let (Some(p), true) = (cur.clone(), guard < 20) {
+                guard += 1;
+                let row = rows.iter().rev().find(|r| r.exp == p);
+                chain.push(format!("{p} ({})", row.and_then(|r| r.holdout).map(|h| format!("{h:.5}")).unwrap_or("-".into())));
+                cur = row.and_then(|r| r.parent.clone());
+            }
+            chain.join(" ← ")
+        }
+    };
     Ok(format!(
-        "{contract}\n\n{plan}\n\n{goal}\n\n\
+        "LEDGER ROLLUP ({} experiments)\n- By status: {}\n- By family (runs, best holdout): {}\n- Champions over time: {}\n- Current champion lineage: {}",
+        rows.len(),
+        by_status.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "),
+        by_family.iter().map(|(k, (n, b))| format!("{} {n}{}", crate::cards::cut_head(k, 40), b.map(|b| format!(" best {b:.5}")).unwrap_or_default())).collect::<Vec<_>>().join("; "),
+        if champs.is_empty() { "none".into() } else { champs.join(" → ") },
+        lineage
+    ))
+}
+
+fn queued_ideas(ws: &Ws, max: usize) -> Result<String> {
+    let mut q: Vec<crate::model::Idea> = crate::ideas::list(ws)?.into_iter().filter(|i| i.status == crate::model::IdeaStatus::Queued).collect();
+    if q.is_empty() {
+        return Ok("QUEUED IDEAS: none.".into());
+    }
+    q.sort_by(|a, b| a.draft.priority.unwrap_or(3).cmp(&b.draft.priority.unwrap_or(3)).then(a.ts.cmp(&b.ts)));
+    let mut out = format!("QUEUED IDEAS ({}; user ideas have a reserved share):\n", q.len());
+    for i in q.iter().take(max) {
+        let src = serde_json::to_value(i.source).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+        out.push_str(&format!(
+            "- {} {src} p{} [{}]{}: {} | test: {}\n",
+            i.id,
+            i.draft.priority.unwrap_or(3),
+            i.draft.family.as_deref().unwrap_or("-"),
+            i.draft.parent.as_deref().map(|p| format!(" parent {p}")).unwrap_or_default(),
+            crate::cards::cut_head(&i.draft.text.split_whitespace().collect::<Vec<_>>().join(" "), 140),
+            crate::cards::cut_head(&i.draft.test.split_whitespace().collect::<Vec<_>>().join(" "), 100),
+        ));
+    }
+    if q.len() > max {
+        out.push_str(&format!("- … {} more (ideas_list)\n", q.len() - max));
+    }
+    Ok(out.trim_end().to_string())
+}
+
+fn tombstones_text(ws: &Ws, max: usize) -> Result<String> {
+    let ts = crate::ideas::tombstones(ws)?;
+    if ts.is_empty() {
+        return Ok("TOMBSTONES: none.".into());
+    }
+    let mut out = format!("TOMBSTONES (falsified; matching proposals are refused) {}:\n", ts.len());
+    for t in ts.iter().rev().take(max) {
+        out.push_str(&format!("- {}: {} | {}\n", t.id, crate::cards::cut_head(&t.claim, 120), crate::cards::cut_head(&t.reason, 120)));
+    }
+    Ok(out.trim_end().to_string())
+}
+
+/// The experimenter's first message (volatile parts only; the contract, data card and
+/// environment are in the system prompt): plan → goal → brief → parent → facts → ledger.
+pub fn experimenter_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, parent: Option<&str>) -> Result<String> {
+    use crate::facts::FactKind;
+    let lib = crate::hklib::brief_section(ws, 6);
+    Ok(format!(
+        "{plan}\n\n{goal}\n\n\
          BRIEF ({exp})\n\
          Idea to test: {idea}\n\n\
          Deliverable: write `{exp}/solution.py` (relative to your cwd) defining\n\
          `fit(train, unlabeled)` → model and `predict(model, features)` → predictions, using `import hk` for\n\
          columns, folds, metric and seeding (see the kit API in your instructions).\n\
+         The data card and environment in your instructions are current: do not re-inspect `_sample/` to learn the layout.\n\
          Check it locally with `python3 _sample/run_local.py {exp}/solution.py` (small labelled sample, no holdout).\n\
          When it runs cleanly, call the `experiment_submit` tool with notes: what you built, internal CV if\n\
          you measured it, and any observations or surprises (these feed the idea queue).\n\
          If experiment_submit returns lint problems, fix them and call it again.\n\
          Stop right after an accepted submit. The harness runs the smoke and full kernels and scores the holdout;\n\
          if the run fails you will be resumed with the log tail.\n\n\
-         {limits}\n\n{parent}\n\n{ledger}\n\n\
-         REMINDER: {goal_line} Your task now: implement and submit `{exp}` for the idea above.",
+         {limits}\n\n{parent}\n\n{lib}{facts}\n\n{ledger}\n\n\
+         Your task now: implement and submit `{exp}` for the idea above.",
         limits = {
             let (n, l) = crate::limits::active_now(&crate::limits::load()?);
             crate::limits::brief_line(&n, &l)
         },
-        contract = contract_digest(comp),
         plan = plan_text(ws)?,
         goal = goal_block(ws, comp)?,
-        parent = parent_slice(ws, parent)?,
+        parent = parent_slice(ws, exp, parent)?,
+        lib = if lib.is_empty() { String::new() } else { format!("{lib}\n\n") },
+        facts = crate::facts::brief_section(ws, &[FactKind::Data, FactKind::Cv, FactKind::Metric, FactKind::Env], 10),
         ledger = recent_ledger(ws, 5)?,
-        goal_line = goal_line(ws, comp)?,
     ))
 }
 
 /// Follow-up message when a kernel run fails and the same session is resumed to debug.
 pub fn debug_message(exp: &str, stage: &str, error: &str, log_tail: &str) -> String {
     format!(
-        "The {stage} kernel for `{exp}` failed.\n\nError:\n{}\n\nLog tail:\n{}\n\n\
+        "The {stage} kernel for `{exp}` failed.\n\nError:\n{}\n\nLog tail (known kernel noise removed):\n{}\n\n\
          Find the cause, fix `{exp}/solution.py`, re-check it locally, and call `experiment_submit` again.\n\
          If the idea itself cannot work, say so in the submit notes instead of patching around it.",
-        store::tail(error, 3000),
-        store::tail(log_tail, 4000)
+        crate::cards::cut_tail(&crate::cards::clean_log(error), 3000),
+        crate::cards::cut_tail(&crate::cards::clean_log(log_tail), 4000)
     )
 }
 
@@ -230,33 +631,94 @@ pub const STRATEGIST_SYSTEM: &str = include_str!("../../../prompts/strategist.md
 pub const AUDITOR_SYSTEM: &str = include_str!("../../../prompts/auditor.md");
 
 /// The strategist's brief. `reason` is the wake trigger.
+#[allow(dead_code)]
 pub fn strategist_brief(ws: &Ws, comp: &Comp, reason: &str, diverge: bool) -> Result<String> {
-    let ideas = crate::ideas::list(ws)?;
-    let queued: Vec<_> = ideas.iter().filter(|i| i.status == crate::model::IdeaStatus::Queued).collect();
-    let user_q = queued.iter().filter(|i| i.source == crate::model::IdeaSource::User).count();
-    let tomb = crate::ideas::tombstones(ws)?.len();
+    strategist_brief_mode(ws, comp, reason, if diverge { "diverge" } else { "normal" })
+}
+
+/// Text added to the strategist brief in gap mode (docs/m1-s3.md "Public gap mode").
+pub const GAP_MODE_TEXT: &str = "\nGAP MODE: a public notebook's leaderboard score has beaten ours by more than twice the LB noise for 24 h. \
+Public work has a mechanism ours lacks. Name at least two concrete mechanisms the public work has and our pipeline \
+lacks (a feature, a validation choice, a target treatment, a post-processing step...), each as an idea that \
+re-implements it in our own pipeline. You may also propose an analysis experiment that ablates the public notebook \
+to find what carries its score. The output is ideas, never a parent: no idea may port or fork public code.\n";
+
+/// Strategist brief by mode: "normal", "diverge" or "gap". Carries the state the strategist
+/// used to fetch with tools (ledger, cards, ideas, tombstones, facts, earlier reads).
+pub fn strategist_brief_mode(ws: &Ws, comp: &Comp, reason: &str, mode: &str) -> Result<String> {
+    let diverge = mode == "diverge";
     let diverge_txt = if diverge {
         "\nDIVERGE: propose at least two ideas from outside the current champion family.\n"
+    } else if mode == "gap" {
+        GAP_MODE_TEXT
     } else {
         ""
     };
+    let st = load_state(ws)?;
+    let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
+    // Cards: the champion and the newest scored non-champion run.
+    let mut cards = vec![];
+    if let Some(c) = &st.champion {
+        cards.push(c.exp.clone());
+    }
+    if let Some(r) = rows.iter().rev().find(|r| r.holdout.is_some() && Some(&r.exp) != st.champion.as_ref().map(|c| &c.exp)) {
+        cards.push(r.exp.clone());
+    }
+    let cards_txt: Vec<String> = cards
+        .iter()
+        .map(|e| format!("CARD {e}:\n{}", crate::cards::render_file(&ws.cards_dir().join(format!("{e}.json")), 1400)))
+        .collect();
+    let prereg = crate::facts::prereg_section(ws, 8);
     Ok(format!(
-        "{contract}\n\n{plan}\n\n{goal}\n\n\
+        "{plan}\n\n{goal}\n\n\
          STRATEGIST BRIEF\n\
          Why you were woken: {reason}.{diverge_txt}\n\
-         Queue: {nq} queued ideas ({user_q} from the user, who has a reserved share), {tomb} tombstones.\n\
-         Task: read the evidence (ledger, result cards, ideas, tombstones, data profile, Kaggle discussions and\n\
-         public notebooks, papers), then add the ideas the evidence supports with `idea_propose` (aim for 3-6\n\
-         strong ones, each with mechanism, pre-registered test, family and refs), and propose a plan diff only if\n\
-         the evidence says the plan is wrong or missing. Then stop with a short summary.\n\n\
-         {ledger}\n\n\
-         REMINDER: {goal_line} Your task now: decide what is worth testing next, and why.",
-        contract = contract_digest(comp),
+         Task: the state below is current and complete (ledger rollup, recent runs, the champion's card, queued ideas,\n\
+         tombstones, verified facts, earlier Kaggle reads with your notes): do not re-fetch it with ledger_query, ideas_list,\n\
+         tombstones_list, profile_show or goal_show. Use result_card only for a card not shown here, and kaggle_read for public\n\
+         work you have not read (record what you take from each read with read_note). Then add the ideas the evidence\n\
+         supports with `idea_propose` (aim for 3-6 strong ones, each with mechanism, pre-registered test, family and refs),\n\
+         and propose a plan diff only if the evidence says the plan is wrong or missing. Then stop with a short summary.\n\n\
+         {rollup}\n\n{ledger}\n\n{cards}\n\n{queued}\n\n{tombs}\n\n{prereg}{facts}\n\n{reads}\n\n\
+         Your task now: decide what is worth testing next, and why.",
         plan = plan_text(ws)?,
         goal = goal_block(ws, comp)?,
-        nq = queued.len(),
-        ledger = recent_ledger(ws, 10)?,
-        goal_line = goal_line(ws, comp)?,
+        rollup = ledger_rollup(ws)?,
+        ledger = recent_ledger(ws, 8)?,
+        cards = if cards_txt.is_empty() { "CARDS: none yet.".to_string() } else { cards_txt.join("\n\n") },
+        queued = queued_ideas(ws, 15)?,
+        tombs = tombstones_text(ws, 10)?,
+        prereg = if prereg.is_empty() { String::new() } else { format!("{prereg}\n\n") },
+        facts = crate::facts::brief_section(ws, &[], 15),
+        reads = crate::reads::brief_section(ws, 12),
+    ))
+}
+
+/// The fresh-eyes strategist's brief: the mission, the CV scheme, the tombstone claims and the
+/// champion's score (the data card is in the system prompt). Never the champion's code, the plan,
+/// the idea list or public notebooks (docs/m1-s3.md "Fresh-eyes strategist").
+pub fn fresh_eyes_brief(ws: &Ws, comp: &Comp, reason: &str) -> Result<String> {
+    let st = load_state(ws)?;
+    let tombs: Vec<String> = crate::ideas::tombstones(ws)?.iter().map(|t| format!("- {}", t.claim.chars().take(160).collect::<String>())).collect();
+    let champ = match &st.champion {
+        Some(c) => format!("holdout {:.5}{} ({})", c.holdout, c.lb.map(|l| format!(", LB {l:.5}")).unwrap_or_default(), dir_word(comp.direction)),
+        None => "no champion yet".into(),
+    };
+    Ok(format!(
+        "MISSION: {target}\n\
+         CV SCHEME: a hidden holdout of {hf:.0}% of train scores every run; {nf} folds over the rest for internal CV.\n\
+         CHAMPION SCORE: {champ}\n\n\
+         FALSIFIED CLAIMS (tombstones; do not re-propose them):\n{tombs}\n\n\
+         FRESH-EYES BRIEF\n\
+         Why you were woken: {reason}.\n\
+         The data card is in your instructions. You deliberately see nothing of how the current pipeline works. From the mission,\n\
+         the data and the metric alone, design 2 complete-pipeline bets: each a whole pipeline (representation/features, model,\n\
+         training objective, validation-aware choices, post-processing) that could plausibly beat the champion's score by a wide margin.\n\
+         Propose them with `idea_propose` (no parent; set `family`; mechanism and pre-registered test required), then stop.",
+        target = comp.target,
+        hf = comp.holdout_frac * 100.0,
+        nf = comp.n_folds,
+        tombs = if tombs.is_empty() { "(none)".to_string() } else { tombs.join("\n") },
     ))
 }
 
@@ -274,22 +736,209 @@ pub fn solution_diff(ws: &Ws, exp: &str, parent: Option<&str>) -> String {
     format!("SOLUTION {exp} (no parent):\n{}", store::tail(&src, 8000))
 }
 
+/// Pre-registered test status of the idea an experiment ran (recorded closings, or a live
+/// evaluation when none is recorded yet).
+fn prereg_for_exp(ws: &Ws, exp: &str) -> String {
+    let cs: Vec<crate::facts::Closing> = crate::facts::closings(ws).unwrap_or_default().into_iter().filter(|c| c.exp == exp).collect();
+    if !cs.is_empty() {
+        let lines: Vec<String> = cs.iter().map(|c| format!("- {} {:?} by {exp}: {}", c.idea, c.status, crate::cards::cut_head(&c.detail, 240))).collect();
+        return format!("PRE-REGISTERED TEST (closed by the harness):\n{}\n\n", lines.join("\n"));
+    }
+    let card = crate::facts::load_card(ws, exp);
+    let idea_id = card.as_ref().and_then(|c| c.get("idea_id")).and_then(|v| v.as_str()).map(String::from);
+    let ideas = crate::ideas::list(ws).unwrap_or_default();
+    let idea = match idea_id {
+        Some(id) => ideas.iter().find(|i| i.id == id).cloned(),
+        None => ideas.iter().rev().find(|i| i.exp.as_deref() == Some(exp)).cloned(),
+    };
+    match idea.filter(|i| !i.draft.test.trim().is_empty()) {
+        Some(i) => {
+            let (s, d) = crate::facts::decide(ws, exp, &i.draft.test);
+            format!(
+                "PRE-REGISTERED TEST of {}: \"{}\"\nHarness evaluation: {:?} — {}{}\n\n",
+                i.id,
+                crate::cards::cut_head(&i.draft.test.split_whitespace().collect::<Vec<_>>().join(" "), 300),
+                s,
+                crate::cards::cut_head(&d, 240),
+                if s == crate::facts::TestStatus::Open { " Decide it in your notes." } else { "" }
+            )
+        }
+        None => String::new(),
+    }
+}
+
 /// The auditor's brief for one scored experiment.
 pub fn auditor_brief(ws: &Ws, comp: &Comp, exp: &str, parent: Option<&str>) -> Result<String> {
-    let card_p = ws.cards_dir().join(format!("{exp}.json"));
-    let card = std::fs::read_to_string(&card_p).unwrap_or_else(|_| "(no card)".into());
+    let card = crate::cards::render_file(&ws.cards_dir().join(format!("{exp}.json")), 3500);
     Ok(format!(
-        "{contract}\n\n{goal}\n\n\
+        "{goal}\n\n\
          AUDIT BRIEF ({exp})\n\
          Audit experiment `{exp}`. Its code is `{exp}/solution.py` (read-only for you; other experiments are\n\
-         readable too). The harness result card (harness-computed scores, worker notes, log tail):\n{card}\n\n\
-         {diff}\n\n\
-         Check leakage, claims and outcome as your instructions say, then call `verdict_submit` once and stop.\n\n\
-         REMINDER: {goal_line} Your task now: audit `{exp}`.",
-        contract = contract_digest(comp),
+         readable too). The harness result card (harness-computed scores, worker notes, cleaned log tail):\n{card}\n\n\
+         {diff}\n\n{public}{prereg}{facts}\n\n\
+         Check leakage, claims and outcome as your instructions say, then call `verdict_submit` once and stop.\n\
+         Your task now: audit `{exp}`.",
         goal = goal_block(ws, comp)?,
-        card = store::tail(&card, 4000),
         diff = solution_diff(ws, exp, parent),
-        goal_line = goal_line(ws, comp)?,
+        public = public_similarity_line(ws, exp),
+        prereg = prereg_for_exp(ws, exp),
+        facts = crate::facts::brief_section(ws, &[], 10),
     ))
+}
+
+/// Auditor line for a candidate whose test predictions sit near a public submission.
+pub fn public_similarity_line(ws: &Ws, exp: &str) -> String {
+    match crate::family::analysis_of(ws, exp).ok().flatten().and_then(|a| a.twin) {
+        Some(t) if t.class == "near" || t.class == "twin" => format!(
+            "PUBLIC SIMILARITY ({}): its test predictions match public notebook `{}`'s submission at {:.4} ({} similarity). \
+             Check whether the code re-implements that notebook (or blends its outputs) rather than our own pipeline; if it does, \
+             say so in your notes and treat the gain as public work, not ours.\n\n",
+            t.class, t.kref, t.sim, t.measure
+        ),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn comp() -> Comp {
+        let real = crate::facts::tests::real_root().join("comp.json");
+        std::fs::read_to_string(real).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| Comp {
+            competition: "titanic".into(),
+            id_col: "PassengerId".into(),
+            target_cols: vec!["Survived".into()],
+            holdout_frac: 0.2,
+            n_folds: 5,
+            ..Comp::default()
+        })
+    }
+
+    fn with_real_sample(ws: &Ws) -> bool {
+        let r = crate::facts::tests::real_root();
+        let ok = r.join("work/_sample/train.csv").exists() && r.join("split/profile.json").exists();
+        if ok {
+            std::fs::create_dir_all(ws.sample_dir()).unwrap();
+            for f in ["train.csv", "test.csv"] {
+                std::fs::copy(r.join("work/_sample").join(f), ws.sample_dir().join(f)).unwrap();
+            }
+            std::fs::copy(r.join("split/profile.json"), ws.split_dir().join("profile.json")).unwrap();
+            for e in ["e0004", "e0005"] {
+                let src = r.join("work").join(e).join("solution.py");
+                if src.exists() {
+                    std::fs::create_dir_all(ws.exp_dir(e)).unwrap();
+                    std::fs::copy(src, ws.exp_dir(e).join("solution.py")).unwrap();
+                }
+            }
+        }
+        ok
+    }
+
+    #[test]
+    fn data_card_and_env_from_real_profile() {
+        let (_d, ws) = crate::facts::tests::tmp_ws();
+        if !with_real_sample(&ws) {
+            eprintln!("skip: no real titanic data");
+            return;
+        }
+        let c = data_card(&ws, &comp());
+        assert!(c.contains("train 891 (holdout 179 of them, hidden; 712 visible to fit), test 418"), "{c}");
+        assert!(c.contains("Target `Survived`: 0: 549 (61.6%), 1: 342 (38.4%)"), "{c}");
+        assert!(c.contains("Cabin object 147 [687/327]") && c.contains("Age float64 88 [177/86]"), "{c}");
+        assert!(c.contains("PassengerId,Survived,Pclass,Name") && c.lines().filter(|l| l.starts_with("    ")).count() == 4, "{c}");
+        let e = env_line();
+        assert!(e.contains("Local checks:") && e.contains("Python 3.") && e.contains("Kaggle kernels"), "{e}");
+        let s = stable_system_suffix(&ws, &comp(), "experimenter");
+        assert!(s.contains("COMPETITION CONTRACT") && s.contains("DATA CARD") && s.contains("ENVIRONMENT"));
+        assert!(!stable_system_suffix(&ws, &comp(), "auditor").contains("ENVIRONMENT"));
+    }
+
+    #[test]
+    fn experimenter_brief_with_parent_copy_and_code_map() {
+        let Some((_d, ws)) = crate::facts::tests::real_ws() else {
+            eprintln!("skip: no real titanic workspace");
+            return;
+        };
+        if !with_real_sample(&ws) {
+            return;
+        }
+        let comp = comp();
+        // Before the copy the brief points at the parent's file; after it, at the copy.
+        let b0 = experimenter_brief(&ws, &comp, "e0006", "ablate the group key", Some("e0005")).unwrap();
+        assert!(b0.contains("its code is at `e0005/solution.py`"), "{b0}");
+        prepare_parent_copy(&ws, "e0006", "e0005").unwrap();
+        assert!(same_file(&ws.exp_dir("e0005").join("solution.py"), &ws.exp_dir("e0006").join("solution.py")));
+        let b = experimenter_brief(&ws, &comp, "e0006", "ablate the group key", Some("e0005")).unwrap();
+        assert!(b.contains("`e0006/solution.py` already contains a copy of e0005's code"), "{b}");
+        assert!(b.contains("Functions: ") && b.contains("fit(train, unlabeled) L"), "{b}");
+        assert!(b.contains("Result card of e0005:\ne0005 scored | holdout 0.84358"), "{b}");
+        assert!(!b.contains("SyntaxWarning") && !b.contains("NbConvertApp"));
+        // Volatile only: the contract and the data card live in the system prompt.
+        assert!(!b.contains("COMPETITION CONTRACT") && !b.contains("DATA CARD"));
+        // The goal appears once (the hook no longer injects it at startup).
+        assert_eq!(b.matches("GOAL BLOCK").count(), 1);
+        assert!(!b.contains("REMINDER: GOAL"));
+        // Never overwrite the worker's file.
+        std::fs::write(ws.exp_dir("e0006").join("solution.py"), "changed").unwrap();
+        prepare_parent_copy(&ws, "e0006", "e0005").unwrap();
+        assert_eq!(std::fs::read_to_string(ws.exp_dir("e0006").join("solution.py")).unwrap(), "changed");
+        assert!(prepare_parent_copy(&ws, "e0007", "e0042").is_err());
+    }
+
+    #[test]
+    fn strategist_and_auditor_briefs_carry_state() {
+        let Some((_d, ws)) = crate::facts::tests::real_ws() else {
+            eprintln!("skip: no real titanic workspace");
+            return;
+        };
+        let comp = comp();
+        crate::facts::close_preregistered(&ws, "e0005").unwrap();
+        let b = strategist_brief_mode(&ws, &comp, "test", "normal").unwrap();
+        for want in ["LEDGER ROLLUP (5 experiments)", "By status: scored 5", "Champions over time: e0001 0.79330 → e0004 0.84358", "QUEUED IDEAS", "i0004", "TOMBSTONES", "PRE-REGISTERED TESTS", "i0003 CONFIRMED by e0005", "CARD e0004:", "EARLIER READS"] {
+            assert!(b.contains(want), "missing {want}:\n{b}");
+        }
+        assert!(b.contains("do not re-fetch it with ledger_query"));
+        let a = auditor_brief(&ws, &comp, "e0005", Some("e0004")).unwrap();
+        assert!(a.contains("e0005 scored | holdout 0.84358") && a.contains("acceptance reject P 0.500"), "{a}");
+        assert!(a.contains("PRE-REGISTERED TEST (closed by the harness)") && a.contains("i0006 Confirmed"), "{a}");
+        let fe = fresh_eyes_brief(&ws, &comp, "t").unwrap();
+        assert!(!fe.contains("solution.py") && !fe.contains("i0004") && fe.contains("2 complete-pipeline bets"));
+    }
+
+    #[test]
+    fn debug_message_cleans_noise() {
+        let m = debug_message("e0001", "smoke", "ValueError: x", "/usr/lib/python3/dist-packages/a.py:1: SyntaxWarning: y\n  src\n[NbConvertApp] x\nTraceback\nValueError: x");
+        assert!(!m.contains("SyntaxWarning") && !m.contains("NbConvertApp") && m.contains("Traceback"), "{m}");
+    }
+
+    /// Cache stability: a role's system prompt and MCP tool list are byte-identical across
+    /// spawns for different experiments and changing state; tool descriptions carry no volatile values.
+    #[test]
+    fn system_prompt_and_tools_are_cache_stable() {
+        let (_d, ws) = crate::facts::tests::tmp_ws();
+        let _ = with_real_sample(&ws);
+        let comp = comp();
+        for role in ["experimenter", "strategist", "strategist_fresh", "auditor"] {
+            let s1 = system_prompt(&ws, &comp, role);
+            let t1 = serde_json::to_string(&crate::server::tool_defs(role)).unwrap();
+            // State changes between spawns: a new champion, ledger rows, facts, an experiment dir.
+            store::save_json(&ws.state_json(), &crate::model::State { champion: Some(crate::model::Champion { exp: "e0042".into(), holdout: 0.9, lb: Some(0.8) }), ..Default::default() }).unwrap();
+            std::fs::create_dir_all(ws.exp_dir("e0042")).unwrap();
+            let s2 = system_prompt(&ws, &comp, role);
+            let t2 = serde_json::to_string(&crate::server::tool_defs(role)).unwrap();
+            assert_eq!(s1, s2, "{role}: system prompt changed between spawns");
+            assert_eq!(t1, t2, "{role}: tool list changed between spawns");
+            for bad in ["e0042", "0.90000", "champion e0"] {
+                assert!(!s2.contains(bad), "{role}: volatile value {bad} in the system prompt");
+            }
+            let digits = regex::Regex::new(r"e\d{4}[^}]").unwrap();
+            for d in crate::server::tool_defs(role) {
+                let desc = d["description"].as_str().unwrap();
+                assert!(!digits.is_match(desc) || desc.contains("e.g. e0007"), "{role}: {desc}");
+                assert!(!desc.contains("cached for"), "{role}: TTL in a description: {desc}");
+            }
+            std::fs::remove_file(ws.state_json()).unwrap();
+        }
+    }
 }

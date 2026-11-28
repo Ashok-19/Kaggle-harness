@@ -3,6 +3,7 @@
 //! The next step is always chosen by this code, never left to a model: housekeeping → usage
 //! governor → strategist triggers → next idea → step → auditor → apply verdict.
 
+use crate::bank;
 use crate::context;
 use crate::engine::{self, WorkerSpec};
 use crate::ideas;
@@ -22,8 +23,11 @@ use std::time::Duration;
 const STRATEGIST_TOOLS: &[&str] = &["WebSearch", "WebFetch"];
 const STRATEGIST_MCP: &[&str] = &[
     "goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list",
-    "profile_show", "idea_propose", "plan_diff_propose", "kaggle_read",
+    "profile_show", "idea_propose", "plan_diff_propose", "kaggle_read", "read_note",
 ];
+/// Fresh eyes: no web (it must not see public notebooks), no plan/ledger/cards/ideas/kaggle_read.
+const FRESH_TOOLS: &[&str] = &[];
+const FRESH_MCP: &[&str] = &["goal_show", "profile_show", "tombstones_list", "idea_propose"];
 const AUDITOR_TOOLS: &[&str] = &["Read", "Glob", "Grep"];
 const AUDITOR_MCP: &[&str] = &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "verdict_submit"];
 
@@ -31,8 +35,6 @@ const STALL_TRIGGER: u32 = 3;
 const DIVERGE_EVERY: u32 = 5;
 const QUEUE_LOW: usize = 2;
 const PLAN_VETO_H: i64 = 6;
-const FIVE_HOUR_PAUSE: f64 = 0.85;
-const SEVEN_DAY_PAUSE: f64 = 0.90;
 /// Global cap on concurrent claude workers across all competitions.
 const CLAUDE_SLOTS: usize = 3;
 
@@ -97,15 +99,16 @@ async fn run_role(ws: &Ws, comp: &Comp, role: &str, exp: &str, prompt: String) -
             context::STRATEGIST_SYSTEM,
             STRATEGIST_TOOLS,
             STRATEGIST_MCP,
-            vec![],
+            paths::home_ro_allowlist(),
             None,
         ),
+        "strategist_fresh" => (comp.roles.strategist.clone(), context::STRATEGIST_SYSTEM, FRESH_TOOLS, FRESH_MCP, paths::home_ro_allowlist(), None),
         "auditor" => (
             comp.roles.auditor.clone(),
             context::AUDITOR_SYSTEM,
             AUDITOR_TOOLS,
             AUDITOR_MCP,
-            vec![ws.work_dir()],
+            [vec![ws.work_dir()], paths::home_ro_allowlist()].concat(),
             Some(ws.work_dir()),
         ),
         other => bail!("unknown role {other}"),
@@ -123,7 +126,8 @@ async fn run_role(ws: &Ws, comp: &Comp, role: &str, exp: &str, prompt: String) -
         role: role.into(),
         model: cfg.model.clone(),
         effort: cfg.effort.clone(),
-        system_prompt: system.to_string(),
+        // Role instructions + the stable competition context (contract, data card): cached prefix.
+        system_prompt: { let _ = system; context::system_prompt(ws, comp, if role == "strategist_fresh" { "strategist" } else { role }) },
         prompt,
         tools: tools.iter().map(|s| s.to_string()).collect(),
         mcp_tools: mcp_tools.iter().map(|s| s.to_string()).collect(),
@@ -131,7 +135,7 @@ async fn run_role(ws: &Ws, comp: &Comp, role: &str, exp: &str, prompt: String) -
         cwd: cwd.unwrap_or_else(|| run_dir.clone()),
         writable: vec![],
         readonly,
-        hidden: vec![paths::hk_home(), home.join(".kaggle")],
+        hidden: vec![home.clone()],
         socket: socket.clone(),
         resume: None,
         run_dir,
@@ -159,9 +163,15 @@ async fn run_role(ws: &Ws, comp: &Comp, role: &str, exp: &str, prompt: String) -
 
 /// Run the strategist; open a plan-diff gate if it proposed one.
 pub async fn run_strategist(ws: &Ws, reason: &str, diverge: bool) -> Result<u32> {
+    run_strategist_mode(ws, reason, if diverge { "diverge" } else { "normal" }).await
+}
+
+/// Strategist by mode: "normal", "diverge" or "gap".
+pub async fn run_strategist_mode(ws: &Ws, reason: &str, mode: &str) -> Result<u32> {
     let comp = ops::load_comp(ws)?;
-    let brief = context::strategist_brief(ws, &comp, reason, diverge)?;
-    println!("strategist: {reason}{}", if diverge { " (diverge)" } else { "" });
+    let diverge = mode == "diverge";
+    let brief = context::strategist_brief_mode(ws, &comp, reason, mode)?;
+    println!("strategist: {reason}{}", if mode != "normal" { format!(" ({mode})") } else { String::new() });
     let r = run_role(ws, &comp, "strategist", "", brief).await?;
     let proposed = r.ctx.proposed.lock().unwrap().clone();
     let diff = r.ctx.plan_diff.lock().unwrap().take();
@@ -178,7 +188,7 @@ pub async fn run_strategist(ws: &Ws, reason: &str, diverge: bool) -> Result<u32>
     ops::event(
         ws,
         "strategist_done",
-        json!({"reason": reason, "diverge": diverge, "proposed": proposed, "plan_diff": diff.is_some(),
+        json!({"reason": reason, "diverge": diverge, "mode": mode, "proposed": proposed, "plan_diff": diff.is_some(),
                "subtype": r.outcome.subtype, "usage": r.outcome.usage}),
     )?;
     if let Some(d) = diff {
@@ -187,6 +197,7 @@ pub async fn run_strategist(ws: &Ws, reason: &str, diverge: bool) -> Result<u32>
             // No plan yet: nothing to drift from. Apply now and tell the user.
             store::save_json(&ws.plan_json(), &d.proposed)?;
             ops::event(ws, "plan_applied", json!({"diff": d, "via": "first plan"}))?;
+            ops::fire(ws, &ops::Happening::PlanApplied { gate: None, via: "first plan".into() });
             ops::notify(&format!("hk {}: first plan set", ws.slug), &d.proposed.bet);
         } else {
             let due = now() + CDuration::hours(PLAN_VETO_H);
@@ -200,6 +211,23 @@ pub async fn run_strategist(ws: &Ws, reason: &str, diverge: bool) -> Result<u32>
         }
     }
     println!("strategist: {} ideas accepted", proposed.len());
+    Ok(proposed.len() as u32)
+}
+
+/// The fresh-eyes strategist (docs/m1-s3.md): mission, data profile, CV scheme, tombstone claims
+/// and the champion's score only; proposes 2 complete-pipeline bets.
+pub async fn run_fresh_eyes(ws: &Ws, reason: &str) -> Result<u32> {
+    let comp = ops::load_comp(ws)?;
+    let brief = context::fresh_eyes_brief(ws, &comp, reason)?;
+    println!("fresh-eyes strategist: {reason}");
+    let r = run_role(ws, &comp, "strategist_fresh", "", brief).await?;
+    let proposed = r.ctx.proposed.lock().unwrap().clone();
+    let mut st = context::load_state(ws)?;
+    st.last_fresh_eyes = Some(now());
+    st.trap_fires_since_fresh = 0;
+    save_state(ws, &st)?;
+    ops::event(ws, "fresh_eyes_done", json!({"reason": reason, "proposed": proposed, "subtype": r.outcome.subtype, "usage": r.outcome.usage}))?;
+    println!("fresh-eyes strategist: {} ideas accepted", proposed.len());
     Ok(proposed.len() as u32)
 }
 
@@ -221,15 +249,29 @@ pub async fn run_auditor(ws: &Ws, row: &LedgerRow) -> Result<Option<Verdict>> {
 pub fn apply_verdict(ws: &Ws, row: &LedgerRow, v: &Verdict) -> Result<()> {
     store::append_jsonl(&ws.root.join("audits.jsonl"), &json!({"ts": now(), "verdict": v}))?;
     let unsound = v.verdict == VerdictKind::Fail || v.leakage == Leakage::Confirmed;
+    if unsound && ops::load_comp(ws).map(|c| crate::objective::is_objective(&c)).unwrap_or(false) {
+        let tasks = crate::objective::revoke_exp(ws, &row.exp, "failed audit")?;
+        if !tasks.is_empty() {
+            ops::fire(ws, &ops::Happening::ChampionRevoked { exp: row.exp.clone(), restored: None });
+            ops::notify(&format!("hk {}: task champion {} revoked ({})", ws.slug, row.exp, tasks.join(", ")), &v.notes.chars().take(200).collect::<String>());
+        }
+    }
     if unsound {
         let mut st = context::load_state(ws)?;
         if st.champion.as_ref().map(|c| c.exp == row.exp).unwrap_or(false) {
             st.champion = st.prev_champion.take();
             save_state(ws, &st)?;
             ops::event(ws, "champion_revoked", json!({"exp": row.exp, "restored": st.champion.as_ref().map(|c| &c.exp)}))?;
+            ops::fire(ws, &ops::Happening::ChampionRevoked { exp: row.exp.clone(), restored: st.champion.as_ref().map(|c| c.exp.clone()) });
             ops::notify(&format!("hk {}: champion {} revoked", ws.slug, row.exp), &v.notes.chars().take(200).collect::<String>());
         }
         ops::event(ws, "audit_failed", json!({"exp": row.exp, "leakage": v.leakage, "notes": v.notes}))?;
+        // An unsound candidate is never ensemble or final-pick material.
+        if let Some(b) = bank::latest(ws)?.remove(&row.exp) {
+            if b.status == BankStatus::Kept {
+                store::append_jsonl(&bank::bank_path(ws), &BankRec { ts: now(), status: BankStatus::Pruned, note: Some("failed audit".into()), ..b })?;
+            }
+        }
     }
     if let Some(t) = &v.tombstone {
         let tb = ideas::add_tombstone(ws, &t.claim, &t.reason, vec![row.exp.clone()], "auditor")?;
@@ -285,22 +327,14 @@ fn escalate_overdue(ws: &Ws) -> Result<()> {
 
 /// Some(seconds to sleep) when the usage governor says pause.
 fn governor_pause(st: &State) -> Option<(u64, String)> {
+    // Usage pacing (usage.rs): keep Claude use under the configured share of the seven-day
+    // window, spread evenly, and under the five-hour cap. Re-checked at least every 30 min.
     let rl = st.last_rate.as_ref()?;
-    let nowts = now().timestamp();
-    if let Some(u) = rl.seven_day {
-        if u >= SEVEN_DAY_PAUSE {
-            return Some((6 * 3600, format!("seven-day usage at {:.0}%", u * 100.0)));
-        }
+    let cfg = crate::usage::load_cfg().unwrap_or_default();
+    match crate::usage::decide(&crate::usage::Windows::from_rate_limit(rl), now(), &cfg) {
+        crate::usage::Decision::Go => None,
+        crate::usage::Decision::Wait { seconds, why } => Some((seconds.min(1800), why)),
     }
-    if let Some(u) = rl.five_hour {
-        if u >= FIVE_HOUR_PAUSE {
-            let until = rl.resets_at.unwrap_or(nowts + 1800);
-            if until > nowts {
-                return Some(((until - nowts) as u64 + 60, format!("five-hour usage at {:.0}%", u * 100.0)));
-            }
-        }
-    }
-    None
 }
 
 fn strategist_trigger(ws: &Ws, st: &State) -> Result<Option<(String, bool)>> {
@@ -350,15 +384,370 @@ fn idea_prompt_text(i: &Idea) -> String {
     t
 }
 
+// ---------- deadlines (docs/m1-s3.md "Deadline scheduler") ----------
+
+/// RFC3339, "YYYY-MM-DD HH:MM[:SS]", "YYYY-MM-DDTHH:MM[:SS]" (UTC) or "YYYY-MM-DD" (23:59 UTC,
+/// Kaggle's usual cut-off).
+pub fn parse_deadline(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::{NaiveDate, NaiveDateTime, TimeZone, Utc};
+    let s = s.trim();
+    if let Ok(d) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(d.with_timezone(&Utc));
+    }
+    for f in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"] {
+        if let Ok(n) = NaiveDateTime::parse_from_str(s.trim_end_matches('Z'), f) {
+            return Some(Utc.from_utc_datetime(&n));
+        }
+    }
+    NaiveDate::parse_from_str(s.get(..10).unwrap_or(s), "%Y-%m-%d").ok().and_then(|d| d.and_hms_opt(23, 59, 0)).map(|n| Utc.from_utc_datetime(&n))
+}
+
+pub fn final_deadline(comp: &Comp) -> Option<chrono::DateTime<chrono::Utc>> {
+    comp.final_deadline.as_deref().or(comp.deadline.as_deref()).and_then(parse_deadline)
+}
+
+/// Phase by time to the final deadline: explore → exploit (T-21d: narrow toward the champion
+/// family, 20% exploration quota) → converge (T-7d: no new exploration) → ensemble (T-5d) →
+/// endgame (T-72h) → closed. Pure.
+pub fn deadline_phase(final_dl: Option<chrono::DateTime<chrono::Utc>>, t: chrono::DateTime<chrono::Utc>) -> &'static str {
+    let Some(d) = final_dl else { return "explore" };
+    let left = d - t;
+    if left <= CDuration::zero() {
+        "closed"
+    } else if left <= CDuration::hours(72) {
+        "endgame"
+    } else if left <= CDuration::days(5) {
+        "ensemble"
+    } else if left <= CDuration::days(7) {
+        "converge"
+    } else if left <= CDuration::days(EXPLOIT_DAYS) {
+        "exploit"
+    } else {
+        "explore"
+    }
+}
+
+/// Strategist guidance for the late phases (passed in the trigger reason).
+fn phase_guidance(phase: &str) -> &'static str {
+    match phase {
+        "exploit" => " [phase exploit, T-21d: narrow toward the champion family (data levers, multi-seed, tuning) while keeping a 20% share of structurally different bets]",
+        "converge" => " [phase converge, T-7d: no new exploration; narrow to the champion family: multi-seed, tuning, data levers]",
+        "ensemble" => " [phase ensemble, T-5d: only low-risk improvements to banked candidates; the harness blends them]",
+        "endgame" => " [phase endgame, T-72h: no new approaches; robustness and refits only]",
+        _ => "",
+    }
+}
+
+/// The idle notification goes out at most once per 6 h per competition. Pure.
+pub fn should_notify_idle(last: Option<chrono::DateTime<chrono::Utc>>, t: chrono::DateTime<chrono::Utc>) -> bool {
+    last.map(|l| t - l >= CDuration::hours(6)).unwrap_or(true)
+}
+
+/// Phase change, reminders, the final-pick gate and its default at T-24h. Returns the phase.
+async fn deadlines(ws: &Ws, comp: &Comp) -> Result<String> {
+    let t = now();
+    let mut st = context::load_state(ws)?;
+    let fd = final_deadline(comp);
+    let phase = deadline_phase(fd, t).to_string();
+    if st.deadline_phase.as_deref() != Some(phase.as_str()) {
+        let from = st.deadline_phase.clone();
+        st.deadline_phase = Some(phase.clone());
+        if st.phase != "onboard" {
+            st.phase = phase.clone();
+        }
+        save_state(ws, &st)?;
+        ops::event(ws, "phase", json!({"from": from, "to": phase, "final_deadline": fd}))?;
+        ops::fire(ws, &ops::Happening::PhaseChanged { from: from.clone(), to: phase.clone() });
+        if from.is_some() || phase != "explore" {
+            ops::notify(&format!("hk {}: phase {phase}", ws.slug), &format!("final deadline {}", fd.map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or("not set".into())));
+        }
+    }
+    for (name, dl) in [("entry", comp.entry_deadline.as_deref()), ("merger", comp.merger_deadline.as_deref())] {
+        let Some(d) = dl.and_then(parse_deadline) else { continue };
+        if d > t && d - t <= CDuration::hours(72) && !st.reminded.iter().any(|r| r == name) {
+            st.reminded.push(name.into());
+            save_state(ws, &st)?;
+            ops::notify(&format!("hk {}: {name} deadline {}", ws.slug, d.format("%m-%d %H:%M UTC")), &format!("The {name} deadline is in {} h.", (d - t).num_hours()));
+        }
+    }
+    if phase == "endgame" {
+        if let Some(fd) = fd {
+            final_pick(ws, comp, fd).await?;
+        }
+    }
+    Ok(phase)
+}
+
+/// Open the final-pick gate once (due T-24h); apply its default picks if still open at due.
+async fn final_pick(ws: &Ws, comp: &Comp, fd: chrono::DateTime<chrono::Utc>) -> Result<()> {
+    let mut st = context::load_state(ws)?;
+    let due = fd - CDuration::hours(24);
+    let gate_id = match st.final_gate.clone() {
+        Some(g) => g,
+        None => {
+            let Some((a, b)) = bank::default_finals(ws, comp)? else {
+                println!("final pick: no banked candidates yet");
+                return Ok(());
+            };
+            let picks: Vec<String> = std::iter::once(a.clone()).chain(b.clone()).collect();
+            let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
+            let info: Vec<serde_json::Value> = picks
+                .iter()
+                .map(|e| {
+                    let h = rows.iter().rev().find(|r| &r.exp == e).and_then(|r| r.holdout);
+                    let lb = st.transfer.iter().rev().find(|t| &t.exp == e).map(|t| t.lb);
+                    json!({"exp": e, "holdout": h, "lb_sanity": lb})
+                })
+                .collect();
+            let id = ops::open_gate(
+                ws,
+                "final_pick",
+                &format!("Final picks {} (by holdout; applies {} if you don't decide)", picks.join(" + "), due.format("%m-%d %H:%M UTC")),
+                json!({"picks": picks, "info": info, "due": due, "rule": "best holdout + least-correlated strong candidate; public LB is only a sanity check"}),
+            )?;
+            st.final_gate = Some(id.clone());
+            save_state(ws, &st)?;
+            ops::fire(ws, &ops::Happening::FinalPicks { gate: id.clone(), picks: picks.clone(), due });
+            ops::notify(
+                &format!("hk {}: choose your 2 final submissions ({id})", ws.slug),
+                &format!("Default: {}. Approve with `hk gate approve {} {id}` or reject and pick on the website. Applied automatically at {}.", picks.join(" + "), ws.slug, due.format("%m-%d %H:%M UTC")),
+            );
+            id
+        }
+    };
+    let g = ops::gates(ws)?.get(&gate_id).cloned();
+    if let Some(g) = g {
+        if g.status == GateStatus::Open && now() >= due {
+            match ops::submit_finals(ws, &g, "final_default").await {
+                Ok(data) => ops::decide(ws, &g, GateStatus::Approved, json!({"applied": "default at T-24h", "result": data, "picks": g.data["picks"]}))?,
+                Err(e) => {
+                    ops::event(ws, "finals_failed", json!({"error": format!("{e:#}")}))?;
+                    ops::notify(&format!("hk {}: FINAL SUBMISSIONS FAILED", ws.slug), &format!("{e:#}. Select your finals on the website now."));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------- the loop ----------
+
+/// After a ledger row: idea bookkeeping, auditor, automatic LB probe.
+async fn after_row(ws: &Ws, comp: &Comp, idea: Option<&Idea>, c: &step::Committed, audit: bool) -> Result<()> {
+    if !c.appended {
+        return Ok(());
+    }
+    let row = &c.row;
+    let mut st = context::load_state(ws)?;
+    st.exps_since_strategist += 1;
+    if let Some(i) = idea {
+        st.since_user = if i.source == IdeaSource::User { 0 } else { st.since_user + 1 };
+    }
+    save_state(ws, &st)?;
+    if crate::objective::is_objective(comp) {
+        return after_row_objective(ws, row, audit).await;
+    }
+    let mut audited_ok = !audit; // harness-made rows (blends) carry no agent code to audit
+    if audit && row.status == ExpStatus::Scored {
+        match run_auditor(ws, row).await {
+            Ok(Some(v)) => audited_ok = v.verdict != VerdictKind::Fail && v.leakage != Leakage::Confirmed,
+            Ok(None) => {}
+            Err(e) => {
+                println!("auditor error: {e:#}");
+                ops::event(ws, "audit_error", json!({"exp": row.exp, "error": format!("{e:#}")}))?;
+            }
+        }
+    }
+    // A new champion needs an LB probe (§8.3): automatic within the budget, else a user gate.
+    let still_champion = context::load_state(ws)?.champion.map(|c| c.exp == row.exp).unwrap_or(false);
+    if row.champion && still_champion {
+        if let Err(e) = new_family_champion(ws, &row.exp) {
+            println!("ablation-first: {e:#}");
+        }
+    }
+    if row.champion && still_champion && audited_ok && comp.scorer != ScorerType::LbOnly && !crate::twins::is_twin(ws, &row.exp) {
+        match ops::auto_probe(ws, &row.exp).await {
+            Ok(ops::Probe::Submitted { gate, lb }) => ops::notify(
+                &format!("hk {}: new champion {} probed", ws.slug, row.exp),
+                &format!("auto LB probe ({gate}): {}", lb.map(|l| format!("LB {l:.5}")).unwrap_or("score pending".into())),
+            ),
+            Ok(ops::Probe::Gate { gate, why }) => ops::notify(
+                &format!("hk {}: new champion {}", ws.slug, row.exp),
+                &format!("LB probe needs you ({why}): `hk gate approve {} {gate}`", ws.slug),
+            ),
+            Err(e) => println!("no LB probe for {}: {e:#}", row.exp),
+        }
+    }
+    Ok(())
+}
+
+/// exact_objective follow-up: the auditor runs only on per-task promotions; an audited
+/// promotion gets a one-task-delta LB probe (automatic only after the calibration probe scored).
+async fn after_row_objective(ws: &Ws, row: &LedgerRow, audit: bool) -> Result<()> {
+    if !row.champion {
+        return Ok(());
+    }
+    let mut audited_ok = true;
+    if audit && row.status == ExpStatus::Scored && !row.idea.starts_with("harness-run") {
+        match run_auditor(ws, row).await {
+            Ok(Some(v)) => {
+                audited_ok = v.verdict != VerdictKind::Fail && v.leakage != Leakage::Confirmed;
+                // A falsified promotion with a tombstone (e.g. a verifier-bug exploit or
+                // salt-specific code) also goes to the user: the verifier may need a report.
+                if !audited_ok && v.tombstone.is_some() {
+                    let t = v.tombstone.clone().unwrap();
+                    let id = ops::open_gate(ws, "audit_review", &format!("audit failed {}: {}", row.exp, t.claim), json!({"exp": row.exp, "claim": t.claim, "reason": t.reason, "notes": v.notes}))?;
+                    ops::notify(&format!("hk {}: audit failed {} (gate {id})", ws.slug, row.exp), &t.reason.chars().take(300).collect::<String>());
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                println!("auditor error: {e:#}");
+                ops::event(ws, "audit_error", json!({"exp": row.exp, "error": format!("{e:#}")}))?;
+            }
+        }
+    }
+    if !audited_ok {
+        return Ok(());
+    }
+    match ops::auto_probe_objective(ws).await {
+        Ok(ops::Probe::Submitted { gate, lb }) => ops::notify(
+            &format!("hk {}: task champion {} probed", ws.slug, row.exp),
+            &format!("one-task-delta probe ({gate}): {}", lb.map(|l| format!("LB {l:.5}")).unwrap_or("score pending".into())),
+        ),
+        Ok(ops::Probe::Gate { gate, why }) => ops::notify(
+            &format!("hk {}: task champion {}", ws.slug, row.exp),
+            &format!("LB probe needs you ({why}): `hk gate approve {} {gate}`", ws.slug),
+        ),
+        Err(e) => println!("no LB probe for {}: {e:#}", row.exp),
+    }
+    Ok(())
+}
+
+/// exact_objective part of a tick: data drift, the daily public ingestion and the build lanes.
+/// In-flight experiments were already moved forward by `reconcile` at the start of the tick.
+async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
+    let kg = crate::kjobs::Kaggle::new()?;
+    let ost = crate::objective::load_state(ws)?;
+    // Data drift: the bank is void; re-verify it before anything else.
+    if ost.drift.is_some() {
+        match crate::objective::reverify_bank(ws, comp, Some(&kg)).await {
+            Ok(msg) => println!("re-verify: {msg}"),
+            Err(e) => {
+                println!("re-verify failed: {e:#}");
+                ops::event(ws, "reverify_error", json!({"error": format!("{e:#}")}))?;
+            }
+        }
+    }
+    if ost.last_drift_check.map(|t| now() - t > CDuration::hours(24)).unwrap_or(true) {
+        if let Err(e) = crate::objective::check_drift(ws, comp, &kg).await {
+            println!("drift check failed: {e:#}");
+        }
+    }
+    // Public artifacts (EnsembleAllowed): on day 1, then daily.
+    if !crate::provenance::ideas_only(comp) && ost.last_ingest.map(|t| now() - t > CDuration::hours(24)).unwrap_or(true) {
+        match crate::objective::ingest(ws, comp, &kg, &[], 5, &[], true).await {
+            Ok(r) => println!("public ingest: {} source(s), {} refused, kernel {:?}", r.sources.len(), r.refused.len(), r.kaggle_verify),
+            Err(e) => {
+                println!("public ingest failed: {e:#}");
+                ops::event(ws, "ingest_error", json!({"error": format!("{e:#}")}))?;
+                let mut s2 = crate::objective::load_state(ws)?;
+                s2.last_ingest = Some(now());
+                crate::objective::save_state(ws, &s2)?;
+            }
+        }
+    }
+    let st = context::load_state(ws)?;
+    if let Some((reason, diverge)) = strategist_trigger(ws, &st)? {
+        run_strategist(ws, &format!("{reason}{}", phase_guidance(phase)), diverge && phase == "explore").await?;
+        return Ok(0);
+    }
+    // Build lanes: N builds in flight at most (the verify lane is separate).
+    let lanes = crate::objective::cfg(comp)?.build_lanes.max(1) as usize;
+    let flying = crate::objstep::builds_in_flight(ws)?;
+    if flying >= lanes {
+        println!("{flying} build(s) in flight (lanes {lanes}); polling");
+        return Ok(120);
+    }
+    let Some(idea) = ideas::pick_next(ws, st.since_user, now())? else {
+        let busy = !crate::objstep::in_flight(ws)?.is_empty();
+        if busy {
+            return Ok(120);
+        }
+        println!("queue empty; sleeping 10 min");
+        ops::event(ws, "idle", json!({"why": "queue empty"}))?;
+        if should_notify_idle(st.last_idle_notify, now()) {
+            let mut s2 = context::load_state(ws)?;
+            s2.last_idle_notify = Some(now());
+            save_state(ws, &s2)?;
+            ops::notify(&format!("hk {}: idle", ws.slug), "The idea queue is empty and the strategist found nothing new. Add an idea with `hk idea`.");
+        }
+        return Ok(600);
+    };
+    let task = match crate::objstep::target_task(comp, &idea.draft.text, &idea.draft.refs, None) {
+        Ok(t) => t,
+        Err(e) => {
+            ideas::set_status(ws, &idea.id, IdeaStatus::Rejected, None, Some(&format!("{e:#}")))?;
+            return Ok(0);
+        }
+    };
+    ideas::set_status(ws, &idea.id, IdeaStatus::Running, None, None)?;
+    let text = idea_prompt_text(&idea);
+    match crate::objstep::dispatch(ws, comp, &kg, &text, idea.draft.parent.as_deref(), Some(&idea.id), &task).await {
+        Ok((_, Some(c))) => {
+            ideas::set_status(ws, &idea.id, IdeaStatus::Done, Some(&c.row.exp), Some(&step::outcome_text(&c.row)))?;
+            after_row(ws, comp, Some(&idea), &c, true).await?;
+        }
+        Ok((exp, None)) => println!("{exp}: build pushed ({} of {lanes} lanes busy)", flying + 1),
+        Err(e) => {
+            let exp = ideas::get(ws, &idea.id)?.and_then(|i| i.exp);
+            let in_flight = match &exp {
+                Some(x) => crate::objstep::in_flight(ws)?.iter().any(|m| &m.exp == x),
+                None => false,
+            };
+            if !in_flight {
+                ideas::set_status(ws, &idea.id, IdeaStatus::Queued, None, Some(&format!("harness error, requeued: {e:#}")))?;
+            }
+            ops::event(ws, "step_error", json!({"idea": idea.id, "exp": exp, "error": format!("{e:#}")}))?;
+            return Ok(300);
+        }
+    }
+    Ok(0)
+}
+
+/// Finish experiments interrupted by a restart, then run the usual follow-up on new rows.
+pub async fn reconcile(ws: &Ws) -> Result<Vec<step::Reconciled>> {
+    let comp = ops::load_comp(ws)?;
+    let done = step::reconcile(ws).await?;
+    for r in &done {
+        println!("reconcile {} {}: {}", r.exp, r.idea_id.as_deref().unwrap_or("-"), r.action);
+        if let Some(c) = &r.committed {
+            if c.row.status == ExpStatus::Scored {
+                let idea = match &r.idea_id {
+                    Some(id) => ideas::get(ws, id)?,
+                    None => None,
+                };
+                after_row(ws, &comp, idea.as_ref(), c, true).await?;
+            }
+        }
+    }
+    Ok(done)
+}
+
 /// One loop iteration. Returns a sleep hint in seconds (0 = continue immediately).
 pub async fn tick(ws: &Ws) -> Result<u64> {
     let comp = ops::load_comp(ws)?;
     if !comp.approved {
         bail!("the mission gate is not approved yet");
     }
+    if context::load_state(ws)?.entry_ok.is_none() {
+        ops::entry_check(ws, &comp, &crate::kjobs::Kaggle::new()?).await?;
+    }
     if !ws.split_dir().join("split.json").exists() && comp.scorer == ScorerType::Holdout {
         step::split(ws).await?;
     }
+    // Anything still pending or Running at the start of a tick was interrupted.
+    reconcile(ws).await?;
     apply_due_plan_diffs(ws)?;
     escalate_overdue(ws)?;
     let st = context::load_state(ws)?;
@@ -366,10 +755,39 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         println!("paused (`hk comp resume {}`)", ws.slug);
         return Ok(300);
     }
+    let prev_phase = st.deadline_phase.clone();
+    let phase = deadlines(ws, &comp).await?;
+    if phase == "closed" {
+        let mut st = context::load_state(ws)?;
+        if !st.reminded.iter().any(|r| r == "closed") {
+            st.reminded.push("closed".into());
+            save_state(ws, &st)?;
+            ops::event(ws, "competition_closed", json!({}))?;
+            ops::notify(&format!("hk {}: competition over", ws.slug), "Past the final deadline: no new experiments are dispatched.");
+        }
+        println!("past the final deadline: not dispatching");
+        return Ok(6 * 3600);
+    }
     let stale = st.frontier.updated.map(|t| now() - t > CDuration::hours(24)).unwrap_or(true);
     if stale {
         if let Err(e) = ops::frontier(ws).await {
             println!("frontier refresh failed: {e:#}");
+        }
+    }
+    let objective = crate::objective::is_objective(&comp);
+    // The harness-owned public corpus: at onboarding, then daily.
+    if crate::corpus::due(ws) {
+        match crate::corpus::refresh(ws, &comp).await {
+            Ok(m) => {
+                println!("corpus: {} notebooks, {} public submissions; {}", m.notebooks, m.subs, m.floor_note);
+                let mut s2 = context::load_state(ws)?;
+                s2.frontier.best_public = m.public_floor;
+                save_state(ws, &s2)?;
+            }
+            Err(e) => {
+                println!("corpus refresh failed: {e:#}");
+                ops::event(ws, "corpus_error", json!({"error": format!("{e:#}")}))?;
+            }
         }
     }
     if let Some((secs, why)) = governor_pause(&st) {
@@ -378,65 +796,538 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         println!("governor: {why}; sleeping {} min", secs / 60);
         return Ok(secs);
     }
-    if let Some((reason, diverge)) = strategist_trigger(ws, &st)? {
-        run_strategist(ws, &reason, diverge).await?;
+    if objective {
+        return tick_objective(ws, &comp, &phase).await;
+    }
+    // Ensemble: at most one blend attempt a day from T-5d.
+    if matches!(phase.as_str(), "ensemble" | "endgame") && st.last_blend.map(|t| now() - t > CDuration::hours(24)).unwrap_or(true) {
+        let mut s2 = context::load_state(ws)?;
+        s2.last_blend = Some(now());
+        save_state(ws, &s2)?;
+        match bank::blend(ws, &comp) {
+            Ok(bank::BlendOutcome::Scored(c)) => {
+                println!("blend {}: {}", c.row.exp, step::outcome_text(&c.row));
+                after_row(ws, &comp, None, &c, false).await?;
+                return Ok(0);
+            }
+            Ok(bank::BlendOutcome::Skipped(why)) | Ok(bank::BlendOutcome::Rejected(why)) => {
+                println!("blend: {why}");
+                ops::event(ws, "blend_skipped", json!({"why": why}))?;
+            }
+            Err(e) => {
+                println!("blend error: {e:#}");
+                ops::event(ws, "blend_error", json!({"error": format!("{e:#}")}))?;
+            }
+        }
+    }
+    let late = phase != "explore";
+    if late && prev_phase.as_deref() != Some(phase.as_str()) && matches!(phase.as_str(), "exploit" | "converge") {
+        run_strategist(ws, &format!("phase change{}", phase_guidance(&phase)), false).await?;
         return Ok(0);
     }
-    let Some(idea) = ideas::pick_next(ws, st.since_user, now())? else {
+    // Public work and local optima: trap, fresh eyes, gap mode (docs/m1-s3.md).
+    update_trap_block(ws)?;
+    if let Some(why) = check_trap(ws, &comp, &phase)? {
+        run_strategist(ws, &format!("minor-gain trap: {why}; same-family ideas are blocked until other families show blend value"), true).await?;
+        return Ok(0);
+    }
+    if fresh_due(ws, &phase)? {
+        let st = context::load_state(ws)?;
+        let why = if st.trap_fires_since_fresh >= 2 { "the minor-gain trap fired twice" } else { "3 days since the last fresh look" };
+        run_fresh_eyes(ws, why).await?;
+        return Ok(0);
+    }
+    if let Some(why) = gap_check(ws, &comp)? {
+        run_strategist_mode(ws, &why, "gap").await?;
+        return Ok(0);
+    }
+    let st = context::load_state(ws)?;
+    if let Some((reason, diverge)) = strategist_trigger(ws, &st)? {
+        // Diverge mode is off once exploitation starts.
+        run_strategist(ws, &format!("{reason}{}", phase_guidance(&phase)), diverge && !late).await?;
+        return Ok(0);
+    }
+    let idea = match select_idea(ws, &comp, &st, &phase)? {
+        Selection::Run(i) => Some(i),
+        Selection::Strategist(why) => {
+            let mut s2 = context::load_state(ws)?;
+            s2.last_reserve_strategist = Some(now());
+            save_state(ws, &s2)?;
+            run_strategist(ws, &why, true).await?;
+            return Ok(0);
+        }
+        Selection::Idle(why) => {
+            println!("{why}; sleeping 30 min");
+            ops::event(ws, "idle", json!({"why": why}))?;
+            return Ok(1800);
+        }
+        Selection::Empty => None,
+    };
+    if let Some(i) = &idea {
+        if let Some(p) = i.draft.parent.as_deref() {
+            if crate::provenance::ideas_only(&comp) && crate::twins::is_twin(ws, p) {
+                ideas::set_status(ws, &i.id, IdeaStatus::Rejected, None, Some(&format!("parent {p} is a public twin and can't be a parent")))?;
+                return Ok(0);
+            }
+        }
+    }
+    let Some(idea) = idea else {
         println!("queue empty and the strategist proposed nothing recently; sleeping 10 min");
         ops::event(ws, "idle", json!({"why": "queue empty"}))?;
+        if should_notify_idle(st.last_idle_notify, now()) {
+            let mut s2 = context::load_state(ws)?;
+            s2.last_idle_notify = Some(now());
+            save_state(ws, &s2)?;
+            ops::notify(&format!("hk {}: idle", ws.slug), "The idea queue is empty and the strategist found nothing new. Add an idea with `hk idea`.");
+        }
         return Ok(600);
     };
     ideas::set_status(ws, &idea.id, IdeaStatus::Running, None, None)?;
     let text = idea_prompt_text(&idea);
-    let row = {
-        let _slot = acquire_slot().await?;
-        step::step(ws, &text, idea.draft.parent.as_deref()).await
-    };
-    let row = match row {
-        Ok(r) => r,
+    // step() takes a claude slot only while its worker runs.
+    let c = match step::step_idea(ws, &text, idea.draft.parent.as_deref(), Some(&idea.id)).await {
+        Ok(c) => c,
         Err(e) => {
-            ideas::set_status(ws, &idea.id, IdeaStatus::Queued, None, Some(&format!("harness error, requeued: {e:#}")))?;
-            ops::event(ws, "step_error", json!({"idea": idea.id, "error": format!("{e:#}")}))?;
+            // A kernel still pending is finished by reconcile on the next tick; otherwise requeue.
+            let exp = ideas::get(ws, &idea.id)?.and_then(|i| i.exp);
+            let pending = match &exp {
+                Some(x) => step::pending_latest(ws)?.iter().any(|p| &p.exp == x && p.status == PendingStatus::Pending),
+                None => false,
+            };
+            if !pending {
+                ideas::set_status(ws, &idea.id, IdeaStatus::Queued, None, Some(&format!("harness error, requeued: {e:#}")))?;
+            }
+            ops::event(ws, "step_error", json!({"idea": idea.id, "exp": exp, "kernel_pending": pending, "error": format!("{e:#}")}))?;
             return Ok(300);
         }
     };
-    let outcome = format!(
-        "{:?}{}",
-        row.status,
-        row.holdout.map(|h| format!(" holdout {h:.5}")).unwrap_or_default()
-    );
-    ideas::set_status(ws, &idea.id, IdeaStatus::Done, Some(&row.exp), Some(&outcome))?;
-    let mut st = context::load_state(ws)?;
-    st.exps_since_strategist += 1;
-    st.since_user = if idea.source == IdeaSource::User { 0 } else { st.since_user + 1 };
-    save_state(ws, &st)?;
-    let mut verdict = None;
-    if row.status == ExpStatus::Scored {
-        match run_auditor(ws, &row).await {
-            Ok(v) => verdict = v,
-            Err(e) => {
-                println!("auditor error: {e:#}");
-                ops::event(ws, "audit_error", json!({"exp": row.exp, "error": format!("{e:#}")}))?;
-            }
+    let row = &c.row;
+    let outcome = step::outcome_text(row);
+    match row.failure.as_deref().filter(|f| crate::provenance::is_public_derived(Some(f))) {
+        Some(f) => {
+            ideas::set_status(ws, &idea.id, IdeaStatus::Rejected, Some(&row.exp), Some(&store::tail(f, 600)))?;
+            ops::event(ws, "idea_public_derived", json!({"idea": idea.id, "exp": row.exp}))?;
         }
+        None => ideas::set_status(ws, &idea.id, IdeaStatus::Done, Some(&row.exp), Some(&outcome))?,
     }
-    // A new champion needs an LB probe (§8.3). The submission itself stays a user gate.
-    let still_champion = context::load_state(ws)?.champion.map(|c| c.exp == row.exp).unwrap_or(false);
-    let audited_ok = verdict.as_ref().map(|v| v.verdict != VerdictKind::Fail && v.leakage != Leakage::Confirmed).unwrap_or(false);
-    if row.champion && still_champion && audited_ok && comp.scorer != ScorerType::LbOnly {
-        match ops::submit_request(ws, &row.exp) {
-            Ok(id) => ops::notify(
-                &format!("hk {}: new champion {}", ws.slug, row.exp),
-                &format!("LB probe ready: `hk gate approve {} {id}`", ws.slug),
-            ),
-            Err(e) => println!("no LB probe gate for {}: {e:#}", row.exp),
-        }
-    }
+    after_row(ws, &comp, Some(&idea), &c, true).await?;
     Ok(0)
 }
 
+// ---------- public work and local optima (docs/m1-s3.md) ----------
+
+/// Dispatched experiments the exploration quota looks back over.
+pub const QUOTA_WINDOW: usize = 10;
+/// Champion-family experiments the minor-gain trap looks back over.
+pub const TRAP_WINDOW: usize = 8;
+/// Other-family full runs (one with blend value) that lift the trap's block.
+pub const TRAP_UNBLOCK_RUNS: u32 = 2;
+/// Other-family full runs after which the block lifts anyway (starvation release).
+pub const TRAP_STARVE_RUNS: u32 = 6;
+pub const FRESH_EVERY_D: i64 = 3;
+pub const GAP_HOLD_H: i64 = 24;
+/// Days before the final deadline when exploit starts (20% exploration quota until T-7d).
+pub const EXPLOIT_DAYS: i64 = 21;
+/// Minimum minutes between quota/trap-driven diverge strategist runs.
+const RESERVE_STRATEGIST_MIN: i64 = 60;
+
+/// Share of dispatched experiments that must be outside the champion family. Pure.
+/// 40% in explore, 20% in exploit (T-21d..T-7d), none from T-7d (converge and later).
+pub fn quota_share(phase: &str, final_dl: Option<chrono::DateTime<chrono::Utc>>, t: chrono::DateTime<chrono::Utc>) -> f64 {
+    if final_dl.map(|d| d - t <= CDuration::days(7)).unwrap_or(false) {
+        return 0.0;
+    }
+    match phase {
+        "explore" => 0.4,
+        "exploit" => 0.2,
+        _ => 0.0,
+    }
+}
+
+fn harness_made(r: &LedgerRow) -> bool {
+    r.idea.starts_with("harness blend") || r.idea.starts_with("rerun of")
+}
+
+/// (off-family, dispatched) over the last `window` dispatched experiments. Only completed full
+/// runs whose computed family differs from the champion's count as off-family. Pure.
+pub fn quota_counts(rows: &[LedgerRow], an: &std::collections::HashMap<String, ExpAnalysis>, champ: &crate::family::FamilyInfo, window: usize) -> (u32, u32) {
+    let disp: Vec<&LedgerRow> = rows.iter().filter(|r| !harness_made(r)).collect();
+    let recent = &disp[disp.len().saturating_sub(window)..];
+    let off = recent
+        .iter()
+        .filter(|r| r.status == ExpStatus::Scored)
+        .filter_map(|r| an.get(&r.exp))
+        .filter(|a| a.full_run && crate::family::info_of(a).map(|f| !crate::family::same_family(&f, champ)).unwrap_or(false))
+        .count();
+    (off as u32, recent.len() as u32)
+}
+
+pub fn quota_behind(off: u32, total: u32, share: f64) -> bool {
+    share > 0.0 && total > 0 && (off as f64) < share * total as f64
+}
+
+/// Is a queued idea outside the champion family? A parent fixes the family; otherwise the
+/// strategist label (unless labels are ignored after mislabels), else keywords in the text. Pure.
+pub fn idea_off_family(d: &IdeaDraft, champ: &crate::family::FamilyInfo, champ_label: Option<&str>, ignore_labels: bool, parent: Option<&crate::family::FamilyInfo>) -> bool {
+    if let Some(p) = parent {
+        return !crate::family::same_family(p, champ);
+    }
+    if !ignore_labels {
+        if let Some(l) = d.family.as_deref().filter(|l| !l.trim().is_empty()) {
+            return crate::family::claims_different(Some(l), &champ.bucket, champ_label);
+        }
+    }
+    match crate::family::label_bucket(&d.text) {
+        Some(b) => b != champ.bucket,
+        None => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrapDecision {
+    Keep,
+    Unblock,
+    Starved,
+}
+
+/// The trap's block: lifted once `TRAP_UNBLOCK_RUNS` other-family full runs finished and one of
+/// them has blend value; lifted anyway (user notified) after `TRAP_STARVE_RUNS`. Pure.
+pub fn trap_decision(other_runs: u32, any_blend_value: bool) -> TrapDecision {
+    if other_runs >= TRAP_UNBLOCK_RUNS && any_blend_value {
+        TrapDecision::Unblock
+    } else if other_runs >= TRAP_STARVE_RUNS {
+        TrapDecision::Starved
+    } else {
+        TrapDecision::Keep
+    }
+}
+
+/// Other-family full runs since the trap fired and whether any has blend value. Pure.
+pub fn trap_progress(since: &[ExpAnalysis]) -> (u32, bool) {
+    let other: Vec<&ExpAnalysis> = since.iter().filter(|a| a.full_run && a.bucket.is_some() && !a.in_champion_family).collect();
+    (other.len() as u32, other.iter().any(|a| a.blend_ok == Some(true)))
+}
+
+/// Trigger 1: total gain over the window below one 90% CI half-width. Pure.
+pub fn trap_gain_fires(gain: f64, ci_low: f64, ci_high: f64) -> bool {
+    gain <= 0.0 || gain < (ci_high - ci_low) / 2.0
+}
+
+/// Trigger 2: projected yield = gain per experiment × experiments left before T-7d × CV→LB transfer ratio. Pure.
+pub fn projected_yield(gain_per_exp: f64, exps_left: f64, transfer_ratio: f64) -> f64 {
+    gain_per_exp * exps_left * transfer_ratio
+}
+
+pub fn yield_fires(projected: f64, lb_gap: f64) -> bool {
+    lb_gap > 0.0 && projected < lb_gap
+}
+
+/// CV→LB transfer ratio: slope of LB over holdout across the probe points (1.0 with fewer than
+/// two distinct points), clamped to [0, 2]. Pure.
+pub fn transfer_ratio(points: &[TransferPoint]) -> f64 {
+    if points.len() < 2 {
+        return 1.0;
+    }
+    let n = points.len() as f64;
+    let mx = points.iter().map(|p| p.holdout).sum::<f64>() / n;
+    let my = points.iter().map(|p| p.lb).sum::<f64>() / n;
+    let sxx: f64 = points.iter().map(|p| (p.holdout - mx).powi(2)).sum();
+    if sxx <= 1e-18 {
+        return 1.0;
+    }
+    let sxy: f64 = points.iter().map(|p| (p.holdout - mx) * (p.lb - my)).sum();
+    (sxy / sxx).clamp(0.0, 2.0)
+}
+
+/// LB noise: std of (LB − holdout) across ≥ 3 probe points, else 0.5% of |LB| (≥ 1e-4). Pure.
+pub fn lb_noise(points: &[TransferPoint], lb: f64) -> f64 {
+    let fallback = (lb.abs() * 0.005).max(1e-4);
+    if points.len() < 3 {
+        return fallback;
+    }
+    let d: Vec<f64> = points.iter().map(|p| p.lb - p.holdout).collect();
+    let m = d.iter().sum::<f64>() / d.len() as f64;
+    let v = d.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (d.len() - 1) as f64;
+    v.sqrt().max(1e-4)
+}
+
+fn holdout_preds(ws: &Ws, exp: &str) -> PathBuf {
+    ws.jobs_dir().join(exp).join("full").join("out").join("hk_holdout_preds.csv")
+}
+
+/// The champion's analysis and family, when it has one.
+fn champion_family(ws: &Ws, st: &State) -> Result<Option<(ExpAnalysis, crate::family::FamilyInfo)>> {
+    let Some(c) = &st.champion else { return Ok(None) };
+    let Some(a) = crate::family::analysis_of(ws, &c.exp)? else { return Ok(None) };
+    Ok(crate::family::info_of(&a).map(|f| (a, f)))
+}
+
+/// Minor-gain trap detector. Returns the reason when it fires (once per new scored experiment).
+fn check_trap(ws: &Ws, comp: &Comp, phase: &str) -> Result<Option<String>> {
+    if !matches!(phase, "explore" | "exploit") {
+        return Ok(None);
+    }
+    let mut st = context::load_state(ws)?;
+    if st.minor_gain_trap {
+        return Ok(None);
+    }
+    let Some(champ) = st.champion.clone() else { return Ok(None) };
+    let recs = crate::family::analyses(ws)?;
+    let latest = recs.iter().rev().find(|r| r.full_run).map(|r| r.exp.clone());
+    if latest.is_none() || latest == st.trap_checked {
+        return Ok(None);
+    }
+    st.trap_checked = latest;
+    save_state(ws, &st)?;
+    let fam: Vec<&ExpAnalysis> = recs.iter().filter(|r| r.full_run && r.in_champion_family).collect();
+    if fam.len() < 3 {
+        return Ok(None);
+    }
+    let w = &fam[fam.len().saturating_sub(TRAP_WINDOW)..];
+    let old = w[0].champ_exp.clone();
+    // Total gain over the window: current champion vs the champion of the window's start.
+    let total: Option<(f64, f64, f64)> = match &old {
+        Some(o) if *o != champ.exp => {
+            let labels = ws.split_dir().join("holdout_labels.csv");
+            match crate::accept::paired_bootstrap(&comp.metric, &comp.id_col, &comp.target_cols, &holdout_preds(ws, &champ.exp), &holdout_preds(ws, o), &labels, comp.direction, 0.0, crate::accept::MIN_P_BETTER, crate::accept::BOOTSTRAP_B, comp.seed) {
+                Ok(a) => Some((a.gain, a.ci_low, a.ci_high)),
+                Err(e) => {
+                    println!("trap: bootstrap {} vs {o} unavailable: {e:#}", champ.exp);
+                    None
+                }
+            }
+        }
+        _ => Some((0.0, 0.0, 0.0)),
+    };
+    let mut why = None;
+    if let (Some((g, lo, hi)), true) = (total, w.len() >= TRAP_WINDOW) {
+        if trap_gain_fires(g, lo, hi) {
+            why = Some(format!("the last {TRAP_WINDOW} champion-family experiments gained {g:+.5} in total, below one 90% CI half-width ({:.5})", (hi - lo) / 2.0));
+        }
+    }
+    if why.is_none() {
+        if let (Some((g, _, _)), Some(lb), Some(top3), Some(fd)) = (total, champ.lb, st.frontier.top3_lb, final_deadline(comp)) {
+            let gap = comp.direction.gain(top3, lb);
+            let days = ((fd - CDuration::days(7)) - now()).num_minutes() as f64 / 1440.0;
+            let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
+            let rate = rows.iter().filter(|r| now() - r.ts <= CDuration::days(3) && !harness_made(r)).count() as f64 / 3.0;
+            let proj = projected_yield(g / w.len() as f64, rate * days.max(0.0), transfer_ratio(&st.transfer));
+            if yield_fires(proj, gap) {
+                why = Some(format!("projected yield {proj:.5} (gain/exp × {:.0} experiments left × transfer) is below the LB gap to the top 3 ({gap:.5})", rate * days.max(0.0)));
+            }
+        }
+    }
+    let Some(why) = why else { return Ok(None) };
+    let mut st = context::load_state(ws)?;
+    st.minor_gain_trap = true;
+    st.trap_fired_at = Some(now());
+    st.trap_fires += 1;
+    st.trap_fires_since_fresh += 1;
+    save_state(ws, &st)?;
+    ops::event(ws, "minor_gain_trap", json!({"why": why, "champion": champ.exp, "fires": st.trap_fires}))?;
+    ops::notify(&format!("hk {}: minor-gain trap", ws.slug), &why);
+    Ok(Some(why))
+}
+
+/// Lift the trap's block once other families showed blend value, or after starvation.
+fn update_trap_block(ws: &Ws) -> Result<()> {
+    let mut st = context::load_state(ws)?;
+    if !st.minor_gain_trap {
+        return Ok(());
+    }
+    let since = st.trap_fired_at.unwrap_or_else(now);
+    let recs: Vec<ExpAnalysis> = crate::family::analyses(ws)?.into_iter().filter(|a| a.ts > since).collect();
+    let (n, blend) = trap_progress(&recs);
+    match trap_decision(n, blend) {
+        TrapDecision::Keep => {}
+        d => {
+            st.minor_gain_trap = false;
+            save_state(ws, &st)?;
+            ops::event(ws, "minor_gain_trap_lifted", json!({"decision": format!("{d:?}"), "other_family_runs": n, "blend_value": blend}))?;
+            if d == TrapDecision::Starved {
+                ops::notify(
+                    &format!("hk {}: minor-gain block lifted", ws.slug),
+                    &format!("{n} other-family runs finished without blend value; same-family ideas run again. Consider a new direction."),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fresh eyes every 3 days, or when the trap fired twice since the last one.
+fn fresh_due(ws: &Ws, phase: &str) -> Result<bool> {
+    let mut st = context::load_state(ws)?;
+    if !matches!(phase, "explore" | "exploit") || st.champion.is_none() {
+        return Ok(false);
+    }
+    let Some(last) = st.last_fresh_eyes else {
+        // Start the clock at the first champion.
+        st.last_fresh_eyes = Some(now());
+        save_state(ws, &st)?;
+        return Ok(st.trap_fires_since_fresh >= 2);
+    };
+    Ok(st.trap_fires_since_fresh >= 2 || now() - last >= CDuration::days(FRESH_EVERY_D))
+}
+
+/// Public gap mode. Returns the strategist reason when it should run; dormant (logged daily)
+/// while no public notebook score is obtainable.
+fn gap_check(ws: &Ws, comp: &Comp) -> Result<Option<String>> {
+    let m = crate::corpus::meta(ws)?;
+    let mut st = context::load_state(ws)?;
+    let Some(floor) = m.public_floor else {
+        let today = now().date_naive().to_string();
+        if st.gap_dormant_logged.as_deref() != Some(today.as_str()) {
+            st.gap_dormant_logged = Some(today);
+            save_state(ws, &st)?;
+            let why = if m.last_refresh.is_none() { "public corpus not fetched yet".to_string() } else { m.floor_note.clone() };
+            ops::event(ws, "gap_mode_dormant", json!({"why": why}))?;
+            println!("gap mode dormant: {why}");
+        }
+        return Ok(None);
+    };
+    let Some(lb) = st.champion.as_ref().and_then(|c| c.lb) else { return Ok(None) };
+    let noise = lb_noise(&st.transfer, lb);
+    if comp.direction.gain(floor, lb) <= 2.0 * noise {
+        if st.gap_since.is_some() {
+            st.gap_since = None;
+            save_state(ws, &st)?;
+        }
+        return Ok(None);
+    }
+    let since = *st.gap_since.get_or_insert_with(now);
+    let recent = st.last_gap_strategist.map(|t| now() - t < CDuration::hours(GAP_HOLD_H)).unwrap_or(false);
+    if now() - since < CDuration::hours(GAP_HOLD_H) || recent {
+        save_state(ws, &st)?;
+        return Ok(None);
+    }
+    st.last_gap_strategist = Some(now());
+    save_state(ws, &st)?;
+    let r = m.public_floor_ref.clone().unwrap_or_default();
+    let why = format!("public gap: public notebook {r} scores {floor:.5} on the LB vs our {lb:.5} (> 2× LB noise {noise:.5}) for 24 h");
+    ops::event(ws, "gap_mode", json!({"floor": floor, "ref": r, "lb": lb, "noise": noise}))?;
+    ops::notify(&format!("hk {}: ALARM public work is ahead", ws.slug), &why);
+    Ok(Some(why))
+}
+
+/// Ablation first: each new family champion gets a high-priority leave-one-out ablation idea.
+/// A new family champion also ends a minor-gain trap.
+fn new_family_champion(ws: &Ws, exp: &str) -> Result<()> {
+    let mut st = context::load_state(ws)?;
+    if st.ablated.iter().any(|e| e == exp) {
+        return Ok(());
+    }
+    let Some(a) = crate::family::analysis_of(ws, exp)? else { return Ok(()) };
+    let Some(info) = crate::family::info_of(&a) else { return Ok(()) };
+    let prev = match &st.prev_champion {
+        Some(p) if p.exp != exp => crate::family::analysis_of(ws, &p.exp)?.and_then(|x| crate::family::info_of(&x)),
+        _ => None,
+    };
+    if prev.map(|p| crate::family::same_family(&info, &p)).unwrap_or(false) {
+        return Ok(());
+    }
+    let label = a.family.clone().unwrap_or_else(|| info.label());
+    let added = ideas::add(ws, crate::family::ablation_idea(exp, &label), IdeaSource::Harness)?;
+    st.ablated.push(exp.to_string());
+    if st.minor_gain_trap {
+        st.minor_gain_trap = false;
+        ops::event(ws, "minor_gain_trap_lifted", json!({"decision": "new family champion", "exp": exp}))?;
+    }
+    save_state(ws, &st)?;
+    if let Ok(i) = added {
+        ops::event(ws, "ablation_enqueued", json!({"exp": exp, "idea": i.id, "family": label}))?;
+        println!("ablation-first: {} queued for new family champion {exp} ({label})", i.id);
+    }
+    Ok(())
+}
+
+pub enum Selection {
+    Run(Idea),
+    /// Run the strategist in diverge mode (quota behind or trap active, nothing off-family queued).
+    Strategist(String),
+    Idle(String),
+    Empty,
+}
+
+/// Dispatch selection with exploration quotas and the trap's same-family block.
+pub fn select_idea(ws: &Ws, comp: &Comp, st: &State, phase: &str) -> Result<Selection> {
+    let Some(base) = ideas::pick_next(ws, st.since_user, now())? else { return Ok(Selection::Empty) };
+    // The user's reserved share always runs.
+    if base.source == IdeaSource::User {
+        return Ok(Selection::Run(base));
+    }
+    let Some((champ_an, champ)) = champion_family(ws, st)? else { return Ok(Selection::Run(base)) };
+    let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
+    let an: std::collections::HashMap<String, ExpAnalysis> = crate::family::analyses(ws)?.into_iter().map(|a| (a.exp.clone(), a)).collect();
+    let share = quota_share(phase, final_deadline(comp), now());
+    let (off, total) = quota_counts(&rows, &an, &champ, QUOTA_WINDOW);
+    let behind = quota_behind(off, total, share);
+    let trap = st.minor_gain_trap && matches!(phase, "explore" | "exploit");
+    if !behind && !trap {
+        return Ok(Selection::Run(base));
+    }
+    let plan_label = context::load_plan(ws)?.champion_family;
+    let champ_label = champ_an.claimed_family.clone().or((!plan_label.is_empty()).then_some(plan_label));
+    let mut queued: Vec<Idea> = ideas::list(ws)?.into_iter().filter(|i| i.status == IdeaStatus::Queued).collect();
+    queued.sort_by(|a, b| a.draft.priority.unwrap_or(3).cmp(&b.draft.priority.unwrap_or(3)).then(a.ts.cmp(&b.ts)));
+    let off_family = |i: &Idea| {
+        let parent = i.draft.parent.as_deref().and_then(|p| an.get(p)).and_then(crate::family::info_of);
+        idea_off_family(&i.draft, &champ, champ_label.as_deref(), st.ignore_family_labels, parent.as_ref())
+    };
+    if let Some(i) = queued.iter().find(|i| off_family(i)) {
+        return Ok(Selection::Run(i.clone()));
+    }
+    let why = if trap {
+        "minor-gain trap: same-family ideas are blocked and no other-family idea is queued".to_string()
+    } else {
+        format!("exploration quota behind: {off} of the last {total} experiments outside the champion family (need {:.0}%)", share * 100.0)
+    };
+    let recent = st.last_reserve_strategist.map(|t| now() - t < CDuration::minutes(RESERVE_STRATEGIST_MIN)).unwrap_or(false);
+    if !recent {
+        return Ok(Selection::Strategist(why));
+    }
+    if trap {
+        if let Some(u) = queued.iter().find(|i| i.source == IdeaSource::User) {
+            return Ok(Selection::Run(u.clone()));
+        }
+        return Ok(Selection::Idle(why));
+    }
+    // The quota is a target, not a block: dispatch normally until the strategist can run again.
+    Ok(Selection::Run(base))
+}
+
+/// One loop per competition: a pid lock keeps a second daemon from reconciling work in flight.
+struct DaemonLock(PathBuf);
+
+impl Drop for DaemonLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn daemon_lock(ws: &Ws) -> Result<DaemonLock> {
+    let p = ws.root.join("daemon.lock");
+    if let Some(pid) = std::fs::read_to_string(&p).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+        if pid != std::process::id() && pid_alive(pid) {
+            bail!("another hk loop (pid {pid}) is running for {}", ws.slug);
+        }
+    }
+    std::fs::write(&p, std::process::id().to_string())?;
+    Ok(DaemonLock(p))
+}
+
+/// `hk reconcile <slug>`: refuses while a loop is running for the competition.
+pub async fn reconcile_cmd(ws: &Ws) -> Result<()> {
+    let _lock = daemon_lock(ws)?;
+    let done = reconcile(ws).await?;
+    if done.is_empty() {
+        println!("nothing to reconcile");
+    }
+    Ok(())
+}
+
 pub async fn run(ws: &Ws, once: bool) -> Result<()> {
+    let _lock = daemon_lock(ws)?;
     ops::event(ws, "daemon_start", json!({"pid": std::process::id(), "once": once}))?;
     loop {
         let sleep = match tick(ws).await {
@@ -457,5 +1348,353 @@ pub async fn run(ws: &Ws, once: bool) -> Result<()> {
         if sleep > 0 {
             tokio::time::sleep(Duration::from_secs(sleep)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn deadline_parsing_is_lenient() {
+        let u = |y, m, d, h, mi| chrono::Utc.with_ymd_and_hms(y, m, d, h, mi, 0).unwrap();
+        assert_eq!(parse_deadline("2026-12-31"), Some(u(2026, 12, 31, 23, 59)));
+        assert_eq!(parse_deadline("2026-12-31T12:00:00Z"), Some(u(2026, 12, 31, 12, 0)));
+        assert_eq!(parse_deadline("2026-12-31T12:00:00+02:00"), Some(u(2026, 12, 31, 10, 0)));
+        assert_eq!(parse_deadline("2026-12-31 08:30"), Some(u(2026, 12, 31, 8, 30)));
+        assert_eq!(parse_deadline("nope"), None);
+    }
+
+    #[test]
+    fn exploit_quota_applies_before_converge() {
+        let d = chrono::Utc.with_ymd_and_hms(2027, 1, 20, 23, 59, 0).unwrap();
+        let t14 = d - CDuration::days(14);
+        assert_eq!(deadline_phase(Some(d), t14), "exploit");
+        assert_eq!(quota_share("exploit", Some(d), t14), 0.2);
+        let t6 = d - CDuration::days(6);
+        assert_eq!(quota_share(deadline_phase(Some(d), t6), Some(d), t6), 0.0);
+        assert_eq!(quota_share("explore", Some(d), d - CDuration::days(40)), 0.4);
+    }
+
+    #[test]
+    fn deadline_phase_boundaries() {
+        let d = chrono::Utc.with_ymd_and_hms(2027, 1, 10, 23, 59, 0).unwrap();
+        let at = |dd: CDuration| deadline_phase(Some(d), d - dd);
+        assert_eq!(at(CDuration::days(30)), "explore");
+        assert_eq!(at(CDuration::days(21) + CDuration::seconds(1)), "explore");
+        assert_eq!(at(CDuration::days(21)), "exploit");
+        assert_eq!(at(CDuration::days(7) + CDuration::seconds(1)), "exploit");
+        assert_eq!(at(CDuration::days(7)), "converge");
+        assert_eq!(at(CDuration::days(5) + CDuration::seconds(1)), "converge");
+        assert_eq!(at(CDuration::days(5)), "ensemble");
+        assert_eq!(at(CDuration::hours(72) + CDuration::seconds(1)), "ensemble");
+        assert_eq!(at(CDuration::hours(72)), "endgame");
+        assert_eq!(at(CDuration::seconds(1)), "endgame");
+        assert_eq!(at(CDuration::zero()), "closed");
+        assert_eq!(at(-CDuration::days(1)), "closed");
+        assert_eq!(deadline_phase(None, d), "explore");
+        // final_deadline falls back to the legacy `deadline` field.
+        let c = Comp { deadline: Some("2027-01-10".into()), ..Default::default() };
+        assert_eq!(final_deadline(&c), Some(d));
+        let c = Comp { deadline: Some("2027-01-10".into()), final_deadline: Some("2027-02-01".into()), ..Default::default() };
+        assert_eq!(final_deadline(&c).unwrap().date_naive().to_string(), "2027-02-01");
+    }
+
+    fn an(exp: &str, bucket: &str, cols: &[&str], in_fam: bool, blend: Option<bool>) -> ExpAnalysis {
+        ExpAnalysis {
+            exp: exp.into(),
+            ts: now(),
+            bucket: Some(bucket.into()),
+            family: Some(format!("{bucket}/x")),
+            columns: cols.iter().map(|c| c.to_string()).collect(),
+            in_champion_family: in_fam,
+            full_run: true,
+            blend_ok: blend,
+            champ_bucket: Some("gbdt".into()),
+            ..Default::default()
+        }
+    }
+
+    fn lrow(exp: &str, status: ExpStatus, idea: &str) -> LedgerRow {
+        LedgerRow {
+            exp: exp.into(), ts: now(), idea: idea.into(), parent: None, status, holdout: Some(0.8), pred_hash: None, runtime_s: None,
+            kernel_ref: None, failure: None, notes: String::new(), usage: Usage::default(), debug_rounds: 0, spot_check: None,
+            banked: false, champion: false, kit_sha: None, family: None,
+        }
+    }
+
+    fn champ_info() -> crate::family::FamilyInfo {
+        crate::family::FamilyInfo { bucket: "gbdt".into(), rep_hash: String::new(), columns: vec!["a".into(), "b".into()], transforms: vec![], models: vec![] }
+    }
+
+    #[test]
+    fn quota_share_by_phase() {
+        let t = now();
+        assert_eq!(quota_share("explore", None, t), 0.4);
+        assert_eq!(quota_share("exploit", Some(t + CDuration::days(10)), t), 0.2);
+        assert_eq!(quota_share("explore", Some(t + CDuration::days(7)), t), 0.0, "none from T-7d");
+        assert_eq!(quota_share("exploit", Some(t + CDuration::days(6)), t), 0.0);
+        assert_eq!(quota_share("ensemble", None, t), 0.0);
+    }
+
+    #[test]
+    fn quota_accounting() {
+        let champ = champ_info();
+        let mut m = std::collections::HashMap::new();
+        for a in [an("e1", "gbdt", &["a", "b"], true, None), an("e2", "nn-tabular", &["a"], false, None), an("e3", "gbdt", &["x", "y", "z"], false, None), an("e4", "gbdt", &["a", "b", "c"], true, None)] {
+            m.insert(a.exp.clone(), a);
+        }
+        // e5 failed (no full run): counts as dispatched, never as off-family. Blends don't count.
+        let rows = vec![
+            lrow("e1", ExpStatus::Scored, "i"),
+            lrow("e2", ExpStatus::Scored, "i"),
+            lrow("e3", ExpStatus::Scored, "i"),
+            lrow("e4", ExpStatus::Scored, "i"),
+            lrow("e5", ExpStatus::RunFailed, "i"),
+            lrow("e6", ExpStatus::Scored, "harness blend (rank average): e1×1 + e2×1"),
+        ];
+        assert_eq!(quota_counts(&rows, &m, &champ, 10), (2, 5));
+        assert!(!quota_behind(2, 5, 0.4));
+        assert!(quota_behind(1, 5, 0.4));
+        assert!(!quota_behind(0, 5, 0.0));
+        assert_eq!(quota_counts(&rows, &m, &champ, 2), (0, 2), "window");
+        // A relabelled run carries the champion's representation: same family.
+        let mut r = an("e7", "gbdt", &["a", "b"], true, None);
+        r.relabelled = true;
+        m.insert("e7".into(), r);
+        let rows2 = vec![lrow("e7", ExpStatus::Scored, "i")];
+        assert_eq!(quota_counts(&rows2, &m, &champ, 10), (0, 1));
+    }
+
+    #[test]
+    fn idea_family_for_dispatch() {
+        let champ = champ_info();
+        let d = |text: &str, fam: Option<&str>| IdeaDraft { text: text.into(), family: fam.map(String::from), ..Default::default() };
+        assert!(idea_off_family(&d("try an MLP with embeddings", Some("nn-tabular")), &champ, Some("lightgbm"), false, None));
+        assert!(!idea_off_family(&d("tune the booster", Some("xgboost")), &champ, Some("lightgbm"), false, None));
+        // Labels ignored after mislabels: the text decides.
+        assert!(!idea_off_family(&d("tune the lightgbm booster", Some("totally different family")), &champ, Some("lightgbm"), true, None));
+        assert!(idea_off_family(&d("a 1D-CNN over the signal", Some("gbdt")), &champ, None, true, None));
+        // Building on a champion-family parent is same family whatever the label says.
+        assert!(!idea_off_family(&d("neural net variant", Some("nn-tabular")), &champ, None, false, Some(&champ)));
+    }
+
+    #[test]
+    fn trap_triggers() {
+        // Gain below one CI half-width fires; a clear gain doesn't; no promotion fires.
+        assert!(trap_gain_fires(0.001, -0.004, 0.008));
+        assert!(!trap_gain_fires(0.02, 0.005, 0.03));
+        assert!(trap_gain_fires(0.0, 0.0, 0.0));
+        // Yield: 0.0005/exp × 20 exps × 0.8 = 0.008 < gap 0.01 fires; a bigger yield doesn't.
+        let y = projected_yield(0.0005, 20.0, 0.8);
+        assert!((y - 0.008).abs() < 1e-12);
+        assert!(yield_fires(y, 0.01));
+        assert!(!yield_fires(y, 0.005));
+        assert!(!yield_fires(y, -0.01), "ahead of the top 3: nothing to close");
+        let tp = |h: f64, l: f64| TransferPoint { exp: "e".into(), holdout: h, lb: l, ts: now() };
+        assert_eq!(transfer_ratio(&[tp(0.8, 0.79)]), 1.0);
+        assert!((transfer_ratio(&[tp(0.80, 0.78), tp(0.82, 0.79)]) - 0.5).abs() < 1e-9);
+        assert!((lb_noise(&[], 0.8) - 0.004).abs() < 1e-12);
+        assert!(lb_noise(&[tp(0.8, 0.79), tp(0.81, 0.795), tp(0.82, 0.812)], 0.81) > 1e-4);
+    }
+
+    #[test]
+    fn trap_unblock_and_starvation() {
+        assert_eq!(trap_decision(1, true), TrapDecision::Keep);
+        assert_eq!(trap_decision(2, false), TrapDecision::Keep);
+        assert_eq!(trap_decision(2, true), TrapDecision::Unblock);
+        assert_eq!(trap_decision(5, false), TrapDecision::Keep);
+        assert_eq!(trap_decision(6, false), TrapDecision::Starved);
+        let since = vec![an("e1", "nn-tabular", &[], false, Some(false)), an("e2", "gbdt", &["a", "b"], true, Some(true)), an("e3", "linear", &[], false, Some(true))];
+        assert_eq!(trap_progress(&since), (2, true), "same-family runs don't count, even with blend value");
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "t".into(), root: d.path().to_path_buf() };
+        let fired = now() - CDuration::hours(1);
+        save_state(&ws, &State { minor_gain_trap: true, trap_fired_at: Some(fired), ..Default::default() }).unwrap();
+        // An older other-family run (before the trap fired) doesn't count.
+        let mut old = an("e0", "linear", &[], false, Some(true));
+        old.ts = fired - CDuration::hours(1);
+        crate::family::record(&ws, &old).unwrap();
+        for i in 1..=5 {
+            crate::family::record(&ws, &an(&format!("e{i}"), "nn-tabular", &[], false, Some(false))).unwrap();
+            update_trap_block(&ws).unwrap();
+            assert!(context::load_state(&ws).unwrap().minor_gain_trap, "still blocked after {i}");
+        }
+        crate::family::record(&ws, &an("e6", "nn-tabular", &[], false, Some(false))).unwrap();
+        update_trap_block(&ws).unwrap();
+        assert!(!context::load_state(&ws).unwrap().minor_gain_trap, "starvation release after 6");
+        let evs: Vec<Event> = store::read_jsonl(&ws.events()).unwrap();
+        assert!(evs.iter().any(|e| e.kind == "minor_gain_trap_lifted" && e.data["decision"] == "Starved"));
+        // Unblock: 2 other-family runs, one with blend value.
+        save_state(&ws, &State { minor_gain_trap: true, trap_fired_at: Some(now()), ..Default::default() }).unwrap();
+        crate::family::record(&ws, &an("e7", "linear", &[], false, Some(false))).unwrap();
+        crate::family::record(&ws, &an("e8", "knn", &[], false, Some(true))).unwrap();
+        update_trap_block(&ws).unwrap();
+        assert!(!context::load_state(&ws).unwrap().minor_gain_trap);
+    }
+
+    fn trap_ws() -> (tempfile::TempDir, Ws, Comp) {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "t".into(), root: d.path().to_path_buf() };
+        for dd in [ws.split_dir(), ws.work_dir(), ws.jobs_dir()] {
+            std::fs::create_dir_all(dd).unwrap();
+        }
+        let comp = Comp { slug: "t".into(), competition: "c".into(), metric: "auc".into(), id_col: "id".into(), target_cols: vec!["y".into()], ..Default::default() };
+        store::save_json(&ws.comp_json(), &comp).unwrap();
+        (d, ws, comp)
+    }
+
+    #[test]
+    fn trap_fires_after_eight_family_runs_without_promotion() {
+        let (_d, ws, comp) = trap_ws();
+        save_state(&ws, &State { phase: "explore".into(), champion: Some(Champion { exp: "e0001".into(), holdout: 0.8, lb: None }), ..Default::default() }).unwrap();
+        crate::family::record(&ws, &an("e0001", "gbdt", &["a", "b"], false, None)).unwrap();
+        for i in 2..=8 {
+            let mut a = an(&format!("e{i:04}"), "gbdt", &["a", "b"], true, None);
+            a.champ_exp = Some("e0001".into());
+            crate::family::record(&ws, &a).unwrap();
+            assert!(check_trap(&ws, &comp, "explore").unwrap().is_none(), "only {} family runs", i - 1);
+        }
+        let mut a = an("e0009", "gbdt", &["a", "b"], true, None);
+        a.champ_exp = Some("e0001".into());
+        crate::family::record(&ws, &a).unwrap();
+        assert!(check_trap(&ws, &comp, "ensemble").unwrap().is_none(), "trap only in explore/exploit");
+        let why = check_trap(&ws, &comp, "explore").unwrap().expect("fires");
+        assert!(why.contains("8 champion-family"), "{why}");
+        let st = context::load_state(&ws).unwrap();
+        assert!(st.minor_gain_trap && st.trap_fires == 1 && st.trap_fires_since_fresh == 1);
+        // Checked once per new scored experiment.
+        assert!(check_trap(&ws, &comp, "explore").unwrap().is_none());
+    }
+
+    #[test]
+    fn dispatch_selection_with_quota_and_trap() {
+        let (_d, ws, comp) = trap_ws();
+        save_state(&ws, &State { phase: "explore".into(), champion: Some(Champion { exp: "e0001".into(), holdout: 0.8, lb: None }), ..Default::default() }).unwrap();
+        crate::family::record(&ws, &an("e0001", "gbdt", &["a", "b"], false, None)).unwrap();
+        for e in ["e0001", "e0002", "e0003"] {
+            store::append_jsonl(&ws.ledger(), &lrow(e, ExpStatus::Scored, "i")).unwrap();
+            if e != "e0001" {
+                crate::family::record(&ws, &an(e, "gbdt", &["a", "b"], true, None)).unwrap();
+            }
+        }
+        let draft = |t: &str, f: &str, p: u8| IdeaDraft { text: t.into(), mechanism: "a mechanism that is long enough".into(), test: "holdout gain".into(), family: Some(f.into()), priority: Some(p), ..Default::default() };
+        let same = ideas::add(&ws, draft("tune lightgbm leaves and learning rate", "lightgbm", 1), IdeaSource::Strategist).unwrap().unwrap();
+        let st = context::load_state(&ws).unwrap();
+        // Quota behind (0 of 3 off-family) and only same-family queued: diverge strategist.
+        assert!(matches!(select_idea(&ws, &comp, &st, "explore").unwrap(), Selection::Strategist(w) if w.contains("quota")));
+        // Strategist ran recently: the quota is a target, dispatch normally.
+        let mut st2 = st.clone();
+        st2.last_reserve_strategist = Some(now());
+        assert!(matches!(select_idea(&ws, &comp, &st2, "explore").unwrap(), Selection::Run(i) if i.id == same.id));
+        // From T-7d (or in late phases) there is no quota.
+        assert!(matches!(select_idea(&ws, &comp, &st, "ensemble").unwrap(), Selection::Run(i) if i.id == same.id));
+        // An off-family idea queued (even at a lower priority) runs first while the quota is behind.
+        let off = ideas::add(&ws, draft("an MLP on quantile-normalised features", "nn-tabular", 4), IdeaSource::Strategist).unwrap().unwrap();
+        assert!(matches!(select_idea(&ws, &comp, &st, "explore").unwrap(), Selection::Run(i) if i.id == off.id));
+        // Trap active, strategist ran recently, nothing off-family left: idle (same family blocked).
+        ideas::set_status(&ws, &off.id, IdeaStatus::Done, None, None).unwrap();
+        let mut st3 = st2.clone();
+        st3.minor_gain_trap = true;
+        assert!(matches!(select_idea(&ws, &comp, &st3, "explore").unwrap(), Selection::Idle(_)));
+        // User ideas are never blocked.
+        let u = ideas::add(&ws, IdeaDraft { text: "please try lightgbm dart".into(), ..Default::default() }, IdeaSource::User).unwrap().unwrap();
+        assert!(matches!(select_idea(&ws, &comp, &st3, "explore").unwrap(), Selection::Run(i) if i.id == u.id));
+    }
+
+    #[test]
+    fn ablation_first_on_new_family_champion() {
+        let (_d, ws, _comp) = trap_ws();
+        std::fs::create_dir_all(ws.exp_dir("e0001")).unwrap();
+        std::fs::write(ws.exp_dir("e0001").join("solution.py"), "def fit(t, u):\n    pass\n").unwrap();
+        save_state(&ws, &State { champion: Some(Champion { exp: "e0001".into(), holdout: 0.8, lb: None }), minor_gain_trap: true, ..Default::default() }).unwrap();
+        crate::family::record(&ws, &an("e0001", "gbdt", &["a", "b"], false, None)).unwrap();
+        new_family_champion(&ws, "e0001").unwrap();
+        let q = ideas::list(&ws).unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].source, IdeaSource::Harness);
+        assert_eq!(q[0].draft.parent.as_deref(), Some("e0001"));
+        assert_eq!(q[0].draft.priority, Some(1));
+        assert_eq!(q[0].draft.family.as_deref(), Some("gbdt/x"));
+        assert!(q[0].draft.text.contains("leave-one-out ablation of the top 3 components of e0001"));
+        assert!(!context::load_state(&ws).unwrap().minor_gain_trap, "a new family champion ends the trap");
+        new_family_champion(&ws, "e0001").unwrap();
+        assert_eq!(ideas::list(&ws).unwrap().len(), 1, "once per champion");
+        // A same-family promotion gets no ablation; a new family does (dedupe doesn't block it).
+        std::fs::create_dir_all(ws.exp_dir("e0002")).unwrap();
+        std::fs::write(ws.exp_dir("e0002").join("solution.py"), "x = 1\n").unwrap();
+        std::fs::create_dir_all(ws.exp_dir("e0003")).unwrap();
+        std::fs::write(ws.exp_dir("e0003").join("solution.py"), "x = 1\n").unwrap();
+        crate::family::record(&ws, &an("e0002", "gbdt", &["a", "b", "c"], true, None)).unwrap();
+        save_state(&ws, &State { champion: Some(Champion { exp: "e0002".into(), holdout: 0.81, lb: None }), prev_champion: Some(Champion { exp: "e0001".into(), holdout: 0.8, lb: None }), ablated: vec!["e0001".into()], ..Default::default() }).unwrap();
+        new_family_champion(&ws, "e0002").unwrap();
+        assert_eq!(ideas::list(&ws).unwrap().len(), 1);
+        crate::family::record(&ws, &an("e0003", "nn-tabular", &[], false, None)).unwrap();
+        save_state(&ws, &State { champion: Some(Champion { exp: "e0003".into(), holdout: 0.83, lb: None }), prev_champion: Some(Champion { exp: "e0002".into(), holdout: 0.81, lb: None }), ..Default::default() }).unwrap();
+        new_family_champion(&ws, "e0003").unwrap();
+        let q = ideas::list(&ws).unwrap();
+        assert_eq!(q.len(), 2);
+        assert!(q[1].draft.text.contains("e0003"));
+    }
+
+    #[test]
+    fn fresh_eyes_tool_set_and_schedule() {
+        for t in ["result_card", "plan_show", "kaggle_read", "ideas_list", "ledger_query", "plan_diff_propose"] {
+            assert!(!FRESH_MCP.contains(&t), "{t}");
+        }
+        assert!(FRESH_TOOLS.is_empty(), "no web: it must not reach public notebooks");
+        assert!(FRESH_MCP.contains(&"idea_propose") && FRESH_MCP.contains(&"profile_show") && FRESH_MCP.contains(&"tombstones_list"));
+        let (_d, ws, comp) = trap_ws();
+        let champ = Some(Champion { exp: "e0001".into(), holdout: 0.8, lb: Some(0.79) });
+        save_state(&ws, &State { champion: champ.clone(), ..Default::default() }).unwrap();
+        assert!(!fresh_due(&ws, "explore").unwrap(), "the clock starts at the first champion");
+        assert!(context::load_state(&ws).unwrap().last_fresh_eyes.is_some());
+        save_state(&ws, &State { champion: champ.clone(), last_fresh_eyes: Some(now() - CDuration::days(3)), ..Default::default() }).unwrap();
+        assert!(fresh_due(&ws, "explore").unwrap());
+        assert!(!fresh_due(&ws, "ensemble").unwrap());
+        save_state(&ws, &State { champion: champ.clone(), last_fresh_eyes: Some(now()), trap_fires_since_fresh: 2, ..Default::default() }).unwrap();
+        assert!(fresh_due(&ws, "explore").unwrap(), "trap fired twice");
+        // Its brief carries no code, plan, ideas or notebooks.
+        std::fs::create_dir_all(ws.exp_dir("e0001")).unwrap();
+        std::fs::write(ws.exp_dir("e0001").join("solution.py"), "SECRET_CHAMPION_CODE = 1\n").unwrap();
+        store::save_json(&ws.plan_json(), &Plan { bet: "SECRET_PLAN_BET".into(), ..Default::default() }).unwrap();
+        ideas::add(&ws, IdeaDraft { text: "SECRET_IDEA_TEXT please".into(), ..Default::default() }, IdeaSource::User).unwrap().unwrap();
+        let b = context::fresh_eyes_brief(&ws, &comp, "test").unwrap();
+        for secret in ["SECRET_CHAMPION_CODE", "SECRET_PLAN_BET", "SECRET_IDEA_TEXT", "solution.py"] {
+            assert!(!b.contains(secret), "{secret} leaked into the fresh-eyes brief");
+        }
+        assert!(b.contains("holdout 0.80000") && b.contains("2 complete-pipeline bets"));
+    }
+
+    #[test]
+    fn gap_mode_dormant_without_public_scores() {
+        let (_d, ws, comp) = trap_ws();
+        save_state(&ws, &State { champion: Some(Champion { exp: "e0001".into(), holdout: 0.8, lb: Some(0.7) }), ..Default::default() }).unwrap();
+        assert!(gap_check(&ws, &comp).unwrap().is_none());
+        let evs: Vec<Event> = store::read_jsonl(&ws.events()).unwrap();
+        assert_eq!(evs.iter().filter(|e| e.kind == "gap_mode_dormant").count(), 1);
+        assert!(gap_check(&ws, &comp).unwrap().is_none());
+        assert_eq!(store::read_jsonl::<Event>(&ws.events()).unwrap().iter().filter(|e| e.kind == "gap_mode_dormant").count(), 1, "logged once a day");
+        // With a public floor far above our LB for 24 h, gap mode runs once.
+        std::fs::create_dir_all(crate::corpus::intel_dir(&ws)).unwrap();
+        store::save_json(&crate::corpus::intel_dir(&ws).join("corpus.json"), &crate::corpus::CorpusMeta { public_floor: Some(0.9), public_floor_ref: Some("a/b".into()), last_refresh: Some(now()), ..Default::default() }).unwrap();
+        assert!(gap_check(&ws, &comp).unwrap().is_none(), "must hold for 24 h");
+        let mut st = context::load_state(&ws).unwrap();
+        st.gap_since = Some(now() - CDuration::hours(25));
+        save_state(&ws, &st).unwrap();
+        let why = gap_check(&ws, &comp).unwrap().expect("gap mode");
+        assert!(why.contains("a/b"), "{why}");
+        assert!(gap_check(&ws, &comp).unwrap().is_none(), "at most once a day");
+    }
+
+    #[test]
+    fn idle_notify_at_most_every_six_hours() {
+        let t = now();
+        assert!(should_notify_idle(None, t));
+        assert!(!should_notify_idle(Some(t - CDuration::minutes(10)), t));
+        assert!(!should_notify_idle(Some(t - CDuration::hours(5) - CDuration::minutes(59)), t));
+        assert!(should_notify_idle(Some(t - CDuration::hours(6)), t));
     }
 }

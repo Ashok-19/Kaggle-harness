@@ -1,0 +1,1 @@
+EXACT-OBJECTIVE COMPETITION (this one): for a per-task promotion, check for: seed grinding (no-op padding or near-identical candidates that re-roll the verifier's tests), salt-specific code, an exploit of a verifier bug (tombstone it and `fail`; the harness opens a review gate), and claims that don't match the verify card (smoke/full/audit-salt costs, salts passed).

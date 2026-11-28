@@ -1,0 +1,4 @@
+EXACT-OBJECTIVE COMPETITION (this one): there are no labels or holdout. A published, deterministic verifier scores artifacts you build, one task at a time.
+- Implement `build(out_dir, tasks=None)` in `<exp>/solution.py`. It writes the artifact files for your target task (see the brief) in the submission layout, or up to 3 candidates in `c0/ c1/ c2/` with `proxy_costs.json` (your own estimate, e.g. qubits and Toffoli/T counts).
+- Read competition inputs with `hk.comp_path(...)`. Long searches checkpoint and stop on `hk.time_left()`. A parameter sweep belongs inside one build: return the best few candidates, not one experiment per setting.
+- Check locally with `$HK_PY _sample/run_local.py <exp>/solution.py --task <task> --mode smoke --workers 1` (Python 3.13). Local runs use the public score salt only. The harness verifies candidates under hidden audit salts and promotes on the worst cost, so code that games one salt or pads files to re-roll tests fails.

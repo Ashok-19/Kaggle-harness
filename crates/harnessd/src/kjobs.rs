@@ -188,9 +188,11 @@ pub fn check_allowed(args: &[&str]) -> Result<()> {
     let a0 = args.first().copied().unwrap_or("");
     let a1 = args.get(1).copied().unwrap_or("");
     let ok = match a0 {
-        "kernels" => matches!(a1, "push" | "status" | "output" | "pull" | "list"),
+        "kernels" => matches!(a1, "push" | "status" | "output" | "pull" | "list" | "files"),
         "competitions" => match a1 {
             "submit" | "submissions" | "leaderboard" | "files" | "list" => true,
+            // Read-only, one named file at a time (the desktop data mirror; never the whole set).
+            "download" => args.iter().any(|a| *a == "-f"),
             // Read-only: `topics list|show`; `pages` only with an explicit `list` (never create/update/delete).
             "topics" => matches!(args.get(2).copied().unwrap_or(""), "list" | "show"),
             "pages" => {
@@ -207,6 +209,58 @@ pub fn check_allowed(args: &[&str]) -> Result<()> {
         bail!("kjobs: command not allowed: {} {}", a0, a1);
     }
     Ok(())
+}
+
+/// External-source allowlist: every competition/dataset/kernel source of a JobSpec must be the
+/// competition itself or listed in `Comp.allowed_sources` with the matching kind.
+pub fn check_sources(spec: &JobSpec, competition: &str, allowed: &[crate::model::AllowedSource]) -> Result<()> {
+    use crate::model::SourceKind;
+    let listed = |r: &str, kinds: &[SourceKind]| allowed.iter().any(|a| a.reference == r && kinds.contains(&a.kind));
+    for c in &spec.competition_sources {
+        if c != competition && !listed(c, &[SourceKind::Competition]) {
+            bail!("source refused: competition '{c}' is not on the allowlist (`hk comp allow`)");
+        }
+    }
+    for d in &spec.dataset_sources {
+        if !listed(d, &[SourceKind::Dataset, SourceKind::Model]) {
+            bail!("source refused: dataset '{d}' is not on the allowlist (`hk comp allow`)");
+        }
+    }
+    for k in &spec.kernel_sources {
+        if !listed(k, &[SourceKind::Kernel]) {
+            bail!("source refused: kernel '{k}' is not on the allowlist (`hk comp allow`)");
+        }
+    }
+    Ok(())
+}
+
+/// Sources of a harness-owned exact-objective kernel (verify / ingest): the competition, our own
+/// `hk-<slug>-` kernels, and public notebooks only when the caller passes them explicitly (public
+/// artifact ingestion under `EnsembleAllowed`). Build kernels (agent code) never get public sources.
+pub fn check_sources_harness(spec: &JobSpec, competition: &str, allowed: &[crate::model::AllowedSource], user: &str, slug: &str, public: &[String]) -> Result<()> {
+    let own = format!("{user}/hk-{slug}-");
+    let mut rest = spec.clone();
+    rest.kernel_sources.retain(|k| !(k.starts_with(&own) || public.iter().any(|p| p == k)));
+    for k in &spec.kernel_sources {
+        if !k.starts_with(&own) && !public.iter().any(|p| p == k) && !allowed.iter().any(|a| &a.reference == k) {
+            bail!("source refused: kernel '{k}' is neither ours ({own}*) nor a public source being ingested");
+        }
+        if !k.starts_with(&own) && !valid_kernel_ref(k) {
+            bail!("source refused: invalid kernel ref '{k}'");
+        }
+    }
+    check_sources(&rest, competition, allowed)
+}
+
+/// Does a failed `competitions submissions` call mean "not entered / rules not accepted"?
+pub fn is_not_entered(text: &str) -> bool {
+    let t = text.to_lowercase();
+    t.contains("403")
+        || t.contains("forbidden")
+        || t.contains("not entered")
+        || t.contains("must accept")
+        || t.contains("accept the rules")
+        || t.contains("rules")  && t.contains("accept")
 }
 
 /// Lowercase letters, digits and '-', 5..=50 chars (Kaggle needs a title of >= 5), no edge dashes.
@@ -443,6 +497,15 @@ impl Kaggle {
         Ok(Self::with_username(read_username()?))
     }
 
+    /// A client using a specific kaggle executable (tests use a fake CLI).
+    #[allow(dead_code)]
+    pub(crate) fn with_bin(username: &str, bin: &str) -> Self {
+        let mut k = Self::with_username(username.to_string());
+        k.bin = bin.to_string();
+        k.backoff = vec![Duration::from_millis(5); 2];
+        k
+    }
+
     fn with_username(username: String) -> Self {
         Kaggle {
             username,
@@ -649,6 +712,97 @@ impl Kaggle {
             None => String::new(),
         };
         Ok((text, files))
+    }
+
+    /// Download the log and the output files whose path matches `pattern` (a regex on the path
+    /// relative to the output root) into `dest`; everything else is deleted. Returns (log, files).
+    pub async fn output_matching(&self, kernel_ref: &str, dest: &Path, pattern: &str) -> Result<(String, Vec<PathBuf>)> {
+        let re = Regex::new(pattern).with_context(|| format!("bad file pattern {pattern}"))?;
+        std::fs::create_dir_all(dest)?;
+        let full = format!("(?:{pattern})|(?:^(?:.*/)?[^/]*\\.log$)");
+        let d = dest.to_string_lossy().to_string();
+        self.exec_with(&["kernels", "output", kernel_ref, "-p", &d, "--file-pattern", &full, "-q"], Duration::from_secs(900), Retry::Always).await?;
+        let mut all = Vec::new();
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        walk(&p, out);
+                    } else {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        walk(dest, &mut all);
+        let mut log = String::new();
+        let mut files = vec![];
+        for p in all {
+            let rel = p.strip_prefix(dest).unwrap_or(&p).to_string_lossy().to_string();
+            if re.is_match(&rel) {
+                files.push(p);
+            } else if log.is_empty() && rel.ends_with(".log") {
+                log = log_json_to_text(&std::fs::read_to_string(&p).unwrap_or_default());
+                let _ = std::fs::remove_file(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        files.sort();
+        Ok((log, files))
+    }
+
+    /// Output file names of a kernel (`kernels files`). The CLI's sizes are unreliable for
+    /// public kernels, so callers check sizes after download.
+    pub async fn kernel_files(&self, kernel_ref: &str) -> Result<Vec<String>> {
+        let out = self.exec(&["kernels", "files", kernel_ref, "--format", "json", "--page-size", "200"]).await?;
+        Ok(json_array(&out, "kernel files")?.iter().map(|v| jstr(v, "name")).filter(|n| !n.is_empty()).collect())
+    }
+
+    /// The competition's data files: (name, size, creationDate).
+    pub async fn comp_files(&self, competition: &str) -> Result<Vec<(String, u64, String)>> {
+        let out = self.exec(&["competitions", "files", competition, "--format", "json", "--page-size", "200"]).await?;
+        Ok(json_array(&out, "competition files")?
+            .iter()
+            .map(|v| (jstr(v, "name"), v.get("size").and_then(|x| x.as_u64()).unwrap_or(0), jstr(v, "creationDate")))
+            .collect())
+    }
+
+    /// Download one competition file into `dest` (the CLI may wrap it in a zip).
+    pub async fn comp_download(&self, competition: &str, file: &str, dest: &Path) -> Result<()> {
+        std::fs::create_dir_all(dest)?;
+        let d = dest.to_string_lossy().to_string();
+        self.exec_with(&["competitions", "download", competition, "-f", file, "-p", &d, "-q"], Duration::from_secs(1800), Retry::Always).await?;
+        Ok(())
+    }
+
+    /// Push with a kernel timeout; returns "<user>/<slug>". Callers record a pending row
+    /// right after this returns (crash recovery), then call `collect`.
+    pub async fn push_timed(&self, spec: &JobSpec, build_dir: &Path, timeout: Duration) -> Result<String> {
+        Ok(self.push_inner(spec, build_dir, Some(timeout.as_secs())).await?.0)
+    }
+
+    /// wait + output for an already pushed kernel (also used to re-attach after a restart).
+    pub async fn collect(&self, kref: &str, out_dir: &Path, timeout: Duration, allow: &[&str]) -> Result<JobOutcome> {
+        let t0 = Instant::now();
+        // Already finished (e.g. it completed while the harness was down): no initial sleep.
+        let status = match self.status(kref).await {
+            Ok(s) if s.is_terminal() => s,
+            Ok(KStatus::Unknown(t)) => bail!("kernel {kref} not found or not readable: {t}"),
+            Err(e) if !is_transient_err(&e) => return Err(e.context(format!("kernel {kref} not found or not readable"))),
+            _ => self.wait(kref, timeout).await?,
+        };
+        let (log_text, files) = self.output(kref, out_dir, allow).await?;
+        Ok(JobOutcome {
+            kernel_ref: kref.to_string(),
+            status,
+            log_tail: tail(&log_text, 8 * 1024),
+            log_text,
+            out_dir: out_dir.to_path_buf(),
+            files,
+            elapsed_s: t0.elapsed().as_secs_f64(),
+        })
     }
 
     /// push + wait + output.
@@ -979,6 +1133,7 @@ impl Kaggle {
     }
 
     /// Pull a public notebook and return its code as plain text (about 12 KB at most).
+    #[allow(dead_code)]
     pub async fn kernel_pull_source(&self, kernel_ref: &str) -> Result<String> {
         if !valid_kernel_ref(kernel_ref) {
             bail!("invalid notebook ref, expected owner/slug");
@@ -993,6 +1148,37 @@ impl Kaggle {
         };
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(format!("notebook {kernel_ref} (code only):\n{}", bound_text(&text?, 12 * 1024)))
+    }
+
+    /// Raw `kernels list` rows (JSON objects) for the harness-owned public corpus. The CLI
+    /// (2.2.5) exposes only ref, title, author, lastRunTime and totalVotes: no scores.
+    pub async fn kernels_list_json(&self, competition: &str, sort: &str, page_size: usize) -> Result<Vec<Value>> {
+        if !valid_comp_slug(competition) {
+            bail!("invalid competition slug");
+        }
+        let ps = page_size.clamp(1, 200).to_string();
+        let out = self.exec(&["kernels", "list", "--competition", competition, "--sort-by", sort, "-p", "1", "--page-size", &ps, "--format", "json"]).await?;
+        json_array(&out, "kernels")
+    }
+
+    /// Pull a public notebook with its metadata: (full code as plain text, kernel-metadata.json).
+    pub async fn kernel_pull_code(&self, kernel_ref: &str) -> Result<(String, Value)> {
+        if !valid_kernel_ref(kernel_ref) {
+            bail!("invalid notebook ref, expected owner/slug");
+        }
+        let tmp = std::env::temp_dir().join(format!("hk-kpull-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp)?;
+        let tmps = tmp.to_string_lossy().to_string();
+        let res = self.exec(&["kernels", "pull", kernel_ref, "-p", &tmps, "-m"]).await;
+        let out = match res {
+            Ok(_) => read_pulled_source(&tmp).map(|code| {
+                let meta = std::fs::read_to_string(tmp.join("kernel-metadata.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+                (code, meta)
+            }),
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_dir_all(&tmp);
+        out
     }
 
     /// Search Kaggle content (discussion or notebook). Returns type | ref | title | owner | votes.
@@ -1079,6 +1265,14 @@ mod tests {
             internet: false,
             docker_image: None,
         }
+    }
+
+    #[test]
+    fn not_entered_detection() {
+        assert!(is_not_entered("403 Client Error: Forbidden for url: https://www.kaggle.com/api/v1/competitions/submissions/list/x"));
+        assert!(is_not_entered("You must accept this competition's rules before you'll be able to submit"));
+        assert!(!is_not_entered("429 Client Error: Too Many Requests"));
+        assert!(!is_not_entered("404 Client Error: Not Found"));
     }
 
     #[test]

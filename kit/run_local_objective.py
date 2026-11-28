@@ -1,13 +1,16 @@
-"""Local check of an exact_objective solution: build() then a smoke evaluation of what it built.
+"""Local check of an exact_objective solution: build() then an evaluation of what it built.
 
-Usage, from work/:
-    <python3.13> _sample/run_local.py <exp>/solution.py [--tasks invsqrt,dfthcsos] [--full] [--keep DIR]
+Usage, from work/ (with the harness's Python 3.13, which the jail exposes as $HK_PY):
+    $HK_PY _sample/run_local.py <exp>/solution.py [--task dfthcsos] [--mode smoke|full] [--workers 1] [--keep DIR]
 
-Expects next to this file: hk.py (the kit), hk_config.json, evaluator.py (the harness evaluator) and
-comp/ (or hk_config.json's comp_dir) holding the competition data the evaluator needs. Tasks the
-solution does not build are scored from the reference costs (or the champion's, when the harness
-put them in hk_config.json's "fallback"). Smoke shots by default; --full runs the full shot counts
-(invsqrt takes minutes on 16 cores; dqi needs several GB of RAM per worker).
+Expects next to this file: hk.py (the kit), hk_config.json, evaluator.py (the harness evaluator), and
+the competition data at hk_config.json's comp_dir (read-only; sample_submission/dqi.kmb is not in
+the local mirror, so dqi's reference artifact is unavailable locally). Every candidate build()
+wrote (out_dir itself, or out_dir/c0..c2) is checked; tasks it did not build are scored from the
+reference costs (or the champion's, when the harness put them in hk_config.json's "fallback").
+Costs are under the competition's score salt only (the harness's audit salts are never available
+here). Smoke shots by default; --mode full runs the full shot counts (invsqrt takes many minutes on
+a few cores; dqi needs several GB of RAM per worker and does not fit the local limits).
 """
 import argparse
 import importlib.util
@@ -28,13 +31,28 @@ def fail(msg):
     sys.exit(1)
 
 
+def candidate_roots(out, ev, tasks):
+    roots = []
+    if any(ev.task_artifacts(out, t) for t in tasks):
+        roots.append(("c0", out))
+    for k in range(6):
+        d = os.path.join(out, "c%d" % k)
+        if os.path.isdir(d) and not any(r[0] == "c%d" % k for r in roots):
+            roots.append(("c%d" % k, d))
+    return roots
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("solution")
-    ap.add_argument("--tasks", default=None, help="comma-separated tasks to ask build() for (default: hk.TARGET_TASKS)")
-    ap.add_argument("--full", action="store_true", help="full shot counts instead of smoke")
+    ap.add_argument("--task", "--tasks", dest="tasks", default=None,
+                    help="task(s) to ask build() for, comma-separated (default: hk.TARGET_TASKS)")
+    ap.add_argument("--mode", default="smoke", choices=("smoke", "full"))
+    ap.add_argument("--full", action="store_true", help="same as --mode full")
+    ap.add_argument("--workers", type=int, default=1, help="verifier worker processes (default 1)")
     ap.add_argument("--keep", default=None, help="copy the built artifacts to this directory")
     a = ap.parse_args()
+    mode = "full" if a.full else a.mode
 
     import hk  # noqa: E402
     spec = importlib.util.spec_from_file_location("hk_evaluator", os.path.join(HERE, "evaluator.py"))
@@ -44,6 +62,13 @@ def main():
     bad = [t for t in tasks if t not in ev.TASKS]
     if bad:
         fail("unknown tasks %s (known: %s)" % (bad, list(ev.TASKS)))
+    cfg = {}
+    try:
+        with open(os.path.join(HERE, "hk_config.json")) as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        pass
+    salt = cfg.get("score_salt") or None
 
     path = os.path.abspath(a.solution)
     spec = importlib.util.spec_from_file_location("solution", path)
@@ -61,27 +86,37 @@ def main():
     else:
         build(out)
     t_build = time.time() - t0
-    built = [t for t in ev.TASKS if ev.task_artifacts(out, t)]
-    if not built:
-        fail("build() wrote no artifacts for %s" % tasks)
-    cfg_fb = {}
-    try:
-        with open(os.path.join(HERE, "hk_config.json")) as f:
-            cfg_fb = json.load(f).get("fallback") or {}
-    except (OSError, ValueError):
-        pass
-    t1 = time.time()
-    r = ev.evaluate(out, built, mode="full" if a.full else "smoke", fallback=cfg_fb, comp_dir=hk.COMP_DIR)
+    roots = candidate_roots(out, ev, tasks)
+    if not roots:
+        fail("build() wrote no artifacts for %s (write them into out_dir or out_dir/c0..c2)" % tasks)
+    fb = cfg.get("fallback") or {}
+    best, failed = None, []
+    for cand, root in roots:
+        built = [t for t in ev.TASKS if ev.task_artifacts(root, t) and t in tasks]
+        if not built:
+            continue
+        t1 = time.time()
+        r = ev.evaluate(root, built, mode=mode, fallback=fb, comp_dir=hk.COMP_DIR,
+                        salts=[salt] if salt else None, workers=a.workers)
+        comps = {t: {k: c.get(k) for k in ("source", "cost", "ratio", "seconds")} for t, c in r["components"].items()}
+        print(json.dumps({"candidate": cand, "components": comps, "errors": r["errors"]}, indent=1, default=str))
+        if not r["valid"]:
+            failed.append("%s: %s" % (cand, "; ".join(r["errors"])[:1500]))
+            continue
+        print("candidate %s: score=%.5f (%s mode), built %s, evaluate %.1fs" % (cand, r["score"], r["mode"], built, time.time() - t1))
+        if best is None or r["score"] > best[1]:
+            best = (cand, r["score"])
     if a.keep:
         shutil.copytree(out, a.keep, dirs_exist_ok=True)
     shutil.rmtree(out, ignore_errors=True)
-    comps = {t: {k: c.get(k) for k in ("source", "cost", "ratio", "seconds")} for t, c in r["components"].items()}
-    print(json.dumps({"components": comps, "errors": r["errors"]}, indent=1, default=str))
-    if not r["valid"]:
-        fail("; ".join(r["errors"])[:3000])
-    print("LOCAL_CHECK ok: score=%.5f (%s mode, higher is better), built %s; build %.1fs, evaluate %.1fs"
-          % (r["score"], r["mode"], built, t_build, time.time() - t1))
-    print("Note: smoke costs are approximate (fewer shots, harness salt); the kernel's full run is the score.")
+    if failed:
+        fail(" | ".join(failed)[:3000])
+    if best is None:
+        fail("no candidate built any of %s" % tasks)
+    print("LOCAL_CHECK ok: best %s score=%.5f (%s mode, higher is better), built %s; build %.1fs"
+          % (best[0], best[1], mode, tasks, t_build))
+    print("Note: smoke costs are approximate (fewer shots); the harness verifies the kernel's artifacts at full shots"
+          " and under extra hidden salts before anything is promoted.")
 
 
 main()

@@ -30,6 +30,9 @@ Non-goals:
 | Compute | Kaggle kernels via the Kaggle CLI, **CPU kernels by default**, GPU/TPU rationed. Local machine only for lint/syntax checks and small scoring; minimal local storage. | User; review |
 | Core | One Rust binary, `harnessd` (daemon + `mcp` subcommand + CLI). The orchestrator loop is code, not an LLM. | Research [01][04][06]; review |
 | UI | Native Rust, GPU-rendered desktop client modelled on the Claude Code desktop app (§14), milestone 2. No web view. | User (2026-11-28, replaces Tauri 2 + Svelte) |
+| Git | Every competition is linked to the user's private GitHub repo. Only the harness commits, on its own `harness` branch under `hk/`: one commit per experiment, tags for champions, LB probes and finals; no data, predictions, holdout or secrets (scanner); pushes hourly and on key events, after a privacy and fast-forward check ([m1-s3.md](m1-s3.md)). | User (2026-11-28) |
+| LB probes | Automatic within the daily cap minus a reserve; the 2 finals always need the user. | User (2026-11-28) |
+| Away from keyboard | Slack bot: alerts, daily digest, ✅/❌ reactions approve gates, text commands; only the user's Slack id is obeyed. | User (2026-11-28) |
 | Local compute | Hard limits on every worker, enforced by cgroups and a watchdog, with user-defined time-of-day profiles (§9.1). Never a prompt rule. | User (2026-11-28) |
 | Human gates | Objective contract, CV-scheme changes, the 2 final submissions. Direction changes notify the user and go ahead unless vetoed within a timeout. | User |
 | Milestone 1 | The core loop + CLI, proven on one competition chosen for compute feasibility. | User; review |
@@ -146,7 +149,7 @@ This gives one live plan, with kill criteria in place of repeated "FINAL" plans.
 5. Draft the contract and the first plan. This is a user gate.
 
 **2. Baseline:**
-- On day 1, run the best public notebook **unchanged**, as a foreign job, and submit it through the package job.
+- Read the best public notebook's LB from the kernel list as the public floor (an alarm, never a target; see [m1-s3.md](m1-s3.md) "Public work and local optima"). In deterministic competitions (`EnsembleAllowed`), public solutions are re-scored and banked per task instead.
 - Build a harness baseline.
 - Record the first CV/LB transfer point.
 
@@ -355,7 +358,7 @@ The kit owns:
 - `lb_only` competitions score through rationed leaderboard probes.
 - `simulator` and `exact_objective` competitions (agent or simulation tasks, optimization tasks) use a harness-owned evaluation script, frozen and hash-pinned, in place of the holdout metric.
 
-**Foreign jobs** run public notebooks unchanged and are scored by the leaderboard only.
+**Foreign jobs** (deterministic competitions only) run public solutions unchanged so the pinned evaluator can re-score them. Under `IdeasOnly`, public notebooks are read for ideas only and their code and outputs are refused as inputs.
 
 ### 8.2 How scores are computed (soft-hide threat model)
 
@@ -493,11 +496,16 @@ Defaults (user's choice): 4 cores, 4 GB RAM, GPU on with a 3 GB VRAM cap, 512 ta
 
 A native Rust, GPU-rendered thin client modelled on the Claude Code desktop app: the same layout and feel, minus everything this harness doesn't need. It holds no state of its own. It talks to `harnessd` over the JSON-RPC socket (§13) and renders push events, so it can be closed and reopened at any time without affecting a run.
 
+The reference design, with layout measurements, colour and type tokens sampled from the running Claude Code desktop app, and a component-by-component mapping, is in [app-design.md](app-design.md).
+
 **Layout (as in the Claude Code desktop app):**
 - **Left sidebar:** competitions in place of sessions, each with its live status (running / waiting on a gate / paused / limit-paused), the champion score and the gap to the frontier. Pinning, sections and search. A badge for open gates.
 - **Centre:** the live transcript of the competition: every worker turn (strategist, experimenter, auditor) streamed as it happens, tool calls collapsed to one line and expandable, phase and chapter dividers with a floating table of contents, and jump-to-experiment links.
 - **Composer at the bottom:** add an idea (`hk idea`), message the strategist, approve or reject a gate inline, pause or resume. Slash commands mirror the CLI.
 - **Right panes, toggled and resizable:** ledger with the CV vs LB chart, ideas and tombstones board, plan with its pending diffs, jobs and Kaggle quota, diff viewer (experiment vs parent), gates inbox, and compute (live CPU/RAM/GPU per worker against the active limits profile, with a profile editor and the time-window schedule).
+- **Title bar** with the competition name and phase, and icon buttons that toggle the right panes.
+- **In the transcript:** a task-list card for the current step cycle (worker → lint → smoke → full → score → audit), one live activity line with an elapsed timer, result cards per experiment, and gate cards (recap plus Approve/Reject) where a turn needs the user.
+- **Account row:** Claude usage meters (five-hour and seven-day) and Kaggle quota.
 - **Split view** for two competitions side by side.
 
 **Feel:** the budgets are hard requirements, measured in CI on this laptop:
@@ -551,9 +559,9 @@ Kaggle-harness/
 
 **M1, the core loop with the CLI, on one feasible competition:**
 
-M1 is built in two slices. S1, the shortest end-to-end path, is specified in [m1-thin-slice.md](m1-thin-slice.md); it is developed on Titanic and first run live on Google Quantum Circuit Compilation. S2 adds the rest of the list below.
+M1 is built in slices. S1, the shortest end-to-end path, is specified in [m1-thin-slice.md](m1-thin-slice.md); it is developed on Titanic and first run live on Google Quantum Circuit Compilation. S2 ([m1-s2.md](m1-s2.md)) adds the anti-drift core. S3 ([m1-s3.md](m1-s3.md)) adds what an unattended live run needs: git, Slack, usage pacing, crash recovery, deadlines and automatic LB probes.
 - Feasibility check, then onboarding: rules gate, EDA kernel, shift-mimicking holdout, contract and CV gates.
-- Day-1 foreign baseline submitted through the package job, plus the daily frontier scrape.
+- Public-floor alarm and gap mode (no public baseline submission under `IdeasOnly`), plus the daily frontier scrape.
 - The step cycle: experimenter with the debug-resume loop, CPU smoke run, score cell, spot checks, Sonnet auditor.
 - Banking and promotion, the transfer tracker, and LB probes per family.
 - The single plan with plan diffs and veto timeout, the server-side tombstone gate, and `hk idea` with reserved slots.

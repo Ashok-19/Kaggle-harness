@@ -1,9 +1,14 @@
 //! `hk`: the Kaggle harness CLI (M1 thin slice). See docs/m1-thin-slice.md.
 
 mod accept;
+mod bank;
 mod context;
 mod daemon;
 mod engine;
+mod notify;
+mod digest;
+mod usage;
+mod gitsync;
 mod ideas;
 mod limits;
 mod kernel;
@@ -11,12 +16,26 @@ mod kjobs;
 mod lint;
 mod mcp;
 mod model;
+mod objective;
+mod objstep;
 mod ops;
+mod py;
 mod paths;
+mod provenance;
+mod corpus;
+mod family;
+mod twins;
 mod rescore;
 mod server;
 mod step;
 mod store;
+mod wire;
+mod cards;
+mod checkpoint;
+mod facts;
+mod hklib;
+mod reads;
+mod tokens;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -49,6 +68,9 @@ enum Cmd {
         /// Build on this experiment's solution.
         #[arg(long)]
         parent: Option<String>,
+        /// exact_objective: the experiment's target task (overrides the idea's).
+        #[arg(long)]
+        task: Option<String>,
     },
     /// Re-run an existing solution unchanged (no worker) as a new experiment.
     Rerun {
@@ -63,6 +85,8 @@ enum Cmd {
         #[arg(long)]
         once: bool,
     },
+    /// Finish experiments interrupted by a restart (pending kernels, Running ideas).
+    Reconcile { slug: String },
     /// Add your own idea to the queue (reserved share, 48 h deadline).
     Idea {
         slug: String,
@@ -119,8 +143,51 @@ enum Cmd {
         #[command(subcommand)]
         cmd: LimitsCmd,
     },
+    /// Git: link a competition to its GitHub repo, push, show status.
+    Git {
+        #[command(subcommand)]
+        cmd: GitCmd,
+    },
+    /// Slack: set up the bot, send a test message.
+    Slack {
+        #[command(subcommand)]
+        cmd: SlackCmd,
+    },
+    /// Claude usage pacing (how much of your Claude limits the harness may use).
+    Usage {
+        #[command(subcommand)]
+        cmd: UsageCmd,
+    },
+    /// Print (or --send to Slack) the daily digest of a competition.
+    Digest {
+        slug: String,
+        #[arg(long)]
+        send: bool,
+    },
+    /// exact_objective competitions: per-task bank, verification, public artifacts, probes.
+    Objective {
+        #[command(subcommand)]
+        cmd: ObjectiveCmd,
+    },
+    /// The harness's Python 3.13 (kickmix needs it; workers get it as $HK_PY).
+    Py {
+        #[command(subcommand)]
+        cmd: PyCmd,
+    },
     /// Show Kaggle GPU/TPU quota.
     Quota,
+    /// Token telemetry per role: cost per scored experiment/promotion, cache share, wasted calls.
+    Tokens {
+        slug: String,
+        #[arg(long)]
+        json: bool,
+        /// Save this report as the regression baseline.
+        #[arg(long)]
+        save_baseline: bool,
+        /// Fail if cost/experiment rose > 20% or the cache share fell > 5 points vs the baseline.
+        #[arg(long)]
+        check: bool,
+    },
     /// Debugging aids.
     Debug {
         #[command(subcommand)]
@@ -150,17 +217,34 @@ enum CompCmd {
         /// Kaggle competition ref, e.g. "titanic".
         #[arg(long)]
         competition: String,
+        /// holdout (default) | exact_objective
+        #[arg(long, default_value = "holdout")]
+        scorer: String,
+        /// exact_objective: the harness evaluator to pin (e.g. quantum).
         #[arg(long)]
-        metric: String,
+        evaluator: Option<String>,
+        /// exact_objective: the official metric kernel (its docker image is pinned).
+        #[arg(long)]
+        metric_kernel: Option<String>,
+        /// exact_objective: copy the desktop data mirror from this directory instead of downloading.
+        #[arg(long)]
+        mirror_from: Option<PathBuf>,
+        #[arg(long)]
+        no_mirror: bool,
+        #[arg(long)]
+        build_lanes: Option<u32>,
+        /// Required for the holdout scorer.
+        #[arg(long)]
+        metric: Option<String>,
         #[arg(long, value_parser = parse_direction)]
-        direction: Direction,
+        direction: Option<Direction>,
         #[arg(long, value_parser = parse_task)]
-        task: Task,
+        task: Option<Task>,
         #[arg(long)]
-        id_col: String,
+        id_col: Option<String>,
         /// Comma-separated target column(s).
         #[arg(long)]
-        target_cols: String,
+        target_cols: Option<String>,
         #[arg(long, default_value = "train.csv")]
         train_file: String,
         #[arg(long, default_value = "test.csv")]
@@ -181,12 +265,44 @@ enum CompCmd {
         target: String,
         #[arg(long)]
         deadline: Option<String>,
+        /// Entry (rules acceptance) deadline, RFC3339 or YYYY-MM-DD (UTC).
+        #[arg(long)]
+        entry_deadline: Option<String>,
+        #[arg(long)]
+        merger_deadline: Option<String>,
+        /// Competition end; defaults to --deadline.
+        #[arg(long)]
+        final_deadline: Option<String>,
+        /// ideas-only | ensemble-allowed (default: from the scorer).
+        #[arg(long, value_parser = parse_public_code)]
+        public_code: Option<PublicCodePolicy>,
+        /// Never submit LB probes automatically.
+        #[arg(long)]
+        no_auto_lb_probe: bool,
+        /// Daily submissions the harness never uses on its own.
+        #[arg(long, default_value_t = 1)]
+        submission_reserve: u32,
+        #[arg(long, default_value_t = 2.0)]
+        workspace_cap_gb: f64,
         #[arg(long, default_value = "sonnet")]
         model: String,
         #[arg(long, default_value = "medium")]
         effort: String,
         #[arg(long, default_value_t = 40)]
         max_turns: u32,
+    },
+    /// Allow an external source (dataset, model, competition, kernel) for kernels.
+    Allow {
+        slug: String,
+        #[arg(name = "ref")]
+        reference: String,
+        /// dataset | model | competition | kernel
+        #[arg(long, value_parser = parse_source_kind)]
+        kind: SourceKind,
+        #[arg(long)]
+        licence: String,
+        #[arg(long, default_value = "")]
+        note: String,
     },
     /// Goal block, counts and open gates.
     Status { slug: String },
@@ -238,6 +354,37 @@ impl LimitArgs {
 }
 
 #[derive(Subcommand)]
+enum GitCmd {
+    /// Link to a private GitHub repo (owner/name or URL); the harness commits on branch `harness`.
+    Link { slug: String, remote: String },
+    /// Commit the current state and push now.
+    Push { slug: String },
+    /// Show the link, last push and recent harness commits.
+    Status { slug: String },
+}
+
+#[derive(Subcommand)]
+enum SlackCmd {
+    /// Interactive setup (token prompt is hidden).
+    Setup,
+    /// Post a test message.
+    Test,
+}
+
+#[derive(Subcommand)]
+enum UsageCmd {
+    /// Show the pacing config and the current decision.
+    Show,
+    /// Set the share of the seven-day window the harness may use and the five-hour cap.
+    Set {
+        #[arg(long)]
+        seven_day_share: Option<f64>,
+        #[arg(long)]
+        five_hour_cap: Option<f64>,
+    },
+}
+
+#[derive(Subcommand)]
 enum LimitsCmd {
     /// Show the default profile, time windows, and which one is active now.
     Show,
@@ -279,6 +426,71 @@ enum WindowCmd {
 }
 
 #[derive(Subcommand)]
+enum ObjectiveCmd {
+    /// Goal block, per-task champions and the overall score (computed now).
+    Status { slug: String },
+    /// The per-task bank (latest row per artifact).
+    Bank {
+        slug: String,
+        #[arg(long)]
+        task: Option<String>,
+    },
+    /// Run one experiment with a given solution (no worker): build kernel, verify, accept.
+    Run {
+        slug: String,
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        solution: PathBuf,
+        #[arg(long, default_value = "harness-run solution")]
+        idea: String,
+    },
+    /// Finish an in-flight experiment (blocking).
+    Finish { slug: String, exp: String },
+    /// Ingest public artifacts: snapshot, re-verify per task, bank with attribution.
+    Ingest {
+        slug: String,
+        /// Public notebook refs (default: the top --top by score in the corpus).
+        #[arg(long = "ref")]
+        refs: Vec<String>,
+        #[arg(long, default_value_t = 5)]
+        top: usize,
+        #[arg(long = "task")]
+        tasks: Vec<String>,
+        /// Also push the Kaggle ingest kernel (Kaggle-verified tasks, zip-only sources).
+        #[arg(long)]
+        kaggle: bool,
+    },
+    /// Collect finished ingest kernels (blocking).
+    IngestCollect { slug: String },
+    /// Assemble a zip from the per-task champions and validate it (no submission).
+    Assemble { slug: String },
+    /// Open an LB probe gate (calibration first, then one-task deltas). Never submits by itself.
+    Probe { slug: String },
+    /// Build the desktop data mirror (no dqi.kmb).
+    Mirror {
+        slug: String,
+        #[arg(long)]
+        from: Option<PathBuf>,
+    },
+    /// Check the competition data for changes now (data_sha drift).
+    DriftCheck { slug: String },
+    /// Re-verify the bank after a data change.
+    Reverify { slug: String },
+}
+
+#[derive(Subcommand)]
+enum PyCmd {
+    /// Show the resolved interpreter and what the jail binds.
+    Show,
+    /// Create <hk_home>/py313 with numpy and scipy (copied from --from VENV, or pip).
+    Setup {
+        #[arg(long)]
+        from: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum GateCmd {
     List {
         slug: String,
@@ -310,6 +522,11 @@ enum HookCmd {
         #[arg(long)]
         event: String,
     },
+    /// PreToolUse: refuse re-reads of unchanged files and command loops.
+    Pretool {
+        #[arg(long)]
+        socket: PathBuf,
+    },
 }
 
 fn parse_direction(s: &str) -> Result<Direction, String> {
@@ -317,6 +534,24 @@ fn parse_direction(s: &str) -> Result<Direction, String> {
         "max" => Ok(Direction::Max),
         "min" => Ok(Direction::Min),
         _ => Err("use max or min".into()),
+    }
+}
+
+fn parse_public_code(s: &str) -> Result<PublicCodePolicy, String> {
+    match s {
+        "ideas-only" => Ok(PublicCodePolicy::IdeasOnly),
+        "ensemble-allowed" => Ok(PublicCodePolicy::EnsembleAllowed),
+        _ => Err("use ideas-only or ensemble-allowed".into()),
+    }
+}
+
+fn parse_source_kind(s: &str) -> Result<SourceKind, String> {
+    match s {
+        "dataset" => Ok(SourceKind::Dataset),
+        "model" => Ok(SourceKind::Model),
+        "competition" => Ok(SourceKind::Competition),
+        "kernel" => Ok(SourceKind::Kernel),
+        _ => Err("use dataset, model, competition or kernel".into()),
     }
 }
 
@@ -331,7 +566,17 @@ fn parse_task(s: &str) -> Result<Task, String> {
 
 #[tokio::main]
 async fn main() {
-    if let Err(e) = run(Cli::parse()).await {
+    let cli = Cli::parse();
+    // Worker-side entry points (inside the jail) stay lean: no git/Slack wiring there.
+    let worker_side = matches!(cli.cmd, Cmd::Mcp { .. } | Cmd::Hook { .. });
+    if !worker_side {
+        wire::init();
+    }
+    let r = run(cli).await;
+    if !worker_side {
+        wire::flush().await;
+    }
+    if let Err(e) = r {
         eprintln!("error: {e:#}");
         std::process::exit(1);
     }
@@ -343,6 +588,12 @@ async fn run(cli: Cli) -> Result<()> {
             CompCmd::New {
                 slug,
                 competition,
+                scorer,
+                evaluator,
+                metric_kernel,
+                mirror_from,
+                no_mirror,
+                build_lanes,
                 metric,
                 direction,
                 task,
@@ -358,19 +609,37 @@ async fn run(cli: Cli) -> Result<()> {
                 daily_cap,
                 target,
                 deadline,
+                entry_deadline,
+                merger_deadline,
+                final_deadline,
+                public_code,
+                no_auto_lb_probe,
+                submission_reserve,
+                workspace_cap_gb,
                 model,
                 effort,
                 max_turns,
             } => {
+                let objective_scorer = match scorer.as_str() {
+                    "holdout" => false,
+                    "exact_objective" | "exact-objective" => true,
+                    other => anyhow::bail!("unsupported --scorer {other} (holdout | exact_objective)"),
+                };
+                if !objective_scorer && (metric.is_none() || direction.is_none() || task.is_none() || id_col.is_none() || target_cols.is_none()) {
+                    anyhow::bail!("the holdout scorer needs --metric, --direction, --task, --id-col and --target-cols");
+                }
+                if objective_scorer && evaluator.is_none() {
+                    anyhow::bail!("--scorer exact_objective needs --evaluator (e.g. quantum)");
+                }
                 let comp = Comp {
                     slug: slug.clone(),
                     competition,
-                    metric,
-                    direction,
-                    scorer: ScorerType::Holdout,
-                    task,
-                    id_col,
-                    target_cols: target_cols.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+                    metric: metric.unwrap_or_else(|| "geomean_ratio".into()),
+                    direction: direction.unwrap_or(Direction::Max),
+                    scorer: if objective_scorer { ScorerType::ExactObjective } else { ScorerType::Holdout },
+                    task: task.unwrap_or(Task::Regression),
+                    id_col: id_col.unwrap_or_default(),
+                    target_cols: target_cols.unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
                     train_file,
                     test_file,
                     sample_submission,
@@ -384,10 +653,35 @@ async fn run(cli: Cli) -> Result<()> {
                     out_of_scope: vec![],
                     roles: Roles { experimenter: RoleCfg { model, effort, max_turns }, ..Roles::default() },
                     approved: false,
+                    autonomy: Autonomy { auto_lb_probe: !no_auto_lb_probe, submission_reserve },
+                    entry_deadline,
+                    merger_deadline,
+                    final_deadline,
+                    workspace_cap_gb,
+                    allowed_sources: vec![],
+                    public_code_policy: public_code,
+                    objective: None,
                 };
                 let ws = ops::comp_new(comp)?;
+                if objective_scorer {
+                    let kg = kjobs::Kaggle::new().ok();
+                    let ev = evaluator.unwrap_or_default();
+                    // The quantum evaluator is derived from this metric kernel; its image is pinned.
+                    let default_metric = (ev == "quantum").then(|| "metric/google-quantum-ai-metric".to_string());
+                    let ob = objective::Onboard {
+                        evaluator: ev,
+                        metric_kernel: metric_kernel.or(default_metric),
+                        mirror_from,
+                        no_mirror,
+                        build_lanes,
+                    };
+                    for n in objective::onboard(&ws, kg.as_ref(), &ob).await? {
+                        println!("  {n}");
+                    }
+                }
                 println!("created {}\nreview {} then `hk gate list {slug}`", ws.root.display(), ws.mission_md().display());
             }
+            CompCmd::Allow { slug, reference, kind, licence, note } => ops::allow_source(&Ws::open(&slug)?, AllowedSource { reference, kind, licence, note })?,
             CompCmd::Status { slug } => ops::status(&Ws::open(&slug)?)?,
             CompCmd::Pause { slug } => ops::set_paused(&Ws::open(&slug)?, true)?,
             CompCmd::Resume { slug } => ops::set_paused(&Ws::open(&slug)?, false)?,
@@ -401,9 +695,9 @@ async fn run(cli: Cli) -> Result<()> {
             }
         },
         Cmd::Split { slug } => step::split(&Ws::open(&slug)?).await?,
-        Cmd::Step { slug, idea, parent } => {
+        Cmd::Step { slug, idea, parent, task } => {
             let ws = Ws::open(&slug)?;
-            let row = step::step(&ws, &idea, parent.as_deref()).await?;
+            let row = step::step_idea_task(&ws, &idea, parent.as_deref(), None, task.as_deref()).await?.row;
             println!(
                 "{} {:?} holdout {}{}",
                 row.exp,
@@ -416,7 +710,14 @@ async fn run(cli: Cli) -> Result<()> {
             let row = step::rerun(&Ws::open(&slug)?, &exp, &reason).await?;
             println!("{} {:?} holdout {}", row.exp, row.status, row.holdout.map(|h| format!("{h:.5}")).unwrap_or("-".into()));
         }
-        Cmd::Run { slug, once } => daemon::run(&Ws::open(&slug)?, once).await?,
+        Cmd::Run { slug, once } => {
+            let ws = Ws::open(&slug)?;
+            let bg = tokio::spawn(wire::background(slug.clone()));
+            let r = daemon::run(&ws, once).await;
+            bg.abort();
+            r?
+        }
+        Cmd::Reconcile { slug } => daemon::reconcile_cmd(&Ws::open(&slug)?).await?,
         Cmd::Idea { slug, text, parent, priority } => {
             let ws = Ws::open(&slug)?;
             let draft = IdeaDraft { text, parent, priority: Some(priority), ..Default::default() };
@@ -456,6 +757,88 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Lb { slug, exp } => ops::lb_fetch(&Ws::open(&slug)?, &exp).await?,
         Cmd::Frontier { slug } => ops::frontier(&Ws::open(&slug)?).await?,
         Cmd::Limits { cmd } => limits_cmd(cmd).await?,
+        Cmd::Git { cmd } => match cmd {
+            GitCmd::Link { slug, remote } => println!("{}", gitsync::link(&Ws::open(&slug)?, &remote).await?),
+            GitCmd::Push { slug } => {
+                let ws = Ws::open(&slug)?;
+                if let Some(sha) = gitsync::commit(&ws, "manual sync", &[]).await? {
+                    println!("committed {}", &sha[..sha.len().min(10)]);
+                }
+                println!("{}", gitsync::push(&ws, "manual").await?);
+            }
+            GitCmd::Status { slug } => {
+                let ws = Ws::open(&slug)?;
+                match gitsync::load(&ws)? {
+                    None => println!("not linked (`hk git link {slug} <owner/name>`)"),
+                    Some(c) => {
+                        println!("remote {} branch {} prefix {}/ (push every {} min)", c.remote, c.branch, c.prefix, c.push_every_min);
+                        let rows: Vec<serde_json::Value> = store::read_jsonl(&ws.root.join("commits.jsonl"))?;
+                        for r in rows.iter().rev().take(10) {
+                            println!("  {} {}", r["sha"].as_str().unwrap_or("").get(..10).unwrap_or(""), r["message"].as_str().unwrap_or(""));
+                        }
+                    }
+                }
+            }
+        },
+        Cmd::Slack { cmd } => match cmd {
+            SlackCmd::Setup => notify::setup_interactive().await?,
+            SlackCmd::Test => {
+                anyhow::ensure!(notify::configured(), "Slack is not set up: run `hk slack setup`");
+                notify::post("hk: test message from the Kaggle harness", None).await?;
+                println!("sent");
+            }
+        },
+        Cmd::Usage { cmd } => match cmd {
+            UsageCmd::Show => {
+                let cfg = usage::load_cfg()?;
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+                let mut seen = None;
+                for s in std::fs::read_dir(paths::hk_home().join("comps")).into_iter().flatten().flatten() {
+                    if let Ok(ws) = Ws::open(&s.file_name().to_string_lossy()) {
+                        if let Ok(st) = context::load_state(&ws) {
+                            if let Some(rl) = st.last_rate {
+                                seen = Some(rl);
+                            }
+                        }
+                    }
+                }
+                match seen {
+                    Some(rl) => println!("{}", usage::describe(&usage::Windows::from_rate_limit(&rl), &cfg, chrono::Utc::now())),
+                    None => println!("no usage reading yet (it arrives with the first worker run)"),
+                }
+            }
+            UsageCmd::Set { seven_day_share, five_hour_cap } => {
+                let mut cfg = usage::load_cfg()?;
+                if let Some(v) = seven_day_share { cfg.seven_day_share = v; }
+                if let Some(v) = five_hour_cap { cfg.five_hour_cap = v; }
+                usage::save_cfg(&cfg)?;
+                println!("saved");
+            }
+        },
+        Cmd::Digest { slug, send } => {
+            let ws = Ws::open(&slug)?;
+            let text = digest::build(&ws)?;
+            if send {
+                notify::post(&text, None).await?;
+                digest::mark_sent(&ws)?;
+                println!("sent");
+            } else {
+                println!("{text}");
+            }
+        }
+        Cmd::Objective { cmd } => objective_cmd(cmd).await?,
+        Cmd::Py { cmd } => match cmd {
+            PyCmd::Show => match py::resolve() {
+                Some(p) => {
+                    println!("HK_PY = {}", p.python.display());
+                    for (s, d) in p.binds {
+                        println!("  ro-bind {} -> {}", s.display(), d.display());
+                    }
+                }
+                None => println!("no CPython 3.13 found (`uv python install 3.13`, then `hk py setup`)"),
+            },
+            PyCmd::Setup { from } => println!("{}", py::setup(from.as_deref())?),
+        },
         Cmd::Quota => {
             let q = kjobs::Kaggle::new()?.quota().await?;
             println!("{}", serde_json::to_string_pretty(&q)?);
@@ -477,11 +860,149 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Mcp { socket, role } => mcp::mcp_main(socket, role).await?,
         Cmd::Hook { cmd } => match cmd {
             HookCmd::Goal { socket, event } => mcp::hook_main(socket, event).await?,
+            HookCmd::Pretool { socket } => mcp::pretool_main(socket).await?,
         },
+        Cmd::Tokens { slug, json, save_baseline, check } => {
+            let ws = Ws::open(&slug)?;
+            let rep = tokens::collect(&ws)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("{}", tokens::render(&rep));
+            }
+            if save_baseline {
+                let b = tokens::baseline_of(&rep).ok_or_else(|| anyhow::anyhow!("no scored experiments: nothing to baseline"))?;
+                store::save_json(&tokens::baseline_path(&ws), &b)?;
+                println!("baseline saved: ${:.3}/scored exp, cache share {:.1}%", b.cost_per_scored, b.cache_share * 100.0);
+            }
+            if check {
+                let b: tokens::Baseline = store::load_json(&tokens::baseline_path(&ws))?;
+                if let Err(v) = tokens::check_regression(&rep, &b) {
+                    anyhow::bail!("token regression: {}", v.join("; "));
+                }
+                println!("token check ok against the baseline");
+            }
+        }
     }
     Ok(())
 }
 
+
+async fn objective_cmd(cmd: ObjectiveCmd) -> Result<()> {
+    let open = |slug: &str| -> Result<(Ws, Comp)> {
+        let ws = Ws::open(slug)?;
+        let comp = ops::load_comp(&ws)?;
+        anyhow::ensure!(objective::is_objective(&comp), "{slug} is not an exact_objective competition");
+        Ok((ws, comp))
+    };
+    match cmd {
+        ObjectiveCmd::Status { slug } => {
+            let (ws, comp) = open(&slug)?;
+            println!("{}", objective::goal_block(&ws, &comp)?);
+            let fl = objstep::in_flight(&ws)?;
+            println!("in flight: {}", if fl.is_empty() { "none".to_string() } else { fl.iter().map(|m| format!("{} {} ({})", m.exp, m.obj.as_ref().map(|o| o.task.as_str()).unwrap_or(""), m.obj.as_ref().map(|o| o.stage.as_str()).unwrap_or(""))).collect::<Vec<_>>().join(", ") });
+        }
+        ObjectiveCmd::Bank { slug, task } => {
+            let (ws, comp) = open(&slug)?;
+            let champs = objective::champions(&ws)?;
+            for r in objective::bank_latest(&ws)?.into_iter().filter(|r| task.as_ref().map(|t| *t == r.task).unwrap_or(true)) {
+                let c = champs.get(&r.task).map(|c| c.sha256 == r.sha256).unwrap_or(false);
+                let reference = comp.objective.as_ref().unwrap().reference_costs.get(&r.task).copied().unwrap_or(f64::NAN);
+                println!(
+                    "{} {:<9} {} cost {:.6e} ratio {:>9.4} worst {} salts {}/{} {:?} {} {}",
+                    if c { "C" } else { " " },
+                    r.task,
+                    &r.sha256[..12],
+                    r.cost_score,
+                    reference / r.cost_score,
+                    r.cost_audit_worst.map(|w| format!("{w:.6e}")).unwrap_or("-".into()),
+                    r.salts_passed,
+                    r.salts_total,
+                    r.status,
+                    r.source.label(),
+                    r.licence
+                );
+            }
+            let (s, _) = objective::overall(&ws, &comp)?;
+            println!("overall (computed now): {s:.5}");
+        }
+        ObjectiveCmd::Run { slug, task, solution, idea } => {
+            let (ws, comp) = open(&slug)?;
+            let kg = kjobs::Kaggle::new()?;
+            let src = std::fs::read_to_string(&solution)?;
+            let t0 = std::time::Instant::now();
+            let (exp, early) = objstep::dispatch_solution(&ws, &comp, &kg, &idea, &task, &src).await?;
+            let c = match early {
+                Some(c) => c,
+                None => objstep::finish_blocking(&ws, &comp, &kg, &exp).await?,
+            };
+            println!("{} {:?} overall {} ({:.0} s){}", c.row.exp, c.row.status, c.row.holdout.map(|h| format!("{h:.5}")).unwrap_or("-".into()), t0.elapsed().as_secs_f64(), c.row.failure.map(|f| format!("\n  failure: {f}")).unwrap_or_default());
+        }
+        ObjectiveCmd::Finish { slug, exp } => {
+            let (ws, comp) = open(&slug)?;
+            let kg = kjobs::Kaggle::new()?;
+            let c = objstep::finish_blocking(&ws, &comp, &kg, &exp).await?;
+            println!("{} {:?} overall {}", c.row.exp, c.row.status, c.row.holdout.map(|h| format!("{h:.5}")).unwrap_or("-".into()));
+        }
+        ObjectiveCmd::Ingest { slug, refs, top, tasks, kaggle } => {
+            let (ws, comp) = open(&slug)?;
+            let kg = kjobs::Kaggle::new()?;
+            let t0 = std::time::Instant::now();
+            let rep = objective::ingest(&ws, &comp, &kg, &refs, top, &tasks, kaggle).await?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+            println!("ingest took {:.0} s", t0.elapsed().as_secs_f64());
+        }
+        ObjectiveCmd::IngestCollect { slug } => {
+            let (ws, comp) = open(&slug)?;
+            let kg = kjobs::Kaggle::new()?;
+            for p in step::pending_latest(&ws)?.into_iter().filter(|p| p.mode == "ingest" && p.status == PendingStatus::Pending) {
+                let name = p.exp.trim_start_matches("_ingest/").to_string();
+                let rep = objective::collect_ingest(&ws, &comp, &kg, &name, true).await?;
+                println!("{name}: {}", serde_json::to_string_pretty(&rep)?);
+            }
+        }
+        ObjectiveCmd::Assemble { slug } => {
+            let (ws, comp) = open(&slug)?;
+            let kg = kjobs::Kaggle::new()?;
+            let mut picks = std::collections::BTreeMap::new();
+            for t in &comp.objective.as_ref().unwrap().tasks {
+                picks.insert(t.clone(), objective::champion(&ws, t)?.filter(|r| r.status == TaskBankStatus::Verified));
+            }
+            let a = objective::assemble_zip(&ws, &comp, &kg, &picks).await?;
+            println!("{}", serde_json::to_string_pretty(&a)?);
+        }
+        ObjectiveCmd::Probe { slug } => {
+            let (ws, comp) = open(&slug)?;
+            let kg = kjobs::Kaggle::new()?;
+            match objective::probe(&ws, &comp, &kg).await? {
+                objective::ProbeOutcome::Gate { gate, summary } => println!("opened gate {gate}: {summary}\napprove with `hk gate approve {slug} {gate}` (this submits to Kaggle)"),
+                objective::ProbeOutcome::Nothing(why) => println!("no probe: {why}"),
+            }
+        }
+        ObjectiveCmd::Mirror { slug, from } => {
+            let (ws, comp) = open(&slug)?;
+            let kg = kjobs::Kaggle::reader();
+            println!("{}", objective::mirror(&ws, &comp, &kg, from.as_deref()).await?);
+            let sha = objective::local_data_sha(&ws, &comp).await?;
+            let drift = objective::observe_data_sha(&ws, &ops::load_comp(&ws)?, &sha, "desktop mirror")?;
+            println!("data_sha {}{}", &sha[..12], if drift { " (CHANGED: bank voided, re-verification needed)" } else { "" });
+        }
+        ObjectiveCmd::DriftCheck { slug } => {
+            let (ws, comp) = open(&slug)?;
+            let kg = kjobs::Kaggle::new()?;
+            match objective::check_drift(&ws, &comp, &kg).await? {
+                Some(s) => println!("data changed: new data_sha {}", &s[..12]),
+                None => println!("no change"),
+            }
+        }
+        ObjectiveCmd::Reverify { slug } => {
+            let (ws, comp) = open(&slug)?;
+            let kg = kjobs::Kaggle::new().ok();
+            println!("{}", objective::reverify_bank(&ws, &comp, kg.as_ref()).await?);
+        }
+    }
+    Ok(())
+}
 
 async fn limits_cmd(cmd: LimitsCmd) -> Result<()> {
     let mut cfg = limits::load()?;

@@ -96,8 +96,28 @@ for ln, m in sorted(out, key=lambda x: x[0]):
 print(json.dumps(res))
 "#;
 
-/// Lint for holdout solutions: `fit`/`predict`, no reading competition files directly.
+/// Lint for a workspace solution (`<ws>/work/<exp>/solution.py`): the objective lint when the
+/// workspace's comp.json is an exact_objective competition, else the holdout lint. (The MCP
+/// server's `experiment_submit` calls this, so objective experiments get the right rules.)
 pub fn lint_solution(path: &Path) -> LintReport {
+    if workspace_is_objective(path) {
+        return lint_objective(path);
+    }
+    lint_holdout(path)
+}
+
+fn workspace_is_objective(path: &Path) -> bool {
+    // <ws>/work/<exp>/solution.py -> <ws>/comp.json
+    let Some(ws) = path.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) else { return false };
+    std::fs::read_to_string(ws.join("comp.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .map(|v| v.get("scorer").and_then(|x| x.as_str()) == Some("exact_objective"))
+        .unwrap_or(false)
+}
+
+/// Lint for holdout solutions: `fit`/`predict`, no reading competition files directly.
+pub fn lint_holdout(path: &Path) -> LintReport {
     run_lint(path, "holdout")
 }
 

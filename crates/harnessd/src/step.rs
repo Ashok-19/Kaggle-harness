@@ -1,14 +1,21 @@
-//! The S1 step cycle and the split job.
+//! The step cycle, the split job and crash recovery.
 //!
-//! step: experimenter worker → lint → smoke kernel → full kernel → (debug by resuming the same
-//! session on failure, bounded) → spot re-score → result card → ledger row → champion update.
+//! step: experimenter worker → lint → provenance → smoke kernel → full kernel → (debug by
+//! resuming the same session on failure, bounded) → spot re-score → result card → ledger row →
+//! champion update.
+//!
+//! Crash recovery (docs/m1-s3.md): every kernel push appends a `pending` row to
+//! `pending.jsonl` and the experiment's harness-side facts live in `jobs/<exp>/meta.json`, so
+//! `reconcile` can finish an experiment after a restart without its worker. The post-worker part
+//! of the cycle (`run_kernels` + `finish` + `commit_row`) is shared by step, rerun and reconcile.
 
 use crate::accept;
 use crate::context;
 use crate::engine::{self, WorkerSpec};
 use crate::kernel::{self, Mode, Split};
-use crate::kjobs::{Accel, JobSpec, KStatus, Kaggle};
+use crate::kjobs::{self, Accel, JobSpec, KStatus, Kaggle};
 use crate::lint;
+use crate::provenance;
 use crate::model::*;
 use crate::ops;
 use crate::paths::{self, Ws};
@@ -34,6 +41,23 @@ const EXPERIMENTER_MCP: &[&str] = &["goal_show", "plan_show", "ledger_query", "r
 
 fn kernel_slug(ws: &Ws, slot: &str) -> String {
     format!("hk-{}-{}", ws.slug, slot)
+}
+
+/// The only place kernel specs are built: enforces the external-source allowlist.
+pub fn job_spec(ws: &Ws, comp: &Comp, slot: &str, code: String) -> Result<JobSpec> {
+    let spec = JobSpec {
+        slug: kernel_slug(ws, slot),
+        title: kernel_slug(ws, slot),
+        code,
+        competition_sources: vec![comp.competition.clone()],
+        dataset_sources: vec![],
+        kernel_sources: vec![],
+        accel: Accel::Cpu,
+        internet: false,
+        docker_image: None,
+    };
+    kjobs::check_sources(&spec, &comp.competition, &comp.allowed_sources)?;
+    Ok(spec)
 }
 
 fn record_job(ws: &Ws, exp: Option<&str>, kind: &str, kernel_ref: &str, status: &str, elapsed: Option<f64>, accel: Accel) -> Result<()> {
@@ -66,18 +90,10 @@ pub async fn split(ws: &Ws) -> Result<()> {
         bail!("the mission gate is not approved yet (`hk gate list {}`)", ws.slug);
     }
     let kg = Kaggle::new()?;
+    // Entry check first: a competition we have not joined can't be submitted to.
+    ops::entry_check(ws, &comp, &kg).await?;
     let code = kernel::assemble_split(&comp)?;
-    let spec = JobSpec {
-        slug: kernel_slug(ws, "split"),
-        title: kernel_slug(ws, "split"),
-        code,
-        competition_sources: vec![comp.competition.clone()],
-        dataset_sources: vec![],
-        kernel_sources: vec![],
-        accel: Accel::Cpu,
-        internet: false,
-        docker_image: None,
-    };
+    let spec = job_spec(ws, &comp, "split", code)?;
     let job_dir = ws.jobs_dir().join("split");
     let build = job_dir.join("build");
     let out = job_dir.join("out");
@@ -148,7 +164,7 @@ pub fn worker_spec(ws: &Ws, comp: &Comp, exp: &str, prompt: String, socket: &Pat
         role: "experimenter".into(),
         model: rc.model.clone(),
         effort: rc.effort.clone(),
-        system_prompt: context::EXPERIMENTER_SYSTEM.to_string(),
+        system_prompt: context::system_prompt(ws, comp, "experimenter"),
         prompt,
         tools: EXPERIMENTER_TOOLS.iter().map(|s| s.to_string()).collect(),
         mcp_tools: EXPERIMENTER_MCP.iter().map(|s| s.to_string()).collect(),
@@ -157,8 +173,8 @@ pub fn worker_spec(ws: &Ws, comp: &Comp, exp: &str, prompt: String, socket: &Pat
         // S1: the whole work/ dir is writable (the brief confines writes to <exp>/); the
         // harness keeps its own copy of every pushed script under jobs/.
         writable: vec![ws.work_dir()],
-        readonly: vec![],
-        hidden: vec![paths::hk_home(), home.join(".kaggle")],
+        readonly: paths::home_ro_allowlist(),
+        hidden: vec![home.clone()],
         socket: socket.to_path_buf(),
         resume: None,
         run_dir: ws.runs_dir().join(exp).join(format!("r{round}")),
@@ -168,45 +184,176 @@ pub fn worker_spec(ws: &Ws, comp: &Comp, exp: &str, prompt: String, socket: &Pat
     })
 }
 
-struct KernelRun {
-    ok: bool,
-    result: Option<kernel::HkResult>,
-    error: String,
-    log_tail: String,
-    log_text: String,
-    kernel_ref: String,
-    out_dir: PathBuf,
+pub(crate) struct KernelRun {
+    pub ok: bool,
+    pub result: Option<kernel::HkResult>,
+    pub error: String,
+    pub log_tail: String,
+    pub log_text: String,
+    pub kernel_ref: String,
+    pub out_dir: PathBuf,
 }
 
-async fn run_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &Split, exp: &str, mode: Mode, solution: &str) -> Result<KernelRun> {
-    let slot = match mode {
-        Mode::Smoke => "smoke",
-        Mode::Full => "full",
-    };
-    let code = kernel::assemble_experiment(comp, split, exp, mode, solution)?;
-    let spec = JobSpec {
-        slug: kernel_slug(ws, slot),
-        title: kernel_slug(ws, slot),
-        code,
-        competition_sources: vec![comp.competition.clone()],
-        dataset_sources: vec![],
-        kernel_sources: vec![],
-        accel: Accel::Cpu,
-        internet: false,
-        docker_image: None,
-    };
+// ---------- crash-recovery records ----------
+
+pub fn pending_path(ws: &Ws) -> PathBuf {
+    ws.root.join("pending.jsonl")
+}
+
+fn meta_path(ws: &Ws, exp: &str) -> PathBuf {
+    ws.jobs_dir().join(exp).join("meta.json")
+}
+
+pub fn load_meta(ws: &Ws, exp: &str) -> Result<ExpMeta> {
+    store::load_json(&meta_path(ws, exp))
+}
+
+fn save_meta(ws: &Ws, m: &ExpMeta) -> Result<()> {
+    paths::ensure_dir(&ws.jobs_dir().join(&m.exp))?;
+    store::save_json(&meta_path(ws, &m.exp), m)
+}
+
+/// Latest pending row per (exp, mode), in file order of first appearance.
+pub fn pending_latest(ws: &Ws) -> Result<Vec<PendingRec>> {
+    let rows: Vec<PendingRec> = store::read_jsonl(&pending_path(ws))?;
+    let mut order: Vec<(String, String)> = vec![];
+    let mut m: std::collections::HashMap<(String, String), PendingRec> = Default::default();
+    for r in rows {
+        let k = (r.exp.clone(), r.mode.clone());
+        if !m.contains_key(&k) {
+            order.push(k.clone());
+        }
+        m.insert(k, r);
+    }
+    Ok(order.into_iter().filter_map(|k| m.remove(&k)).collect())
+}
+
+fn mode_str(mode: Mode) -> &'static str {
+    mode.as_str()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_pending_mode(ws: &Ws, exp: &str, mode: &str, kref: &str, idea_id: Option<&str>, status: PendingStatus, ok: Option<bool>, note: Option<String>) -> Result<()> {
+    store::append_jsonl(&pending_path(ws), &PendingRec { ts: now(), exp: exp.into(), mode: mode.into(), kernel_ref: kref.into(), idea_id: idea_id.map(String::from), status, ok, score: None, note })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_pending(ws: &Ws, exp: &str, mode: Mode, kref: &str, idea_id: Option<&str>, status: PendingStatus, ok: Option<bool>, score: Option<f64>, note: Option<String>) -> Result<()> {
+    store::append_jsonl(
+        &pending_path(ws),
+        &PendingRec { ts: now(), exp: exp.into(), mode: mode_str(mode).into(), kernel_ref: kref.into(), idea_id: idea_id.map(String::from), status, ok, score, note },
+    )
+}
+
+/// Held while an experiment is being worked on by this process; reconcile skips locked
+/// experiments whose owner is alive.
+struct ExpLock(PathBuf);
+
+impl Drop for ExpLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn lock_exp(ws: &Ws, exp: &str) -> Result<ExpLock> {
+    let d = ws.jobs_dir().join(exp);
+    paths::ensure_dir(&d)?;
+    let p = d.join("lock");
+    std::fs::write(&p, std::process::id().to_string())?;
+    Ok(ExpLock(p))
+}
+
+fn exp_locked_by_other(ws: &Ws, exp: &str) -> bool {
+    let p = ws.jobs_dir().join(exp).join("lock");
+    match std::fs::read_to_string(&p).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+        Some(pid) => pid != std::process::id() && Path::new(&format!("/proc/{pid}")).exists(),
+        None => false,
+    }
+}
+
+pub(crate) fn save_meta_pub(ws: &Ws, m: &ExpMeta) -> Result<()> {
+    save_meta(ws, m)
+}
+
+pub(crate) fn lock_exp_pub(ws: &Ws, exp: &str) -> Result<ExpLockGuard> {
+    lock_exp(ws, exp).map(ExpLockGuard)
+}
+
+/// An experiment lock held by this process (dropped = released).
+pub(crate) struct ExpLockGuard(#[allow(dead_code)] ExpLock);
+
+pub(crate) fn exp_locked_by_other_pub(ws: &Ws, exp: &str) -> bool {
+    exp_locked_by_other(ws, exp)
+}
+
+pub(crate) fn base_row_pub(meta: &ExpMeta, status: ExpStatus, failure: Option<String>) -> LedgerRow {
+    base_row(meta, status, failure)
+}
+
+pub fn ledger_has(ws: &Ws, exp: &str) -> Result<bool> {
+    let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
+    Ok(rows.iter().any(|r| r.exp == exp))
+}
+
+// ---------- kernels ----------
+
+/// Push (or re-attach to) one kernel and collect its outcome. A push appends a `pending` row;
+/// the collected outcome resolves it. A CLI error leaves the row pending for `reconcile`.
+#[allow(clippy::too_many_arguments)]
+async fn run_kernel(
+    ws: &Ws,
+    comp: &Comp,
+    kg: &Kaggle,
+    split: Option<&Split>,
+    exp: &str,
+    mode: Mode,
+    solution: &str,
+    idea_id: Option<&str>,
+    attach: Option<&str>,
+) -> Result<KernelRun> {
+    let slot = mode_str(mode);
     let job_dir = ws.jobs_dir().join(exp).join(slot);
     let build = job_dir.join("build");
     let out = job_dir.join("out");
     paths::ensure_dir(&build)?;
     paths::ensure_dir(&out)?;
     let allow: &[&str] = match mode {
-        Mode::Smoke => &["hk_holdout_preds.csv"],
         Mode::Full => &["hk_holdout_preds.csv", "submission.csv"],
+        _ => &["hk_holdout_preds.csv"],
     };
     let timeout = if mode == Mode::Smoke { SMOKE_TIMEOUT } else { FULL_TIMEOUT };
-    println!("  {exp}: {slot} kernel pushing ...");
-    let o = kg.run(&spec, &build, &out, timeout, allow).await?;
+    let kref = match attach {
+        Some(k) => {
+            println!("  {exp}: {slot} kernel re-attached ({k})");
+            k.to_string()
+        }
+        None => {
+            let split = split.context("no split loaded")?;
+            let code = kernel::assemble_experiment(comp, split, exp, mode, solution)?;
+            let spec = job_spec(ws, comp, slot, code)?;
+            println!("  {exp}: {slot} kernel pushing ...");
+            let k = kg.push_timed(&spec, &build, timeout).await?;
+            append_pending(ws, exp, mode, &k, idea_id, PendingStatus::Pending, None, None, None)?;
+            k
+        }
+    };
+    let o = match kg.collect(&kref, &out, timeout, allow).await {
+        Ok(o) => o,
+        Err(e) if kjobs::is_transient_err(&e) => return Err(e),
+        Err(e) => {
+            // Kernel not found / not readable / timed out: nothing left to collect.
+            append_pending(ws, exp, mode, &kref, idea_id, PendingStatus::Failed, Some(false), None, Some(store::tail(&format!("{e:#}"), 300)))?;
+            return Ok(KernelRun {
+                ok: false,
+                result: None,
+                error: format!("kernel could not be collected: {e:#}"),
+                log_tail: String::new(),
+                log_text: String::new(),
+                kernel_ref: kref,
+                out_dir: out,
+            });
+        }
+    };
     record_job(ws, Some(exp), slot, &o.kernel_ref, &format!("{:?}", o.status), Some(o.elapsed_s), Accel::Cpu)?;
     std::fs::write(job_dir.join("log.txt"), store::tail(&o.log_text, 200_000))?;
     let result = kernel::parse_result(&o.log_text);
@@ -216,13 +363,57 @@ async fn run_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &Split, exp: &str,
         (KStatus::Complete, None) => (false, "kernel completed but printed no HK_RESULT line".into()),
         (s, _) => (false, format!("kernel ended with status {s:?}")),
     };
+    let score = result.as_ref().and_then(|r| r.holdout_score);
+    append_pending(ws, exp, mode, &kref, idea_id, PendingStatus::Done, Some(ok), score, if ok { None } else { Some(store::tail(&error, 300)) })?;
     println!(
         "  {exp}: {slot} {} ({:.0}s){}",
         if ok { "ok" } else { "FAILED" },
         o.elapsed_s,
-        result.as_ref().and_then(|r| r.holdout_score).map(|s| format!(" holdout {s:.5}")).unwrap_or_default()
+        score.map(|s| format!(" holdout {s:.5}")).unwrap_or_default()
     );
     Ok(KernelRun { ok, result, error, log_tail: o.log_tail, log_text: o.log_text, kernel_ref: o.kernel_ref, out_dir: out })
+}
+
+pub(crate) enum KernelsOutcome {
+    Scored { kr: KernelRun, res: kernel::HkResult, holdout: f64 },
+    Failed { mode: Mode, kr: KernelRun },
+}
+
+/// The post-worker kernel stage: smoke then full, optionally resuming at an already pushed
+/// kernel (`resume`). Updates `meta.smoke_score`.
+async fn run_kernels(
+    ws: &Ws,
+    comp: &Comp,
+    kg: &Kaggle,
+    split: Option<&Split>,
+    meta: &mut ExpMeta,
+    solution: &str,
+    resume: Option<(Mode, &str)>,
+) -> Result<KernelsOutcome> {
+    let exp = meta.exp.clone();
+    let modes: &[Mode] = match resume {
+        Some((Mode::Full, _)) => &[Mode::Full],
+        _ => &[Mode::Smoke, Mode::Full],
+    };
+    for &mode in modes {
+        let attach = match resume {
+            Some((m, k)) if m == mode => Some(k),
+            _ => None,
+        };
+        let kr = run_kernel(ws, comp, kg, split, &exp, mode, solution, meta.idea_id.as_deref(), attach).await?;
+        if !kr.ok {
+            return Ok(KernelsOutcome::Failed { mode, kr });
+        }
+        if mode == Mode::Smoke {
+            meta.smoke_score = kr.result.as_ref().and_then(|r| r.holdout_score);
+            save_meta(ws, meta)?;
+        } else {
+            let res = kr.result.clone().context("ok implies result")?;
+            let holdout = res.holdout_score.context("HK_RESULT without holdout_score")?;
+            return Ok(KernelsOutcome::Scored { kr, res, holdout });
+        }
+    }
+    bail!("kernel stage ended without a full run")
 }
 
 fn hk_reports(log: &str) -> Vec<serde_json::Value> {
@@ -233,22 +424,126 @@ fn hk_reports(log: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// One experiment, end to end.
+fn base_row(meta: &ExpMeta, status: ExpStatus, failure: Option<String>) -> LedgerRow {
+    LedgerRow {
+        exp: meta.exp.clone(),
+        ts: now(),
+        idea: meta.idea.clone(),
+        parent: meta.parent.clone(),
+        status,
+        holdout: None,
+        pred_hash: None,
+        runtime_s: None,
+        kernel_ref: None,
+        failure,
+        notes: meta.notes.clone(),
+        usage: meta.usage.clone(),
+        debug_rounds: meta.debug_rounds,
+        spot_check: None,
+        banked: false,
+        champion: false,
+        kit_sha: Some(kernel::kit_sha()),
+        family: None,
+    }
+}
+
+fn failed_row(meta: &ExpMeta, mode: Mode, kr: KernelRun) -> LedgerRow {
+    let status = if mode == Mode::Smoke { ExpStatus::SmokeFailed } else { ExpStatus::RunFailed };
+    let mut r = base_row(meta, status, Some(store::tail(&kr.error, 800)));
+    r.kernel_ref = Some(kr.kernel_ref);
+    r
+}
+
+/// What `commit_row` did. The main thread hooks git commits / Slack on this.
+#[derive(Clone, Debug)]
+pub struct Committed {
+    pub row: LedgerRow,
+    pub idea_id: Option<String>,
+    /// False when a row for this exp already existed (nothing was written).
+    pub appended: bool,
+}
+
+/// The single place a ledger row is appended. Never writes a second row for the same exp.
+/// Banks predictions, enforces the workspace cap and fires the `LedgerRow` / `NewChampion` hooks.
+pub fn commit_row(ws: &Ws, row: LedgerRow, idea_id: Option<&str>) -> Result<Committed> {
+    if ledger_has(ws, &row.exp)? {
+        ops::event(ws, "ledger_duplicate_skipped", json!({"exp": row.exp}))?;
+        return Ok(Committed { row, idea_id: idea_id.map(String::from), appended: false });
+    }
+    store::append_jsonl(&ws.ledger(), &row)?;
+    ops::event(ws, "step_done", json!({"exp": row.exp, "idea_id": idea_id, "status": row.status, "holdout": row.holdout, "champion": row.champion}))?;
+    ops::fire(ws, &ops::Happening::LedgerRow { exp: row.exp.clone(), idea_id: idea_id.map(String::from), status: row.status, holdout: row.holdout, champion: row.champion });
+    if row.champion {
+        let prev = context::load_state(ws)?.prev_champion.map(|c| c.exp);
+        ops::fire(ws, &ops::Happening::NewChampion { exp: row.exp.clone(), holdout: row.holdout.unwrap_or(f64::NAN), previous: prev });
+    }
+    if row.banked {
+        // exact_objective rows are banked per task (objective.rs) before the row is committed.
+        if let Some(comp) = ops::load_comp(ws).ok().filter(|c| !crate::objective::is_objective(c)) {
+            if let Err(e) = crate::bank::record(ws, &row) {
+                println!("  bank: {e:#}");
+            }
+            if let Err(e) = crate::bank::enforce_cap(ws, &comp) {
+                println!("  workspace cap: {e:#}");
+            }
+        }
+    }
+    Ok(Committed { row, idea_id: idea_id.map(String::from), appended: true })
+}
+
+// ---------- the step ----------
+
+/// One experiment, end to end (CLI entry point: no idea id).
 pub async fn step(ws: &Ws, idea: &str, parent: Option<&str>) -> Result<LedgerRow> {
+    Ok(step_idea(ws, idea, parent, None).await?.row)
+}
+
+/// One experiment for a queued idea. The idea is marked Running with its exp id, so a restarted
+/// harness can find it.
+pub async fn step_idea(ws: &Ws, idea: &str, parent: Option<&str>, idea_id: Option<&str>) -> Result<Committed> {
+    step_idea_task(ws, idea, parent, idea_id, None).await
+}
+
+/// `task` overrides an exact-objective idea's target task (ignored for other scorers).
+pub async fn step_idea_task(ws: &Ws, idea: &str, parent: Option<&str>, idea_id: Option<&str>, task: Option<&str>) -> Result<Committed> {
     let comp = ops::load_comp(ws)?;
     if !comp.approved {
         bail!("the mission gate is not approved yet");
+    }
+    if crate::objective::is_objective(&comp) {
+        let refs = match idea_id {
+            Some(id) => crate::ideas::get(ws, id)?.map(|i| i.draft.refs).unwrap_or_default(),
+            None => vec![],
+        };
+        let t = crate::objstep::target_task(&comp, idea, &refs, task)?;
+        return crate::objstep::step_blocking(ws, &comp, idea, parent, idea_id, &t).await;
     }
     let split = load_split(ws)?;
     if let Some(p) = parent {
         if !ws.exp_dir(p).join("solution.py").exists() {
             bail!("parent {p} has no solution.py");
         }
+        if provenance::ideas_only(&comp) && crate::twins::is_twin(ws, p) {
+            bail!("parent {p} is a public twin and can't be a parent");
+        }
     }
     let kg = Kaggle::new()?;
     let exp = next_exp_id(ws)?;
     paths::ensure_dir(&ws.exp_dir(&exp))?;
-    ops::event(ws, "step_start", json!({"exp": exp, "idea": idea, "parent": parent}))?;
+    let _lock = lock_exp(ws, &exp)?;
+    let mut meta = ExpMeta {
+        exp: exp.clone(),
+        idea: idea.into(),
+        idea_id: idea_id.map(String::from),
+        parent: parent.map(String::from),
+        started: Some(now()),
+        ..Default::default()
+    };
+    save_meta(ws, &meta)?;
+    if let Some(id) = idea_id {
+        crate::ideas::set_status(ws, id, IdeaStatus::Running, Some(&exp), None)?;
+    }
+    ops::event(ws, "step_start", json!({"exp": exp, "idea": idea, "idea_id": idea_id, "parent": parent}))?;
     println!("{exp}: {idea}");
 
     let rt = paths::runtime_dir();
@@ -257,68 +552,113 @@ pub async fn step(ws: &Ws, idea: &str, parent: Option<&str>) -> Result<LedgerRow
     let ctx = Arc::new(ServerCtx::new(ws.clone(), comp.clone(), "experimenter", &exp));
     let server_handle = server::serve(socket.clone(), ctx.clone()).await?;
 
-    let result = step_inner(ws, &comp, &kg, &split, &exp, idea, parent, &socket, &ctx).await;
+    let result = step_inner(ws, &comp, &kg, &split, &mut meta, &socket, &ctx).await;
     server_handle.abort();
     let _ = std::fs::remove_file(&socket);
     let row = result?;
-    store::append_jsonl(&ws.ledger(), &row)?;
-    ops::event(ws, "step_done", json!({"exp": row.exp, "status": row.status, "holdout": row.holdout, "champion": row.champion}))?;
-    Ok(row)
+    commit_row(ws, row, idea_id)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn step_inner(
-    ws: &Ws,
-    comp: &Comp,
-    kg: &Kaggle,
-    split: &Split,
-    exp: &str,
-    idea: &str,
-    parent: Option<&str>,
-    socket: &Path,
-    ctx: &Arc<ServerCtx>,
-) -> Result<LedgerRow> {
-    let mut usage = Usage::default();
+async fn step_inner(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &Split, meta: &mut ExpMeta, socket: &Path, ctx: &Arc<ServerCtx>) -> Result<LedgerRow> {
+    let exp = meta.exp.clone();
     let mut round: u32 = 0;
     let mut session: Option<String> = None;
-    let mut prompt = context::experimenter_brief(ws, comp, exp, idea, parent)?;
-    let mut smoke_score = None;
-    let base_row = |status: ExpStatus, failure: Option<String>, usage: &Usage, round: u32| LedgerRow {
-        exp: exp.to_string(),
-        ts: now(),
-        idea: idea.to_string(),
-        parent: parent.map(String::from),
-        status,
-        holdout: None,
-        pred_hash: None,
-        runtime_s: None,
-        kernel_ref: None,
-        failure,
-        notes: String::new(),
-        usage: usage.clone(),
-        debug_rounds: round,
-        spot_check: None,
-        banked: false,
-        champion: false,
-        kit_sha: Some(kernel::kit_sha()),
-    };
+    // The parent's code is copied in, so the worker edits instead of re-reading and rewriting.
+    if let Some(p) = meta.parent.clone() {
+        context::prepare_parent_copy(ws, &exp, &p)?;
+    }
+    let mut prompt = context::experimenter_brief(ws, comp, &exp, &meta.idea, meta.parent.as_deref())?;
+    let mut provenance_refusals: u32 = 0;
+    // Model routing (docs/token-efficiency.md): a fresh pipeline (no parent = a new family's first
+    // draft) and any escalation after a detected loop use Opus medium; otherwise the role default.
+    let mut escalated = meta.parent.is_none() && context::load_state(ws)?.champion.is_some();
+    let mut history: Vec<String> = vec![];
+    let mut kernel_errors: Vec<(String, String)> = vec![];
+    let mut last: Option<(chrono::DateTime<chrono::Utc>, u64, PathBuf)> = None;
+    let mut loops: u32 = 0;
 
     loop {
+        meta.debug_rounds = round;
+        // Resume only while the prompt cache is warm and the context small; otherwise restart
+        // fresh from a harness-written checkpoint (no LLM summary).
+        if let (Some(_), Some((ended, ctx_tokens, transcript))) = (&session, &last) {
+            let age = (chrono::Utc::now() - *ended).to_std().unwrap_or_default();
+            if round > 0 && !crate::checkpoint::should_resume(age, *ctx_tokens) {
+                let info = crate::checkpoint::OutcomeInfo {
+                    reason: format!("restart instead of resume (last call {} min ago, context {ctx_tokens} tokens)", age.as_secs() / 60),
+                    transcript: Some(transcript.clone()),
+                    history: history.clone(),
+                    kernel_errors: kernel_errors.clone(),
+                    budgets_left: server::budgets_left(ctx),
+                    context_tokens: *ctx_tokens,
+                };
+                let cp = crate::checkpoint::write(ws, &exp, round, &info)?;
+                prompt = format!("{}\n\n{prompt}", crate::checkpoint::brief(&crate::checkpoint::load(&cp)?));
+                session = None;
+            }
+        }
         // 1. Worker (new session, or resume of the same session to debug).
-        let mut spec = worker_spec(ws, comp, exp, prompt.clone(), socket, round)?;
+        let mut spec = worker_spec(ws, comp, &exp, prompt.clone(), socket, round)?;
         spec.resume = session.clone();
+        if escalated {
+            spec.model = "opus".into();
+            spec.effort = "medium".into();
+        }
         println!("  {exp}: experimenter round {round} ({} / {})", spec.model, spec.effort);
-        let wo = engine::run_worker(&spec).await?;
-        usage.add(&wo.usage);
+        let wo = {
+            // Hold a global claude slot only while the worker runs, never across Kaggle kernels.
+            let _slot = crate::daemon::acquire_slot().await?;
+            engine::run_worker(&spec).await?
+        };
+        meta.usage.add(&wo.usage);
         if let Some(rl) = &wo.rate_limit {
             ops::event(ws, "rate_limit", serde_json::to_value(rl)?)?;
+            // Feed the usage governor (usage pacing reads state.last_rate).
+            let mut st = context::load_state(ws)?;
+            st.last_rate = Some(rl.clone());
+            store::save_json(&ws.state_json(), &st)?;
         }
         if let Some(v) = &wo.init_violation {
             ops::event(ws, "init_violation", json!({"exp": exp, "violation": v}))?;
-            return Ok(base_row(ExpStatus::WorkerFailed, Some(format!("fail-closed init check: {v}")), &usage, round));
+            return Ok(base_row(meta, ExpStatus::WorkerFailed, Some(format!("fail-closed init check: {v}"))));
         }
         if !wo.session_id.is_empty() {
             session = Some(wo.session_id.clone());
+        }
+        last = Some((wo.ended_at.unwrap_or_else(chrono::Utc::now), wo.last_context_tokens, wo.transcript.clone()));
+        // Loop detected by the PreToolUse hook, or the context ceiling: restart from a checkpoint
+        // (escalating to Opus once); a second loop ends the experiment.
+        let looped = ctx.loop_detected.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if looped.is_some() || wo.subtype == "context_ceiling" {
+            let reason = match &looped {
+                Some(sig) => format!("debug-failed: {sig}"),
+                None => "context ceiling".to_string(),
+            };
+            ops::event(ws, "worker_restart", json!({"exp": exp, "reason": reason, "context_tokens": wo.last_context_tokens}))?;
+            if looped.is_some() {
+                loops += 1;
+                if loops >= 2 {
+                    return Ok(base_row(meta, ExpStatus::WorkerFailed, Some(reason)));
+                }
+            }
+            if round < MAX_DEBUG_ROUNDS && ctx.submitted.lock().unwrap().is_none() {
+                round += 1;
+                escalated = escalated || looped.is_some();
+                history.push(reason.clone());
+                let info = crate::checkpoint::OutcomeInfo {
+                    reason: reason.clone(),
+                    transcript: Some(wo.transcript.clone()),
+                    history: history.clone(),
+                    kernel_errors: kernel_errors.clone(),
+                    budgets_left: server::budgets_left(ctx),
+                    context_tokens: wo.last_context_tokens,
+                };
+                let cp = crate::checkpoint::write(ws, &exp, round, &info)?;
+                prompt = crate::checkpoint::brief(&crate::checkpoint::load(&cp)?);
+                session = None;
+                last = None;
+                continue;
+            }
         }
         let notes = ctx.submitted.lock().unwrap().take();
         let Some(notes) = notes else {
@@ -332,78 +672,73 @@ async fn step_inner(
                 continue;
             }
             return Ok(base_row(
+                meta,
                 ExpStatus::WorkerFailed,
                 Some(format!("worker ended ({}) without an accepted submit: {}", wo.subtype, store::tail(&wo.result_text, 500))),
-                &usage,
-                round,
             ));
         };
+        meta.notes = notes;
 
-        // 2. Harness-side lint (the server already linted; re-check the file as it is now).
-        let sol_path = ws.exp_dir(exp).join("solution.py");
+        // 2. Harness-side lint (the server already linted; re-check the file as it is now),
+        //    then provenance (public-code policy).
+        let sol_path = ws.exp_dir(&exp).join("solution.py");
         let lr = lint::lint_solution(&sol_path);
-        if !lr.ok {
+        let mut problems = if lr.ok { vec![] } else { lr.problems.clone() };
+        // Imported component-library modules must be unchanged (sha-pinned).
+        problems.extend(crate::hklib::verify_used(ws, &sol_path));
+        meta.provenance_note = None;
+        if problems.is_empty() {
+            // Every shipped file against the public corpus (docs/m1-s3.md "Code provenance").
+            match provenance::check_detail(ws, &sol_path) {
+                Ok(Some(r)) if provenance::ideas_only(comp) => {
+                    provenance_refusals += 1;
+                    ops::event(ws, "provenance_refused", json!({"exp": exp, "notebook": r.notebook, "triggers": format!("{:?}", r.triggers),
+                        "shared": r.shared, "sol_rare": r.sol_rare, "nb_rare": r.nb_rare, "shared_consts": r.shared_consts, "n": provenance_refusals}))?;
+                    if let Some(failure) = provenance::refusal_outcome(provenance_refusals, &r.message) {
+                        // Dropped; the daemon marks its idea public_derived.
+                        return Ok(base_row(meta, ExpStatus::LintFailed, Some(failure)));
+                    }
+                    problems.push(format!("provenance: {}", r.message));
+                }
+                Ok(Some(r)) => meta.provenance_note = Some(format!("attribution: overlaps public notebook {} (EnsembleAllowed)", r.notebook)),
+                Ok(None) => {}
+                Err(e) => meta.provenance_note = Some(format!("provenance check unavailable: {e:#}")),
+            }
+        }
+        if !problems.is_empty() {
             if round < MAX_DEBUG_ROUNDS && session.is_some() {
                 round += 1;
-                prompt = format!("Lint failed after submit:\n- {}\nFix and resubmit.", lr.problems.join("\n- "));
+                history.push(format!("lint rejected: {}", problems.join("; ")));
+                prompt = format!("Lint failed after submit:\n- {}\nFix and resubmit.", problems.join("\n- "));
                 continue;
             }
-            let mut r = base_row(ExpStatus::LintFailed, Some(lr.problems.join("; ")), &usage, round);
-            r.notes = notes;
-            return Ok(r);
+            return Ok(base_row(meta, ExpStatus::LintFailed, Some(problems.join("; "))));
         }
         let solution = std::fs::read_to_string(&sol_path)?;
+        // Ship the component-library modules it imports (kernels only receive the solution source).
+        let solution = format!("{}{solution}", crate::hklib::kernel_preamble(ws, &solution)?);
+        save_meta(ws, meta)?;
 
         // 3. Smoke, then full. A failure resumes the worker with the log tail.
-        let mut failed: Option<(Mode, KernelRun)> = None;
-        let mut full: Option<KernelRun> = None;
-        for mode in [Mode::Smoke, Mode::Full] {
-            let kr = run_kernel(ws, comp, kg, split, exp, mode, &solution).await?;
-            if !kr.ok {
-                failed = Some((mode, kr));
-                break;
+        match run_kernels(ws, comp, kg, Some(split), meta, &solution, None).await? {
+            KernelsOutcome::Failed { mode, kr } => {
+                if round < MAX_DEBUG_ROUNDS && session.is_some() {
+                    round += 1;
+                    let stage = mode_str(mode);
+                    kernel_errors.push((stage.to_string(), store::tail(&kr.error, 1500)));
+                    history.push(format!("{stage} kernel failed"));
+                    prompt = context::debug_message(&exp, stage, &kr.error, &kr.log_tail);
+                    continue;
+                }
+                return Ok(failed_row(meta, mode, kr));
             }
-            if mode == Mode::Smoke {
-                smoke_score = kr.result.as_ref().and_then(|r| r.holdout_score);
-            } else {
-                full = Some(kr);
-            }
+            KernelsOutcome::Scored { kr, res, holdout } => return finish(ws, comp, meta, kr, res, holdout),
         }
-        if let Some((mode, kr)) = failed {
-            let stage = if mode == Mode::Smoke { "smoke" } else { "full" };
-            if round < MAX_DEBUG_ROUNDS && session.is_some() {
-                round += 1;
-                prompt = context::debug_message(exp, stage, &kr.error, &kr.log_tail);
-                continue;
-            }
-            let status = if mode == Mode::Smoke { ExpStatus::SmokeFailed } else { ExpStatus::RunFailed };
-            let mut r = base_row(status, Some(store::tail(&kr.error, 800)), &usage, round);
-            r.kernel_ref = Some(kr.kernel_ref);
-            r.notes = notes;
-            return Ok(r);
-        }
-        let kr = full.expect("full run present when nothing failed");
-        let res = kr.result.clone().expect("ok implies result");
-        let holdout = res.holdout_score.context("HK_RESULT without holdout_score")?;
-        return finish(ws, comp, exp, idea, parent, notes, usage, round, kr, res, holdout, smoke_score);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish(
-    ws: &Ws,
-    comp: &Comp,
-    exp: &str,
-    idea: &str,
-    parent: Option<&str>,
-    notes: String,
-    usage: Usage,
-    round: u32,
-    kr: KernelRun,
-    res: kernel::HkResult,
-    holdout: f64,
-    smoke_score: Option<f64>,
-) -> Result<LedgerRow> {
+pub(crate) fn finish(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, res: kernel::HkResult, holdout: f64) -> Result<LedgerRow> {
+    let exp = meta.exp.as_str();
     let mut st = context::load_state(ws)?;
     let champ = st.champion.clone();
     let gain = champ.as_ref().map(|c| comp.direction.gain(holdout, c.holdout));
@@ -430,7 +765,15 @@ fn finish(
         ops::event(ws, "spot_check_failed", json!({"exp": exp, "detail": spot_note}))?;
     }
     let status = if spot_ok == Some(false) { ExpStatus::ScoreMismatch } else { ExpStatus::Scored };
-    let banked = status == ExpStatus::Scored && gain.map(|g| g >= 0.0).unwrap_or(true);
+    let mut banked = status == ExpStatus::Scored && gain.map(|g| g >= 0.0).unwrap_or(true);
+
+    // Public work and local optima (docs/m1-s3.md): family, twins, mislabels, blend value.
+    let pa = public_analysis(ws, comp, meta, &st, &kr.out_dir, status)?;
+    if pa.twin_class() == Some("twin") {
+        // Banked with a flag (twins never blend, promote, parent or probe).
+        banked = status == ExpStatus::Scored;
+    }
+    let min_p = pa.analysis.required_p.unwrap_or(accept::MIN_P_BETTER);
 
     // Acceptance rule (§8.3): paired bootstrap on holdout rows, or relative gain for
     // deterministic scorers. The first scored run becomes champion.
@@ -449,7 +792,7 @@ fn finish(
                     &labels,
                     comp.direction,
                     context::MIN_EFFECT,
-                    accept::MIN_P_BETTER,
+                    min_p,
                     accept::BOOTSTRAP_B,
                     comp.seed,
                 ) {
@@ -472,10 +815,19 @@ fn finish(
     };
     let is_champion = status == ExpStatus::Scored
         && spot_ok != Some(false)
+        && pa.twin_class() != Some("twin")
         && match &acceptance {
             None => champ.is_none(),
             Some(a) => a.accept,
         };
+    if pa.analysis.relabelled {
+        st.mislabels += 1;
+        if st.mislabels >= crate::family::MISLABEL_LIMIT && !st.ignore_family_labels {
+            st.ignore_family_labels = true;
+            ops::event(ws, "family_labels_ignored", json!({"mislabels": st.mislabels}))?;
+        }
+    }
+    crate::family::record(ws, &pa.analysis)?;
     if is_champion {
         st.prev_champion = st.champion.clone();
         st.champion = Some(Champion { exp: exp.into(), holdout, lb: None });
@@ -488,26 +840,54 @@ fn finish(
 
     let card = json!({
         "exp": exp,
-        "idea": idea,
-        "parent": parent,
+        "idea": meta.idea,
+        "idea_id": meta.idea_id,
+        "parent": meta.parent,
         "status": status,
         "holdout": holdout,
-        "smoke_holdout": smoke_score,
+        "smoke_holdout": meta.smoke_score,
         "gain_vs_champion": gain,
-        "acceptance": acceptance.as_ref().map(|a| json!({"accept": a.accept, "p_better": a.p_better, "ci": [a.ci_low, a.ci_high], "detail": a.detail})),
+        "acceptance": acceptance.as_ref().map(|a| json!({"accept": a.accept, "gain": a.gain, "p_better": a.p_better, "ci": [a.ci_low, a.ci_high], "detail": a.detail})),
         "previous_champion": champ.as_ref().map(|c| &c.exp),
         "champion": is_champion,
         "banked": banked,
         "spot_check": spot_note,
+        "provenance_note": meta.provenance_note,
+        "family": pa.analysis.family,
+        "family_detail": {"bucket": pa.analysis.bucket, "columns": pa.analysis.columns, "transforms": pa.analysis.transforms,
+                          "claimed": pa.analysis.claimed_family, "claimed_different": pa.analysis.claimed_different,
+                          "relabelled": pa.analysis.relabelled, "in_champion_family": pa.analysis.in_champion_family,
+                          "champion_corr": pa.analysis.champ_corr},
+        "public_twin": pa.analysis.twin.as_ref().map(|t| json!({"class": t.class, "similarity": t.sim, "ref": t.kref, "measure": t.measure,
+            "rule": match t.class.as_str() {
+                "twin" => "public twin: banked but never promoted, never a parent, never LB-probed or blended",
+                "near" => "near a public submission: flagged to the auditor",
+                _ => "clear",
+            }})),
+        "blend_value": pa.analysis.blend_p.map(|p| json!({"p_better": p, "has_blend_value": pa.analysis.blend_ok, "rule": "fixed 50/50 average with the champion, paired bootstrap vs the champion"})),
+        "required_p_better": min_p,
+        "family_attempts": pa.analysis.family_attempts,
         "runtime_s": res.runtime_s,
         "n_holdout": res.n_holdout,
         "n_test": res.n_test,
         "reports": hk_reports(&kr.log_text),
-        "worker_notes": store::tail(&notes, 2000),
-        "debug_rounds": round,
+        "worker_notes": store::tail(&meta.notes, 2000),
+        "debug_rounds": meta.debug_rounds,
         "log_tail": store::tail(&kr.log_tail, 1500),
     });
     store::save_json(&ws.cards_dir().join(format!("{exp}.json")), &card)?;
+    // Facts: close the idea's pre-registered test from harness numbers; freeze a new champion's
+    // modules into the component library so children import instead of rewriting.
+    match crate::facts::close_preregistered(ws, exp) {
+        Ok(c) if !c.is_empty() => ops::event(ws, "prereg_closed", json!({"exp": exp, "n": c.len()}))?,
+        Ok(_) => {}
+        Err(e) => ops::event(ws, "prereg_error", json!({"exp": exp, "error": format!("{e:#}")}))?,
+    }
+    if is_champion {
+        if let Err(e) = crate::hklib::freeze(ws, exp) {
+            ops::event(ws, "hklib_error", json!({"exp": exp, "error": format!("{e:#}")}))?;
+        }
+    }
     println!(
         "  {exp}: holdout {holdout:.5}{}{} — spot check: {spot_note}",
         gain.map(|g| format!(" (gain {g:+.5})")).unwrap_or_default(),
@@ -516,22 +896,128 @@ fn finish(
     Ok(LedgerRow {
         exp: exp.into(),
         ts: now(),
-        idea: idea.into(),
-        parent: parent.map(String::from),
+        idea: meta.idea.clone(),
+        parent: meta.parent.clone(),
         status,
         holdout: Some(holdout),
         pred_hash: res.pred_hash,
         runtime_s: res.runtime_s,
         kernel_ref: Some(kr.kernel_ref),
         failure: None,
-        notes,
-        usage,
-        debug_rounds: round,
+        notes: meta.notes.clone(),
+        usage: meta.usage.clone(),
+        debug_rounds: meta.debug_rounds,
         spot_check: spot_ok,
         banked,
         champion: is_champion,
         kit_sha: res.kit_sha,
+        family: pa.analysis.family.clone(),
     })
+}
+
+/// What `public_analysis` found for a scored candidate.
+pub(crate) struct PublicAnalysis {
+    pub analysis: ExpAnalysis,
+}
+
+impl PublicAnalysis {
+    pub fn twin_class(&self) -> Option<&str> {
+        self.analysis.twin.as_ref().map(|t| t.class.as_str())
+    }
+}
+
+/// Family (and mislabel relabelling), public twins, blend value with the champion, and the
+/// acceptance threshold for this candidate. Best effort: a failed sub-analysis leaves its field empty.
+fn public_analysis(ws: &Ws, comp: &Comp, meta: &ExpMeta, st: &State, out_dir: &Path, status: ExpStatus) -> Result<PublicAnalysis> {
+    use crate::{family, twins};
+    let exp = meta.exp.as_str();
+    let scored = status == ExpStatus::Scored;
+    let mut a = ExpAnalysis { exp: exp.into(), ts: now(), full_run: scored, ..Default::default() };
+    let sol = ws.exp_dir(exp).join("solution.py");
+    let fam = if scored && sol.exists() {
+        match family::compute(&sol) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                println!("  {exp}: family analysis failed: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let preds = out_dir.join("hk_holdout_preds.csv");
+    let labels = ws.split_dir().join("holdout_labels.csv");
+    if scored && provenance::ideas_only(comp) {
+        a.twin = twins::check_public(ws, comp, &out_dir.join("submission.csv")).unwrap_or(None);
+    }
+    let claimed = meta.idea_id.as_deref().and_then(|id| crate::ideas::get(ws, id).ok().flatten()).and_then(|i| i.draft.family);
+    a.claimed_family = claimed.clone();
+    let champ = st.champion.as_ref();
+    let champ_an = champ.and_then(|c| family::analysis_of(ws, &c.exp).ok().flatten());
+    let champ_info = champ_an.as_ref().and_then(family::info_of);
+    a.champ_exp = champ.map(|c| c.exp.clone());
+    a.champ_family = champ_an.as_ref().and_then(|c| c.family.clone());
+    a.champ_bucket = champ_info.as_ref().map(|c| c.bucket.clone());
+    let champ_preds = champ.map(|c| ws.jobs_dir().join(&c.exp).join("full").join("out").join("hk_holdout_preds.csv"));
+    if let (true, Some(cp)) = (scored, &champ_preds) {
+        if preds.exists() && cp.exists() {
+            a.champ_corr = twins::similarity(&preds, cp, &comp.id_col, &comp.target_cols, twins::measure_for(comp)).ok();
+        }
+    }
+    if let Some(f) = &fam {
+        a.bucket = Some(f.bucket.clone());
+        a.columns = f.columns.clone();
+        a.transforms = f.transforms.clone();
+        a.family = Some(f.label());
+        if let Some(c) = &champ_info {
+            let plan_label = context::load_plan(ws).ok().map(|p| p.champion_family).filter(|s| !s.is_empty());
+            let champ_label = champ_an.as_ref().and_then(|x| x.claimed_family.clone()).or(plan_label);
+            a.claimed_different = family::claims_different(claimed.as_deref(), &c.bucket, champ_label.as_deref());
+            if family::is_mislabel(a.claimed_different, &f.bucket, &c.bucket, a.champ_corr) {
+                // Relabelled into the champion's family.
+                a.relabelled = true;
+                a.columns = c.columns.clone();
+                a.transforms = c.transforms.clone();
+                a.family = champ_an.as_ref().and_then(|x| x.family.clone()).or(Some(c.label()));
+                ops::event(ws, "family_relabelled", json!({"exp": exp, "claimed": claimed, "computed": f.label(), "champion": a.champ_exp, "corr": a.champ_corr}))?;
+            }
+            a.in_champion_family = a.relabelled || family::same_family(f, c);
+        }
+    }
+    if a.in_champion_family {
+        let recs = family::analyses(ws)?;
+        a.family_attempts = family::attempts_in_family(&recs, a.champ_bucket.as_deref().unwrap_or("")) + 1;
+        a.required_p = Some(accept::required_p_better(a.family_attempts - 1));
+    }
+    if let (true, Some(cp)) = (scored && a.twin.as_ref().map(|t| t.class != "twin").unwrap_or(true), &champ_preds) {
+        if preds.exists() && cp.exists() && labels.exists() {
+            match twins::blend_value(comp, &preds, cp, &labels, &ws.jobs_dir().join(exp).join("blend_value")) {
+                Ok(Some(b)) => {
+                    a.blend_p = Some(b.p_better);
+                    a.blend_ok = Some(b.accept);
+                }
+                Ok(None) => {}
+                Err(e) => println!("  {exp}: blend value unavailable: {e:#}"),
+            }
+        }
+    }
+    Ok(PublicAnalysis { analysis: a })
+}
+
+/// Score harness-made predictions (a blend) already placed in `jobs/<exp>/full/out/` through
+/// the normal finish path (spot check, acceptance rule, card, ledger row).
+pub(crate) fn finish_external(ws: &Ws, comp: &Comp, meta: &ExpMeta, holdout: f64) -> Result<Committed> {
+    let out = ws.jobs_dir().join(&meta.exp).join("full").join("out");
+    let preds = std::fs::read(out.join("hk_holdout_preds.csv"))?;
+    let res: kernel::HkResult = serde_json::from_value(json!({
+        "exp": meta.exp, "mode": "full", "ok": true, "holdout_score": holdout,
+        "pred_hash": store::sha256_hex(&preds),
+    }))?;
+    let kr = KernelRun { ok: true, result: None, error: String::new(), log_tail: String::new(), log_text: String::new(), kernel_ref: "harness".into(), out_dir: out };
+    let mut row = finish(ws, comp, meta, kr, res, holdout)?;
+    row.kernel_ref = None;
+    row.kit_sha = None;
+    commit_row(ws, row, None)
 }
 
 /// Re-run an existing solution unchanged (no worker) as a new experiment: used after kit or
@@ -550,49 +1036,421 @@ pub async fn rerun(ws: &Ws, src: &str, reason: &str) -> Result<LedgerRow> {
     let kg = Kaggle::new()?;
     let exp = next_exp_id(ws)?;
     paths::ensure_dir(&ws.exp_dir(&exp))?;
+    let _lock = lock_exp(ws, &exp)?;
     std::fs::copy(&src_sol, ws.exp_dir(&exp).join("solution.py"))?;
     let solution = std::fs::read_to_string(&src_sol)?;
-    let idea = format!("rerun of {src}: {reason}");
+    let mut meta = ExpMeta {
+        exp: exp.clone(),
+        idea: format!("rerun of {src}: {reason}"),
+        parent: Some(src.into()),
+        started: Some(now()),
+        notes: format!("harness rerun of {src} ({reason}); code unchanged"),
+        ..Default::default()
+    };
+    save_meta(ws, &meta)?;
     ops::event(ws, "rerun_start", json!({"exp": exp, "src": src, "reason": reason}))?;
-    println!("{exp}: {idea}");
-    let mut smoke_score = None;
-    let mut row = None;
-    for mode in [Mode::Smoke, Mode::Full] {
-        let kr = run_kernel(ws, &comp, &kg, &split, &exp, mode, &solution).await?;
-        if !kr.ok {
-            let status = if mode == Mode::Smoke { ExpStatus::SmokeFailed } else { ExpStatus::RunFailed };
-            row = Some(LedgerRow {
-                exp: exp.clone(),
-                ts: now(),
-                idea: idea.clone(),
-                parent: Some(src.into()),
-                status,
-                holdout: None,
-                pred_hash: None,
-                runtime_s: None,
-                kernel_ref: Some(kr.kernel_ref),
-                failure: Some(store::tail(&kr.error, 800)),
-                notes: String::new(),
-                usage: Usage::default(),
-                debug_rounds: 0,
-                spot_check: None,
-                banked: false,
-                champion: false,
-                kit_sha: Some(kernel::kit_sha()),
-            });
-            break;
+    println!("{exp}: {}", meta.idea);
+    let row = match run_kernels(ws, &comp, &kg, Some(&split), &mut meta, &solution, None).await? {
+        KernelsOutcome::Failed { mode, kr } => {
+            let mut r = failed_row(&meta, mode, kr);
+            r.notes = String::new();
+            r
         }
-        if mode == Mode::Smoke {
-            smoke_score = kr.result.as_ref().and_then(|r| r.holdout_score);
-        } else {
-            let res = kr.result.clone().expect("ok implies result");
-            let holdout = res.holdout_score.context("HK_RESULT without holdout_score")?;
-            let notes = format!("harness rerun of {src} ({reason}); code unchanged");
-            row = Some(finish(ws, &comp, &exp, &idea, Some(src), notes, Usage::default(), 0, kr, res, holdout, smoke_score)?);
+        KernelsOutcome::Scored { kr, res, holdout } => finish(ws, &comp, &meta, kr, res, holdout)?,
+    };
+    Ok(commit_row(ws, row, None)?.row)
+}
+
+// ---------- crash recovery ----------
+
+/// What reconcile did for one experiment.
+#[derive(Clone, Debug)]
+pub struct Reconciled {
+    pub exp: String,
+    pub idea_id: Option<String>,
+    /// The ledger row written (None when nothing new was written).
+    pub committed: Option<Committed>,
+    /// Requeued / marked done / skipped, for the log.
+    pub action: String,
+}
+
+/// Re-check every unresolved pending kernel and every `Running` idea after a restart:
+/// still running → wait and score; complete → collect and score; error/missing → failed row
+/// and the idea requeued with a note. Never writes a second ledger row for one exp.
+pub async fn reconcile(ws: &Ws) -> Result<Vec<Reconciled>> {
+    let open = pending_latest(ws)?.iter().any(|p| p.status == PendingStatus::Pending);
+    let running = crate::ideas::list(ws)?.iter().any(|i| i.status == IdeaStatus::Running);
+    let in_flight = !crate::objstep::in_flight(ws)?.is_empty();
+    if !open && !running && !in_flight {
+        return Ok(vec![]);
+    }
+    let kg = Kaggle::new()?;
+    reconcile_with(ws, &kg).await
+}
+
+pub(crate) async fn reconcile_with(ws: &Ws, kg: &Kaggle) -> Result<Vec<Reconciled>> {
+    let mut out = vec![];
+    let all = pending_latest(ws)?;
+    let open: Vec<PendingRec> = all.iter().filter(|p| p.status == PendingStatus::Pending).cloned().collect();
+    let mut handled: std::collections::HashSet<String> = Default::default();
+    // exact_objective: builds, verify and ingest kernels have per-experiment slugs
+    // (`hk-<slug>-<exp>-build|verify`), so each pending row maps to exactly one experiment;
+    // the objective state machine moves each forward (collect, verify, finish).
+    let comp = ops::load_comp(ws)?;
+    if crate::objective::is_objective(&comp) {
+        let flying: Vec<String> = crate::objstep::in_flight(ws)?.into_iter().map(|m| m.exp).collect();
+        for p in &open {
+            if matches!(p.mode.as_str(), "build" | "verify") && !flying.contains(&p.exp) {
+                // Already finished (ledger row) or abandoned: close the row.
+                append_pending_mode(ws, &p.exp, &p.mode, &p.kernel_ref, p.idea_id.as_deref(), PendingStatus::Failed, None, Some("no experiment in flight for this kernel".into()))?;
+            }
+        }
+        for c in crate::objstep::advance_all(ws, &comp, kg).await? {
+            handled.insert(c.row.exp.clone());
+            out.push(Reconciled { exp: c.row.exp.clone(), idea_id: c.idea_id.clone(), committed: Some(c), action: "objective experiment finished after restart".into() });
+        }
+        // Still in flight: the loop keeps moving them (not reported every tick).
+        for m in crate::objstep::in_flight(ws)? {
+            handled.insert(m.exp.clone());
         }
     }
-    let row = row.expect("loop sets row");
-    store::append_jsonl(&ws.ledger(), &row)?;
-    ops::event(ws, "step_done", json!({"exp": row.exp, "status": row.status, "holdout": row.holdout, "champion": row.champion}))?;
-    Ok(row)
+    for p in &open {
+        if matches!(p.mode.as_str(), "build" | "verify" | "ingest" | "reverify") {
+            continue;
+        }
+        if handled.contains(&p.exp) || exp_locked_by_other(ws, &p.exp) {
+            continue;
+        }
+        handled.insert(p.exp.clone());
+        let mode = if p.mode == "smoke" { Mode::Smoke } else { Mode::Full };
+        // A later push to the same kernel slot overwrote this version.
+        let superseded = all.iter().any(|q| q.kernel_ref == p.kernel_ref && q.ts > p.ts && q.exp != p.exp);
+        if ledger_has(ws, &p.exp)? || superseded {
+            let why = if superseded { "superseded by a later push" } else { "already in the ledger" };
+            append_pending(ws, &p.exp, mode, &p.kernel_ref, p.idea_id.as_deref(), PendingStatus::Failed, None, None, Some(why.into()))?;
+            if superseded && !ledger_has(ws, &p.exp)? {
+                out.push(fail_and_requeue(ws, &p.exp, p.idea_id.as_deref(), mode, &p.kernel_ref, "kernel version was overwritten before it was collected")?);
+            } else {
+                out.push(Reconciled { exp: p.exp.clone(), idea_id: p.idea_id.clone(), committed: None, action: why.into() });
+            }
+            continue;
+        }
+        out.push(resume_exp(ws, kg, p, mode).await?);
+    }
+    // Running ideas with no open kernel: interrupted during the worker phase (or after the
+    // ledger row but before the idea was closed).
+    for i in crate::ideas::list(ws)?.into_iter().filter(|i| i.status == IdeaStatus::Running) {
+        let Some(exp) = i.exp.clone() else {
+            crate::ideas::set_status(ws, &i.id, IdeaStatus::Queued, None, Some("requeued: harness restarted before the experiment started"))?;
+            out.push(Reconciled { exp: String::new(), idea_id: Some(i.id.clone()), committed: None, action: "requeued (not started)".into() });
+            continue;
+        };
+        if handled.contains(&exp) || exp_locked_by_other(ws, &exp) {
+            continue;
+        }
+        let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
+        if let Some(r) = rows.iter().rev().find(|r| r.exp == exp) {
+            if r.status == ExpStatus::Scored {
+                crate::ideas::set_status(ws, &i.id, IdeaStatus::Done, Some(&exp), Some(&outcome_text(r)))?;
+            } else {
+                crate::ideas::set_status(ws, &i.id, IdeaStatus::Queued, None, Some(&format!("requeued after restart: {exp} {:?}", r.status)))?;
+            }
+            out.push(Reconciled { exp, idea_id: Some(i.id.clone()), committed: None, action: "idea closed from ledger".into() });
+            continue;
+        }
+        let meta = load_meta(ws, &exp).unwrap_or(ExpMeta { exp: exp.clone(), idea: i.draft.text.clone(), idea_id: Some(i.id.clone()), ..Default::default() });
+        let row = base_row(&meta, ExpStatus::WorkerFailed, Some("interrupted by a harness restart during the worker phase".into()));
+        let c = commit_row(ws, row, Some(&i.id))?;
+        crate::ideas::set_status(ws, &i.id, IdeaStatus::Queued, None, Some(&format!("requeued: {exp} was interrupted by a harness restart")))?;
+        out.push(Reconciled { exp, idea_id: Some(i.id.clone()), committed: Some(c), action: "interrupted; requeued".into() });
+    }
+    if !out.is_empty() {
+        ops::event(ws, "reconciled", json!(out.iter().map(|r| json!({"exp": r.exp, "idea": r.idea_id, "action": r.action})).collect::<Vec<_>>()))?;
+    }
+    Ok(out)
+}
+
+pub fn outcome_text(r: &LedgerRow) -> String {
+    format!("{:?}{}", r.status, r.holdout.map(|h| format!(" holdout {h:.5}")).unwrap_or_default())
+}
+
+fn fail_and_requeue(ws: &Ws, exp: &str, idea_id: Option<&str>, mode: Mode, kref: &str, why: &str) -> Result<Reconciled> {
+    let meta = load_meta(ws, exp).unwrap_or(ExpMeta { exp: exp.into(), idea: "(unknown: meta.json missing)".into(), ..Default::default() });
+    let idea_id = idea_id.map(String::from).or(meta.idea_id.clone());
+    let status = if mode == Mode::Smoke { ExpStatus::SmokeFailed } else { ExpStatus::RunFailed };
+    let mut row = base_row(&meta, status, Some(format!("after restart: {why}")));
+    row.kernel_ref = Some(kref.into());
+    let c = commit_row(ws, row, idea_id.as_deref())?;
+    if let Some(id) = &idea_id {
+        crate::ideas::set_status(ws, id, IdeaStatus::Queued, None, Some(&format!("requeued after restart: {exp} {why}")))?;
+    }
+    Ok(Reconciled { exp: exp.into(), idea_id, committed: Some(c), action: format!("failed ({why}); requeued") })
+}
+
+async fn resume_exp(ws: &Ws, kg: &Kaggle, p: &PendingRec, mode: Mode) -> Result<Reconciled> {
+    let comp = ops::load_comp(ws)?;
+    let _lock = lock_exp(ws, &p.exp)?;
+    let mut meta = match load_meta(ws, &p.exp) {
+        Ok(m) => m,
+        Err(_) => ExpMeta { exp: p.exp.clone(), idea: "(unknown: meta.json missing)".into(), idea_id: p.idea_id.clone(), ..Default::default() },
+    };
+    if meta.idea_id.is_none() {
+        meta.idea_id = p.idea_id.clone();
+    }
+    let solution = std::fs::read_to_string(ws.exp_dir(&p.exp).join("solution.py")).unwrap_or_default();
+    let split = load_split(ws).ok();
+    println!("reconcile: {} {} kernel {}", p.exp, p.mode, p.kernel_ref);
+    match run_kernels(ws, &comp, kg, split.as_ref(), &mut meta, &solution, Some((mode, &p.kernel_ref))).await {
+        Ok(KernelsOutcome::Scored { kr, res, holdout }) => {
+            let row = finish(ws, &comp, &meta, kr, res, holdout)?;
+            let c = commit_row(ws, row, meta.idea_id.as_deref())?;
+            if let Some(id) = &meta.idea_id {
+                crate::ideas::set_status(ws, id, IdeaStatus::Done, Some(&p.exp), Some(&format!("{} (finished after restart)", outcome_text(&c.row))))?;
+            }
+            Ok(Reconciled { exp: p.exp.clone(), idea_id: meta.idea_id.clone(), committed: Some(c), action: "scored after restart".into() })
+        }
+        Ok(KernelsOutcome::Failed { mode, kr }) => {
+            let why = store::tail(&kr.error, 300);
+            fail_and_requeue(ws, &p.exp, meta.idea_id.as_deref(), mode, &kr.kernel_ref, &why)
+        }
+        Err(e) if !kjobs::is_transient_err(&e) => fail_and_requeue(ws, &p.exp, meta.idea_id.as_deref(), mode, &p.kernel_ref, &store::tail(&format!("{e:#}"), 300)),
+        // Transient CLI trouble: leave it pending for the next reconcile.
+        Err(e) => Ok(Reconciled { exp: p.exp.clone(), idea_id: meta.idea_id.clone(), committed: None, action: format!("left pending: {e:#}") }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn setup(root: &Path) -> Ws {
+        let ws = Ws { slug: "rc".into(), root: root.to_path_buf() };
+        for d in [ws.split_dir(), ws.work_dir(), ws.raw_dir(), ws.jobs_dir(), ws.cards_dir(), ws.runs_dir()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let comp = Comp {
+            slug: "rc".into(),
+            competition: "comp-x".into(),
+            metric: "accuracy".into(),
+            id_col: "id".into(),
+            target_cols: vec!["y".into()],
+            approved: true,
+            ..Default::default()
+        };
+        store::save_json(&ws.comp_json(), &comp).unwrap();
+        store::save_json(&ws.state_json(), &State { phase: "explore".into(), ..Default::default() }).unwrap();
+        std::fs::write(ws.split_dir().join("holdout_labels.csv"), "id,y\n1,1\n2,0\n3,1\n4,0\n").unwrap();
+        ws
+    }
+
+    /// Fake kaggle: the full kernel completed while the harness was down; the smoke kernel errored.
+    fn fake_kaggle(dir: &Path) -> PathBuf {
+        let fx = dir.join("fx");
+        std::fs::create_dir_all(fx.join("full")).unwrap();
+        std::fs::create_dir_all(fx.join("smoke")).unwrap();
+        let preds = "id,y\n1,1\n2,0\n3,1\n4,1\n";
+        std::fs::write(fx.join("full/hk_holdout_preds.csv"), preds).unwrap();
+        std::fs::write(fx.join("full/submission.csv"), "id,y\n10,1\n11,0\n").unwrap();
+        let res = json!({"exp": "e0001", "mode": "full", "ok": true, "holdout_score": 0.75,
+            "pred_hash": store::sha256_hex(preds.as_bytes()), "n_holdout": 4, "n_test": 2, "runtime_s": 1.0, "kit_sha": "k"});
+        let log = json!([{"stream_name": "stdout", "time": 1.0, "data": format!("training...\nHK_RESULT {res}\n")}]);
+        std::fs::write(fx.join("full/hk-rc-full.log"), log.to_string()).unwrap();
+        let elog = json!([{"stream_name": "stderr", "time": 1.0, "data": "Traceback: ValueError boom\n"}]);
+        std::fs::write(fx.join("smoke/hk-rc-smoke.log"), elog.to_string()).unwrap();
+        let script = dir.join("fake-kaggle");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+F={fx}
+case "$1 $2" in
+"kernels status")
+  case "$3" in
+    *full*) echo "$3 has status \"KernelWorkerStatus.COMPLETE\"" ;;
+    *) echo "$3 has status \"KernelWorkerStatus.ERROR\"" ;;
+  esac ;;
+"kernels output")
+  echo x >> "$F/calls-$(basename $3)"
+  case "$3" in
+    *full*) cp "$F"/full/* "$5"/ ;;
+    *) cp "$F"/smoke/* "$5"/ ;;
+  esac ;;
+*) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+"#,
+                fx = fx.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[tokio::test]
+    async fn reconcile_scores_completed_once_and_requeues_errored() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = setup(&d.path().join("ws"));
+        let bin = fake_kaggle(d.path());
+        let kg = Kaggle::with_bin("u", bin.to_str().unwrap());
+
+        // Two ideas were Running when the harness died: e0001 at its full kernel, e0002 at smoke.
+        let a = crate::ideas::add(&ws, IdeaDraft { text: "gradient boosting baseline".into(), ..Default::default() }, IdeaSource::User).unwrap().unwrap();
+        let b = crate::ideas::add(&ws, IdeaDraft { text: "a totally different neural approach".into(), ..Default::default() }, IdeaSource::User).unwrap().unwrap();
+        for (idea, exp, mode, kref) in [(&a, "e0001", Mode::Full, "u/hk-rc-full"), (&b, "e0002", Mode::Smoke, "u/hk-rc-smoke")] {
+            crate::ideas::set_status(&ws, &idea.id, IdeaStatus::Running, Some(exp), None).unwrap();
+            save_meta(&ws, &ExpMeta { exp: exp.into(), idea: idea.draft.text.clone(), idea_id: Some(idea.id.clone()), notes: "worker notes".into(), ..Default::default() }).unwrap();
+            std::fs::create_dir_all(ws.exp_dir(exp)).unwrap();
+            std::fs::write(ws.exp_dir(exp).join("solution.py"), "def fit_predict(): pass\n").unwrap();
+            append_pending(&ws, exp, mode, kref, Some(&idea.id), PendingStatus::Pending, None, None, None).unwrap();
+        }
+
+        let r = reconcile_with(&ws, &kg).await.unwrap();
+        assert_eq!(r.len(), 2, "{r:?}");
+        let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger()).unwrap();
+        assert_eq!(rows.len(), 2);
+        let r1 = rows.iter().find(|r| r.exp == "e0001").unwrap();
+        assert_eq!(r1.status, ExpStatus::Scored);
+        assert_eq!(r1.holdout, Some(0.75));
+        assert_eq!(r1.spot_check, Some(true));
+        assert!(r1.champion && r1.banked);
+        assert_eq!(r1.notes, "worker notes");
+        let r2 = rows.iter().find(|r| r.exp == "e0002").unwrap();
+        assert_eq!(r2.status, ExpStatus::SmokeFailed);
+        assert_eq!(crate::ideas::get(&ws, &a.id).unwrap().unwrap().status, IdeaStatus::Done);
+        let ib = crate::ideas::get(&ws, &b.id).unwrap().unwrap();
+        assert_eq!(ib.status, IdeaStatus::Queued);
+        assert!(ib.reason.unwrap().contains("restart"));
+        assert_eq!(context::load_state(&ws).unwrap().champion.unwrap().exp, "e0001");
+        assert_eq!(crate::bank::kept(&ws).unwrap().len(), 1);
+
+        // A second reconcile (another restart) finds nothing and writes nothing.
+        let r = reconcile_with(&ws, &kg).await.unwrap();
+        assert!(r.is_empty(), "{r:?}");
+        assert_eq!(store::read_jsonl::<LedgerRow>(&ws.ledger()).unwrap().len(), 2);
+        let calls = std::fs::read_to_string(d.path().join("fx/calls-hk-rc-full")).unwrap();
+        assert_eq!(calls.lines().count(), 1, "full output collected exactly once");
+
+        // commit_row itself refuses a duplicate exp.
+        let c = commit_row(&ws, r1.clone(), None).unwrap();
+        assert!(!c.appended);
+        assert_eq!(store::read_jsonl::<LedgerRow>(&ws.ledger()).unwrap().len(), 2);
+    }
+
+    /// Integration: synthetic workspace + fake public corpus. A copied solution is refused by the
+    /// provenance gate and an original one accepted; a public-twin candidate with the best holdout
+    /// is banked but not promoted (and can't be a parent); a non-twin candidate is promoted.
+    #[test]
+    fn public_work_gates_end_to_end() {
+        use crate::provenance::tests as pt;
+        use crate::twins::tests::{lcg, write};
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "pi".into(), root: d.path().join("ws") };
+        for dd in [ws.split_dir(), ws.work_dir(), ws.raw_dir(), ws.jobs_dir(), ws.cards_dir(), ws.runs_dir()] {
+            std::fs::create_dir_all(dd).unwrap();
+        }
+        let comp = Comp { slug: "pi".into(), competition: "comp-x".into(), metric: "auc".into(), id_col: "id".into(), target_cols: vec!["y".into()], approved: true, ..Default::default() };
+        store::save_json(&ws.comp_json(), &comp).unwrap();
+        store::save_json(&ws.state_json(), &State { phase: "explore".into(), ..Default::default() }).unwrap();
+        pt::fake_corpus(&ws, now());
+
+        // 1. Provenance gate: copy refused, original accepted.
+        for (exp, code) in [("e0001", pt::ORIGINAL.to_string()), ("e0002", pt::ORIGINAL.replace("C=0.3", "C=0.5")), ("e0003", pt::ORIGINAL.replace("max_iter=500", "max_iter=800")), ("e0009", pt::copied_solution())] {
+            std::fs::create_dir_all(ws.exp_dir(exp)).unwrap();
+            std::fs::write(ws.exp_dir(exp).join("solution.py"), code).unwrap();
+        }
+        let r = provenance::check_detail(&ws, &ws.exp_dir("e0009").join("solution.py")).unwrap().expect("copy refused");
+        assert!(r.message.contains("pub/titanic-lgbm-top"));
+        assert!(provenance::check_detail(&ws, &ws.exp_dir("e0001").join("solution.py")).unwrap().is_none());
+        // Idea texts that paste public code are refused at the gate.
+        let pasted = IdeaDraft {
+            text: "Port the feature block below into our pipeline".into(),
+            mechanism: "df['FarePerPerson'] = df['Fare'] / df['FamilySize']\ndf['Age'] = df.groupby(['Pclass', 'Title'])['Age'].transform(lambda s: s.fillna(s.median()))\ndf['AgeBin'] = pd.cut(df['Age'], bins=[0, 12, 20, 40, 120], labels=False)".into(),
+            test: "holdout gain above noise".into(),
+            ..Default::default()
+        };
+        let rej = crate::ideas::add(&ws, pasted, IdeaSource::Strategist).unwrap().unwrap_err();
+        assert!(rej.reason.contains("public code"), "{}", rej.reason);
+
+        // 2. Holdout labels; a public submission; three candidates.
+        let mut sd = 5u64;
+        let n = 1500;
+        let y: Vec<u8> = (0..n).map(|_| (lcg(&mut sd) > 0.5) as u8).collect();
+        let labels = ws.split_dir().join("holdout_labels.csv");
+        write(&labels, "id", "y", &y.iter().enumerate().map(|(i, l)| (format!("{i}"), format!("{l}"))).collect::<Vec<_>>());
+        let public: Vec<f64> = (0..800).map(|_| lcg(&mut sd)).collect();
+        let sub = crate::corpus::subs_dir(&ws).join("pub_titanic-lgbm-top.csv");
+        std::fs::create_dir_all(crate::corpus::subs_dir(&ws)).unwrap();
+        write(&sub, "id", "y", &public.iter().enumerate().map(|(i, v)| (format!("{}", 10_000 + i), format!("{v}"))).collect::<Vec<_>>());
+        let mut idx = crate::corpus::index(&ws).unwrap();
+        idx[0].sub_file = Some("pub_titanic-lgbm-top.csv".into());
+        store::save_json(&crate::corpus::kernels_dir(&ws).join("index.json"), &idx).unwrap();
+
+        let mut run = |exp: &str, strength: f64, test: Vec<f64>| -> Committed {
+            let out = ws.jobs_dir().join(exp).join("full").join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            let hp = out.join("hk_holdout_preds.csv");
+            write(&hp, "id", "y", &y.iter().enumerate().map(|(i, &l)| (format!("{i}"), format!("{}", l as f64 * strength + lcg(&mut sd)))).collect::<Vec<_>>());
+            write(&out.join("submission.csv"), "id", "y", &test.iter().enumerate().map(|(i, v)| (format!("{}", 10_000 + i), format!("{v}"))).collect::<Vec<_>>());
+            let holdout = crate::rescore::rescore("auc", "id", &comp.target_cols, &hp, &labels).unwrap();
+            let bytes = std::fs::read(&hp).unwrap();
+            let res: kernel::HkResult = serde_json::from_value(json!({"exp": exp, "mode": "full", "ok": true, "holdout_score": holdout, "pred_hash": store::sha256_hex(&bytes)})).unwrap();
+            let kr = KernelRun { ok: true, result: None, error: String::new(), log_tail: String::new(), log_text: String::new(), kernel_ref: format!("u/{exp}"), out_dir: out };
+            let meta = ExpMeta { exp: exp.into(), idea: format!("idea for {exp}"), started: Some(now()), ..Default::default() };
+            let row = finish(&ws, &comp, &meta, kr, res, holdout).unwrap();
+            commit_row(&ws, row, None).unwrap()
+        };
+        let mut s2 = 99u64;
+        let indep = |s: &mut u64| (0..800).map(|_| lcg(s)).collect::<Vec<f64>>();
+        let t1 = indep(&mut s2);
+        let c1 = run("e0001", 0.4, t1);
+        assert!(c1.row.champion && c1.row.family.as_deref().unwrap().starts_with("linear/"), "{:?}", c1.row.family);
+
+        // The twin: much better holdout, test predictions a monotone copy of the public submission.
+        let twin_test: Vec<f64> = public.iter().map(|v| v * 0.9 + 0.01).collect();
+        let c2 = run("e0002", 1.6, twin_test);
+        assert!(!c2.row.champion, "a public twin is never promoted");
+        assert!(c2.row.banked, "but it is banked (with a flag)");
+        assert!(crate::twins::is_twin(&ws, "e0002"));
+        let card: serde_json::Value = store::load_json(&ws.cards_dir().join("e0002.json")).unwrap();
+        assert_eq!(card["public_twin"]["class"], "twin", "{card}");
+        assert_eq!(card["acceptance"]["accept"], true, "the bootstrap alone would have promoted it: {card}");
+        assert_eq!(context::load_state(&ws).unwrap().champion.unwrap().exp, "e0001");
+        assert!(crate::bank::kept(&ws).unwrap().iter().any(|b| b.exp == "e0002"));
+        // It can't be a parent.
+        let child = IdeaDraft { text: "tune the e0002 model".into(), mechanism: "more trees reduce the variance here".into(), test: "holdout gain above noise".into(), parent: Some("e0002".into()), ..Default::default() };
+        let rej = crate::ideas::add(&ws, child, IdeaSource::Strategist).unwrap().unwrap_err();
+        assert!(rej.reason.contains("public twin"), "{}", rej.reason);
+
+        // A non-twin, clearly better candidate is promoted; blend value and family recorded.
+        let t3 = indep(&mut s2);
+        let c3 = run("e0003", 1.6, t3);
+        assert!(c3.row.champion, "{:?}", c3.row);
+        let a3 = crate::family::analysis_of(&ws, "e0003").unwrap().unwrap();
+        assert_eq!(a3.twin.as_ref().unwrap().class, "clear");
+        assert!(a3.blend_p.is_some() && a3.in_champion_family && a3.family_attempts >= 1, "{a3:?}");
+        assert!(a3.required_p.unwrap() >= crate::accept::MIN_P_BETTER);
+        let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger()).unwrap();
+        assert!(rows.iter().all(|r| r.family.is_some()));
+    }
+
+    #[test]
+    fn job_spec_enforces_the_source_allowlist() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = setup(d.path());
+        let mut comp = ops::load_comp(&ws).unwrap();
+        let ok = job_spec(&ws, &comp, "full", "print(1)".into()).unwrap();
+        assert_eq!(ok.competition_sources, vec!["comp-x"]);
+        let mut spec = ok.clone();
+        spec.dataset_sources = vec!["someone/extra-data".into()];
+        assert!(kjobs::check_sources(&spec, &comp.competition, &comp.allowed_sources).is_err());
+        comp.allowed_sources.push(AllowedSource { reference: "someone/extra-data".into(), kind: SourceKind::Dataset, licence: "CC0".into(), note: String::new() });
+        assert!(kjobs::check_sources(&spec, &comp.competition, &comp.allowed_sources).is_ok());
+        // Kind must match: a dataset entry does not allow a kernel source of the same ref.
+        spec.kernel_sources = vec!["someone/extra-data".into()];
+        assert!(kjobs::check_sources(&spec, &comp.competition, &comp.allowed_sources).is_err());
+        spec.kernel_sources.clear();
+        spec.competition_sources.push("other-comp".into());
+        assert!(kjobs::check_sources(&spec, &comp.competition, &comp.allowed_sources).is_err());
+    }
 }

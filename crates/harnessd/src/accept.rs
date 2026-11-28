@@ -21,6 +21,23 @@ pub struct Acceptance {
 /// Defaults for the holdout scorer.
 pub const BOOTSTRAP_B: usize = 2000;
 pub const MIN_P_BETTER: f64 = 0.8;
+/// Asymptote of the tightening acceptance threshold.
+pub const MAX_P_BETTER: f64 = 0.9;
+/// Promotion attempts within one family that halve the remaining distance to `MAX_P_BETTER`.
+pub const TIGHTEN_HALF_LIFE: f64 = 10.0;
+
+/// Required P(better) for a candidate in the champion's family after `attempts` promotion
+/// attempts in that family (docs/m1-s3.md "Acceptance"): many small promotions within one family
+/// overfit the holdout, so the bar rises from `MIN_P_BETTER` (0.8) toward `MAX_P_BETTER` (0.9):
+///
+///   p_req(k) = 0.9 − 0.1 · 0.5^(k / 10)
+///
+/// k = 0 → 0.800, 10 → 0.850, 20 → 0.875, 30 → 0.888, 50 → 0.897. Candidates from another family
+/// use the base 0.8. Pure.
+pub fn required_p_better(attempts: u32) -> f64 {
+    MAX_P_BETTER - (MAX_P_BETTER - MIN_P_BETTER) * 0.5f64.powf(attempts as f64 / TIGHTEN_HALF_LIFE)
+}
+
 /// Default minimum relative gain for deterministic scorers.
 pub const MIN_REL_EFFECT: f64 = 1e-4;
 
@@ -382,6 +399,22 @@ mod tests {
         let t0 = std::time::Instant::now();
         paired_bootstrap("accuracy", "id", &t(), &a, &b, &fx.labels, Direction::Max, 0.0, 0.8, BOOTSTRAP_B, 1).unwrap();
         eprintln!("accuracy bootstrap 2000x4000: {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn tightening_threshold() {
+        assert!((required_p_better(0) - 0.8).abs() < 1e-12);
+        assert!((required_p_better(10) - 0.85).abs() < 1e-12);
+        assert!((required_p_better(20) - 0.875).abs() < 1e-12);
+        let mut prev = 0.0;
+        for k in 0..200 {
+            let p = required_p_better(k);
+            assert!(p >= prev && p < MAX_P_BETTER, "monotone and below the asymptote");
+            prev = p;
+        }
+        assert!(required_p_better(200) > 0.8999);
+        // A candidate at P(better) 0.86 passes early in a family, not after 20 attempts.
+        assert!(0.86 >= required_p_better(5) && 0.86 < required_p_better(20));
     }
 
     #[test]

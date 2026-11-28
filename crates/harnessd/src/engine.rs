@@ -76,6 +76,10 @@ pub struct WorkerOutcome {
     pub transcript: PathBuf,
     /// Set when the fail-closed init check killed the worker.
     pub init_violation: Option<String>,
+    /// Context size (input + cache read + cache creation tokens) of the last model call.
+    pub last_context_tokens: u64,
+    /// When the worker process ended (for the resume-vs-restart decision).
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Env vars copied from the hk process into the jail (if set). Everything else is dropped,
@@ -137,6 +141,7 @@ pub fn worker_env() -> Vec<(String, String)> {
     env.extend(
         ENV_FORCED
             .iter()
+            .chain(crate::mcp::WORKER_ENV_EXTRA.iter())
             .map(|(k, v)| (k.to_string(), v.to_string())),
     );
     env
@@ -253,6 +258,8 @@ pub fn settings_json(spec: &WorkerSpec) -> Value {
         }
         hooks.insert(ev.to_string(), json!([entry]));
     }
+    // Re-read refusal, loop detection and web/paper read budgets (token-efficiency P0).
+    hooks.insert("PreToolUse".into(), json!([crate::mcp::pretool_hook_entry(&spec.hook_exe, &spec.socket)]));
     json!({
         "permissions": { "defaultMode": "dontAsk", "allow": allow, "deny": deny },
         "hooks": hooks,
@@ -278,12 +285,14 @@ enum Mount {
     Hide(PathBuf),
     Bind(PathBuf),
     RoBind(PathBuf),
+    /// Read-only bind of `.0` at `.1` (Python 3.13 for `$HK_PY`, when its path goes through a symlink).
+    RoBindTo(PathBuf, PathBuf),
 }
 
 impl Mount {
     fn path(&self) -> &Path {
         match self {
-            Mount::Hide(p) | Mount::Bind(p) | Mount::RoBind(p) => p,
+            Mount::Hide(p) | Mount::Bind(p) | Mount::RoBind(p) | Mount::RoBindTo(_, p) => p,
         }
     }
     fn rank(&self) -> u8 {
@@ -350,6 +359,13 @@ pub fn build_command(spec: &WorkerSpec, session_id: &str) -> (String, Vec<String
         mounts.push(Mount::Bind(p.to_path_buf()));
     }
     mounts.push(Mount::RoBind(spec.hook_exe.clone()));
+    // Python 3.13 for exact-objective local checks, exposed as $HK_PY (read-only).
+    let py = crate::py::resolve();
+    for (src, dst) in py.iter().flat_map(|p| p.binds.iter()) {
+        if src.exists() {
+            mounts.push(Mount::RoBindTo(src.clone(), dst.clone()));
+        }
+    }
     mounts.sort_by_key(|m| (m.path().components().count(), m.rank()));
     let mut ro_tmpfs: Vec<String> = Vec::new();
     for m in &mounts {
@@ -365,6 +381,7 @@ pub fn build_command(spec: &WorkerSpec, session_id: &str) -> (String, Vec<String
             }
             Mount::Bind(_) => a.extend(["--bind".into(), p.clone(), p]),
             Mount::RoBind(_) => a.extend(["--ro-bind".into(), p.clone(), p]),
+            Mount::RoBindTo(src, _) => a.extend(["--ro-bind".into(), ps(src), p]),
         }
     }
     // Hidden tmpfs dirs become read-only once the binds inside them are in place, so the worker
@@ -384,6 +401,9 @@ pub fn build_command(spec: &WorkerSpec, session_id: &str) -> (String, Vec<String
     a.push("--clearenv".into());
     for (k, v) in worker_env() {
         a.extend(["--setenv".into(), k, v]);
+    }
+    if let Some(p) = &py {
+        a.extend(["--setenv".into(), "HK_PY".into(), ps(&p.python)]);
     }
     if !gpu_on {
         a.extend(["--setenv".into(), "CUDA_VISIBLE_DEVICES".into(), "".into()]);
@@ -532,7 +552,17 @@ pub fn parse_rate_limit(ev: &Value) -> Option<RateLimit> {
             .to_string(),
         five_hour: win("five_hour"),
         seven_day: win("seven_day"),
-        resets_at: info.get("resetsAt").and_then(Value::as_i64),
+        resets_at: info
+            .get("unifiedWindows")
+            .and_then(|u| u.get("five_hour"))
+            .and_then(|x| x.get("resetsAt"))
+            .and_then(Value::as_i64)
+            .or_else(|| info.get("resetsAt").and_then(Value::as_i64)),
+        seven_day_resets_at: info
+            .get("unifiedWindows")
+            .and_then(|u| u.get("seven_day"))
+            .and_then(|x| x.get("resetsAt"))
+            .and_then(Value::as_i64),
     })
 }
 
@@ -761,6 +791,7 @@ pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
     let mut got_result = false;
     let mut timed_out = false;
     let mut violation: Option<String> = None;
+    let mut ceiling_hit: Option<u64> = None;
     let mut wait_until = deadline;
 
     loop {
@@ -793,6 +824,20 @@ pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
                     break;
                 }
             }
+            (Some("assistant"), _) => {
+                if let Some(u) = ev.get("message").and_then(|m| m.get("usage")) {
+                    let g = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    let ctx_tokens = g("input_tokens") + g("cache_read_input_tokens") + g("cache_creation_input_tokens");
+                    if ctx_tokens > 0 {
+                        out.last_context_tokens = ctx_tokens;
+                    }
+                    // Context ceiling owned by the harness: stop and restart from a checkpoint.
+                    if crate::checkpoint::over_ceiling(&spec.role, ctx_tokens) {
+                        ceiling_hit = Some(ctx_tokens);
+                        break;
+                    }
+                }
+            }
             (Some("rate_limit_event"), _) => {
                 if let Some(rl) = parse_rate_limit(&ev) {
                     out.rate_limit = Some(rl);
@@ -808,7 +853,7 @@ pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
     }
 
     let limit_hit = limit_kill.lock().unwrap().clone();
-    if violation.is_some() || timed_out || limit_hit.is_some() {
+    if violation.is_some() || timed_out || limit_hit.is_some() || ceiling_hit.is_some() {
         kill_tree(&mut child).await;
     } else {
         match tokio::time::timeout_at(
@@ -831,7 +876,12 @@ pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
 
     watchdog.abort();
     crate::limits::stop(&unit).await;
-    if let Some(why) = limit_hit {
+    out.ended_at = Some(chrono::Utc::now());
+    if let Some(t) = ceiling_hit {
+        out.is_error = true;
+        out.subtype = "context_ceiling".into();
+        out.result_text = format!("stopped at the context ceiling ({t} tokens); the harness restarts from a checkpoint");
+    } else if let Some(why) = limit_hit {
         out.is_error = true;
         out.subtype = "limit_exceeded".into();
         out.result_text = format!("worker killed by the local compute limits: {why}");

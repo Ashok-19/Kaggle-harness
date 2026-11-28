@@ -4,7 +4,7 @@
 //! that only a child process runs), then the objective cell's `main`.
 
 use crate::model::Comp;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
@@ -18,12 +18,39 @@ pub const RUN_LOCAL_OBJECTIVE: &str = include_str!("../../../kit/run_local_objec
 /// The Quantum (google-verifiable-quantum-circuit-compilation) evaluator; copied into the workspace
 /// at onboarding (`comps/<slug>/evaluator/evaluator.py`), which is the copy that scores runs.
 pub const QUANTUM_EVALUATOR: &str = include_str!("../../../kit/evaluators/quantum.py");
+/// Build kernels of exact-objective experiments (agent code in a child process, no evaluator).
+pub const BUILD_CELL: &str = include_str!("../../../kit/build_cell.py");
+/// Harness-side verification / extraction / assembly (desktop and Kaggle verify kernels).
+pub const OBJECTIVE_TOOL: &str = include_str!("../../../kit/objective_tool.py");
+
+/// Evaluator source shipped with the harness, by name (`hk comp new --evaluator <name>`).
+pub fn builtin_evaluator(name: &str) -> Option<&'static str> {
+    match name {
+        "quantum" => Some(QUANTUM_EVALUATOR),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     Smoke,
     Full,
+    /// exact_objective build kernel (agent code only).
+    Build,
+    /// exact_objective verify kernel (harness code only).
+    Verify,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Smoke => "smoke",
+            Mode::Full => "full",
+            Mode::Build => "build",
+            Mode::Verify => "verify",
+        }
+    }
 }
 
 /// Parsed `HK_RESULT {json}` line printed by the score cell.
@@ -118,10 +145,7 @@ fn py_str(s: &str) -> String {
 }
 
 pub fn assemble_experiment(comp: &Comp, split: &Split, exp: &str, mode: Mode, solution: &str) -> Result<String> {
-    let mode_s = match mode {
-        Mode::Smoke => "smoke",
-        Mode::Full => "full",
-    };
+    let mode_s = mode.as_str();
     let cfg = config_value(comp, split, exp, mode_s)?.to_string();
     let sha = kit_sha();
     Ok(format!(
@@ -205,6 +229,16 @@ pub fn objective_kit_sha() -> String {
 
 fn objective_config(comp: &Comp, evaluator_src: &str, exp: &str, mode: &str, opts: &ObjectiveOpts) -> Value {
     let budget = if mode == "smoke" { OBJECTIVE_SMOKE_BUDGET_S } else { TIME_BUDGET_S };
+    let mut v = objective_config_inner(comp, evaluator_src, exp, mode, opts, budget);
+    if let Some(o) = &comp.objective {
+        // The one salt workers may know (never an audit salt).
+        v["score_salt"] = json!(o.score_salt);
+        v["tasks"] = json!(o.tasks);
+    }
+    v
+}
+
+fn objective_config_inner(comp: &Comp, evaluator_src: &str, exp: &str, mode: &str, opts: &ObjectiveOpts, budget: u64) -> Value {
     json!({
         "competition": comp.competition,
         "slug": comp.slug,
@@ -247,10 +281,7 @@ pub fn assemble_objective_with(
     solution: &str,
     opts: &ObjectiveOpts,
 ) -> Result<String> {
-    let mode_s = match mode {
-        Mode::Smoke => "smoke",
-        Mode::Full => "full",
-    };
+    let mode_s = mode.as_str();
     let cfg = objective_config(comp, evaluator_src, exp, mode_s, opts).to_string();
     Ok(format!(
         r#"# === hk config ===
@@ -276,6 +307,90 @@ _hk_main(_HK_KIT_SRC, _HK_SOLUTION_SRC, _HK_EVAL_SRC)
         eval = py_str(evaluator_src),
         cell = py_str(OBJECTIVE_CELL),
         sol = py_str(solution),
+    ))
+}
+
+// ---------------------------------------------------------------- build / verify kernels
+
+/// Config of a build kernel: what the child process and the build cell see. No salts besides
+/// the score salt, no evaluator, no fallback.
+pub fn build_config(comp: &Comp, exp: &str, task: &str) -> Result<Value> {
+    let o = comp.objective.as_ref().context("not an exact_objective competition (no objective config)")?;
+    Ok(json!({
+        "competition": comp.competition,
+        "slug": comp.slug,
+        "scorer": "exact_objective",
+        "metric": comp.metric,
+        "direction": comp.direction,
+        "exp": exp,
+        "mode": "build",
+        "seed": comp.seed,
+        "kit_sha": build_kit_sha(),
+        "time_budget_s": o.build_budget_s,
+        "tasks": o.tasks,
+        "target_tasks": [task],
+        "score_salt": o.score_salt,
+        "max_candidates": o.max_candidates,
+        "layout": o.layout,
+        "comp_markers": o.comp_markers,
+    }))
+}
+
+/// Hash of the kit plus the build cell (the harness code a build kernel runs).
+pub fn build_kit_sha() -> String {
+    let mut h = Sha256::new();
+    h.update(KIT_SRC.as_bytes());
+    h.update(BUILD_CELL.as_bytes());
+    hex::encode(h.finalize())
+}
+
+/// Build kernel: config, kit (for the child), build cell, agent solution (a string only the child
+/// process runs), then the build cell's `main`.
+pub fn assemble_build(comp: &Comp, exp: &str, task: &str, solution: &str) -> Result<String> {
+    let cfg = build_config(comp, exp, task)?.to_string();
+    Ok(format!(
+        r#"# === hk config ===
+import json
+HK_CONFIG = json.loads({cfg})
+# === hk_kit (written to a private dir for the build process) ===
+_HK_KIT_SRC = {kit}
+# === hk build cell ===
+_HK_BUILD_SRC = {cell}
+_hk_bc = {{"__name__": "hk_build_cell", "HK_CONFIG": HK_CONFIG}}
+exec(compile(_HK_BUILD_SRC, "build_cell.py", "exec"), _hk_bc)
+_hk_main = _hk_bc.pop("main")
+# === agent solution (run only by the build child process, never in this one) ===
+_HK_SOLUTION_SRC = {sol}
+# === hk build cell: run ===
+_hk_main(_HK_KIT_SRC, _HK_SOLUTION_SRC)
+"#,
+        cfg = py_str(&cfg),
+        kit = py_str(KIT_SRC),
+        cell = py_str(BUILD_CELL),
+        sol = py_str(solution),
+    ))
+}
+
+/// Verify kernel (harness code only): config (with the verify plan, audit salts included: the
+/// kernel is private and its code never reaches a worker), the pinned evaluator and the tool.
+pub fn assemble_verify(evaluator_src: &str, cfg: &Value) -> Result<String> {
+    let cfg = cfg.to_string();
+    Ok(format!(
+        r#"# === hk verify config ===
+import json
+HK_CONFIG = json.loads({cfg})
+# === hk evaluator {esha} ===
+_HK_EVAL_SRC = {eval}
+# === hk objective tool ===
+_HK_TOOL_SRC = {tool}
+_hk_t = {{"__name__": "hk_objective_tool", "HK_KERNEL": True}}
+exec(compile(_HK_TOOL_SRC, "objective_tool.py", "exec"), _hk_t)
+_hk_t["kernel_main"](HK_CONFIG, _HK_EVAL_SRC)
+"#,
+        cfg = py_str(&cfg),
+        esha = sha256_hex(evaluator_src),
+        eval = py_str(evaluator_src),
+        tool = py_str(OBJECTIVE_TOOL),
     ))
 }
 
@@ -349,6 +464,7 @@ mod tests {
             out_of_scope: vec![],
             roles: Roles::default(),
             approved: false,
+            ..Comp::default()
         }
     }
 
@@ -532,7 +648,7 @@ def task_artifacts(root, task):
 def reference_artifacts(comp_dir, task):
     base = os.path.join(comp_dir, "sample_submission")
     return base, task_artifacts(base, task)
-def evaluate(out_dir, tasks=None, *, mode="full", salts=None, fallback=None, reference_costs=None, comp_dir=None):
+def evaluate(out_dir, tasks=None, *, mode="full", salts=None, fallback=None, reference_costs=None, comp_dir=None, workers=None):
     fallback = fallback or {}
     tasks = [t for t in TASKS if task_artifacts(out_dir, t)] if tasks is None else tasks
     res = {"components": {}, "errors": [], "valid": False, "score": None, "data_sha": "fake", "mode": mode}
@@ -732,6 +848,69 @@ def build(out_dir, tasks=None):
         std::fs::write(t.join("work/e0001/solution.py"), "def build(out_dir):\n    pass\n").unwrap();
         let log = run_py(&["_sample/run_local.py", "e0001/solution.py"], &w, &w, &w);
         assert!(log.contains("LOCAL_CHECK FAILED"), "{log}");
+    }
+
+    /// Build kernels: agent code in a child, candidates staged, hashed and zipped; no evaluator;
+    /// the child's config holds the score salt only; links and too many candidates are refused.
+    #[test]
+    fn build_kernel_stages_candidates_without_evaluator() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let (input, work) = (t.join("input"), t.join("work"));
+        std::fs::create_dir_all(input.join("comp-q/sample_submission")).unwrap();
+        std::fs::create_dir_all(input.join("comp-q/verifiers")).unwrap();
+        std::fs::write(input.join("comp-q/sample_submission/a.txt"), "100").unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let mut c = obj_comp();
+        c.objective = Some(crate::objective::tests::obj_cfg());
+        let sol = r#"
+import hk, os, json
+def build(out_dir, tasks=None):
+    assert tasks == ["a"] and hk.MODE == "build" and hk.time_left() > 0
+    cfg = open(os.path.join(os.path.dirname(hk.__file__), "hk_config.json")).read()
+    assert "audit" not in cfg and "fallback" not in cfg and "evaluator" not in cfg, cfg
+    assert json.loads(cfg)["score_salt"].startswith("score-salt")
+    assert open(hk.comp_path("sample_submission", "a.txt")).read() == "100"
+    for k, v in (("c0", "60"), ("c1", "55"), ("c2", "60")):
+        os.makedirs(os.path.join(out_dir, k))
+        open(os.path.join(out_dir, k, "a.txt"), "w").write(v)
+    open(os.path.join(out_dir, "c1", "b.txt"), "w").write("1")
+    json.dump({"c0": 58.0, "c1": {"a": 54.0}}, open(os.path.join(out_dir, "proxy_costs.json"), "w"))
+"#;
+        let script = assemble_build(&c, "e0007", "a", sol).unwrap();
+        assert!(!script.contains("_HK_EVAL_SRC") && !script.contains("def evaluate("), "no evaluator in a build kernel");
+        let (r, log) = run_obj(t, &script);
+        assert!(r.ok, "{log}");
+        assert_eq!(r.mode, Mode::Build);
+        let man: Value = serde_json::from_slice(&std::fs::read(work.join("hk_artifacts/manifest.json")).unwrap()).unwrap();
+        assert_eq!(man["exp"], "e0007");
+        let cands = man["candidates"].as_array().unwrap();
+        // c2 duplicates c0 (same bytes): verified once. Other tasks than the target are ignored.
+        assert_eq!(cands.len(), 2, "{man}");
+        assert!(cands.iter().all(|x| x["task"] == "a"));
+        assert_eq!(cands[0]["proxy_cost"], 58.0);
+        assert_eq!(cands[1]["proxy_cost"], 54.0);
+        for x in cands {
+            let z = work.join("hk_artifacts").join(x["zip"].as_str().unwrap());
+            assert_eq!(crate::store::sha256_hex(&std::fs::read(&z).unwrap()), x["zip_sha256"].as_str().unwrap());
+            assert_eq!(zip_names(&z), vec!["a.txt"]);
+        }
+        assert!(!work.join("submission.zip").exists(), "no submission.zip from a build kernel");
+        // Refusals: a symlinked artifact; more than max_candidates.
+        let bad_link = "import os, hk
+def build(out_dir, tasks=None):
+    os.symlink(hk.comp_path('sample_submission', 'a.txt'), os.path.join(out_dir, 'a.txt'))
+";
+        let (r, _) = run_obj(t, &assemble_build(&c, "e0008", "a", bad_link).unwrap());
+        assert!(!r.ok && r.error.as_deref().unwrap().contains("regular file"), "{r:?}");
+        let too_many = "import os
+def build(out_dir, tasks=None):
+    for k in range(4):
+        os.makedirs(os.path.join(out_dir, 'c%d' % k))
+        open(os.path.join(out_dir, 'c%d' % k, 'a.txt'), 'w').write(str(k))
+";
+        let (r, _) = run_obj(t, &assemble_build(&c, "e0009", "a", too_many).unwrap());
+        assert!(!r.ok && r.error.as_deref().unwrap().contains("at most 3"), "{r:?}");
     }
 
     /// The Quantum onboarding check: `build` copies the sample submission. Writes the smoke and

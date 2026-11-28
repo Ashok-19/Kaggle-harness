@@ -130,6 +130,26 @@ pub fn gate_check(ws: &Ws, draft: &IdeaDraft, source: IdeaSource) -> Result<Opti
             evidence: vec![],
         }));
     }
+    // Public work (docs/m1-s3.md): a public twin is never a parent; ideas never carry public code.
+    let ideas_only = crate::ops::load_comp(ws).map(|c| crate::provenance::ideas_only(&c)).unwrap_or(true);
+    if let Some(p) = draft.parent.as_deref().filter(|p| !p.is_empty()) {
+        if ideas_only && crate::twins::is_twin(ws, p) {
+            return Ok(Some(Rejection {
+                reason: format!("parent {p} is a public twin (its predictions match a public submission): it can't be a parent; build from our own work"),
+                evidence: vec![format!("{p}: see its result card, `public_twin`")],
+            }));
+        }
+    }
+    if ideas_only && !matches!(source, IdeaSource::User | IdeaSource::Harness) {
+        let all = format!("{}\n{}\n{}", draft.text, draft.mechanism, draft.test);
+        if let Some(r) = crate::provenance::check_idea_text(ws, &all)? {
+            return Ok(Some(Rejection { reason: format!("public code: {r}"), evidence: vec![] }));
+        }
+    }
+    // Harness ideas (ablation-first) are generated per champion; similarity checks don't apply.
+    if source == IdeaSource::Harness {
+        return Ok(None);
+    }
     // User ideas are never refused by tombstones (add() attaches a warning instead), but an
     // exact repeat of a queued or finished idea is still a duplicate.
     if source != IdeaSource::User {

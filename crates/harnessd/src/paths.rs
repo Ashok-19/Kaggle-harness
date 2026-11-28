@@ -98,3 +98,16 @@ pub fn validate_slug(slug: &str) -> Result<()> {
 pub fn ensure_dir(p: &Path) -> Result<()> {
     std::fs::create_dir_all(p).with_context(|| format!("create {}", p.display()))
 }
+
+/// Worker jails hide the whole home directory (ssh keys, gh/git credentials, cloud configs,
+/// browser profiles, keyrings, other projects) and re-expose only what a worker needs,
+/// read-only: the claude binary, user-installed tools and Python packages.
+/// `~/.claude` and `~/.claude.json` are bound read-write by the engine itself.
+pub fn home_ro_allowlist() -> Vec<PathBuf> {
+    let h = home_dir();
+    [".local/share/claude", ".local/bin", ".local/lib"]
+        .iter()
+        .map(|p| h.join(p))
+        .filter(|p| p.exists())
+        .collect()
+}

@@ -21,10 +21,13 @@ Interface every hk evaluator provides (the objective score cell relies only on t
     task_artifacts(root, task) -> [relative paths]      files of `task` present under root
     reference_artifacts(comp_dir, task) -> (base_dir, [relative paths])
     evaluate(out_dir, tasks=None, *, mode="full", salts=None, fallback=None,
-             reference_costs=None, comp_dir=None) -> {"score", "components", "valid", "errors", ...}
+             reference_costs=None, comp_dir=None, workers=None) -> {"score", "components", "valid", "errors", ...}
+    LAYOUT, describe(), check_files(root, tasks), unpack_submission(zip, dest), validate_zip(zip),
+    sha_files(root, rels)                               (used by the harness's objective tools)
 
 Requires Python 3.13 (kickmix.so is built for the Kaggle image's CPython 3.13), numpy and scipy.
-CLI: python quantum.py OUT_DIR [--tasks invsqrt,dfthcsos] [--mode smoke|full] [--comp-dir D] [--salt S]
+CLI: python quantum.py OUT_DIR [--tasks invsqrt,dfthcsos] [--mode smoke|full] [--comp-dir D] [--salt S] [--workers N]
+     python quantum.py --describe
 """
 import hashlib
 import json
@@ -74,9 +77,22 @@ _ERRORS = (AssertionError, ValueError, RuntimeError, KeyError, OSError, EOFError
 
 # ---------------------------------------------------------------- locating the competition data
 
+def _kickmix_installed():
+    import importlib.util
+    try:
+        return importlib.util.find_spec("kickmix") is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def find_comp_dir(root=None):
-    """The competition data directory (holding kickmix/ and verifiers/)."""
+    """The competition data directory (holding verifiers/, and kickmix/ unless kickmix is installed).
+
+    Two layouts: the original one (kickmix/kickmix.so next to verifiers/) and the one announced for
+    when kickmix moves to PyPI (verifiers/ only, kickmix importable from site-packages).
+    """
     cands = [root, os.environ.get("HK_COMP_DIR"), os.environ.get("HK_INPUT_DIR"), "/kaggle/input"]
+    pypi = None
     for base in [c for c in cands if c]:
         base = pathlib.Path(base)
         if (base / "verifiers" / "invsqrt").is_dir() and (base / "kickmix").is_dir():
@@ -85,11 +101,16 @@ def find_comp_dir(root=None):
             continue
         for d, dirs, _files in os.walk(base):
             depth = len(pathlib.Path(d).relative_to(base).parts)
-            if "verifiers" in dirs and "kickmix" in dirs and (pathlib.Path(d) / "verifiers" / "invsqrt").is_dir():
-                return d
+            if "verifiers" in dirs and (pathlib.Path(d) / "verifiers" / "invsqrt").is_dir():
+                if "kickmix" in dirs:
+                    return d
+                pypi = pypi or d
             if depth >= 4:
                 dirs[:] = []
-    raise FileNotFoundError("competition data (kickmix/ and verifiers/) not found under %s" % [c for c in cands if c])
+    if pypi and _kickmix_installed():
+        return pypi
+    raise FileNotFoundError("competition data (verifiers/, with kickmix/ or an installed kickmix) not found under %s"
+                            % [c for c in cands if c])
 
 
 _MODS = {}
@@ -100,7 +121,7 @@ def _modules(comp_dir):
         return _MODS[comp_dir]
     for sub in ("verifiers", "kickmix"):
         p = os.path.join(comp_dir, sub)
-        if p not in sys.path:
+        if os.path.isdir(p) and p not in sys.path:
             sys.path.insert(0, p)
     try:
         import kickmix
@@ -131,14 +152,42 @@ def data_sha(comp_dir):
     h = hashlib.sha256()
     base = pathlib.Path(comp_dir)
     files = sorted(p for p in (base / "verifiers").rglob("*") if p.is_file() and p.suffix in (".py", ".npz", ".md"))
-    files.append(base / "kickmix" / "kickmix.so")
+    so = base / "kickmix" / "kickmix.so"
+    if so.is_file():
+        files.append(so)
     for p in files:
         h.update(str(p.relative_to(base)).encode() + b"\0")
         h.update(hashlib.sha256(p.read_bytes()).digest())
+    if not so.is_file():
+        # PyPI layout: the installed kickmix module's own file pins the simulator.
+        import kickmix
+        f = pathlib.Path(kickmix.__file__)
+        h.update(b"kickmix:" + f.name.encode() + b"\0")
+        h.update(hashlib.sha256(f.read_bytes()).digest())
     return h.hexdigest()
 
 
 # ---------------------------------------------------------------- artifact layout
+
+# Every task's files in the submission layout, as globs relative to the submission root (the
+# build kernel stages candidates with these, without importing anything else from here).
+LAYOUT = {
+    "invsqrt": ["invsqrt.kmb", "invsqrt.kmx"],
+    "dqi": ["dqi.kmb", "dqi.kmx"],
+    "dfthcsos": ["dfthcsos/angle_k_*.kmb", "dfthcsos/angle_k_*.kmx", "dfthcsos/submission.npz"],
+}
+# Most registers per circuit (the metric's limits): invsqrt's x, dqi's S_i and E_j, dfthcsos QUBIT_CAP.
+REGISTER_LIMITS = {"invsqrt": 1, "dqi": 4165, "dfthcsos": 128}
+# Directories the competition data root holds (the build kernel finds the data by these).
+COMP_MARKERS = ("verifiers", "sample_submission")
+
+
+def describe():
+    """The evaluator's static facts, for onboarding (no competition data or kickmix needed)."""
+    return {"tasks": list(TASKS), "direction": DIRECTION, "reference_costs": dict(REFERENCE_COSTS),
+            "default_salt": DEFAULT_SALT, "eval_seconds": dict(EVAL_SECONDS), "layout": LAYOUT,
+            "register_limits": REGISTER_LIMITS, "comp_markers": list(COMP_MARKERS)}
+
 
 def task_artifacts(root, task):
     """Relative paths of `task`'s files directly under `root` (the submission layout); [] if none."""
@@ -221,12 +270,16 @@ def _one(root, task):
 
 # ---------------------------------------------------------------- per-task verification
 
-def _verify_invsqrt(m, root, salt, smoke):
+def _load_invsqrt(m, root):
+    return read_circuit(m["km"], _one(root, "invsqrt"), 1)
+
+
+def _verify_invsqrt(m, root, salt, smoke, workers=None):
     v = m["invsqrt"]
-    circuit = read_circuit(m["km"], _one(root, "invsqrt"), 1)
+    circuit = _load_invsqrt(m, root)
     spec = v.ProblemSpecInvSqrt.for_n_p(10)
     if not smoke:
-        return v.verify(circuit, spec, salt=salt)
+        return v.verify(circuit, spec, salt=salt, max_workers=workers)
     import dataclasses
     import numpy as np
 
@@ -242,19 +295,29 @@ def _verify_invsqrt(m, root, salt, smoke):
     orig = v.sample_shots
     v.sample_shots = strided
     try:
-        return v.verify(circuit, _SmokeSpec(**dataclasses.asdict(spec)), salt=salt)
+        return v.verify(circuit, _SmokeSpec(**dataclasses.asdict(spec)), salt=salt, max_workers=workers)
     finally:
         v.sample_shots = orig
 
 
-def _verify_dqi(m, root, salt, smoke):
+def _dqi_spec(m, smoke):
     v = m["dqi"]
-    spec = v.ProblemSpecDQI.benchmark_instance(num_shots=SMOKE_DQI_SHOTS if smoke else v.DEFAULT_NUM_SHOTS)
+    return v.ProblemSpecDQI.benchmark_instance(num_shots=SMOKE_DQI_SHOTS if smoke else v.DEFAULT_NUM_SHOTS)
+
+
+def _load_dqi(m, root):
+    spec = _dqi_spec(m, False)
+    return read_circuit(m["km"], _one(root, "dqi"), spec.n + spec.m)
+
+
+def _verify_dqi(m, root, salt, smoke, workers=None):
+    v = m["dqi"]
+    spec = _dqi_spec(m, smoke)
     circuit = read_circuit(m["km"], _one(root, "dqi"), spec.n + spec.m)
-    return v.verify(circuit, spec, salt=salt)
+    return v.verify(circuit, spec, salt=salt, max_workers=workers)
 
 
-def _verify_dfthcsos(m, root, salt, smoke):
+def _load_dfthcsos(m, root):
     v = m["dfthcsos"]
     rels = task_artifacts(root, "dfthcsos")
     angle = {pathlib.PurePath(r).stem: r for r in rels if not r.endswith("submission.npz")}
@@ -274,11 +337,143 @@ def _verify_dfthcsos(m, root, salt, smoke):
         raise ValueError("the dfthcsos verifier reads %s, which npz_spec must cover exactly" % (m["keys"],))
     npz = read_npz(_regular(root, "dfthcsos/submission.npz"), npz_spec)
     edges = npz.pop("tree_edges")
+    return circuits, npz, edges
+
+
+def _verify_dfthcsos(m, root, salt, smoke, workers=None):
+    v = m["dfthcsos"]
+    circuits, npz, edges = _load_dfthcsos(m, root)
     spa = SMOKE_DFTHCSOS_SHOTS_PER_ADDRESS if smoke else v.SHOTS_PER_ADDRESS
     return v.verify(circuits, npz, edges, salt=salt, shots_per_address=spa)
 
 
 _VERIFY = {"invsqrt": _verify_invsqrt, "dqi": _verify_dqi, "dfthcsos": _verify_dfthcsos}
+_LOAD = {"invsqrt": _load_invsqrt, "dqi": _load_dqi, "dfthcsos": _load_dfthcsos}
+
+
+def check_files(root, tasks=None, comp_dir=None):
+    """The metric's file-level checks (no simulation) for `tasks` laid out under `root`.
+
+    Regular files only, the allowed instruction set, qubit/bit id and register limits, named
+    registers, the dfthcsos stem rule and npz headers. Returns a list of error strings.
+    """
+    tasks = [t for t in TASKS if task_artifacts(root, t)] if tasks is None else list(tasks)
+    errors = []
+    try:
+        m = _modules(find_comp_dir(comp_dir))
+    except Exception as e:
+        return ["evaluator setup failed: %s" % e]
+    for t in tasks:
+        if not task_artifacts(root, t):
+            errors.append("%s: no files" % t)
+            continue
+        try:
+            _LOAD[t](m, root)
+        except _ERRORS as e:
+            errors.append("%s is invalid: %s" % (t, str(e)[:800]))
+    return errors
+
+
+# ---------------------------------------------------------------- submission archives
+
+_SUBMISSION_NAMES = {"invsqrt": "invsqrt.km[xb]", "dqi": "dqi.km[xb]"}
+
+
+def unpack_submission(zip_path, dest):
+    """Unpack a submission zip like the metric reads it and lay it out canonically under dest.
+
+    The metric finds every file by glob anywhere in the archive (exactly one invsqrt.km[xb],
+    dqi.km[xb] and dfthcsos/ directory, ignoring __MACOSX/), so this does the same and copies what
+    it finds into dest in the submission layout. Links, special files, absolute or parent paths
+    and duplicate names are errors. Returns (errors, {task: [relative paths under dest]}).
+    """
+    import fnmatch
+    import shutil
+    import tempfile
+    errors, found = [], {}
+    raw = tempfile.mkdtemp(prefix="hk_unpack_")
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            for info in z.infolist():
+                n = info.filename
+                if n.startswith("/") or ".." in pathlib.PurePosixPath(n).parts or "\\" in n:
+                    errors.append("unsafe path %r in the archive" % n)
+                    continue
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode and not info.is_dir() and mode != stat.S_IFREG:
+                    errors.append("%s is a link or a special file in the archive" % n)
+                    continue
+            if errors:
+                return errors, found
+            z.extractall(raw)
+        root = pathlib.Path(raw)
+
+        def keep(p):
+            return "__MACOSX" not in p.relative_to(root).parts
+
+        for t, pat in _SUBMISSION_NAMES.items():
+            ps = [p for p in root.rglob(pat) if not p.is_dir() and keep(p)]
+            if len(ps) != 1:
+                errors.append("the submission must contain exactly one %s, found %d" % (pat, len(ps)))
+                continue
+            _regular(root, ps[0].relative_to(root))
+            shutil.copyfile(ps[0], os.path.join(dest, ps[0].name))
+            found[t] = [ps[0].name]
+        ds = [p for p in root.rglob("dfthcsos") if p.is_dir() and keep(p)]
+        if len(ds) != 1:
+            errors.append("the submission must contain exactly one dfthcsos directory, found %d" % len(ds))
+        else:
+            os.makedirs(os.path.join(dest, "dfthcsos"), exist_ok=True)
+            names = sorted(p.name for p in ds[0].iterdir() if p.is_file() and (
+                fnmatch.fnmatch(p.name, "angle_k_*.km[xb]") or p.name == "submission.npz"))
+            for n in names:
+                _regular(root, (ds[0] / n).relative_to(root))
+                shutil.copyfile(ds[0] / n, os.path.join(dest, "dfthcsos", n))
+            found["dfthcsos"] = ["dfthcsos/" + n for n in names]
+    except _ERRORS as e:
+        errors.append("cannot read the archive: %s" % str(e)[:500])
+    finally:
+        shutil.rmtree(raw, ignore_errors=True)
+    return errors, found
+
+
+def validate_zip(zip_path, comp_dir=None):
+    """The metric's rules on the exact zip bytes: glob uniqueness, regular files, then every file's
+    checks (instructions, id and register limits, npz headers, dfthcsos stems).
+    Returns {"valid", "errors", "tasks": {task: sha256 of its canonical files}, "zip_sha256", "bytes"}."""
+    import shutil
+    import tempfile
+    dest = tempfile.mkdtemp(prefix="hk_validate_")
+    out = {"valid": False, "errors": [], "tasks": {}, "bytes": os.path.getsize(zip_path)}
+    h = hashlib.sha256()
+    with open(zip_path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    out["zip_sha256"] = h.hexdigest()
+    try:
+        errors, found = unpack_submission(zip_path, dest)
+        out["errors"] += errors
+        if not errors:
+            out["errors"] += check_files(dest, list(TASKS), comp_dir)
+        for t, rels in found.items():
+            out["tasks"][t] = sha_files(dest, rels)
+        out["valid"] = not out["errors"]
+    finally:
+        shutil.rmtree(dest, ignore_errors=True)
+    return out
+
+
+def sha_files(root, rels):
+    """SHA-256 identity of one task's artifact: relative paths and bytes, in sorted order (the same
+    hash the objective cells and the harness tools use)."""
+    h = hashlib.sha256()
+    for r in sorted(rels):
+        h.update(r.encode() + b"\0")
+        with open(os.path.join(root, r), "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+        h.update(b"\0")
+    return h.hexdigest()
 _KEEP = {
     "invsqrt": ("num_qubits", "toffoli_equivalent", "toffoli_count", "t_count", "rotation_count",
                 "worst_error_over_tolerance", "verified_shots"),
@@ -307,14 +502,16 @@ def _f(x):
 
 # ---------------------------------------------------------------- evaluate
 
-def evaluate(out_dir, tasks=None, *, mode="full", salts=None, fallback=None, reference_costs=None, comp_dir=None):
+def evaluate(out_dir, tasks=None, *, mode="full", salts=None, fallback=None, reference_costs=None, comp_dir=None,
+             workers=None):
     """Verify the tasks given in `out_dir` and score the whole submission.
 
     tasks: tasks to verify (default: every task with artifacts in out_dir). Every other task is
     scored from `fallback[task]` = {"cost": float, "source": str, ...} when given (e.g. the current
     champion's artifact, verified earlier under the same salts and full shots), else from the
     reference cost. Returns {"score", "components", "valid", "errors", "mode", "verified_tasks",
-    "data_sha"}; `score` is None unless every verified task passed.
+    "data_sha"}; `score` is None unless every verified task passed. `workers` caps the verifiers'
+    worker processes (None = their default: all cores for invsqrt, 4 for dqi).
     """
     t0 = time.time()
     smoke = mode == "smoke"
@@ -348,7 +545,7 @@ def evaluate(out_dir, tasks=None, *, mode="full", salts=None, fallback=None, ref
             costs, started = [], time.time()
             try:
                 for s in salts:
-                    r = _VERIFY[t](m, out_dir, s, smoke)
+                    r = _VERIFY[t](m, out_dir, s, smoke, workers)
                     c = _f(r.get("score"))
                     if c is None or not c > 0 or not math.isfinite(c):
                         raise ValueError("non-positive or non-finite cost %r" % r.get("score"))
@@ -383,15 +580,21 @@ def evaluate(out_dir, tasks=None, *, mode="full", salts=None, fallback=None, ref
 
 def main(argv=None):
     import argparse
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] == "--describe":
+        print(json.dumps(describe()))
+        return 0
     ap = argparse.ArgumentParser(description="hk Quantum evaluator")
     ap.add_argument("out_dir")
     ap.add_argument("--tasks", default=None, help="comma-separated (default: all present)")
     ap.add_argument("--mode", default="smoke", choices=("smoke", "full"))
     ap.add_argument("--comp-dir", default=None)
     ap.add_argument("--salt", action="append", default=None)
+    ap.add_argument("--workers", type=int, default=None)
     a = ap.parse_args(argv)
     tasks = a.tasks.split(",") if a.tasks else None
-    r = evaluate(a.out_dir, tasks, mode=a.mode, salts=a.salt, comp_dir=a.comp_dir)
+    r = evaluate(a.out_dir, tasks, mode=a.mode, salts=a.salt, comp_dir=a.comp_dir, workers=a.workers)
     print(json.dumps(r, indent=2, default=str))
     return 0 if r["valid"] else 1
 

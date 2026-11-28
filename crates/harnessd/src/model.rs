@@ -114,6 +114,206 @@ pub struct Comp {
     /// Set when the `mission` gate is approved.
     #[serde(default)]
     pub approved: bool,
+    // ---- S3: loop reliability and Kaggle mechanics ----
+    /// What the harness may do on its own (LB probes).
+    #[serde(default)]
+    pub autonomy: Autonomy,
+    /// Last day to accept the rules / join (RFC3339 or YYYY-MM-DD, UTC).
+    #[serde(default)]
+    pub entry_deadline: Option<String>,
+    /// Team merger deadline.
+    #[serde(default)]
+    pub merger_deadline: Option<String>,
+    /// Competition end (final submission deadline). Falls back to `deadline`.
+    #[serde(default)]
+    pub final_deadline: Option<String>,
+    /// Workspace size cap in GB; banked predictions of the weakest candidates go first.
+    #[serde(default = "default_cap_gb")]
+    pub workspace_cap_gb: f64,
+    /// External sources kernels may attach. The competition itself is always allowed.
+    #[serde(default)]
+    pub allowed_sources: Vec<AllowedSource>,
+    /// None = derived from the scorer (see `provenance::ideas_only`).
+    #[serde(default)]
+    pub public_code_policy: Option<PublicCodePolicy>,
+    /// exact_objective competitions: the pinned evaluator, tasks and verification settings.
+    #[serde(default)]
+    pub objective: Option<ObjectiveCfg>,
+}
+
+/// Pinned at onboarding (`hk comp new --scorer exact_objective --evaluator <name>`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ObjectiveCfg {
+    /// Evaluator name (kit/evaluators/<name>.py), copied to `<ws>/evaluator/evaluator.py`.
+    pub evaluator: String,
+    pub evaluator_sha: String,
+    /// SHA-256 of the competition's verifier sources and simulator (the evaluator's `data_sha`).
+    #[serde(default)]
+    pub data_sha: Option<String>,
+    /// Hash of the competition file listing (names, sizes, dates): a cheap drift tripwire.
+    #[serde(default)]
+    pub files_fingerprint: Option<String>,
+    pub tasks: Vec<String>,
+    /// Reference (sample submission) cost per task under `score_salt` at full shots.
+    pub reference_costs: std::collections::BTreeMap<String, f64>,
+    /// The one salt workers may know; every score and ratio is under it.
+    pub score_salt: String,
+    /// Task files in the submission layout (globs relative to the submission root).
+    #[serde(default)]
+    pub layout: std::collections::BTreeMap<String, Vec<String>>,
+    /// Names the competition data root holds (how kernels find it).
+    #[serde(default)]
+    pub comp_markers: Vec<String>,
+    /// Docker image of the official metric kernel (digest form); every objective kernel pins it.
+    #[serde(default)]
+    pub docker_image: Option<String>,
+    /// Tasks verified on the desktop (inside a local compute-limits scope); the rest on Kaggle.
+    #[serde(default = "desktop_tasks_default")]
+    pub desktop_tasks: Vec<String>,
+    /// Concurrent build kernels (one more Kaggle session is reserved for verification).
+    #[serde(default = "two")]
+    pub build_lanes: u32,
+    #[serde(default = "three")]
+    pub max_candidates: u32,
+    /// Hidden audit salts per improving candidate (drawn fresh each time, >= 8).
+    #[serde(default = "eight")]
+    pub audit_salts: u32,
+    /// Worst-salt cost must beat the champion by more than this, relative.
+    #[serde(default = "min_rel_default")]
+    pub min_rel_gain: f64,
+    /// Full verification only if the smoke cost is below this times the champion's smoke cost.
+    #[serde(default = "smoke_gate_default")]
+    pub smoke_gate: f64,
+    /// Build kernel timeout and `hk.time_left()` budget, seconds (Kaggle's session cap is 12 h).
+    #[serde(default = "build_budget_default")]
+    pub build_budget_s: u64,
+    /// Verifier worker processes on the desktop (None = from the active limits profile).
+    #[serde(default)]
+    pub desktop_workers: Option<u32>,
+    /// Largest artifact zip the desktop may download (MB). Larger ones stay on Kaggle.
+    #[serde(default = "desktop_cap_default")]
+    pub desktop_artifact_cap_mb: u64,
+    /// Best known cost per task beyond our bank (public tables, the frontier, rough lower
+    /// bounds), for the strategist's headroom figure. Set by the user.
+    #[serde(default)]
+    pub targets: std::collections::BTreeMap<String, f64>,
+}
+
+fn desktop_tasks_default() -> Vec<String> {
+    vec!["invsqrt".into(), "dfthcsos".into()]
+}
+fn two() -> u32 {
+    2
+}
+fn three() -> u32 {
+    3
+}
+fn eight() -> u32 {
+    8
+}
+fn min_rel_default() -> f64 {
+    1e-4
+}
+fn smoke_gate_default() -> f64 {
+    1.02
+}
+fn build_budget_default() -> u64 {
+    11 * 3600
+}
+fn desktop_cap_default() -> u64 {
+    300
+}
+
+fn default_cap_gb() -> f64 {
+    2.0
+}
+
+impl Default for Comp {
+    fn default() -> Self {
+        Comp {
+            slug: String::new(),
+            competition: String::new(),
+            metric: String::new(),
+            direction: Direction::Max,
+            scorer: ScorerType::Holdout,
+            task: Task::Binary,
+            id_col: String::new(),
+            target_cols: vec![],
+            train_file: "train.csv".into(),
+            test_file: "test.csv".into(),
+            sample_submission: "sample_submission.csv".into(),
+            holdout_frac: 0.2,
+            n_folds: 5,
+            seed: 42,
+            smoke_rows: 2000,
+            daily_submission_cap: 5,
+            target: String::new(),
+            deadline: None,
+            out_of_scope: vec![],
+            roles: Roles::default(),
+            approved: false,
+            autonomy: Autonomy::default(),
+            entry_deadline: None,
+            merger_deadline: None,
+            final_deadline: None,
+            workspace_cap_gb: default_cap_gb(),
+            allowed_sources: vec![],
+            public_code_policy: None,
+            objective: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicCodePolicy {
+    /// Public notebooks are a source of ideas, never a codebase (holdout / LB-only scorers).
+    IdeasOnly,
+    /// Deterministic scorers: public solutions may be ingested and ensembled.
+    EnsembleAllowed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Autonomy {
+    /// Submit audited new champions automatically within (daily cap - reserve).
+    #[serde(default = "yes")]
+    pub auto_lb_probe: bool,
+    /// Daily submissions the harness never uses on its own.
+    #[serde(default = "one")]
+    pub submission_reserve: u32,
+}
+
+fn yes() -> bool {
+    true
+}
+fn one() -> u32 {
+    1
+}
+
+impl Default for Autonomy {
+    fn default() -> Self {
+        Autonomy { auto_lb_probe: true, submission_reserve: 1 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    Dataset,
+    Model,
+    Competition,
+    Kernel,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AllowedSource {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub kind: SourceKind,
+    #[serde(default)]
+    pub licence: String,
+    #[serde(default)]
+    pub note: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -178,6 +378,65 @@ pub struct State {
     pub escalated: Vec<String>,
     #[serde(default)]
     pub last_rate: Option<RateLimit>,
+    // ---- S3 ----
+    /// Deadline phase last applied (explore | exploit | ensemble | endgame | closed).
+    #[serde(default)]
+    pub deadline_phase: Option<String>,
+    /// Last automatic blend attempt.
+    #[serde(default)]
+    pub last_blend: Option<DateTime<Utc>>,
+    /// The final-pick gate, once opened.
+    #[serde(default)]
+    pub final_gate: Option<String>,
+    /// Entry check passed (submissions list readable).
+    #[serde(default)]
+    pub entry_ok: Option<DateTime<Utc>>,
+    /// Last `idle` notification (throttled to one per 6 h).
+    #[serde(default)]
+    pub last_idle_notify: Option<DateTime<Utc>>,
+    /// Deadline reminders already sent ("entry", "merger", "closed").
+    #[serde(default)]
+    pub reminded: Vec<String>,
+    /// Dispatches since the last experiment from a family other than the champion's.
+    #[serde(default)]
+    pub same_family_run: u32,
+    /// Last 3 promotions were within noise; same-family ideas are blocked until a
+    /// different-family experiment has run.
+    #[serde(default)]
+    pub minor_gain_trap: bool,
+    /// Latest promotion already examined by the minor-gain trap detector.
+    #[serde(default)]
+    pub trap_checked: Option<String>,
+    /// Last strategist run triggered by the family reserve (avoids a tight loop).
+    #[serde(default)]
+    pub last_reserve_strategist: Option<DateTime<Utc>>,
+    // ---- public work and local optima (family.rs, twins.rs, daemon.rs) ----
+    /// When the minor-gain trap last fired (other-family runs are counted from here).
+    #[serde(default)]
+    pub trap_fired_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub trap_fires: u32,
+    /// Trap fires since the last fresh-eyes strategist (2 → run it).
+    #[serde(default)]
+    pub trap_fires_since_fresh: u32,
+    #[serde(default)]
+    pub last_fresh_eyes: Option<DateTime<Utc>>,
+    /// Runs relabelled by mislabel detection; at 2, strategist family labels are ignored.
+    #[serde(default)]
+    pub mislabels: u32,
+    #[serde(default)]
+    pub ignore_family_labels: bool,
+    /// The public floor has beaten our LB by more than 2x LB noise since this time.
+    #[serde(default)]
+    pub gap_since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_gap_strategist: Option<DateTime<Utc>>,
+    /// Day (YYYY-MM-DD) gap mode last logged itself dormant.
+    #[serde(default)]
+    pub gap_dormant_logged: Option<String>,
+    /// Champions that already got their ablation-first idea.
+    #[serde(default)]
+    pub ablated: Vec<String>,
 }
 
 /// The single live plan.
@@ -226,8 +485,11 @@ pub struct RateLimit {
     pub status: String,
     pub five_hour: Option<f64>,
     pub seven_day: Option<f64>,
-    /// Unix seconds.
+    /// Unix seconds (five-hour window).
     pub resets_at: Option<i64>,
+    /// Unix seconds (seven-day window).
+    #[serde(default)]
+    pub seven_day_resets_at: Option<i64>,
 }
 
 /// One experiment. Scores are written only by harness scoring.
@@ -251,6 +513,28 @@ pub struct LedgerRow {
     pub banked: bool,
     pub champion: bool,
     pub kit_sha: Option<String>,
+    /// Harness-computed family (`bucket/rephash`, family.rs). None for failed or harness rows.
+    #[serde(default)]
+    pub family: Option<String>,
+}
+
+/// exact_objective: `ledger_tasks.jsonl`, the ledger's per-task extension (one row per exp,
+/// written with the ledger row). `LedgerRow.holdout` of such an exp is the overall geomean with
+/// the experiment's best verified candidate in its task.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct LedgerTaskRow {
+    pub exp: String,
+    pub ts: DateTime<Utc>,
+    pub task: String,
+    /// ln(reference cost / cost) of the experiment's best full-verified candidate, per task.
+    pub log_ratios: std::collections::BTreeMap<String, f64>,
+    /// ln(champion cost / candidate cost) at the time (positive = better), if both exist.
+    #[serde(default)]
+    pub log_gain: Option<f64>,
+    pub promoted: bool,
+    /// Candidates and how far each got (smoke | full | audit), with costs.
+    #[serde(default)]
+    pub candidates: Vec<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -300,6 +584,8 @@ pub enum IdeaSource {
     Strategist,
     Research,
     Auditor,
+    /// Generated by the harness itself (ablation-first).
+    Harness,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -403,4 +689,309 @@ pub struct PlanDiff {
     pub rationale: String,
     pub expected_gain: String,
     pub evidence: Vec<String>,
+}
+
+// ---------- S3: crash recovery, banked predictions ----------
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingStatus {
+    /// Pushed; outcome not yet collected.
+    Pending,
+    /// Kernel ran and its output was collected (ok or not: see `ok`).
+    Done,
+    /// Kernel errored, vanished or was superseded; nothing to collect.
+    Failed,
+}
+
+/// `pending.jsonl`: one row at push time, one more when resolved. Latest row per (exp, mode) wins.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingRec {
+    pub ts: DateTime<Utc>,
+    pub exp: String,
+    /// "smoke" | "full"
+    pub mode: String,
+    pub kernel_ref: String,
+    #[serde(default)]
+    pub idea_id: Option<String>,
+    pub status: PendingStatus,
+    #[serde(default)]
+    pub ok: Option<bool>,
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Harness-side facts about an experiment in progress (`jobs/<exp>/meta.json`), so a restarted
+/// harness can finish it without the worker.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ExpMeta {
+    pub exp: String,
+    pub idea: String,
+    #[serde(default)]
+    pub idea_id: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    pub started: Option<DateTime<Utc>>,
+    /// Filled once the worker's submit is accepted.
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub usage: Usage,
+    #[serde(default)]
+    pub debug_rounds: u32,
+    #[serde(default)]
+    pub smoke_score: Option<f64>,
+    #[serde(default)]
+    pub provenance_note: Option<String>,
+    /// exact_objective experiments: build/verify progress (so a restart can finish them).
+    #[serde(default)]
+    pub obj: Option<ObjMeta>,
+}
+
+/// One build candidate, from the build kernel's manifest.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct BuildCand {
+    pub cand: String,
+    pub task: String,
+    pub sha256: String,
+    pub zip: String,
+    pub zip_sha256: String,
+    #[serde(default)]
+    pub zip_bytes: u64,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub proxy_cost: Option<f64>,
+}
+
+/// A running verification job: on the desktop (a child process in a limits scope) or on Kaggle.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct VerifyJob {
+    /// "desktop" | "kaggle"
+    pub kind: String,
+    #[serde(default)]
+    pub kernel_ref: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub unit: Option<String>,
+    /// The verify tool's output JSON (desktop).
+    #[serde(default)]
+    pub out: Option<String>,
+    pub started: Option<DateTime<Utc>>,
+    /// Audit salt ids handed to this job (the salts themselves stay in the secrets store).
+    #[serde(default)]
+    pub salt_ids: Vec<String>,
+    #[serde(default)]
+    pub attempts: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ObjMeta {
+    pub task: String,
+    /// "worker" | "build" | "verify" | "done" | "failed"
+    pub stage: String,
+    #[serde(default)]
+    pub build_kref: Option<String>,
+    #[serde(default)]
+    pub candidates: Vec<BuildCand>,
+    /// Verification jobs, one per place (desktop and/or kaggle).
+    #[serde(default)]
+    pub verify: Vec<VerifyJob>,
+    /// Worker session, for debug rounds after a failed build.
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub build_seconds: Option<f64>,
+    #[serde(default)]
+    pub verify_seconds: Option<f64>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+// ---------- exact_objective: per-task bank and champions ----------
+
+/// Where a banked artifact came from.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TaskSource {
+    /// "exp" | "public" | "reference"
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cand: Option<String>,
+    /// Our kernel that holds the artifact (build or verify kernel output).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_ref: Option<String>,
+    /// Public notebook ref, version marker and author.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+}
+
+impl TaskSource {
+    pub fn label(&self) -> String {
+        match self.kind.as_str() {
+            "exp" => format!("{}{}", self.exp.clone().unwrap_or_default(), self.cand.as_ref().map(|c| format!(":{c}")).unwrap_or_default()),
+            "public" => format!("public:{}", self.public_ref.clone().unwrap_or_default()),
+            k => k.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskBankStatus {
+    Verified,
+    /// Voided by a data_sha change until re-verified.
+    Void,
+}
+
+/// `bank_tasks.jsonl`: one row per verified artifact (latest row per (task, sha256) wins).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TaskBankRec {
+    pub ts: DateTime<Utc>,
+    pub task: String,
+    pub source: TaskSource,
+    pub sha256: String,
+    /// Full-shot cost under the score salt.
+    pub cost_score: f64,
+    #[serde(default)]
+    pub cost_smoke: Option<f64>,
+    /// Worst cost over the score salt and every audit salt (None = audit salts not run or failed).
+    #[serde(default)]
+    pub cost_audit_worst: Option<f64>,
+    #[serde(default)]
+    pub salts_passed: u32,
+    #[serde(default)]
+    pub salts_total: u32,
+    /// (max - min) / min over the salts that ran.
+    #[serde(default)]
+    pub spread: Option<f64>,
+    pub licence: String,
+    /// Local per-task zip, or `kaggle:<user>/<slug>:<file>` for artifacts kept on Kaggle.
+    pub path: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub data_sha: Option<String>,
+    pub evaluator_sha: String,
+    pub status: TaskBankStatus,
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Public sources: ref, version, author, licence, code snapshot sha (for the writeup).
+    #[serde(default)]
+    pub attribution: Option<Value>,
+}
+
+/// `champions.json`: per task, a pointer into the bank (the overall score is computed on read).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TaskChampion {
+    pub sha256: String,
+    pub since: DateTime<Utc>,
+    /// Source label at promotion (for logs; the bank row is the record).
+    pub label: String,
+    #[serde(default)]
+    pub previous: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BankStatus {
+    Kept,
+    Pruned,
+}
+
+/// `bank.jsonl`: banked candidates' prediction files. Latest row per exp wins.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BankRec {
+    pub ts: DateTime<Utc>,
+    pub exp: String,
+    pub holdout: f64,
+    pub holdout_preds: String,
+    pub test_preds: String,
+    pub holdout_bytes: u64,
+    pub test_bytes: u64,
+    pub holdout_sha: String,
+    pub test_sha: String,
+    pub status: BankStatus,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+// ---------- public work and local optima (family.rs, twins.rs) ----------
+
+/// A candidate's test predictions compared with public submissions (twins.rs).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TwinCheck {
+    /// Highest similarity over the public submissions.
+    pub sim: f64,
+    /// The public notebook it came from.
+    #[serde(rename = "ref")]
+    pub kref: String,
+    /// "rank" (Spearman) or "agreement" (label agreement).
+    pub measure: String,
+    /// "twin" (>= 0.995), "near" (0.98..0.995) or "clear".
+    pub class: String,
+}
+
+/// Harness analysis of one scored experiment (`analysis.jsonl`, latest row per exp wins).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ExpAnalysis {
+    pub exp: String,
+    pub ts: DateTime<Utc>,
+    /// `bucket/rephash`.
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub bucket: Option<String>,
+    /// Engineered column names (representation).
+    #[serde(default)]
+    pub columns: Vec<String>,
+    /// Target / loss transforms (representation).
+    #[serde(default)]
+    pub transforms: Vec<String>,
+    /// The idea's strategist label.
+    #[serde(default)]
+    pub claimed_family: Option<String>,
+    #[serde(default)]
+    pub claimed_different: bool,
+    /// Mislabel detection relabelled this run into the champion's family.
+    #[serde(default)]
+    pub relabelled: bool,
+    /// Champion it was compared against, its family and bucket.
+    #[serde(default)]
+    pub champ_exp: Option<String>,
+    #[serde(default)]
+    pub champ_family: Option<String>,
+    #[serde(default)]
+    pub champ_bucket: Option<String>,
+    /// Rank correlation of holdout predictions with the champion's.
+    #[serde(default)]
+    pub champ_corr: Option<f64>,
+    /// Same family as the champion it was compared against (after relabelling).
+    #[serde(default)]
+    pub in_champion_family: bool,
+    #[serde(default)]
+    pub twin: Option<TwinCheck>,
+    /// Fixed 50/50 blend with the champion: bootstrap P(better than the champion).
+    #[serde(default)]
+    pub blend_p: Option<f64>,
+    #[serde(default)]
+    pub blend_ok: Option<bool>,
+    /// Acceptance threshold used and the family attempt count it came from.
+    #[serde(default)]
+    pub required_p: Option<f64>,
+    #[serde(default)]
+    pub family_attempts: u32,
+    /// Completed a full run (scored).
+    #[serde(default)]
+    pub full_run: bool,
 }

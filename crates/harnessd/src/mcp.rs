@@ -1,4 +1,5 @@
-//! `hk mcp`: stdio MCP server inside the jail, forwarding to the tool socket. Also `hk hook goal`.
+//! `hk mcp`: stdio MCP server inside the jail, forwarding to the tool socket. Also `hk hook goal`
+//! and `hk hook pretool`.
 //! OWNER: worker agent D.
 
 use crate::server;
@@ -95,20 +96,54 @@ fn hook_output(event: &str, text: &str) -> String {
     json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}).to_string()
 }
 
-/// Claude Code hook: reads hook JSON on stdin, prints `hookSpecificOutput.additionalContext`
-/// with the one-line goal reminder (or the full goal block for SessionStart).
-pub async fn hook_main(socket: PathBuf, event: String) -> Result<()> {
-    // Hook input is informational only; tolerate anything (bounded read).
+async fn read_hook_input() -> Value {
     let mut buf = Vec::new();
     let _ = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         tokio::io::stdin().take(1 << 20).read_to_end(&mut buf),
     )
     .await;
-    let _ = serde_json::from_slice::<Value>(&buf);
+    serde_json::from_slice::<Value>(&buf).unwrap_or(Value::Null)
+}
 
-    let tool = if event == "SessionStart" { "goal_block" } else { "goal_line" };
-    let text = match tokio::time::timeout(std::time::Duration::from_secs(10), server::call(&socket, tool, json!({}))).await {
+/// What the goal hook does for an event and its input. None = print nothing.
+/// SessionStart injects the full goal block only on `resume`/`compact`/`clear` (the brief already
+/// carries it at `startup`); PostToolUse goes through `hook_posttool` (goal line + error-loop note).
+pub fn goal_hook_plan(event: &str, input: &Value) -> Option<(&'static str, Value)> {
+    let sid = input.get("session_id").cloned().unwrap_or(Value::Null);
+    match event {
+        "SessionStart" => match input.get("source").and_then(|v| v.as_str()).unwrap_or("startup") {
+            "startup" => None,
+            _ => Some(("goal_block", json!({}))),
+        },
+        "PostToolUse" => {
+            let resp = input.get("tool_response").map(|r| match r {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            });
+            let resp: String = resp.unwrap_or_default().chars().rev().take(4000).collect::<Vec<_>>().into_iter().rev().collect();
+            Some(("hook_posttool", json!({"session_id": sid, "tool_name": input.get("tool_name").cloned().unwrap_or(Value::Null), "response": resp})))
+        }
+        _ => Some(("goal_line", json!({}))),
+    }
+}
+
+/// Claude Code hook: reads hook JSON on stdin, prints `hookSpecificOutput.additionalContext`
+/// with the one-line goal reminder (or the full goal block on SessionStart resume/compact).
+pub async fn hook_main(socket: PathBuf, event: String) -> Result<()> {
+    let input = read_hook_input().await;
+    if event == "SessionStart" && input.get("source").and_then(|v| v.as_str()) == Some("compact") {
+        // After a compaction earlier file reads may be gone from the context: forget them.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server::call(&socket, "hook_reset", json!({"session_id": input.get("session_id").cloned().unwrap_or(Value::Null)})),
+        )
+        .await;
+    }
+    let Some((tool, args)) = goal_hook_plan(&event, &input) else {
+        return Ok(());
+    };
+    let text = match tokio::time::timeout(std::time::Duration::from_secs(10), server::call(&socket, tool, args)).await {
         Ok(Ok((true, t))) if !t.trim().is_empty() => t,
         Ok(Ok((_, t))) => {
             eprintln!("hk hook: goal unavailable: {t}");
@@ -121,6 +156,73 @@ pub async fn hook_main(socket: PathBuf, event: String) -> Result<()> {
         Err(_) => UNREACHABLE_GOAL.to_string(),
     };
     println!("{}", hook_output(&event, &text));
+    Ok(())
+}
+
+/// Tools the PreToolUse hook watches (Read re-reads, Bash loops, paper/web read budgets).
+#[allow(dead_code)] // integration: engine.rs settings_json / ENV_FORCED
+pub const PRETOOL_MATCHER: &str = "Read|Bash|WebFetch|WebSearch";
+
+/// Extra env for the worker jail: Claude Code caps Bash output at this many chars.
+#[allow(dead_code)] // integration: engine.rs settings_json / ENV_FORCED
+pub const WORKER_ENV_EXTRA: &[(&str, &str)] = &[("BASH_MAX_OUTPUT_LENGTH", "8000")];
+
+/// The `hooks.PreToolUse` entry for a worker's settings.json. Integration (engine.rs
+/// `settings_json`): `hooks.insert("PreToolUse".into(), json!([crate::mcp::pretool_hook_entry(&spec.hook_exe, &spec.socket)]));`
+/// and add [`WORKER_ENV_EXTRA`] to `ENV_FORCED`. Resulting JSON:
+/// `{"matcher": "Read|Bash|WebFetch|WebSearch", "hooks": [{"type": "command", "command": "'<hk>' hook pretool --socket '<sock>'", "timeout": 15}]}`
+#[allow(dead_code)] // integration: engine.rs settings_json / ENV_FORCED
+pub fn pretool_hook_entry(hook_exe: &Path, socket: &Path) -> Value {
+    let cmd = format!(
+        "{} hook pretool --socket {}",
+        crate::engine::shell_quote(&hook_exe.to_string_lossy()),
+        crate::engine::shell_quote(&socket.to_string_lossy())
+    );
+    json!({"matcher": PRETOOL_MATCHER, "hooks": [{"type": "command", "command": cmd, "timeout": 15}]})
+}
+
+/// sha256 of a file the worker is about to Read (None if unreadable or > 64 MB).
+fn file_sha(path: &str) -> Option<String> {
+    let md = std::fs::metadata(path).ok()?;
+    if !md.is_file() || md.len() > 64 << 20 {
+        return None;
+    }
+    std::fs::read(path).ok().map(|b| crate::store::sha256_hex(&b))
+}
+
+/// Hook stdout for a server decision {"decision": allow|deny|note, "reason"}. None = no output.
+pub fn pretool_output(decision: &Value) -> Option<String> {
+    let reason = decision.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+    match decision.get("decision").and_then(|v| v.as_str()) {
+        Some("deny") => Some(
+            json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}})
+                .to_string(),
+        ),
+        // No permissionDecision: the normal permission rules still apply; only context is added.
+        Some("note") if !reason.is_empty() => Some(json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": reason}}).to_string()),
+        _ => None,
+    }
+}
+
+/// `hk hook pretool --socket S`: PreToolUse hook. Refuses re-reads of unchanged files and
+/// identical command loops, notes repeats. Fails open (prints nothing) if the harness is unreachable:
+/// it is a token optimisation, not a security control.
+pub async fn pretool_main(socket: PathBuf) -> Result<()> {
+    let input = read_hook_input().await;
+    let tool = input.get("tool_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let tin = input.get("tool_input").cloned().unwrap_or(Value::Null);
+    let sha = if tool == "Read" { tin.get("file_path").and_then(|v| v.as_str()).and_then(file_sha) } else { None };
+    let args = json!({
+        "session_id": input.get("session_id").cloned().unwrap_or(Value::Null),
+        "tool_name": tool,
+        "tool_input": tin,
+        "sha": sha,
+    });
+    if let Ok(Ok((true, t))) = tokio::time::timeout(std::time::Duration::from_secs(10), server::call(&socket, "hook_pretool", args)).await {
+        if let Some(out) = serde_json::from_str::<Value>(&t).ok().as_ref().and_then(pretool_output) {
+            println!("{out}");
+        }
+    }
     Ok(())
 }
 
@@ -165,6 +267,39 @@ mod tests {
         assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("unreachable"));
         let r = handle_message(&sock(), "experimenter", &json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{}})).await.unwrap();
         assert_eq!(r["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn goal_hook_only_on_resume_or_compact() {
+        assert!(goal_hook_plan("SessionStart", &json!({"source": "startup", "session_id": "s"})).is_none());
+        assert!(goal_hook_plan("SessionStart", &json!({})).is_none(), "missing source = startup");
+        for src in ["resume", "compact", "clear"] {
+            assert_eq!(goal_hook_plan("SessionStart", &json!({"source": src})).unwrap().0, "goal_block");
+        }
+        assert_eq!(goal_hook_plan("UserPromptSubmit", &json!({})).unwrap().0, "goal_line");
+        let (t, a) = goal_hook_plan("PostToolUse", &json!({"session_id": "s", "tool_name": "Bash", "tool_response": {"stdout": "x"}})).unwrap();
+        assert_eq!(t, "hook_posttool");
+        assert_eq!(a["tool_name"], "Bash");
+        assert!(a["response"].as_str().unwrap().contains("stdout"));
+    }
+
+    #[test]
+    fn pretool_settings_entry() {
+        let e = pretool_hook_entry(Path::new("/opt/hk"), Path::new("/run/hk/a b.sock"));
+        assert_eq!(e["matcher"], "Read|Bash|WebFetch|WebSearch");
+        assert_eq!(e["hooks"][0]["command"], "/opt/hk hook pretool --socket '/run/hk/a b.sock'");
+        assert_eq!(WORKER_ENV_EXTRA, &[("BASH_MAX_OUTPUT_LENGTH", "8000")]);
+    }
+
+    #[test]
+    fn pretool_output_shapes() {
+        let d: Value = serde_json::from_str(&pretool_output(&json!({"decision": "deny", "reason": "r"})).unwrap()).unwrap();
+        assert_eq!(d["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert_eq!(d["hookSpecificOutput"]["permissionDecisionReason"], "r");
+        let n: Value = serde_json::from_str(&pretool_output(&json!({"decision": "note", "reason": "n"})).unwrap()).unwrap();
+        assert!(n["hookSpecificOutput"].get("permissionDecision").is_none(), "a note must never grant permission");
+        assert_eq!(n["hookSpecificOutput"]["additionalContext"], "n");
+        assert!(pretool_output(&json!({"decision": "allow"})).is_none());
     }
 
     #[test]

@@ -9,12 +9,14 @@ How you work:
 - Kit (`import hk`): `hk.ID_COL`, `hk.TARGET_COLS`, `hk.TASK`, `hk.METRIC`, `hk.DIRECTION`, `hk.SEED`, `hk.MODE` ("local" | "smoke" | "full"), `hk.folds(df)` (fold index per row, for internal CV), `hk.score(y_true, y_pred)` (the metric), `hk.seed_everything()`, `hk.report(**kv)` (log small facts such as internal CV mean/std), `hk.time_left()` (seconds).
 - `fit(train, unlabeled)`: `train` has features and labels (holdout removed); `unlabeled` has holdout + test features (usable for transductive tricks, pseudo-labels, normalization). `predict(model, features)` returns submission-ready values: class labels for accuracy/F1, probabilities for AUC/logloss, numbers for regression; one column per target when there are several.
 - Smoke runs use a small subsample: keep code that scales (no hard-coded row counts) and respect `hk.time_left()`.
-- Available on Kaggle: the standard Kaggle Python image (numpy, pandas, scikit-learn, lightgbm, xgboost, catboost, torch, and more). Internet is off in kernels. Locally only numpy, pandas and scikit-learn are guaranteed; guard optional imports so local checks still run, or tell the harness in your notes that local checks were partial.
+- Packages: see the environment section. Guard imports missing locally so local checks still run, or say in your notes that local checks were partial.
 
 Evidence rules:
 - Separate what you observed (ran it, saw the number) from what you infer. Never invent results or claim a run you did not do.
 - Report internal CV with `hk.report(cv_mean=..., cv_std=...)` when you compute it, and put surprises in your submit notes. They become new ideas.
 
-Tools: Read, Write, Edit, Bash (sandboxed to `work/`), Glob, Grep, and the harness tools `goal_show`, `plan_show`, `ledger_query`, `result_card`, `experiment_submit`. Keep tool output small; never print whole datasets.
+Context you already have: the competition contract, the data card (columns, dtypes, row counts, target balance, sample rows) and the environment (local vs Kaggle packages) are at the end of these instructions; your brief carries the goal, the parent's code map and card, and harness-verified facts. Do not re-derive them with tool calls. When the brief says `<exp>/solution.py` already holds the parent's code, edit it in place; read only the parts you change. Re-reading an unchanged file is refused, and a command repeated on unchanged files is refused on the 4th run.
+
+Tools: Read, Write, Edit, Bash (sandboxed to `work/`), Glob, Grep, and the harness tools `goal_show`, `plan_show`, `ledger_query`, `result_card`, `experiment_submit` (budgeted per run). Keep tool output small; never print whole datasets.
 
 Stopping rule: once `experiment_submit` accepts your experiment, stop. If it reports problems, fix them and submit again.

@@ -1,0 +1,108 @@
+# Integrating exact-objective competitions into the loop (Quantum first)
+
+This plan wires the exact-objective scorer ([quantum-onboarding.md](quantum-onboarding.md)) into the step cycle. It follows an Opus critique of the first draft (2026-11-28). The competition is deterministic, so it uses `EnsembleAllowed` ([m1-s3.md](m1-s3.md), "Public work and local optima"): public artifacts are re-verified and banked per task, never trusted.
+
+## Data model
+
+**Comp** (in `comp.json`, pinned at onboarding):
+- `scorer: exact_objective`, `metric: geomean_ratio`, `direction: max`
+- `tasks: [invsqrt, dqi, dfthcsos]`
+- `reference_costs` (measured on Kaggle)
+- evaluator path and `evaluator_sha`, plus `data_sha`
+- `score_salt`
+
+**Audit salts.** At least 8 per candidate, drawn fresh each time. They are stored in the harness home and never shown to workers. Workers only ever see `score_salt`.
+
+**Per-task bank** (`bank_tasks.jsonl`):
+- One entry for every verified artifact.
+- Each entry records `{task, source (exp id or public kernel ref + version), sha256, cost_score, cost_audit_worst, salts_passed, licence, path}`.
+
+**Per-task champions.** Each task's champion is a pointer into the bank. The overall score (the geomean of reference/cost over each task's champion) is **computed on read** and never stored. The ledger records the log-ratio for each task.
+
+**Ideas** carry their target task. `hk step --task` only overrides it.
+
+## The cycle for one experiment
+
+An experiment is one task and one generator. `build(out_dir)` is either a constructive compiler (seconds) or a checkpointed search of up to about 8 h. It may emit up to 3 candidates per task, each with a self-reported proxy cost. A parameter sweep lives inside one build; it is not N experiments.
+
+1. **Build kernel** (agent code only, no evaluator):
+   - Per-experiment slug: `hk-<slug>-<exp>-build`. A slug that is never pushed again keeps serving its output.
+   - A continuation experiment attaches an earlier build's output with `kernel_sources` (only our own kernels are allowed).
+   - The docker image is pinned to the metric's digest.
+   - Timeout: up to the session limit; the build checkpoints using `hk.time_left()`.
+2. **Verify job** (harness code only, on the downloaded artifacts; their sha256 is checked against the manifest):
+   - **Where it runs:**
+     - invsqrt and dfthcsos are verified on the desktop, inside the local compute-limits scope. Agent code never runs there, and the kmb files are treated as untrusted data.
+     - dqi is verified in a Kaggle CPU verify kernel (`hk-<slug>-<exp>-verify`).
+   - **In order:**
+     - smoke-verify every candidate;
+     - full verification only if the smoke cost is below 1.02 × the task champion;
+     - audit salts only for candidates that improve under `score_salt`.
+3. **Acceptance** (deterministic; no bootstrap). A task is promoted only if all of these hold:
+   - it passes every audit salt at full shot count;
+   - its worst-salt cost beats the champion by more than 1e-4 relative;
+   - for dqi, the gain is larger than the spread observed across salts.
+
+   Every verified artifact is banked, promoted or not.
+
+**Lanes and concurrency.** There are N build lanes and 1 reserved verify lane, so verifications never wait behind long searches. Kaggle's binding limits are concurrent sessions and the 12 h session cap; CPU time is not.
+
+## Submissions
+
+- **Assembly.** `submission.zip` is built on the desktop from the per-task champions. A zip is only built in a kernel when explicitly asked for.
+- **Validation.** Before upload, the evaluator's file checks run on the exact zip bytes (glob uniqueness, nlink, register limits, npz headers).
+- **Probes.** Each probe changes exactly one task relative to the last zip that scored. A Kaggle error therefore points at one task, and one rare failure can't zero the whole submission unnoticed.
+- **Limits.** At most one probe per new task champion. Keep a reserve of 2 submissions a day.
+- **Finals.**
+  - The best geomean.
+  - A hedge built from the per-task champions with the most salts passed (16 or more).
+
+## Public artifacts (`EnsembleAllowed`)
+
+- **Ingest.** On day 1 and then daily, the harness pulls the outputs of the top public notebooks. It snapshots their code, version, licence and artifacts into the workspace, because authors can delete versions. It verifies them per task and banks them.
+  - Expected first result: from 1.0 to about 33.3, confirmed by one LB calibration probe (expect ±0.5%).
+- **Licences.** Kaggle's default licence is Apache 2.0, which is compatible with the winners' licence. Anything else is refused.
+- **Credits.** Attribution is recorded for the writeup.
+- **Late releases.** Public outputs are pulled again at T-24h.
+
+## Strategy
+
+- **Allocation.** In a geomean, a 5% cost cut is worth the same on every task. Allocate experiments by expected log-cost reduction per compute hour: recent yield per task (a bandit) × headroom (distance to the best LB/public cost and to rough lower bounds).
+- **Prize.** The per-task prize rewards specialising on one task; the goal block shows it.
+- **Minor-gain trap, per task.** If the total log-gain over a task's last 8 runs is below 0.5%, that task switches to diverge mode: a new construction, not a re-tune. The family is the construction type, labelled by the strategist and checked by the auditor.
+- **Auditor.** It runs only on per-task promotions and flags. It checks for:
+  - seed grinding (no-op padding, near-identical candidates)
+  - salt-specific code
+  - verifier-bug exploits, which get a tombstone plus a user gate
+  - claims that don't match the evidence
+
+## Data drift
+
+If `data_sha` changes (for example kickmix moving to PyPI), every banked cost becomes void. The harness then re-verifies the bank automatically and blocks probes until that's done. `find_comp_dir` must handle the new layout.
+
+## Order of work
+
+**Before the first live run:**
+1. Per-task bank and champion pointers, with the geomean computed on read.
+2. Ingestion and per-task verification of public artifacts.
+3. One LB calibration probe.
+4. Desktop zip assembly and rules validation.
+5. Hidden audit salts and the worst-salt promotion rule.
+6. Docker image pin.
+7. Python 3.13 in the jail, exposed as `HK_PY` (uv's cpython-3.13, read-only).
+8. Per-experiment kernel slugs.
+
+**Before unattended runs:**
+- the build/verify split
+- the two lanes
+- one-task-delta probes
+- re-verification on a `data_sha` change
+- the deterministic acceptance and auditor rules
+
+**Later:**
+- continuation experiments
+- the yield bandit
+- the per-task minor-gain trap
+- the final-pick hedge
+- the T-24h public pull
+- the T-7d reproducibility snapshot

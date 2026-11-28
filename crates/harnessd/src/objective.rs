@@ -1,0 +1,2046 @@
+//! exact_objective competitions (docs/quantum-integration.md): the per-task bank, champion
+//! pointers, the overall score computed on read, hidden audit salts, deterministic per-task
+//! acceptance, harness-side verification (desktop in a limits scope, or a Kaggle verify kernel),
+//! desktop zip assembly with the evaluator's file rules, one-task-delta LB probes, public-artifact
+//! ingestion (`EnsembleAllowed`) and data_sha drift.
+//!
+//! Workspace files (all harness-only; workers see none of them):
+//! - `evaluator/evaluator.py`  the pinned evaluator (sha in comp.json), `evaluator/objective_tool.py`
+//! - `data/comp/`              desktop mirror of the competition data (no `sample_submission/dqi.kmb`)
+//! - `bank_tasks.jsonl`        one row per verified artifact (latest per (task, sha256) wins)
+//! - `champions.json`          per task: a pointer (sha256) into the bank
+//! - `ledger_tasks.jsonl`      per-experiment per-task log-ratios (the ledger's extension)
+//! - `artifacts/<task>/<sha>.zip`  local copies of verified artifacts (desktop tasks, small ones)
+//! - `secrets/audit_salts.jsonl`   hidden audit salts (mode 600)
+//! - `objective/state.json`    reference smoke costs, drift, last scored zip, probes
+//! - `objective/zips/`         assembled submission zips (the last scored one is kept)
+//! - `public/<name>/`          public notebook snapshots (code, version, licence) and artifacts
+
+use crate::kjobs::{self, Accel, JobSpec, KStatus, Kaggle};
+use crate::model::*;
+use crate::ops;
+use crate::paths::{self, Ws};
+use crate::store;
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Licence recorded for public notebooks: the Kaggle CLI exposes none, and Kaggle's default for
+/// public notebooks is Apache 2.0 (compatible with the winners' Apache 2.0 duty).
+pub const DEFAULT_LICENCE: &str = "kaggle-default (Apache-2.0)";
+pub const LICENCE_NOTE: &str = "the Kaggle CLI exposes no notebook licence; Kaggle's default for public notebooks (Apache 2.0) is assumed; refused if the code or metadata states another licence";
+const VERIFY_KERNEL_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
+
+pub fn cfg(comp: &Comp) -> Result<&ObjectiveCfg> {
+    comp.objective.as_ref().context("not an exact_objective competition (comp.json has no objective config)")
+}
+
+pub fn is_objective(comp: &Comp) -> bool {
+    comp.scorer == ScorerType::ExactObjective && comp.objective.is_some()
+}
+
+// ---------------------------------------------------------------- paths
+
+pub fn evaluator_dir(ws: &Ws) -> PathBuf {
+    ws.root.join("evaluator")
+}
+pub fn evaluator_path(ws: &Ws) -> PathBuf {
+    evaluator_dir(ws).join("evaluator.py")
+}
+pub fn data_dir(ws: &Ws) -> PathBuf {
+    ws.root.join("data").join("comp")
+}
+pub fn obj_dir(ws: &Ws) -> PathBuf {
+    ws.root.join("objective")
+}
+pub fn bank_path(ws: &Ws) -> PathBuf {
+    ws.root.join("bank_tasks.jsonl")
+}
+pub fn champions_path(ws: &Ws) -> PathBuf {
+    ws.root.join("champions.json")
+}
+pub fn ledger_tasks_path(ws: &Ws) -> PathBuf {
+    ws.root.join("ledger_tasks.jsonl")
+}
+pub fn secrets_dir(ws: &Ws) -> PathBuf {
+    ws.root.join("secrets")
+}
+fn salts_path(ws: &Ws) -> PathBuf {
+    secrets_dir(ws).join("audit_salts.jsonl")
+}
+pub fn artifact_store(ws: &Ws, task: &str, sha: &str) -> PathBuf {
+    ws.root.join("artifacts").join(task).join(format!("{sha}.zip"))
+}
+pub fn public_dir(ws: &Ws) -> PathBuf {
+    ws.root.join("public")
+}
+fn state_path(ws: &Ws) -> PathBuf {
+    obj_dir(ws).join("state.json")
+}
+
+/// The pinned evaluator's source; refuses a copy whose sha256 differs from comp.json.
+pub fn evaluator_src(ws: &Ws, comp: &Comp) -> Result<String> {
+    let o = cfg(comp)?;
+    let src = std::fs::read_to_string(evaluator_path(ws)).with_context(|| format!("read {}", evaluator_path(ws).display()))?;
+    let sha = crate::kernel::sha256_hex(&src);
+    if sha != o.evaluator_sha {
+        bail!("evaluator {} has sha {} but comp.json pins {}: refusing to score with it", evaluator_path(ws).display(), &sha[..12], &o.evaluator_sha[..12.min(o.evaluator_sha.len())]);
+    }
+    Ok(src)
+}
+
+/// The harness tool, written from the binary (harness code is pinned by the hk build itself).
+pub fn tool_path(ws: &Ws) -> Result<PathBuf> {
+    let p = evaluator_dir(ws).join("objective_tool.py");
+    if std::fs::read_to_string(&p).ok().as_deref() != Some(crate::kernel::OBJECTIVE_TOOL) {
+        paths::ensure_dir(&evaluator_dir(ws))?;
+        std::fs::write(&p, crate::kernel::OBJECTIVE_TOOL)?;
+    }
+    Ok(p)
+}
+
+// ---------------------------------------------------------------- objective state
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Drift {
+    /// The new data_sha, once measured.
+    pub new_sha: Option<String>,
+    pub since: Option<DateTime<Utc>>,
+    pub reason: String,
+    /// Tasks whose bank was re-verified under the new data.
+    #[serde(default)]
+    pub done_tasks: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ScoredZip {
+    pub zip_sha256: String,
+    pub path: String,
+    pub tasks: BTreeMap<String, String>,
+    pub expected: f64,
+    #[serde(default)]
+    pub lb: Option<f64>,
+    pub gate: String,
+    pub ts: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ObjState {
+    /// Smoke cost of each task's reference artifact under the score salt.
+    #[serde(default)]
+    pub reference_smoke: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub drift: Option<Drift>,
+    /// The last zip Kaggle scored (kept on disk; one-task-delta probes are built from it).
+    #[serde(default)]
+    pub last_scored: Option<ScoredZip>,
+    /// Probe gates opened and not yet scored or rejected.
+    #[serde(default)]
+    pub pending_probe: Option<ScoredZip>,
+    /// `task:sha256` already probed (at most one probe per new task champion).
+    #[serde(default)]
+    pub probed: Vec<String>,
+    #[serde(default)]
+    pub last_ingest: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_drift_check: Option<DateTime<Utc>>,
+}
+
+pub fn load_state(ws: &Ws) -> Result<ObjState> {
+    let p = state_path(ws);
+    if !p.exists() {
+        return Ok(ObjState::default());
+    }
+    store::load_json(&p)
+}
+
+pub fn save_state(ws: &Ws, st: &ObjState) -> Result<()> {
+    paths::ensure_dir(&obj_dir(ws))?;
+    store::save_json(&state_path(ws), st)
+}
+
+// ---------------------------------------------------------------- hidden audit salts
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AuditSalt {
+    pub id: String,
+    pub salt: String,
+    pub ts: DateTime<Utc>,
+    pub purpose: String,
+}
+
+fn secure_dir(p: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    paths::ensure_dir(p)?;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+/// `n` fresh audit salts (64 hex chars each, never reused), stored in the harness home only.
+pub fn fresh_salts(ws: &Ws, n: u32, purpose: &str) -> Result<Vec<AuditSalt>> {
+    use std::os::unix::fs::PermissionsExt;
+    secure_dir(&secrets_dir(ws))?;
+    let mut out = vec![];
+    for _ in 0..n {
+        let salt = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        let id = format!("a{}", &store::sha256_hex(salt.as_bytes())[..10]);
+        let s = AuditSalt { id, salt, ts: now(), purpose: purpose.into() };
+        store::append_jsonl(&salts_path(ws), &s)?;
+        out.push(s);
+    }
+    std::fs::set_permissions(salts_path(ws), std::fs::Permissions::from_mode(0o600))?;
+    Ok(out)
+}
+
+pub fn all_salts(ws: &Ws) -> Result<Vec<AuditSalt>> {
+    store::read_jsonl(&salts_path(ws))
+}
+
+// ---------------------------------------------------------------- per-task bank and champions
+
+/// Every bank row, in file order.
+pub fn bank_all(ws: &Ws) -> Result<Vec<TaskBankRec>> {
+    store::read_jsonl(&bank_path(ws))
+}
+
+/// Latest row per (task, sha256), in order of first appearance.
+pub fn bank_latest(ws: &Ws) -> Result<Vec<TaskBankRec>> {
+    let mut order: Vec<(String, String)> = vec![];
+    let mut m: BTreeMap<(String, String), TaskBankRec> = BTreeMap::new();
+    for r in bank_all(ws)? {
+        let k = (r.task.clone(), r.sha256.clone());
+        if !m.contains_key(&k) {
+            order.push(k.clone());
+        }
+        m.insert(k, r);
+    }
+    Ok(order.into_iter().filter_map(|k| m.remove(&k)).collect())
+}
+
+pub fn bank_find(ws: &Ws, task: &str, sha: &str) -> Result<Option<TaskBankRec>> {
+    Ok(bank_latest(ws)?.into_iter().find(|r| r.task == task && r.sha256 == sha))
+}
+
+pub fn bank_add(ws: &Ws, rec: &TaskBankRec) -> Result<()> {
+    store::append_jsonl(&bank_path(ws), rec)?;
+    ops::event(ws, "task_banked", json!({"task": rec.task, "sha": &rec.sha256[..12.min(rec.sha256.len())], "source": rec.source.label(),
+        "cost_score": rec.cost_score, "cost_audit_worst": rec.cost_audit_worst, "salts_passed": rec.salts_passed, "status": rec.status}))
+}
+
+pub fn champions(ws: &Ws) -> Result<BTreeMap<String, TaskChampion>> {
+    let p = champions_path(ws);
+    if !p.exists() {
+        return Ok(BTreeMap::new());
+    }
+    store::load_json(&p)
+}
+
+/// The bank row a task's champion pointer resolves to (None = the reference is champion).
+pub fn champion(ws: &Ws, task: &str) -> Result<Option<TaskBankRec>> {
+    let Some(c) = champions(ws)?.get(task).cloned() else { return Ok(None) };
+    bank_find(ws, task, &c.sha256)
+}
+
+/// Point a task's champion at a bank row.
+pub fn promote(ws: &Ws, rec: &TaskBankRec, why: &str) -> Result<()> {
+    let mut cs = champions(ws)?;
+    let prev = cs.get(&rec.task).map(|c| c.sha256.clone());
+    cs.insert(rec.task.clone(), TaskChampion { sha256: rec.sha256.clone(), since: now(), label: rec.source.label(), previous: prev.clone() });
+    store::save_json(&champions_path(ws), &cs)?;
+    ops::event(ws, "task_champion", json!({"task": rec.task, "sha": rec.sha256, "source": rec.source.label(), "cost_score": rec.cost_score,
+        "cost_audit_worst": rec.cost_audit_worst, "previous": prev, "why": why}))
+}
+
+/// An unsound experiment (failed audit): its artifacts are voided and any task champion it
+/// holds goes back to the previous pointer (or the reference). Returns the tasks restored.
+pub fn revoke_exp(ws: &Ws, exp: &str, why: &str) -> Result<Vec<String>> {
+    let mut restored = vec![];
+    for mut r in bank_latest(ws)?.into_iter().filter(|r| r.source.exp.as_deref() == Some(exp) && r.status == TaskBankStatus::Verified) {
+        r.ts = now();
+        r.status = TaskBankStatus::Void;
+        r.note = Some(format!("void: {why}"));
+        store::append_jsonl(&bank_path(ws), &r)?;
+    }
+    let mut cs = champions(ws)?;
+    for (task, c) in cs.clone() {
+        let held = bank_find(ws, &task, &c.sha256)?.map(|r| r.source.exp.as_deref() == Some(exp)).unwrap_or(false);
+        if !held {
+            continue;
+        }
+        match c.previous.as_ref().and_then(|p| bank_find(ws, &task, p).ok().flatten()).filter(|r| r.status == TaskBankStatus::Verified) {
+            Some(p) => {
+                cs.insert(task.clone(), TaskChampion { sha256: p.sha256.clone(), since: now(), label: p.source.label(), previous: None });
+            }
+            None => {
+                cs.remove(&task);
+            }
+        }
+        restored.push(task);
+    }
+    store::save_json(&champions_path(ws), &cs)?;
+    if !restored.is_empty() {
+        ops::event(ws, "task_champion_revoked", json!({"exp": exp, "tasks": restored, "why": why}))?;
+    }
+    Ok(restored)
+}
+
+/// One task's standing, computed from the champion pointer (or the reference).
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct TaskView {
+    pub task: String,
+    pub cost: f64,
+    pub reference: f64,
+    pub ratio: f64,
+    pub label: String,
+    pub sha256: Option<String>,
+    pub salts_passed: u32,
+}
+
+/// The overall score: geomean over tasks of reference / champion cost (score salt). Computed on
+/// read from the champion pointers; never stored.
+pub fn overall(ws: &Ws, comp: &Comp) -> Result<(f64, Vec<TaskView>)> {
+    let o = cfg(comp)?;
+    let mut views = vec![];
+    for t in &o.tasks {
+        let reference = *o.reference_costs.get(t).with_context(|| format!("no reference cost for {t}"))?;
+        let v = match champion(ws, t)?.filter(|r| r.status == TaskBankStatus::Verified) {
+            Some(r) => TaskView { task: t.clone(), cost: r.cost_score, reference, ratio: reference / r.cost_score, label: r.source.label(), sha256: Some(r.sha256.clone()), salts_passed: r.salts_passed },
+            None => TaskView { task: t.clone(), cost: reference, reference, ratio: 1.0, label: "reference".into(), sha256: None, salts_passed: 0 },
+        };
+        views.push(v);
+    }
+    Ok((geomean(&views.iter().map(|v| v.ratio).collect::<Vec<_>>()), views))
+}
+
+/// The first 12 chars of a hash (or all of a shorter string).
+pub fn short(s: &str) -> &str {
+    &s[..12.min(s.len())]
+}
+
+pub fn geomean(ratios: &[f64]) -> f64 {
+    if ratios.is_empty() {
+        return f64::NAN;
+    }
+    (ratios.iter().map(|r| r.ln()).sum::<f64>() / ratios.len() as f64).exp()
+}
+
+/// The overall score with `task` at `cost` instead of its champion.
+pub fn overall_with(ws: &Ws, comp: &Comp, task: &str, cost: f64) -> Result<f64> {
+    let (_, views) = overall(ws, comp)?;
+    Ok(geomean(&views.iter().map(|v| if v.task == task { v.reference / cost } else { v.ratio }).collect::<Vec<_>>()))
+}
+
+// ---------------------------------------------------------------- verification results
+
+/// One candidate's result from the verify tool (salts appear only by id).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct CandResult {
+    pub id: String,
+    pub task: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    /// "smoke" | "full" | "audit": how far it got.
+    #[serde(default)]
+    pub level: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub cost_smoke: Option<f64>,
+    #[serde(default)]
+    pub cost_score: Option<f64>,
+    #[serde(default)]
+    pub audit: Vec<Value>,
+    #[serde(default)]
+    pub salts_passed: u32,
+    #[serde(default)]
+    pub salts_total: u32,
+    #[serde(default)]
+    pub cost_audit_worst: Option<f64>,
+    #[serde(default)]
+    pub spread: Option<f64>,
+    #[serde(default)]
+    pub gate: Option<String>,
+    #[serde(default)]
+    pub details: Option<Value>,
+    #[serde(default)]
+    pub seconds: Option<f64>,
+    #[serde(default)]
+    pub champion_smoke: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VerifyDoc {
+    pub ok: bool,
+    #[serde(default)]
+    pub results: Vec<CandResult>,
+    #[serde(default)]
+    pub data_sha: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub seconds: Option<f64>,
+    #[serde(default)]
+    pub reference_smoke: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub done: bool,
+}
+
+/// Deterministic per-task acceptance (docs/quantum-integration.md "Acceptance").
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct TaskAccept {
+    pub accept: bool,
+    pub detail: String,
+    pub rel_gain: Option<f64>,
+    pub champ_cost: f64,
+}
+
+/// Promote only if every audit salt passed at full shots, the worst-salt cost beats the
+/// champion by more than `min_rel_gain` relative, and the gain exceeds the spread observed
+/// across salts (the dqi rule; ~0 for the salt-independent tasks). Pure.
+pub fn accept_task(o: &ObjectiveCfg, r: &CandResult, champ: Option<&TaskBankRec>, reference: f64) -> TaskAccept {
+    let champ_cost = champ.map(|c| c.cost_audit_worst.unwrap_or(c.cost_score)).unwrap_or(reference);
+    let no = |d: String| TaskAccept { accept: false, detail: d, rel_gain: None, champ_cost };
+    if !r.ok || r.error.is_some() {
+        return no(format!("not verified: {}", r.error.clone().unwrap_or_default()));
+    }
+    if r.level.as_deref() != Some("audit") {
+        return no(format!("stopped at {}: {}", r.level.clone().unwrap_or_default(), r.gate.clone().unwrap_or_default()));
+    }
+    let need = o.audit_salts.max(8);
+    if r.salts_total < need || r.salts_passed < r.salts_total {
+        return no(format!("audit salts: {} of {} passed (need all of at least {need})", r.salts_passed, r.salts_total));
+    }
+    let Some(worst) = r.cost_audit_worst else { return no("no worst-salt cost".into()) };
+    let rel = (champ_cost - worst) / champ_cost;
+    let spread = r.spread.unwrap_or(0.0).max(0.0);
+    let ok_gain = rel > o.min_rel_gain;
+    let ok_spread = rel > spread;
+    let accept = ok_gain && ok_spread;
+    TaskAccept {
+        accept,
+        rel_gain: Some(rel),
+        champ_cost,
+        detail: format!(
+            "worst-salt cost {worst:.10e} vs champion {champ_cost:.10e}: relative gain {rel:+.3e} (need > {:.0e}{}{})",
+            o.min_rel_gain,
+            if spread > 0.0 { format!(" and > salt spread {spread:.3e}") } else { String::new() },
+            if accept { ": accept" } else { ": reject" }
+        ),
+    }
+}
+
+/// A bank row for a full-verified result (None for results that stopped at smoke or failed).
+pub fn bank_rec(comp: &Comp, r: &CandResult, source: TaskSource, licence: &str, path: &str, bytes: u64, data_sha: Option<String>, attribution: Option<Value>) -> Option<TaskBankRec> {
+    let o = comp.objective.as_ref()?;
+    let cost = r.cost_score.filter(|_| r.ok && r.error.is_none())?;
+    Some(TaskBankRec {
+        ts: now(),
+        task: r.task.clone(),
+        source,
+        sha256: r.sha256.clone()?,
+        cost_score: cost,
+        cost_smoke: r.cost_smoke,
+        cost_audit_worst: r.cost_audit_worst,
+        salts_passed: r.salts_passed,
+        salts_total: r.salts_total,
+        spread: r.spread,
+        licence: licence.into(),
+        path: path.into(),
+        bytes,
+        data_sha,
+        evaluator_sha: o.evaluator_sha.clone(),
+        status: TaskBankStatus::Verified,
+        note: r.gate.clone(),
+        attribution,
+    })
+}
+
+/// What a set of results did to the bank and the champions.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Applied {
+    pub banked: Vec<String>,
+    /// (task, sha, acceptance detail) of promotions.
+    pub promoted: Vec<(String, String, String)>,
+    pub decisions: Vec<Value>,
+}
+
+/// Bank every full-verified result and promote, per task, the best accepted one. `place` maps a
+/// result id to (source, licence, path, bytes, attribution).
+pub fn apply_results(ws: &Ws, comp: &Comp, doc: &VerifyDoc, place: &dyn Fn(&CandResult) -> Option<(TaskSource, String, String, u64, Option<Value>)>) -> Result<Applied> {
+    let o = cfg(comp)?;
+    let mut out = Applied::default();
+    if let Some(ds) = &doc.data_sha {
+        observe_data_sha(ws, comp, ds, "verify result")?;
+    }
+    let drifting = load_state(ws)?.drift.is_some();
+    let mut best: BTreeMap<String, (TaskBankRec, TaskAccept)> = BTreeMap::new();
+    for r in &doc.results {
+        let champ = champion(ws, &r.task)?.filter(|c| c.status == TaskBankStatus::Verified);
+        let reference = o.reference_costs.get(&r.task).copied().unwrap_or(f64::NAN);
+        let acc = accept_task(o, r, champ.as_ref(), reference);
+        out.decisions.push(json!({"id": r.id, "task": r.task, "level": r.level, "cost_smoke": r.cost_smoke, "cost_score": r.cost_score,
+            "cost_audit_worst": r.cost_audit_worst, "salts": format!("{}/{}", r.salts_passed, r.salts_total), "spread": r.spread,
+            "gate": r.gate, "error": r.error.as_ref().map(|e| store::tail(e, 600)), "acceptance": acc}));
+        let Some((src, licence, path, bytes, attr)) = place(r) else { continue };
+        let Some(rec) = bank_rec(comp, r, src, &licence, &path, bytes, doc.data_sha.clone(), attr) else { continue };
+        // The same artifact verified again: keep one row unless this one went further.
+        let known = bank_find(ws, &rec.task, &rec.sha256)?;
+        let further = known.as_ref().map(|k| k.status != TaskBankStatus::Verified || rec.salts_passed > k.salts_passed || k.data_sha != rec.data_sha).unwrap_or(true);
+        if further {
+            bank_add(ws, &rec)?;
+            out.banked.push(format!("{}:{}", rec.task, short(&rec.sha256)));
+        }
+        if acc.accept && !drifting {
+            let better = best.get(&rec.task).map(|(b, _)| rec.cost_audit_worst < b.cost_audit_worst).unwrap_or(true);
+            if better {
+                best.insert(rec.task.clone(), (rec, acc));
+            }
+        }
+    }
+    for (task, (rec, acc)) in best {
+        promote(ws, &rec, &acc.detail)?;
+        out.promoted.push((task, rec.sha256.clone(), acc.detail.clone()));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- running the tool
+
+/// Interpreter for harness-side tools (the resolved Python 3.13; `$HK_OBJ_PY` overrides).
+pub fn python_for(_comp: &Comp) -> Result<PathBuf> {
+    crate::py::python()
+}
+
+// ---------------------------------------------------------------- onboarding
+
+/// Options of `hk comp new --scorer exact_objective`.
+#[derive(Clone, Debug, Default)]
+pub struct Onboard {
+    pub evaluator: String,
+    /// Kernel whose metadata carries the official metric's docker image.
+    pub metric_kernel: Option<String>,
+    /// Copy the data mirror from here instead of downloading it.
+    pub mirror_from: Option<PathBuf>,
+    pub no_mirror: bool,
+    pub build_lanes: Option<u32>,
+}
+
+/// Facts `evaluator.py --describe` prints (no competition data needed).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Described {
+    pub tasks: Vec<String>,
+    pub reference_costs: BTreeMap<String, f64>,
+    pub default_salt: String,
+    #[serde(default)]
+    pub layout: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub comp_markers: Vec<String>,
+}
+
+pub fn describe(evaluator_path: &Path) -> Result<Described> {
+    let out = std::process::Command::new("python3").arg("-I").arg(evaluator_path).arg("--describe").output()?;
+    if !out.status.success() {
+        bail!("{} --describe failed: {}", evaluator_path.display(), String::from_utf8_lossy(&out.stderr));
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+/// Pin the evaluator (copy + sha), its tasks, reference costs and score salt, the metric's docker
+/// image, the data mirror and its data_sha, and the competition file fingerprint.
+pub async fn onboard(ws: &Ws, kg: Option<&Kaggle>, ob: &Onboard) -> Result<Vec<String>> {
+    let mut comp = ops::load_comp(ws)?;
+    let src = crate::kernel::builtin_evaluator(&ob.evaluator).with_context(|| format!("unknown evaluator {:?} (known: quantum)", ob.evaluator))?;
+    paths::ensure_dir(&evaluator_dir(ws))?;
+    std::fs::write(evaluator_path(ws), src)?;
+    let d = describe(&evaluator_path(ws))?;
+    let mut notes = vec![];
+    let mut o = ObjectiveCfg {
+        evaluator: ob.evaluator.clone(),
+        evaluator_sha: crate::kernel::sha256_hex(src),
+        tasks: d.tasks.clone(),
+        reference_costs: d.reference_costs.clone(),
+        score_salt: d.default_salt.clone(),
+        layout: d.layout.clone(),
+        comp_markers: d.comp_markers.clone(),
+        ..serde_json::from_value(json!({"evaluator": "", "evaluator_sha": "", "tasks": [], "reference_costs": {}, "score_salt": ""}))?
+    };
+    if let Some(n) = ob.build_lanes {
+        o.build_lanes = n.max(1);
+    }
+    comp.scorer = ScorerType::ExactObjective;
+    comp.metric = "geomean_ratio".into();
+    comp.direction = Direction::Max;
+    comp.objective = Some(o);
+    store::save_json(&ws.comp_json(), &comp)?;
+    tool_path(ws)?;
+    notes.push(format!("evaluator {} pinned (sha {}), tasks {}", ob.evaluator, &crate::kernel::sha256_hex(src)[..12], d.tasks.join(", ")));
+    if let Some(kg) = kg {
+        if let Some(mk) = ob.metric_kernel.as_deref() {
+            match kg.kernel_pull_code(mk).await {
+                Ok((_, meta)) => match meta.get("docker_image").and_then(|v| v.as_str()).filter(|s| s.contains("@sha256:")) {
+                    Some(img) => {
+                        comp.objective.as_mut().unwrap().docker_image = Some(img.into());
+                        notes.push(format!("docker image pinned to the metric's {img}"));
+                    }
+                    None => notes.push(format!("{mk} has no digest-pinned docker_image; kernels use Kaggle's default image")),
+                },
+                Err(e) => notes.push(format!("could not read {mk}: {e:#}; docker image not pinned")),
+            }
+        }
+        match kg.comp_files(&comp.competition).await {
+            Ok(files) => comp.objective.as_mut().unwrap().files_fingerprint = Some(files_fingerprint(&files)),
+            Err(e) => notes.push(format!("competition file listing unavailable: {e:#}")),
+        }
+        store::save_json(&ws.comp_json(), &comp)?;
+    }
+    if !ob.no_mirror {
+        let msg = match (&ob.mirror_from, kg) {
+            (Some(p), Some(k)) => mirror(ws, &comp, k, Some(p)).await?,
+            (Some(p), None) => mirror(ws, &comp, &Kaggle::reader(), Some(p)).await?,
+            (None, Some(k)) => mirror(ws, &comp, k, None).await?,
+            (None, None) => "no mirror (no Kaggle client)".into(),
+        };
+        notes.push(msg);
+        match local_data_sha(ws, &comp).await {
+            Ok(sha) => {
+                comp.objective.as_mut().unwrap().data_sha = Some(sha.clone());
+                store::save_json(&ws.comp_json(), &comp)?;
+                notes.push(format!("data_sha {} (desktop mirror)", &sha[..12]));
+            }
+            Err(e) => notes.push(format!("data_sha not measured: {e:#}")),
+        }
+    }
+    std::fs::write(ws.mission_md(), ops::mission_md(&comp))?;
+    save_state(ws, &ObjState::default())?;
+    Ok(notes)
+}
+
+/// Run the objective tool; `scoped` wraps it in a local compute-limits scope (systemd-run).
+pub async fn run_tool(ws: &Ws, comp: &Comp, args: &[String], scoped: bool, timeout: Duration) -> Result<(bool, String)> {
+    let py = std::env::var("HK_OBJ_PY").map(PathBuf::from).or_else(|_| python_for(comp))?;
+    let tool = tool_path(ws)?;
+    let mut full: Vec<String> = vec!["-I".into(), tool.to_string_lossy().into(), "--evaluator".into(), evaluator_path(ws).to_string_lossy().into()];
+    full.extend(args.iter().cloned());
+    let (prog, argv) = if scoped {
+        let (name, l) = crate::limits::active_now(&crate::limits::load()?);
+        let unit = crate::limits::unit_name("verify");
+        println!("  verify scope {unit} (limits profile '{name}': {})", crate::limits::describe(&l));
+        crate::limits::wrap(&unit, &l, &py.to_string_lossy(), &full)
+    } else {
+        (py.to_string_lossy().to_string(), full)
+    };
+    let mut cmd = tokio::process::Command::new(&prog);
+    cmd.args(&argv).current_dir(evaluator_dir(ws)).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    // The verifiers read nothing from the environment; keep it minimal.
+    cmd.env_remove("PYTHONPATH").env("PYTHONDONTWRITEBYTECODE", "1");
+    let out = tokio::time::timeout(timeout, cmd.output()).await.context("verify tool timed out")??;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    Ok((out.status.success(), text))
+}
+
+fn desktop_workers(comp: &Comp) -> u32 {
+    if let Some(w) = comp.objective.as_ref().and_then(|o| o.desktop_workers) {
+        return w.max(1);
+    }
+    let l = crate::limits::load().map(|c| crate::limits::active_now(&c).1).unwrap_or_default();
+    (l.cpus.floor() as u32).max(1)
+}
+
+/// Champion facts a verify plan needs per task (the reference when no artifact is champion).
+pub fn champion_info(ws: &Ws, comp: &Comp, task: &str) -> Result<Value> {
+    Ok(match champion(ws, task)?.filter(|c| c.status == TaskBankStatus::Verified) {
+        Some(c) => json!({"cost_score": c.cost_score, "cost_smoke": c.cost_smoke, "source": c.source.label()}),
+        None => {
+            let st = load_state(ws)?;
+            json!({"cost_score": cfg(comp)?.reference_costs.get(task), "cost_smoke": st.reference_smoke.get(task), "source": "reference"})
+        }
+    })
+}
+
+/// One artifact to verify.
+#[derive(Clone, Debug)]
+pub struct VerifyInput {
+    pub id: String,
+    pub task: String,
+    pub zip: PathBuf,
+    pub sha256: Option<String>,
+}
+
+/// Verify artifacts on the desktop (harness code only, inside a local compute-limits scope):
+/// smoke all, full when the smoke cost is below the gate, fresh hidden audit salts for improvers.
+pub async fn verify_desktop(ws: &Ws, comp: &Comp, inputs: &[VerifyInput], job_dir: &Path) -> Result<VerifyDoc> {
+    let o = cfg(comp)?;
+    evaluator_src(ws, comp)?;
+    paths::ensure_dir(job_dir)?;
+    let mut cands = vec![];
+    let mut salt_ids = vec![];
+    for i in inputs {
+        let salts = fresh_salts(ws, o.audit_salts.max(8), &format!("desktop verify {}", i.id))?;
+        salt_ids.extend(salts.iter().map(|s| s.id.clone()));
+        cands.push(json!({"id": i.id, "task": i.task, "zip": i.zip, "sha256": i.sha256, "champion": champion_info(ws, comp, &i.task)?,
+            "audit_salts": salts.iter().map(|s| json!({"id": s.id, "salt": s.salt})).collect::<Vec<_>>()}));
+    }
+    let st = load_state(ws)?;
+    let comp_dir = data_dir(ws);
+    let plan = json!({
+        "evaluator": evaluator_path(ws), "evaluator_sha": o.evaluator_sha,
+        "comp_dir": if comp_dir.exists() { Some(comp_dir) } else { None },
+        "workers": desktop_workers(comp), "score_salt": o.score_salt, "smoke_gate": o.smoke_gate, "min_rel_gain": o.min_rel_gain,
+        "candidates": cands, "reference_smoke": st.reference_smoke,
+    });
+    let plan_path = job_dir.join("plan.json");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&plan_path, serde_json::to_vec_pretty(&plan)?)?;
+        std::fs::set_permissions(&plan_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let out = job_dir.join("verify.json");
+    let _ = std::fs::remove_file(&out);
+    let scoped = std::env::var("HK_OBJ_NO_SCOPE").is_err();
+    let t0 = std::time::Instant::now();
+    let (ok, text) = run_tool(ws, comp, &["verify".into(), plan_path.to_string_lossy().into(), out.to_string_lossy().into()], scoped, Duration::from_secs(12 * 3600)).await?;
+    // The plan holds salts: drop it once the job is done.
+    let _ = std::fs::remove_file(&plan_path);
+    std::fs::write(job_dir.join("verify.log"), store::tail(&text, 200_000))?;
+    let doc: VerifyDoc = match store::load_json(&out) {
+        Ok(d) => d,
+        Err(e) => bail!("desktop verify produced no result ({e:#}): {}", store::tail(&text, 1500)),
+    };
+    if !ok && doc.error.is_none() {
+        bail!("desktop verify failed: {}", store::tail(&text, 1500));
+    }
+    remember_reference_smoke(ws, &doc)?;
+    ops::event(ws, "verify_desktop", json!({"job": job_dir.file_name().map(|f| f.to_string_lossy().to_string()), "n": doc.results.len(), "seconds": t0.elapsed().as_secs_f64(), "salt_ids": salt_ids.len()}))?;
+    Ok(doc)
+}
+
+fn remember_reference_smoke(ws: &Ws, doc: &VerifyDoc) -> Result<()> {
+    if doc.reference_smoke.is_empty() {
+        return Ok(());
+    }
+    let mut st = load_state(ws)?;
+    let mut changed = false;
+    for (t, c) in &doc.reference_smoke {
+        if st.reference_smoke.get(t) != Some(c) {
+            st.reference_smoke.insert(t.clone(), *c);
+            changed = true;
+        }
+    }
+    if changed {
+        save_state(ws, &st)?;
+    }
+    Ok(())
+}
+
+/// Slug of a harness kernel for this workspace (`hk-<slug>-<what>`), within Kaggle's 50 chars.
+pub fn kernel_slug(ws: &Ws, what: &str) -> String {
+    let mut s = format!("hk-{}-{}", ws.slug, what);
+    s.truncate(50);
+    s.trim_end_matches('-').to_string()
+}
+
+/// A harness-owned objective kernel spec: pinned docker image, CPU, no internet.
+pub fn harness_spec(ws: &Ws, comp: &Comp, kg: &Kaggle, what: &str, code: String, kernel_sources: Vec<String>, public: &[String]) -> Result<JobSpec> {
+    let o = cfg(comp)?;
+    let slug = kernel_slug(ws, what);
+    let spec = JobSpec {
+        slug: slug.clone(),
+        title: slug,
+        code,
+        competition_sources: vec![comp.competition.clone()],
+        dataset_sources: vec![],
+        kernel_sources,
+        accel: Accel::Cpu,
+        internet: false,
+        docker_image: o.docker_image.clone(),
+    };
+    kjobs::check_sources_harness(&spec, &comp.competition, &comp.allowed_sources, kg.username(), &ws.slug, public)?;
+    Ok(spec)
+}
+
+/// Config of a Kaggle verify kernel for build candidates of `exp` (dqi and other Kaggle tasks).
+pub fn kaggle_verify_cfg(ws: &Ws, comp: &Comp, exp: &str, cands: &[BuildCand]) -> Result<(Value, Vec<String>)> {
+    let o = cfg(comp)?;
+    let st = load_state(ws)?;
+    let mut list = vec![];
+    let mut ids = vec![];
+    for c in cands {
+        let salts = fresh_salts(ws, o.audit_salts.max(8), &format!("kaggle verify {exp}:{}:{}", c.cand, c.task))?;
+        ids.extend(salts.iter().map(|s| s.id.clone()));
+        list.push(json!({"id": format!("{}:{}", c.cand, c.task), "task": c.task, "champion": champion_info(ws, comp, &c.task)?,
+            "audit_salts": salts.iter().map(|s| json!({"id": s.id, "salt": s.salt})).collect::<Vec<_>>()}));
+    }
+    Ok((
+        json!({"exp": exp, "build_exp": exp, "kit_sha": crate::kernel::build_kit_sha(), "evaluator_sha": o.evaluator_sha,
+            "plan": {"score_salt": o.score_salt, "smoke_gate": o.smoke_gate, "min_rel_gain": o.min_rel_gain, "workers": null, "candidates": list,
+                     "reference_smoke": st.reference_smoke, "evaluator_sha": o.evaluator_sha}}),
+        ids,
+    ))
+}
+
+/// Parse a verify kernel's HK_RESULT components into a VerifyDoc (+ the public manifest).
+pub fn doc_from_result(res: &crate::kernel::HkResult) -> (VerifyDoc, Option<Value>) {
+    let comps = res.components.clone().unwrap_or(Value::Null);
+    let results: Vec<CandResult> = serde_json::from_value(comps.get("results").cloned().unwrap_or(json!([]))).unwrap_or_default();
+    let reference_smoke: BTreeMap<String, f64> = serde_json::from_value(comps.get("reference_smoke").cloned().unwrap_or(json!({}))).unwrap_or_default();
+    let public = comps.get("public").cloned().filter(|v| !v.is_null());
+    (
+        VerifyDoc { ok: res.ok, results, data_sha: res.data_sha.clone(), error: res.error.clone(), seconds: res.runtime_s, reference_smoke, done: true },
+        public,
+    )
+}
+
+// ---------------------------------------------------------------- data_sha drift
+
+/// A data_sha seen in a verification. A change voids the bank (re-verified automatically) and
+/// blocks LB probes until done.
+pub fn observe_data_sha(ws: &Ws, comp: &Comp, seen: &str, origin: &str) -> Result<bool> {
+    let o = cfg(comp)?;
+    let Some(pinned) = o.data_sha.clone() else {
+        // First measurement pins it.
+        let mut c = comp.clone();
+        if let Some(oo) = c.objective.as_mut() {
+            oo.data_sha = Some(seen.into());
+        }
+        store::save_json(&ws.comp_json(), &c)?;
+        return Ok(false);
+    };
+    if pinned == seen {
+        return Ok(false);
+    }
+    let mut st = load_state(ws)?;
+    if st.drift.as_ref().and_then(|d| d.new_sha.as_deref()) == Some(seen) {
+        return Ok(true);
+    }
+    mark_drift(ws, &mut st, Some(seen.to_string()), &format!("data_sha {} -> {} ({origin})", &pinned[..12.min(pinned.len())], &seen[..12.min(seen.len())]))?;
+    Ok(true)
+}
+
+pub fn mark_drift(ws: &Ws, st: &mut ObjState, new_sha: Option<String>, reason: &str) -> Result<()> {
+    st.drift = Some(Drift { new_sha, since: Some(now()), reason: reason.into(), done_tasks: vec![] });
+    save_state(ws, st)?;
+    // Every banked cost is void until re-verified under the new data.
+    for mut r in bank_latest(ws)?.into_iter().filter(|r| r.status == TaskBankStatus::Verified) {
+        r.ts = now();
+        r.status = TaskBankStatus::Void;
+        r.note = Some(format!("void: {reason}"));
+        store::append_jsonl(&bank_path(ws), &r)?;
+    }
+    ops::event(ws, "data_drift", json!({"reason": reason}))?;
+    ops::notify(&format!("hk {}: competition data changed", ws.slug), &format!("{reason}. The per-task bank is void and is being re-verified; LB probes are blocked until that is done."));
+    Ok(())
+}
+
+/// Fingerprint of the competition file listing (names, sizes, dates). Pure.
+pub fn files_fingerprint(files: &[(String, u64, String)]) -> String {
+    let mut v: Vec<String> = files.iter().map(|(n, s, d)| format!("{n}\t{s}\t{d}")).collect();
+    v.sort();
+    store::sha256_hex(v.join("\n").as_bytes())
+}
+
+/// Daily tripwire: a changed file listing re-mirrors the desktop data and re-measures data_sha.
+pub async fn check_drift(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>> {
+    let o = cfg(comp)?;
+    let mut st = load_state(ws)?;
+    st.last_drift_check = Some(now());
+    save_state(ws, &st)?;
+    let files = kg.comp_files(&comp.competition).await?;
+    let fp = files_fingerprint(&files);
+    match &o.files_fingerprint {
+        None => {
+            let mut c = comp.clone();
+            c.objective.as_mut().unwrap().files_fingerprint = Some(fp);
+            store::save_json(&ws.comp_json(), &c)?;
+            Ok(None)
+        }
+        Some(p) if *p == fp => Ok(None),
+        Some(_) => {
+            ops::event(ws, "data_listing_changed", json!({"files": files.len()}))?;
+            mirror(ws, comp, kg, None).await?;
+            let sha = local_data_sha(ws, comp).await?;
+            let mut c = ops::load_comp(ws)?;
+            c.objective.as_mut().unwrap().files_fingerprint = Some(fp);
+            store::save_json(&ws.comp_json(), &c)?;
+            let drift = observe_data_sha(ws, &c, &sha, "competition file listing changed")?;
+            Ok(drift.then_some(sha))
+        }
+    }
+}
+
+pub async fn local_data_sha(ws: &Ws, comp: &Comp) -> Result<String> {
+    let (ok, text) = run_tool(ws, comp, &["datasha".into(), data_dir(ws).to_string_lossy().into()], false, Duration::from_secs(600)).await?;
+    if !ok {
+        bail!("datasha failed: {}", store::tail(&text, 800));
+    }
+    let v: Value = text.lines().rev().find_map(|l| serde_json::from_str(l).ok()).context("datasha printed no JSON")?;
+    Ok(v["data_sha"].as_str().context("no data_sha")?.to_string())
+}
+
+/// Files the desktop mirror never holds: the 886 MB reference dqi circuit (dqi is verified on
+/// Kaggle) and documents.
+pub fn mirror_skips(name: &str, size: u64) -> bool {
+    name == "sample_submission/dqi.kmb" || name.ends_with(".pdf") || size > 400 * 1024 * 1024
+}
+
+/// Build `data/comp/` (from a local copy, or from Kaggle one file at a time), without dqi.kmb.
+pub async fn mirror(ws: &Ws, comp: &Comp, kg: &Kaggle, from: Option<&Path>) -> Result<String> {
+    let dest = data_dir(ws);
+    let tmp = ws.root.join("data").join(".mirror-tmp");
+    let _ = std::fs::remove_dir_all(&tmp);
+    paths::ensure_dir(&tmp)?;
+    let mut n = 0u64;
+    let mut bytes = 0u64;
+    match from {
+        Some(src) => {
+            fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if p.is_dir() {
+                            walk(root, &p, out);
+                        } else if p.is_file() {
+                            out.push(p.strip_prefix(root).unwrap().to_path_buf());
+                        }
+                    }
+                }
+            }
+            let mut rels = vec![];
+            walk(src, src, &mut rels);
+            for r in rels {
+                let size = std::fs::metadata(src.join(&r))?.len();
+                if mirror_skips(&r.to_string_lossy(), size) {
+                    continue;
+                }
+                let d = tmp.join(&r);
+                paths::ensure_dir(d.parent().unwrap())?;
+                std::fs::copy(src.join(&r), &d)?;
+                n += 1;
+                bytes += size;
+            }
+        }
+        None => {
+            for (name, size, _) in kg.comp_files(&comp.competition).await? {
+                if mirror_skips(&name, size) || name.contains("..") || name.starts_with('/') {
+                    continue;
+                }
+                let d = tmp.join(&name);
+                let parent = d.parent().unwrap().to_path_buf();
+                kg.comp_download(&comp.competition, &name, &parent).await?;
+                let base = Path::new(&name).file_name().unwrap().to_string_lossy().to_string();
+                let zipped = parent.join(format!("{base}.zip"));
+                if !d.exists() && zipped.exists() {
+                    let st = std::process::Command::new("python3").args(["-I", "-c", "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])"]).arg(&zipped).arg(&parent).status()?;
+                    if !st.success() {
+                        bail!("could not unzip {}", zipped.display());
+                    }
+                    let _ = std::fs::remove_file(&zipped);
+                }
+                if !d.exists() {
+                    bail!("download of {name} produced no file");
+                }
+                n += 1;
+                bytes += size;
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dest);
+    paths::ensure_dir(dest.parent().unwrap())?;
+    std::fs::rename(&tmp, &dest)?;
+    ops::event(ws, "data_mirror", json!({"files": n, "bytes": bytes, "from": from.map(|p| p.display().to_string())}))?;
+    Ok(format!("mirrored {n} files ({:.1} MB) into {} (no sample_submission/dqi.kmb)", bytes as f64 / 1e6, dest.display()))
+}
+
+/// Re-verify the bank after a data_sha change: per task, every artifact we still hold (desktop
+/// tasks locally; Kaggle-held ones are listed for a verify kernel), re-bank under the new data,
+/// re-point champions at the best accepted, and lift the probe block when every task is done.
+pub async fn reverify_bank(ws: &Ws, comp: &Comp, kg: Option<&Kaggle>) -> Result<String> {
+    let o = cfg(comp)?;
+    let mut st = load_state(ws)?;
+    let Some(drift) = st.drift.clone() else { return Ok("no data drift".into()) };
+    let void: Vec<TaskBankRec> = bank_latest(ws)?.into_iter().filter(|r| r.status == TaskBankStatus::Void).collect();
+    let mut notes = vec![];
+    for task in &o.tasks {
+        if drift.done_tasks.contains(task) {
+            continue;
+        }
+        let recs: Vec<&TaskBankRec> = void.iter().filter(|r| &r.task == task).collect();
+        if !o.desktop_tasks.contains(task) {
+            // Kaggle-held artifacts: one re-verify kernel attaching the kernels that hold them.
+            if recs.is_empty() {
+                st.drift.as_mut().unwrap().done_tasks.push(task.clone());
+                save_state(ws, &st)?;
+                continue;
+            }
+            let pending = crate::step::pending_latest(ws)?.into_iter().any(|p| p.mode == "reverify" && p.status == PendingStatus::Pending && p.exp == format!("_reverify/{task}"));
+            if !pending {
+                if let Some(kg) = kg {
+                    let k = push_reverify_kernel(ws, comp, kg, task, &recs).await?;
+                    notes.push(format!("{task}: re-verify kernel {k} pushed for {} artifact(s)", recs.len()));
+                } else {
+                    notes.push(format!("{task}: {} artifact(s) need a Kaggle re-verify kernel", recs.len()));
+                }
+            } else {
+                notes.push(format!("{task}: re-verify kernel running"));
+            }
+            continue;
+        }
+        let inputs: Vec<VerifyInput> = recs
+            .iter()
+            .filter(|r| Path::new(&r.path).exists())
+            .map(|r| VerifyInput { id: format!("reverify:{}:{}", r.task, short(&r.sha256)), task: r.task.clone(), zip: PathBuf::from(&r.path), sha256: Some(r.sha256.clone()) })
+            .collect();
+        if !inputs.is_empty() {
+            // Champions are void: verify against the reference so every artifact goes to full + audit.
+            let saved = champions(ws)?;
+            let mut cs = saved.clone();
+            cs.remove(task);
+            store::save_json(&champions_path(ws), &cs)?;
+            let job = ws.jobs_dir().join("_reverify").join(task);
+            let doc = verify_desktop(ws, comp, &inputs, &job).await;
+            store::save_json(&champions_path(ws), &saved)?;
+            let doc = doc?;
+            let by_sha: BTreeMap<String, TaskBankRec> = recs.iter().map(|r| (r.sha256.clone(), (*r).clone())).collect();
+            // Re-bank as verified under the new data; then the best accepted becomes champion.
+            let mut best: Option<TaskBankRec> = None;
+            for r in &doc.results {
+                let Some(old) = r.sha256.as_ref().and_then(|s| by_sha.get(s)) else { continue };
+                if let Some(rec) = bank_rec(comp, r, old.source.clone(), &old.licence, &old.path, old.bytes, doc.data_sha.clone(), old.attribution.clone()) {
+                    bank_add(ws, &rec)?;
+                    if accept_task(o, r, None, o.reference_costs[task]).accept && best.as_ref().map(|b| rec.cost_audit_worst < b.cost_audit_worst).unwrap_or(true) {
+                        best = Some(rec);
+                    }
+                }
+            }
+            match best {
+                Some(b) => promote(ws, &b, "re-verified after a data_sha change")?,
+                None => {
+                    let mut cs = champions(ws)?;
+                    cs.remove(task);
+                    store::save_json(&champions_path(ws), &cs)?;
+                }
+            }
+        }
+        st = load_state(ws)?;
+        st.drift.as_mut().unwrap().done_tasks.push(task.clone());
+        save_state(ws, &st)?;
+        notes.push(format!("{task}: {} artifact(s) re-verified", inputs.len()));
+    }
+    st = load_state(ws)?;
+    let all_done = o.tasks.iter().all(|t| st.drift.as_ref().map(|d| d.done_tasks.contains(t)).unwrap_or(true));
+    if all_done {
+        if let Some(ns) = st.drift.as_ref().and_then(|d| d.new_sha.clone()) {
+            let mut c = ops::load_comp(ws)?;
+            c.objective.as_mut().unwrap().data_sha = Some(ns);
+            store::save_json(&ws.comp_json(), &c)?;
+        }
+        st.drift = None;
+        save_state(ws, &st)?;
+        ops::event(ws, "data_drift_resolved", json!({"notes": notes}))?;
+        notes.push("bank re-verified; LB probes unblocked".into());
+    }
+    save_state(ws, &st)?;
+    Ok(notes.join("\n"))
+}
+
+/// Push a Kaggle kernel that re-verifies a task's Kaggle-held bank artifacts under the new data.
+pub async fn push_reverify_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, task: &str, recs: &[&TaskBankRec]) -> Result<String> {
+    let o = cfg(comp)?;
+    let ev = evaluator_src(ws, comp)?;
+    let mut arts = vec![];
+    let mut sources: Vec<String> = vec![];
+    let reference = json!({"cost_score": o.reference_costs.get(task), "cost_smoke": null, "source": "reference"});
+    for r in recs {
+        let Some(rest) = r.path.strip_prefix("kaggle:") else { continue };
+        let Some((kref, file)) = rest.rsplit_once(':') else { continue };
+        let (owner, slug) = kref.split_once('/').context("bad kernel ref")?;
+        let salts = fresh_salts(ws, o.audit_salts.max(8), &format!("reverify {task}:{}", short(&r.sha256)))?;
+        arts.push(json!({"id": format!("rv:{}", r.sha256), "task": task, "owner": owner, "slug": slug, "file": file, "sha256": r.sha256,
+            "champion": reference, "audit_salts": salts.iter().map(|s| json!({"id": s.id, "salt": s.salt})).collect::<Vec<_>>()}));
+        if !sources.contains(&kref.to_string()) {
+            sources.push(kref.to_string());
+        }
+    }
+    let st = load_state(ws)?;
+    let cfgv = json!({"exp": format!("reverify-{task}"), "kit_sha": crate::kernel::build_kit_sha(), "evaluator_sha": o.evaluator_sha, "artifacts": arts,
+        "plan": {"score_salt": o.score_salt, "smoke_gate": o.smoke_gate, "min_rel_gain": o.min_rel_gain, "workers": null, "candidates": [], "reference_smoke": st.reference_smoke, "evaluator_sha": o.evaluator_sha}});
+    let code = crate::kernel::assemble_verify(&ev, &cfgv)?;
+    // Public sources among them (ingested artifacts kept in an ingest kernel are ours).
+    let public: Vec<String> = sources.iter().filter(|k| !k.starts_with(&format!("{}/hk-{}-", kg.username(), ws.slug))).cloned().collect();
+    let spec = harness_spec(ws, comp, kg, &format!("reverify-{task}"), code, sources.clone(), &public)?;
+    let job = ws.jobs_dir().join("_reverify").join(task);
+    let k = kg.push_timed(&spec, &job.join("push"), VERIFY_KERNEL_TIMEOUT).await?;
+    let _ = std::fs::remove_file(job.join("push").join("main.py"));
+    store::save_json(&job.join("reverify.json"), &json!({"kernel_ref": k, "shas": recs.iter().map(|r| r.sha256.clone()).collect::<Vec<_>>()}))?;
+    store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_reverify/{task}"), mode: "reverify".into(), kernel_ref: k.clone(), idea_id: None, status: PendingStatus::Pending, ok: None, score: None, note: None })?;
+    ops::event(ws, "reverify_kernel", json!({"task": task, "kernel_ref": k, "artifacts": recs.len()}))?;
+    Ok(k)
+}
+
+/// Collect a finished re-verify kernel: re-bank what passed, re-point the champion, mark the task done.
+pub async fn collect_reverify(ws: &Ws, comp: &Comp, kg: &Kaggle, task: &str, block: bool) -> Result<Option<String>> {
+    let o = cfg(comp)?;
+    let job = ws.jobs_dir().join("_reverify").join(task);
+    let info: Value = store::load_json(&job.join("reverify.json"))?;
+    let kref = info["kernel_ref"].as_str().context("no kernel_ref")?.to_string();
+    if !block && !kg.status(&kref).await?.is_terminal() {
+        return Ok(None);
+    }
+    let out = job.join("out");
+    let _ = std::fs::remove_dir_all(&out);
+    let jo = kg.collect(&kref, &out, VERIFY_KERNEL_TIMEOUT, &["hk_verify.json"]).await?;
+    let res = crate::kernel::parse_result(&jo.log_text).context("re-verify kernel printed no HK_RESULT")?;
+    let mark = |ok: bool| store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_reverify/{task}"), mode: "reverify".into(), kernel_ref: kref.clone(), idea_id: None, status: PendingStatus::Done, ok: Some(ok), score: None, note: None });
+    if !res.ok {
+        mark(false)?;
+        bail!("re-verify kernel {kref} failed: {}", store::tail(&res.error.unwrap_or_default(), 1500));
+    }
+    let (doc, _) = doc_from_result(&res);
+    if let Some(ds) = &doc.data_sha {
+        let mut st = load_state(ws)?;
+        if let Some(d) = st.drift.as_mut() {
+            d.new_sha.get_or_insert(ds.clone());
+        }
+        save_state(ws, &st)?;
+    }
+    let void: BTreeMap<String, TaskBankRec> = bank_latest(ws)?.into_iter().filter(|r| r.task == task && r.status == TaskBankStatus::Void).map(|r| (r.sha256.clone(), r)).collect();
+    let mut best: Option<TaskBankRec> = None;
+    let mut n = 0;
+    for r in &doc.results {
+        let Some(old) = r.sha256.as_ref().and_then(|s| void.get(s)) else { continue };
+        if let Some(rec) = bank_rec(comp, r, old.source.clone(), &old.licence, &old.path, old.bytes, doc.data_sha.clone(), old.attribution.clone()) {
+            bank_add(ws, &rec)?;
+            n += 1;
+            if accept_task(o, r, None, o.reference_costs[task]).accept && best.as_ref().map(|b| rec.cost_audit_worst < b.cost_audit_worst).unwrap_or(true) {
+                best = Some(rec);
+            }
+        }
+    }
+    match best {
+        Some(b) => promote(ws, &b, "re-verified after a data_sha change")?,
+        None => {
+            let mut cs = champions(ws)?;
+            cs.remove(task);
+            store::save_json(&champions_path(ws), &cs)?;
+        }
+    }
+    let mut st = load_state(ws)?;
+    if let Some(d) = st.drift.as_mut() {
+        if !d.done_tasks.iter().any(|t| t == task) {
+            d.done_tasks.push(task.into());
+        }
+    }
+    save_state(ws, &st)?;
+    mark(true)?;
+    Ok(Some(format!("{task}: {n} artifact(s) re-verified on Kaggle")))
+}
+
+// ---------------------------------------------------------------- artifacts on disk
+
+/// A local copy of a banked artifact (downloads Kaggle-held ones up to the desktop cap).
+pub async fn local_artifact(ws: &Ws, comp: &Comp, kg: &Kaggle, rec: &TaskBankRec) -> Result<PathBuf> {
+    let o = cfg(comp)?;
+    if !rec.path.starts_with("kaggle:") {
+        let p = PathBuf::from(&rec.path);
+        if p.exists() {
+            return Ok(p);
+        }
+        bail!("{} artifact {} is missing on disk", rec.task, rec.path);
+    }
+    let dest = artifact_store(ws, &rec.task, &rec.sha256);
+    if dest.exists() {
+        return Ok(dest);
+    }
+    let mb = rec.bytes / (1024 * 1024);
+    if mb > o.desktop_artifact_cap_mb {
+        bail!("{} artifact is {mb} MB, above the desktop cap of {} MB: it stays on Kaggle", rec.task, o.desktop_artifact_cap_mb);
+    }
+    let rest = &rec.path["kaggle:".len()..];
+    let (kref, file) = rest.rsplit_once(':').context("bad kaggle artifact path")?;
+    let tmp = ws.root.join("artifacts").join(".dl").join(&rec.sha256[..16]);
+    let _ = std::fs::remove_dir_all(&tmp);
+    let pat = format!("^(?:.*/)?{}$", regex::escape(file));
+    let (_, files) = kg.output_matching(kref, &tmp, &pat).await?;
+    let f = files.first().with_context(|| format!("{kref} has no output {file}"))?;
+    let got = std::fs::metadata(f)?.len();
+    if got / (1024 * 1024) > o.desktop_artifact_cap_mb {
+        let _ = std::fs::remove_dir_all(&tmp);
+        bail!("downloaded {} is {} MB, above the cap; deleted", file, got / (1024 * 1024));
+    }
+    let (ok, text) = run_tool(ws, comp, &["sha".into(), f.to_string_lossy().into(), rec.task.clone()], false, Duration::from_secs(900)).await?;
+    let sha = text.lines().last().unwrap_or("").trim().to_string();
+    if !ok || sha != rec.sha256 {
+        let _ = std::fs::remove_dir_all(&tmp);
+        bail!("downloaded {} does not match the bank's sha256 ({} vs {})", file, short(&sha), short(&rec.sha256));
+    }
+    paths::ensure_dir(dest.parent().unwrap())?;
+    std::fs::rename(f, &dest)?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(dest)
+}
+
+// ---------------------------------------------------------------- submission zips and probes
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Assembled {
+    pub path: String,
+    pub zip_sha256: String,
+    pub bytes: u64,
+    pub tasks: BTreeMap<String, String>,
+    pub expected: f64,
+    pub valid: bool,
+    pub errors: Vec<String>,
+}
+
+/// Build a submission zip on the desktop from per-task artifacts (`picks`: task -> bank row or
+/// None for the reference), then run the evaluator's file rules on the exact zip bytes.
+pub async fn assemble_zip(ws: &Ws, comp: &Comp, kg: &Kaggle, picks: &BTreeMap<String, Option<TaskBankRec>>) -> Result<Assembled> {
+    let o = cfg(comp)?;
+    evaluator_src(ws, comp)?;
+    let mut args = vec!["assemble".to_string(), String::new()];
+    let mut expect = BTreeMap::new();
+    let mut ratios = vec![];
+    let tmpd = obj_dir(ws).join("zips").join(".ref");
+    for t in &o.tasks {
+        let reference = o.reference_costs[t];
+        let path = match picks.get(t).cloned().flatten() {
+            Some(r) => {
+                expect.insert(t.clone(), r.sha256.clone());
+                ratios.push(reference / r.cost_score);
+                local_artifact(ws, comp, kg, &r).await?
+            }
+            None => {
+                ratios.push(1.0);
+                // The reference artifact from the mirror (never dqi: it is not mirrored).
+                let base = data_dir(ws).join("sample_submission");
+                let pats = o.layout.get(t).cloned().unwrap_or_default();
+                let mut rels = vec![];
+                for p in &pats {
+                    let (dir, name) = match p.rsplit_once('/') { Some((d, n)) => (base.join(d), n.to_string()), None => (base.clone(), p.clone()) };
+                    let re = regex::Regex::new(&format!("^{}$", regex::escape(&name).replace("\\*", ".*").replace("\\[xb\\]", "[xb]"))).unwrap();
+                    if let Ok(rd) = std::fs::read_dir(&dir) {
+                        for e in rd.flatten() {
+                            let n = e.file_name().to_string_lossy().to_string();
+                            if re.is_match(&n) {
+                                rels.push(e.path().strip_prefix(&base).unwrap().to_string_lossy().to_string());
+                            }
+                        }
+                    }
+                }
+                if rels.is_empty() {
+                    bail!("{t}: the reference artifact is not in the desktop mirror (dqi's 886 MB reference is never mirrored); a zip needs a banked {t} champion");
+                }
+                paths::ensure_dir(&tmpd)?;
+                let z = tmpd.join(format!("{t}.zip"));
+                let st = std::process::Command::new("python3")
+                    .args(["-I", "-c", "import sys, zipfile, os\nz = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED)\nfor r in sys.argv[3:]:\n    z.write(os.path.join(sys.argv[2], r), r)\nz.close()"])
+                    .arg(&z)
+                    .arg(&base)
+                    .args(&rels)
+                    .status()?;
+                if !st.success() {
+                    bail!("could not pack the {t} reference");
+                }
+                z
+            }
+        };
+        args.push(format!("{t}={}", path.display()));
+    }
+    let dir = obj_dir(ws).join("zips");
+    paths::ensure_dir(&dir)?;
+    let tmp = dir.join(format!(".assembling-{}.zip", uuid::Uuid::new_v4().simple()));
+    args[1] = tmp.to_string_lossy().into();
+    args.push(format!("--expect={}", serde_json::to_string(&expect)?));
+    if data_dir(ws).exists() {
+        args.push(format!("--comp-dir={}", data_dir(ws).display()));
+    }
+    let (_, text) = run_tool(ws, comp, &args, false, Duration::from_secs(3600)).await?;
+    let _ = std::fs::remove_dir_all(&tmpd);
+    let v: Value = text.lines().rev().find_map(|l| serde_json::from_str(l).ok()).with_context(|| format!("assemble printed no JSON: {}", store::tail(&text, 800)))?;
+    let valid = v["valid"].as_bool().unwrap_or(false);
+    let errors: Vec<String> = serde_json::from_value(v["errors"].clone()).unwrap_or_default();
+    if !valid {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok(Assembled { valid, errors, ..Default::default() });
+    }
+    let zsha = v["zip_sha256"].as_str().unwrap_or("").to_string();
+    let path = dir.join(format!("{}.zip", &zsha[..16]));
+    std::fs::rename(&tmp, &path)?;
+    let tasks: BTreeMap<String, String> = serde_json::from_value(v["tasks"].clone()).unwrap_or_default();
+    Ok(Assembled { path: path.to_string_lossy().into(), zip_sha256: zsha, bytes: v["bytes"].as_u64().unwrap_or(0), tasks, expected: geomean(&ratios), valid, errors })
+}
+
+/// Which tasks differ between the champions and the last scored zip, best log-gain first. Pure.
+pub fn probe_delta(champ: &BTreeMap<String, (String, f64)>, last: &ScoredZip, last_costs: &BTreeMap<String, f64>) -> Vec<(String, f64)> {
+    let mut v: Vec<(String, f64)> = champ
+        .iter()
+        .filter(|(t, (sha, _))| last.tasks.get(*t) != Some(sha))
+        .map(|(t, (_, cost))| (t.clone(), last_costs.get(t).map(|lc| (lc / cost).ln()).unwrap_or(0.0)))
+        .collect();
+    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    v
+}
+
+/// What `probe` did.
+#[derive(Clone, Debug)]
+pub enum ProbeOutcome {
+    Gate { gate: String, summary: String },
+    Nothing(String),
+}
+
+/// Open an LB probe gate: the first one is a calibration probe of all per-task champions (always
+/// a user gate); later ones change exactly one task relative to the last scored zip.
+pub async fn probe(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<ProbeOutcome> {
+    let o = cfg(comp)?;
+    let st = load_state(ws)?;
+    if let Some(d) = &st.drift {
+        return Ok(ProbeOutcome::Nothing(format!("probes are blocked until the bank is re-verified after a data change ({})", d.reason)));
+    }
+    if let Some(p) = &st.pending_probe {
+        if ops::gates(ws)?.get(&p.gate).map(|g| g.status == GateStatus::Open).unwrap_or(false) {
+            return Ok(ProbeOutcome::Nothing(format!("probe gate {} is still open", p.gate)));
+        }
+    }
+    let mut picks: BTreeMap<String, Option<TaskBankRec>> = BTreeMap::new();
+    let mut champ: BTreeMap<String, (String, f64)> = BTreeMap::new();
+    for t in &o.tasks {
+        let c = champion(ws, t)?.filter(|r| r.status == TaskBankStatus::Verified);
+        if let Some(r) = &c {
+            champ.insert(t.clone(), (r.sha256.clone(), r.cost_score));
+        }
+        picks.insert(t.clone(), c);
+    }
+    let (calibration, delta_task) = match &st.last_scored {
+        None => (true, None),
+        Some(last) => {
+            let mut last_costs = BTreeMap::new();
+            for (t, sha) in &last.tasks {
+                if let Some(r) = bank_find(ws, t, sha)? {
+                    last_costs.insert(t.clone(), r.cost_score);
+                }
+            }
+            let delta: Vec<(String, f64)> = probe_delta(&champ, last, &last_costs).into_iter().filter(|(t, _)| !st.probed.contains(&format!("{t}:{}", champ[t].0))).collect();
+            let Some((t, _)) = delta.first().cloned() else { return Ok(ProbeOutcome::Nothing("no task champion differs from the last scored zip (or it was probed already)".into())) };
+            // Every other task exactly as in the last scored zip.
+            for (tt, sha) in &last.tasks {
+                if *tt != t {
+                    picks.insert(tt.clone(), bank_find(ws, tt, sha)?);
+                }
+            }
+            (false, Some(t))
+        }
+    };
+    let a = assemble_zip(ws, comp, kg, &picks).await?;
+    if !a.valid {
+        ops::event(ws, "probe_zip_invalid", json!({"errors": a.errors}))?;
+        bail!("the assembled zip fails the evaluator's file rules: {}", a.errors.join("; "));
+    }
+    let label = match &delta_task {
+        Some(t) => format!("z{}-{t}", &a.zip_sha256[..8]),
+        None => format!("z{}-cal", &a.zip_sha256[..8]),
+    };
+    let summary = if calibration {
+        format!("LB calibration probe: per-task champions, expected {:.5} ({})", a.expected, a.tasks.keys().map(|t| format!("{t} {}", picks[t].as_ref().map(|r| r.source.label()).unwrap_or("reference".into()))).collect::<Vec<_>>().join(", "))
+    } else {
+        format!("LB probe {label}: one-task delta ({}) vs the last scored zip, expected {:.5}", delta_task.clone().unwrap_or_default(), a.expected)
+    };
+    let data = json!({"kind": "objective_zip", "exp": label, "file": a.path, "sha256": a.zip_sha256, "holdout": a.expected,
+        "tasks": a.tasks, "delta_task": delta_task, "calibration": calibration, "bytes": a.bytes});
+    // De-duplicate by zip hash.
+    for g in ops::gates(ws)?.values() {
+        if g.kind == "submit" && g.data.get("sha256").and_then(|v| v.as_str()) == Some(a.zip_sha256.as_str()) && g.status != GateStatus::Rejected {
+            return Ok(ProbeOutcome::Nothing(format!("an identical zip was already submitted or is pending ({})", g.id)));
+        }
+    }
+    let gate = ops::open_gate(ws, "submit", &summary, data)?;
+    let mut st = load_state(ws)?;
+    st.pending_probe = Some(ScoredZip { zip_sha256: a.zip_sha256.clone(), path: a.path.clone(), tasks: a.tasks.clone(), expected: a.expected, lb: None, gate: gate.clone(), ts: Some(now()) });
+    if let Some(t) = &delta_task {
+        st.probed.push(format!("{t}:{}", a.tasks[t]));
+    }
+    save_state(ws, &st)?;
+    Ok(ProbeOutcome::Gate { gate, summary })
+}
+
+/// Called when an objective zip got its LB score: it becomes the last scored zip (kept on disk).
+pub fn record_scored(ws: &Ws, gate: &Gate, lb: f64) -> Result<()> {
+    let mut st = load_state(ws)?;
+    let tasks: BTreeMap<String, String> = serde_json::from_value(gate.data.get("tasks").cloned().unwrap_or(json!({}))).unwrap_or_default();
+    let z = ScoredZip {
+        zip_sha256: gate.data["sha256"].as_str().unwrap_or("").into(),
+        path: gate.data["file"].as_str().unwrap_or("").into(),
+        tasks,
+        expected: gate.data["holdout"].as_f64().unwrap_or(f64::NAN),
+        lb: Some(lb),
+        gate: gate.id.clone(),
+        ts: Some(now()),
+    };
+    // Older assembled zips may go; the last scored one stays.
+    if let Some(prev) = &st.last_scored {
+        if prev.path != z.path {
+            let _ = std::fs::remove_file(&prev.path);
+        }
+    }
+    ops::event(ws, "objective_lb", json!({"gate": gate.id, "lb": lb, "expected": z.expected, "ratio": lb / z.expected}))?;
+    st.last_scored = Some(z);
+    st.pending_probe = None;
+    save_state(ws, &st)
+}
+
+// ---------------------------------------------------------------- public artifacts (EnsembleAllowed)
+
+/// Licence decision for a public source: the code (or metadata) must not state a licence other
+/// than Apache 2.0; otherwise Kaggle's default (Apache 2.0) is recorded with a note. Pure.
+pub fn licence_check(code: &str, meta_licence: Option<&str>) -> std::result::Result<String, String> {
+    if let Some(l) = meta_licence.filter(|l| !l.trim().is_empty()) {
+        let ll = l.to_lowercase();
+        return if ll.contains("apache") { Ok(format!("{l} (from metadata)")) } else { Err(format!("metadata licence {l:?} is not Apache 2.0")) };
+    }
+    let lc = code.to_lowercase();
+    const OTHER: &[&str] = &["gpl", "agpl", "lgpl", "mit license", "cc by-nc", "cc-by-nc", "creative commons", "bsd license", "mozilla public", "mpl-2", "all rights reserved", "proprietary", "non-commercial", "noncommercial"];
+    for line in lc.lines() {
+        let mentions = line.contains("licen") || line.contains("copyright") || line.contains("rights reserved");
+        if !mentions {
+            continue;
+        }
+        if let Some(o) = OTHER.iter().find(|o| line.contains(*o)) {
+            if !line.contains("apache") {
+                return Err(format!("the code states another licence ({o}): {}", line.trim().chars().take(120).collect::<String>()));
+            }
+        }
+    }
+    Ok(DEFAULT_LICENCE.into())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PublicSnapshot {
+    pub kref: String,
+    pub label: String,
+    pub version: Option<String>,
+    pub author: String,
+    pub title: String,
+    pub licence: String,
+    pub licence_note: String,
+    pub code_sha: Option<String>,
+    pub code_path: String,
+    pub ts: Option<DateTime<Utc>>,
+}
+
+/// Snapshot a public notebook's code, version and licence into the workspace (authors can
+/// delete versions). Refuses a source whose code or metadata states another licence.
+pub fn snapshot_public(ws: &Ws, e: &crate::corpus::CorpusEntry) -> Result<PublicSnapshot> {
+    let code_src = crate::corpus::kernels_dir(ws).join(format!("{}.txt", e.name));
+    let code = std::fs::read_to_string(&code_src).with_context(|| format!("{} has no cached code (corpus refresh first)", e.kref))?;
+    let licence = licence_check(&code, e.licence.as_deref()).map_err(|why| anyhow::anyhow!("{}: refused: {why}", e.kref))?;
+    let ver = e.last_run.clone().unwrap_or_else(|| "unknown".into());
+    let vdir = public_dir(ws).join(&e.name).join(ver.replace([':', '.', ' '], "-"));
+    paths::ensure_dir(&vdir)?;
+    let code_path = vdir.join("code.txt");
+    std::fs::write(&code_path, &code)?;
+    let label = format!("p{}", &store::sha256_hex(format!("{}@{}", e.kref, ver).as_bytes())[..8]);
+    let snap = PublicSnapshot {
+        kref: e.kref.clone(),
+        label,
+        version: e.last_run.clone(),
+        author: e.author.clone(),
+        title: e.title.clone(),
+        licence: licence.clone(),
+        licence_note: if licence == DEFAULT_LICENCE { LICENCE_NOTE.into() } else { String::new() },
+        code_sha: Some(store::sha256_hex(code.as_bytes())),
+        code_path: code_path.to_string_lossy().into(),
+        ts: Some(now()),
+    };
+    store::save_json(&vdir.join("meta.json"), &snap)?;
+    Ok(snap)
+}
+
+pub fn attribution(s: &PublicSnapshot) -> Value {
+    json!({"ref": s.kref, "version": s.version, "author": s.author, "title": s.title, "licence": s.licence, "licence_note": s.licence_note, "code_sha": s.code_sha, "code_snapshot": s.code_path})
+}
+
+/// Report of an ingestion run.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct IngestReport {
+    pub sources: Vec<Value>,
+    pub refused: Vec<String>,
+    pub applied: Option<Applied>,
+    pub kaggle_verify: Option<String>,
+    pub notes: Vec<String>,
+}
+
+/// Regex of the loose desktop-task files of a public kernel output.
+fn loose_pattern(o: &ObjectiveCfg, tasks: &[String]) -> String {
+    let mut alts = vec![];
+    for t in tasks {
+        for p in o.layout.get(t).cloned().unwrap_or_default() {
+            let name = p.rsplit('/').next().unwrap_or(&p).to_string();
+            alts.push(regex::escape(&name).replace("\\*", "[0-9]+"));
+        }
+    }
+    format!("^(?:.*/)?(?:{})$", alts.join("|"))
+}
+
+/// Ingest public artifacts: snapshot each source (code, version, licence), fetch its desktop-task
+/// files (loose files only, never a zip that may hold the large dqi circuit), extract one artifact
+/// per task, re-verify with the same pipeline as our own candidates, and bank with attribution.
+/// Kaggle-verified tasks (dqi) and zip-only sources go through one Kaggle ingest kernel that
+/// attaches the public outputs (`kaggle` = true).
+pub async fn ingest(ws: &Ws, comp: &Comp, kg: &Kaggle, refs: &[String], top: usize, tasks: &[String], kaggle: bool) -> Result<IngestReport> {
+    let o = cfg(comp)?;
+    if crate::provenance::ideas_only(comp) {
+        bail!("public artifacts are ingested only under the EnsembleAllowed policy");
+    }
+    // Named sources are pulled on their own; the top-N path refreshes the corpus first.
+    if refs.is_empty() && (crate::corpus::index(ws)?.is_empty() || crate::corpus::due(ws)) {
+        crate::corpus::refresh_with(ws, comp, kg).await?;
+    }
+    let idx = crate::corpus::index(ws)?;
+    let mut chosen: Vec<crate::corpus::CorpusEntry> = if refs.is_empty() {
+        let mut v: Vec<_> = idx.iter().filter(|e| e.score_rank.is_some()).cloned().collect();
+        v.sort_by_key(|e| e.score_rank);
+        v.into_iter().take(top).collect()
+    } else {
+        let mut v = vec![];
+        // List rows carry the version marker (lastRunTime), author and title.
+        let mut rows: Vec<Value> = vec![];
+        for sort in ["scoreDescending", "voteCount", "dateRun"] {
+            rows.extend(kg.kernels_list_json(&comp.competition, sort, 100).await.unwrap_or_default());
+        }
+        for r in refs {
+            let cached = crate::corpus::kernels_dir(ws).join(format!("{}.txt", crate::corpus::name_for(r)));
+            match idx.iter().find(|e| &e.kref == r).filter(|_| cached.exists()) {
+                Some(e) => v.push(e.clone()),
+                None => {
+                    let (code, meta) = kg.kernel_pull_code(r).await?;
+                    crate::corpus::record_code(ws, r, &code, "ingest")?;
+                    let mut e = crate::corpus::index(ws)?.into_iter().find(|e| &e.kref == r).context("corpus entry vanished")?;
+                    if let Some(row) = rows.iter().find(|x| x.get("ref").and_then(|v| v.as_str()) == Some(r.as_str())) {
+                        let g = |k: &str| row.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        e.author = g("author");
+                        e.title = g("title");
+                        e.last_run = Some(g("lastRunTime")).filter(|s| !s.is_empty());
+                    }
+                    if e.author.is_empty() {
+                        e.author = meta.get("id").and_then(|i| i.as_str()).and_then(|i| i.split('/').next()).unwrap_or("").into();
+                    }
+                    v.push(e);
+                }
+            }
+        }
+        v
+    };
+    chosen.dedup_by(|a, b| a.kref == b.kref);
+    let tasks: Vec<String> = if tasks.is_empty() { o.tasks.clone() } else { tasks.to_vec() };
+    let desk: Vec<String> = tasks.iter().filter(|t| o.desktop_tasks.contains(t)).cloned().collect();
+    let kag: Vec<String> = tasks.iter().filter(|t| !o.desktop_tasks.contains(t)).cloned().collect();
+    let mut rep = IngestReport::default();
+    let mut snaps = vec![];
+    for e in &chosen {
+        match snapshot_public(ws, e) {
+            Ok(s) => snaps.push(s),
+            Err(err) => {
+                ops::event(ws, "public_refused", json!({"ref": e.kref, "why": format!("{err:#}")}))?;
+                rep.refused.push(format!("{err:#}"));
+            }
+        }
+    }
+    // Desktop tasks: loose files, downloaded one source at a time.
+    let mut inputs = vec![];
+    let mut origin: BTreeMap<String, (PublicSnapshot, PathBuf, u64)> = BTreeMap::new();
+    let mut zip_only = vec![];
+    for s in &snaps {
+        if desk.is_empty() {
+            break;
+        }
+        let dl = public_dir(ws).join(crate::corpus::name_for(&s.kref)).join("dl").join(&s.label);
+        let _ = std::fs::remove_dir_all(&dl);
+        let got = kg.output_matching(&s.kref, &dl.join("raw"), &loose_pattern(o, &desk)).await;
+        let n = got.as_ref().map(|g| g.1.len()).unwrap_or(0);
+        if n == 0 {
+            zip_only.push(s.clone());
+            rep.notes.push(format!("{}: no loose {} files{}", s.kref, desk.join("/"), got.err().map(|e| format!(" ({e:#})")).unwrap_or_default()));
+            let _ = std::fs::remove_dir_all(&dl);
+            continue;
+        }
+        let bytes: u64 = got.as_ref().unwrap().1.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
+        if bytes / (1024 * 1024) > o.desktop_artifact_cap_mb {
+            rep.notes.push(format!("{}: {} MB of loose files, above the desktop cap; deleted", s.kref, bytes / (1024 * 1024)));
+            let _ = std::fs::remove_dir_all(&dl);
+            continue;
+        }
+        let ext = dl.join("ext");
+        let (ok, text) = run_tool(ws, comp, &["extract".into(), dl.join("raw").to_string_lossy().into(), ext.to_string_lossy().into(), desk.join(",")], false, Duration::from_secs(1800)).await?;
+        let _ = std::fs::remove_dir_all(dl.join("raw"));
+        if !ok {
+            rep.notes.push(format!("{}: extract failed: {}", s.kref, store::tail(&text, 400)));
+            continue;
+        }
+        let man: Value = store::load_json(&ext.join("manifest.json"))?;
+        rep.sources.push(json!({"ref": s.kref, "version": s.version, "licence": s.licence, "downloaded_bytes": bytes, "tasks": man["tasks"], "errors": man["errors"]}));
+        for t in &desk {
+            let Some(a) = man["tasks"].get(t) else { continue };
+            let sha = a["sha256"].as_str().unwrap_or("").to_string();
+            let zip = ext.join(a["zip"].as_str().unwrap_or(""));
+            let keep = artifact_store(ws, t, &sha);
+            paths::ensure_dir(keep.parent().unwrap())?;
+            if !keep.exists() {
+                std::fs::copy(&zip, &keep)?;
+            }
+            if bank_find(ws, t, &sha)?.map(|r| r.status == TaskBankStatus::Verified && r.data_sha == o.data_sha).unwrap_or(false) {
+                rep.notes.push(format!("{}: {t} {} already banked; not re-verified", s.kref, short(&sha)));
+                continue;
+            }
+            let id = format!("{}:{t}", s.label);
+            if origin.contains_key(&id) || inputs.iter().any(|i: &VerifyInput| i.sha256.as_deref() == Some(sha.as_str())) {
+                continue;
+            }
+            origin.insert(id.clone(), (s.clone(), keep.clone(), a["bytes"].as_u64().unwrap_or(0)));
+            inputs.push(VerifyInput { id, task: t.clone(), zip: keep, sha256: Some(sha) });
+        }
+        // The per-task zips live in artifacts/ now; the download area goes.
+        let _ = std::fs::remove_dir_all(&dl);
+    }
+    if !inputs.is_empty() {
+        let job = ws.jobs_dir().join("_ingest").join(now().format("%Y%m%dT%H%M%S").to_string());
+        let t0 = std::time::Instant::now();
+        let doc = verify_desktop(ws, comp, &inputs, &job).await?;
+        rep.notes.push(format!("desktop verify of {} public artifact(s): {:.0} s", inputs.len(), t0.elapsed().as_secs_f64()));
+        let place = |r: &CandResult| {
+            let (s, path, bytes) = origin.get(&r.id)?.clone();
+            Some((TaskSource { kind: "public".into(), public_ref: Some(s.kref.clone()), version: s.version.clone(), author: Some(s.author.clone()), ..Default::default() }, s.licence.clone(), path.to_string_lossy().to_string(), bytes, Some(attribution(&s))))
+        };
+        let applied = apply_results(ws, comp, &doc, &place)?;
+        rep.applied = Some(applied);
+    }
+    // Kaggle tasks (and zip-only sources): one ingest kernel attaching the public outputs.
+    let kag_sources: Vec<PublicSnapshot> = if kag.is_empty() { zip_only.clone() } else { snaps.clone() };
+    if kaggle && !kag_sources.is_empty() {
+        let kref = push_ingest_kernel(ws, comp, kg, &kag_sources, &tasks, &kag).await?;
+        rep.kaggle_verify = Some(kref);
+    } else if !kag.is_empty() || !zip_only.is_empty() {
+        rep.notes.push(format!("{} source(s) need the Kaggle ingest kernel (tasks {:?}); rerun with --kaggle", kag_sources.len(), if kag.is_empty() { &desk } else { &kag }));
+    }
+    let mut st = load_state(ws)?;
+    st.last_ingest = Some(now());
+    save_state(ws, &st)?;
+    ops::event(ws, "public_ingest", json!({"sources": rep.sources.len(), "refused": rep.refused.len(), "kaggle": rep.kaggle_verify, "promoted": rep.applied.as_ref().map(|a| a.promoted.len())}))?;
+    Ok(rep)
+}
+
+/// Push the Kaggle ingest kernel: extracts every task from the attached public outputs, verifies
+/// the Kaggle tasks there and writes the desktop tasks' artifacts for the harness to fetch.
+pub async fn push_ingest_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, snaps: &[PublicSnapshot], tasks: &[String], verify_tasks: &[String]) -> Result<String> {
+    let o = cfg(comp)?;
+    let ev = evaluator_src(ws, comp)?;
+    let mut public_salts = serde_json::Map::new();
+    for s in snaps {
+        let salts = fresh_salts(ws, o.audit_salts.max(8), &format!("ingest {}", s.kref))?;
+        public_salts.insert(s.label.clone(), json!(salts.iter().map(|x| json!({"id": x.id, "salt": x.salt})).collect::<Vec<_>>()));
+    }
+    let mut champs = serde_json::Map::new();
+    for t in &o.tasks {
+        champs.insert(t.clone(), champion_info(ws, comp, t)?);
+    }
+    let known: Vec<String> = bank_latest(ws)?.into_iter().filter(|r| r.status == TaskBankStatus::Verified && r.data_sha == o.data_sha).map(|r| r.sha256).collect();
+    let st = load_state(ws)?;
+    let cfgv = json!({"exp": "ingest", "kit_sha": crate::kernel::build_kit_sha(), "evaluator_sha": o.evaluator_sha,
+        "public": snaps.iter().map(|s| json!({"ref": s.kref, "label": s.label})).collect::<Vec<_>>(),
+        "tasks": tasks, "verify_tasks": verify_tasks, "champions": champs, "known_shas": known, "public_salts": public_salts,
+        "plan": {"score_salt": o.score_salt, "smoke_gate": o.smoke_gate, "min_rel_gain": o.min_rel_gain, "workers": null, "candidates": [], "reference_smoke": st.reference_smoke, "evaluator_sha": o.evaluator_sha}});
+    let code = crate::kernel::assemble_verify(&ev, &cfgv)?;
+    let refs: Vec<String> = snaps.iter().map(|s| s.kref.clone()).collect();
+    let what = format!("ing-{}", &store::sha256_hex(refs.join(",").as_bytes())[..8]);
+    let spec = harness_spec(ws, comp, kg, &what, code, refs.clone(), &refs)?;
+    let job = ws.jobs_dir().join("_ingest").join(&what);
+    let k = kg.push_timed(&spec, &job.join("build"), VERIFY_KERNEL_TIMEOUT).await?;
+    store::save_json(&job.join("sources.json"), &json!({"kernel_ref": k, "sources": snaps, "tasks": tasks, "verify_tasks": verify_tasks}))?;
+    store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_ingest/{what}"), mode: "ingest".into(), kernel_ref: k.clone(), idea_id: None, status: PendingStatus::Pending, ok: None, score: None, note: None })?;
+    ops::event(ws, "ingest_kernel", json!({"kernel_ref": k, "sources": refs}))?;
+    Ok(k)
+}
+
+/// Collect a finished ingest kernel: bank its Kaggle-verified results (artifacts stay in its
+/// output) and verify the desktop tasks' extracted artifacts locally. `block` waits for it.
+pub async fn collect_ingest(ws: &Ws, comp: &Comp, kg: &Kaggle, job_name: &str, block: bool) -> Result<Option<IngestReport>> {
+    let o = cfg(comp)?;
+    let job = ws.jobs_dir().join("_ingest").join(job_name);
+    let info: Value = store::load_json(&job.join("sources.json"))?;
+    let kref = info["kernel_ref"].as_str().context("no kernel_ref")?.to_string();
+    if !block {
+        match kg.status(&kref).await? {
+            s if s.is_terminal() => {}
+            _ => return Ok(None),
+        }
+    }
+    let snaps: Vec<PublicSnapshot> = serde_json::from_value(info["sources"].clone())?;
+    let desk: Vec<String> = serde_json::from_value::<Vec<String>>(info["tasks"].clone())?.into_iter().filter(|t| o.desktop_tasks.contains(t)).collect();
+    let out = job.join("out");
+    let _ = std::fs::remove_dir_all(&out);
+    let mut allow: Vec<String> = vec!["hk_verify.json".into(), "manifest.json".into()];
+    for t in &desk {
+        allow.push(format!("{t}.zip"));
+    }
+    let pat = format!("^(?:.*/)?(?:{})$", allow.iter().map(|a| regex::escape(a)).collect::<Vec<_>>().join("|"));
+    let o2 = kg.collect(&kref, &out, VERIFY_KERNEL_TIMEOUT, &[]).await?;
+    let (_, _files) = kg.output_matching(&kref, &out, &pat).await?;
+    let res = crate::kernel::parse_result(&o2.log_text).context("ingest kernel printed no HK_RESULT")?;
+    let mark = |status: PendingStatus, ok: bool| store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_ingest/{job_name}"), mode: "ingest".into(), kernel_ref: kref.clone(), idea_id: None, status, ok: Some(ok), score: None, note: None });
+    if !res.ok || o2.status != KStatus::Complete {
+        mark(PendingStatus::Done, false)?;
+        bail!("ingest kernel {kref} failed: {}", store::tail(&res.error.unwrap_or_default(), 1500));
+    }
+    let (doc, public) = doc_from_result(&res);
+    remember_reference_smoke(ws, &doc)?;
+    let by_label: BTreeMap<String, PublicSnapshot> = snaps.iter().map(|s| (s.label.clone(), s.clone())).collect();
+    let pubman = public.unwrap_or(json!({}));
+    let mut rep = IngestReport { kaggle_verify: Some(kref.clone()), ..Default::default() };
+    // Kaggle-verified (dqi): the artifact stays in the ingest kernel's output.
+    let place = |r: &CandResult| {
+        let (label, task) = r.id.split_once(':')?;
+        let s = by_label.get(label)?;
+        let a = pubman["sources"][label]["manifest"]["tasks"].get(task)?;
+        let path = format!("kaggle:{kref}:hk_artifacts/{label}/{}", a["zip"].as_str()?);
+        Some((TaskSource { kind: "public".into(), public_ref: Some(s.kref.clone()), version: s.version.clone(), author: Some(s.author.clone()), kernel_ref: Some(kref.clone()), ..Default::default() }, s.licence.clone(), path, a["zip_bytes"].as_u64().unwrap_or(0), Some(attribution(s))))
+    };
+    let applied = apply_results(ws, comp, &doc, &place)?;
+    rep.sources = pubman["sources"].as_object().map(|m| m.values().cloned().collect()).unwrap_or_default();
+    // Desktop tasks extracted by the kernel: verify locally.
+    let mut inputs = vec![];
+    let mut origin: BTreeMap<String, (PublicSnapshot, PathBuf, u64)> = BTreeMap::new();
+    for (label, s) in &by_label {
+        for t in &desk {
+            let Some(a) = pubman["sources"][label]["manifest"]["tasks"].get(t) else { continue };
+            let sha = a["sha256"].as_str().unwrap_or("").to_string();
+            let z = out.join("hk_artifacts").join(label).join(format!("{t}.zip"));
+            if !z.exists() {
+                continue;
+            }
+            let keep = artifact_store(ws, t, &sha);
+            paths::ensure_dir(keep.parent().unwrap())?;
+            if !keep.exists() {
+                std::fs::copy(&z, &keep)?;
+            }
+            if bank_find(ws, t, &sha)?.map(|r| r.status == TaskBankStatus::Verified && r.data_sha == o.data_sha).unwrap_or(false) {
+                continue;
+            }
+            let id = format!("{label}:{t}");
+            origin.insert(id.clone(), (s.clone(), keep.clone(), a["bytes"].as_u64().unwrap_or(0)));
+            inputs.push(VerifyInput { id, task: t.clone(), zip: keep, sha256: Some(sha) });
+        }
+    }
+    let mut all = applied;
+    if !inputs.is_empty() {
+        let doc = verify_desktop(ws, comp, &inputs, &job.join("desktop")).await?;
+        let place = |r: &CandResult| {
+            let (s, path, bytes) = origin.get(&r.id)?.clone();
+            Some((TaskSource { kind: "public".into(), public_ref: Some(s.kref.clone()), version: s.version.clone(), author: Some(s.author.clone()), ..Default::default() }, s.licence.clone(), path.to_string_lossy().to_string(), bytes, Some(attribution(&s))))
+        };
+        let a2 = apply_results(ws, comp, &doc, &place)?;
+        all.banked.extend(a2.banked);
+        all.promoted.extend(a2.promoted);
+        all.decisions.extend(a2.decisions);
+    }
+    let _ = std::fs::remove_dir_all(out.join("hk_artifacts"));
+    mark(PendingStatus::Done, true)?;
+    rep.applied = Some(all);
+    Ok(Some(rep))
+}
+
+// ---------------------------------------------------------------- strategy view (goal block)
+
+/// Recent yield per task: summed log-gain (ln champion/candidate, promotions only count their
+/// gain) over the task's last `n` experiments, and how many ran. Pure over ledger_tasks rows.
+pub fn recent_yield(rows: &[LedgerTaskRow], task: &str, n: usize) -> (f64, usize) {
+    let mine: Vec<&LedgerTaskRow> = rows.iter().filter(|r| r.task == task).collect();
+    let last: Vec<&&LedgerTaskRow> = mine.iter().rev().take(n).collect();
+    let gain = last.iter().filter(|r| r.promoted).filter_map(|r| r.log_gain).filter(|g| *g > 0.0).sum();
+    (gain, last.len())
+}
+
+/// The exact_objective goal block: overall (computed on read), per-task headroom and recent yield,
+/// the acceptance rule and LB calibration. For context::goal_block's exact_objective branch.
+pub fn goal_block(ws: &Ws, comp: &Comp) -> Result<String> {
+    let o = cfg(comp)?;
+    let (score, views) = overall(ws, comp)?;
+    let st = load_state(ws)?;
+    let hs = crate::context::load_state(ws)?;
+    let rows: Vec<LedgerTaskRow> = store::read_jsonl(&ledger_tasks_path(ws))?;
+    let bank = bank_latest(ws)?;
+    let mut lines = vec![];
+    for v in &views {
+        let best_public = bank.iter().filter(|r| r.task == v.task && r.source.kind == "public" && r.status == TaskBankStatus::Verified).map(|r| r.cost_score).fold(f64::INFINITY, f64::min);
+        let target = o.targets.get(&v.task).copied().unwrap_or(f64::INFINITY);
+        let best = best_public.min(target);
+        let (y, n) = recent_yield(&rows, &v.task, 8);
+        let headroom = if best.is_finite() {
+            format!("headroom ln {:.3} (best known {:.4e}{})", (v.cost / best).ln().max(0.0), best, if target <= best_public { ", target" } else { ", verified public" })
+        } else {
+            "headroom unknown (no public artifact or target)".into()
+        };
+        let yld = if n == 0 { "no runs yet".to_string() } else { format!("yield {y:+.4} over the last {n} run(s)") };
+        lines.push(format!("  - {}: cost {:.6e} (ratio {:.4}, {}, {} salts) | {headroom} | {yld}", v.task, v.cost, v.ratio, v.label, v.salts_passed));
+    }
+    let lb = match &st.last_scored {
+        Some(z) => format!("last scored zip LB {} (expected {:.5}; transfer {:.4})", z.lb.map(|l| format!("{l:.5}")).unwrap_or("-".into()), z.expected, z.lb.map(|l| l / z.expected).unwrap_or(f64::NAN)),
+        None => "no zip scored yet (the first probe is a calibration probe, gated)".into(),
+    };
+    Ok(format!(
+        "GOAL BLOCK (exact objective)\n\
+         - Objective: {target} in `{c}`. Score = geomean over {nt} tasks of reference/cost (higher is better); a 5% cost cut is worth the same on every task, and each task also has its own prize.\n\
+         - Overall now (per-task champions, computed on read): {score:.5}\n\
+         - Per task (headroom = ln(champion / best known cost); yield = log-gain of recent runs):\n{lines}\n\
+         - Promotion: every hidden audit salt ({na}) passes at full shots and the worst-salt cost beats the champion by > {mg:.0e} relative (and by more than the salt spread). You only ever see the score salt.\n\
+         - LB: {lb}; frontier top-3 {t3}\n\
+         - {drift}Phase: {phase}",
+        target = comp.target,
+        c = comp.competition,
+        nt = o.tasks.len(),
+        lines = lines.join("\n"),
+        na = o.audit_salts.max(8),
+        mg = o.min_rel_gain,
+        t3 = hs.frontier.top3_lb.map(|v| format!("{v:.5}")).unwrap_or("unknown".into()),
+        drift = st.drift.as_ref().map(|d| format!("DATA CHANGED ({}): the bank is being re-verified; probes blocked. ", d.reason)).unwrap_or_default(),
+        phase = hs.phase,
+    ))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub fn obj_cfg() -> ObjectiveCfg {
+        ObjectiveCfg {
+            evaluator: "fake".into(),
+            evaluator_sha: "e".repeat(64),
+            data_sha: Some("d1".into()),
+            tasks: vec!["a".into(), "b".into(), "c".into()],
+            reference_costs: [("a".to_string(), 100.0), ("b".to_string(), 1000.0), ("c".to_string(), 10.0)].into_iter().collect(),
+            score_salt: "score-salt-visible-to-workers-0123456789".into(),
+            layout: [("a".to_string(), vec!["a.txt".to_string()]), ("b".to_string(), vec!["b.txt".to_string()]), ("c".to_string(), vec!["c/x*.txt".to_string()])].into_iter().collect(),
+            comp_markers: vec!["sample_submission".into()],
+            desktop_tasks: vec!["a".into(), "c".into()],
+            build_lanes: 2,
+            max_candidates: 3,
+            audit_salts: 8,
+            min_rel_gain: 1e-4,
+            smoke_gate: 1.02,
+            build_budget_s: 3600,
+            desktop_workers: Some(1),
+            desktop_artifact_cap_mb: 300,
+            ..Default::default()
+        }
+    }
+
+    pub fn ws_with(root: &Path) -> (Ws, Comp) {
+        let ws = Ws { slug: "gq".into(), root: root.to_path_buf() };
+        for d in [ws.split_dir(), ws.work_dir(), ws.raw_dir(), ws.jobs_dir(), ws.cards_dir(), ws.runs_dir()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let comp = Comp { slug: "gq".into(), competition: "comp-q".into(), metric: "geomean_ratio".into(), scorer: ScorerType::ExactObjective, approved: true, objective: Some(obj_cfg()), ..Default::default() };
+        store::save_json(&ws.comp_json(), &comp).unwrap();
+        store::save_json(&ws.state_json(), &State { phase: "explore".into(), ..Default::default() }).unwrap();
+        (ws, comp)
+    }
+
+    pub fn rec(task: &str, sha: &str, cost: f64, worst: Option<f64>, kind: &str) -> TaskBankRec {
+        TaskBankRec {
+            ts: now(),
+            task: task.into(),
+            source: TaskSource { kind: kind.into(), exp: Some("e0001".into()), ..Default::default() },
+            sha256: sha.into(),
+            cost_score: cost,
+            cost_smoke: Some(cost * 1.1),
+            cost_audit_worst: worst,
+            salts_passed: if worst.is_some() { 8 } else { 0 },
+            salts_total: if worst.is_some() { 8 } else { 0 },
+            spread: Some(0.0),
+            licence: "own".into(),
+            path: "/x".into(),
+            bytes: 1,
+            data_sha: Some("d1".into()),
+            evaluator_sha: "e".repeat(64),
+            status: TaskBankStatus::Verified,
+            note: None,
+            attribution: None,
+        }
+    }
+
+    pub fn audited(task: &str, sha: &str, score: f64, worst: f64, passed: u32, spread: f64) -> CandResult {
+        CandResult { id: format!("c0:{task}"), task: task.into(), ok: true, level: Some("audit".into()), sha256: Some(sha.into()), cost_smoke: Some(score * 1.1), cost_score: Some(score), salts_passed: passed, salts_total: 8, cost_audit_worst: (passed == 8).then_some(worst), spread: Some(spread), ..Default::default() }
+    }
+
+    #[test]
+    fn bank_champions_and_geomean_on_read() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, comp) = ws_with(d.path());
+        // Nothing banked: every task at its reference, overall 1.0.
+        let (s, v) = overall(&ws, &comp).unwrap();
+        assert!((s - 1.0).abs() < 1e-12 && v.iter().all(|x| x.label == "reference"));
+        // Bank two artifacts for a; the champion pointer picks one; the other stays banked.
+        bank_add(&ws, &rec("a", "s1", 50.0, Some(50.0), "exp")).unwrap();
+        bank_add(&ws, &rec("a", "s2", 25.0, Some(26.0), "public")).unwrap();
+        promote(&ws, &bank_find(&ws, "a", "s1").unwrap().unwrap(), "test").unwrap();
+        let (s, v) = overall(&ws, &comp).unwrap();
+        assert!((s - (2.0f64 * 1.0 * 1.0).powf(1.0 / 3.0)).abs() < 1e-12, "{s}");
+        assert_eq!(v[0].label, "e0001");
+        promote(&ws, &bank_find(&ws, "a", "s2").unwrap().unwrap(), "better").unwrap();
+        let (s, _) = overall(&ws, &comp).unwrap();
+        assert!((s - 4.0f64.powf(1.0 / 3.0)).abs() < 1e-12);
+        assert_eq!(champions(&ws).unwrap()["a"].previous.as_deref(), Some("s1"));
+        // Nothing about the overall score is stored: changing the bank row changes the read.
+        let mut r = bank_find(&ws, "a", "s2").unwrap().unwrap();
+        r.cost_score = 10.0;
+        bank_add(&ws, &r).unwrap();
+        let (s, _) = overall(&ws, &comp).unwrap();
+        assert!((s - 10.0f64.powf(1.0 / 3.0)).abs() < 1e-12);
+        assert_eq!(bank_latest(&ws).unwrap().len(), 2);
+        assert!((overall_with(&ws, &comp, "b", 500.0).unwrap() - (10.0f64 * 2.0).powf(1.0 / 3.0)).abs() < 1e-12);
+        // A voided champion falls back to the reference in the overall score.
+        let mut st = load_state(&ws).unwrap();
+        mark_drift(&ws, &mut st, Some("d2".into()), "test drift").unwrap();
+        let (s, _) = overall(&ws, &comp).unwrap();
+        assert!((s - 1.0).abs() < 1e-12);
+        assert!(bank_latest(&ws).unwrap().iter().all(|r| r.status == TaskBankStatus::Void));
+    }
+
+    #[test]
+    fn per_task_acceptance_rules() {
+        let o = obj_cfg();
+        let champ = rec("a", "s1", 50.0, Some(50.0), "exp");
+        // Better worst-salt cost, all salts: accept.
+        let a = accept_task(&o, &audited("a", "n", 40.0, 41.0, 8, 0.0), Some(&champ), 100.0);
+        assert!(a.accept, "{a:?}");
+        // One salt failed: reject even though the score-salt cost is much better.
+        let a = accept_task(&o, &audited("a", "n", 10.0, 10.0, 7, 0.0), Some(&champ), 100.0);
+        assert!(!a.accept && a.detail.contains("7 of 8"), "{a:?}");
+        // Gain within 1e-4 relative: reject.
+        let a = accept_task(&o, &audited("a", "n", 49.999, 49.999, 8, 0.0), Some(&champ), 100.0);
+        assert!(!a.accept, "{a:?}");
+        // dqi-style salt dependence: a 1% gain with 2% spread across salts is rejected.
+        let a = accept_task(&o, &audited("b", "n", 480.0, 495.0, 8, 0.02), Some(&rec("b", "s", 500.0, Some(500.0), "exp")), 1000.0);
+        assert!(!a.accept && a.detail.contains("spread"), "{a:?}");
+        let a = accept_task(&o, &audited("b", "n", 400.0, 405.0, 8, 0.02), Some(&rec("b", "s", 500.0, Some(500.0), "exp")), 1000.0);
+        assert!(a.accept, "{a:?}");
+        // The champion's worst-salt cost is the bar (not its score-salt cost).
+        let c2 = rec("a", "s1", 40.0, Some(45.0), "exp");
+        assert!(accept_task(&o, &audited("a", "n", 44.0, 44.0, 8, 0.0), Some(&c2), 100.0).accept);
+        // Stopped at smoke or full: never promoted. No champion: the reference is the bar.
+        let mut r = audited("a", "n", 40.0, 41.0, 8, 0.0);
+        r.level = Some("full".into());
+        assert!(!accept_task(&o, &r, None, 100.0).accept);
+        assert!(accept_task(&o, &audited("a", "n", 40.0, 41.0, 8, 0.0), None, 100.0).accept);
+        // Fewer than 8 salts configured: still 8 needed.
+        let mut few = audited("a", "n", 40.0, 41.0, 4, 0.0);
+        few.salts_total = 4;
+        few.cost_audit_worst = Some(41.0);
+        assert!(!accept_task(&o, &few, None, 100.0).accept);
+    }
+
+    #[test]
+    fn apply_results_banks_all_verified_promotes_best_accepted() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, comp) = ws_with(d.path());
+        let doc = VerifyDoc {
+            ok: true,
+            data_sha: Some("d1".into()),
+            results: vec![
+                audited("a", "sa1", 60.0, 61.0, 8, 0.0),
+                CandResult { id: "c1:a".into(), ..audited("a", "sa2", 55.0, 56.0, 8, 0.0) },
+                CandResult { id: "c2:a".into(), task: "a".into(), ok: true, level: Some("full".into()), sha256: Some("sa3".into()), cost_score: Some(150.0), gate: Some("no improvement".into()), ..Default::default() },
+                CandResult { id: "c3:a".into(), task: "a".into(), ok: true, level: Some("smoke".into()), sha256: Some("sa4".into()), cost_smoke: Some(500.0), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let place = |r: &CandResult| Some((TaskSource { kind: "exp".into(), exp: Some("e0003".into()), cand: Some(r.id.clone()), ..Default::default() }, "own".to_string(), format!("/z/{}", r.id), 1u64, None));
+        let a = apply_results(&ws, &comp, &doc, &place).unwrap();
+        assert_eq!(a.banked.len(), 3, "full-verified ones are banked (smoke-only is not): {a:?}");
+        assert_eq!(a.promoted.len(), 1);
+        assert_eq!(a.promoted[0].1, "sa2");
+        assert_eq!(champion(&ws, "a").unwrap().unwrap().sha256, "sa2");
+        // A changed data_sha in a result voids the bank and blocks promotion.
+        let doc2 = VerifyDoc { ok: true, data_sha: Some("d2".into()), results: vec![CandResult { id: "c9:a".into(), ..audited("a", "sa9", 5.0, 5.0, 8, 0.0) }], ..Default::default() };
+        let a = apply_results(&ws, &comp, &doc2, &place).unwrap();
+        assert!(a.promoted.is_empty());
+        assert!(load_state(&ws).unwrap().drift.is_some());
+    }
+
+    #[test]
+    fn audit_salts_are_fresh_hidden_and_never_in_worker_config() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, comp) = ws_with(d.path());
+        let s1 = fresh_salts(&ws, 8, "t").unwrap();
+        let s2 = fresh_salts(&ws, 8, "t").unwrap();
+        assert_eq!(s1.len(), 8);
+        let all: std::collections::HashSet<String> = s1.iter().chain(&s2).map(|s| s.salt.clone()).collect();
+        assert_eq!(all.len(), 16, "fresh per candidate, never reused");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(salts_path(&ws)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(!salts_path(&ws).starts_with(ws.work_dir()), "salts live outside the worker-visible dir");
+        // Worker-facing material: the build kernel script, the local config, the brief's goal block.
+        let build = crate::kernel::assemble_build(&comp, "e0001", "a", "def build(o, t=None):\n    pass\n").unwrap();
+        let local = crate::kernel::objective_local_config_json(&comp, "x", &Default::default(), "/data/comp");
+        let goal = goal_block(&ws, &comp).unwrap();
+        for s in &all {
+            assert!(!build.contains(s.as_str()) && !local.contains(s.as_str()) && !goal.contains(s.as_str()));
+        }
+        assert!(build.contains(&comp.objective.as_ref().unwrap().score_salt), "workers get the score salt");
+        assert!(local.contains(&comp.objective.as_ref().unwrap().score_salt));
+        // Verify kernels carry fresh salts; results report only their ids.
+        let (cfgv, ids) = kaggle_verify_cfg(&ws, &comp, "e0001", &[BuildCand { cand: "c0".into(), task: "b".into(), sha256: "x".into(), zip: "b-c0.zip".into(), zip_sha256: "y".into(), ..Default::default() }]).unwrap();
+        assert_eq!(ids.len(), 8);
+        assert!(cfgv.to_string().contains("audit_salts"));
+        let doc = doc_from_result(&serde_json::from_value(json!({"exp": "e0001", "mode": "verify", "ok": true,
+            "components": {"results": [{"id": "c0:b", "task": "b", "ok": true, "audit": [{"id": ids[0], "cost": 1.0, "error": null}]}]}})).unwrap()).0;
+        assert_eq!(doc.results[0].audit[0]["id"], json!(ids[0]));
+    }
+
+    #[test]
+    fn probe_delta_changes_one_task_best_first() {
+        let last = ScoredZip { tasks: [("a".to_string(), "s1".to_string()), ("b".to_string(), "t1".to_string()), ("c".to_string(), "u1".to_string())].into_iter().collect(), ..Default::default() };
+        let champ: BTreeMap<String, (String, f64)> = [("a".to_string(), ("s2".to_string(), 50.0)), ("b".to_string(), ("t1".to_string(), 500.0)), ("c".to_string(), ("u2".to_string(), 4.0))].into_iter().collect();
+        let costs: BTreeMap<String, f64> = [("a".to_string(), 55.0), ("b".to_string(), 500.0), ("c".to_string(), 8.0)].into_iter().collect();
+        let d = probe_delta(&champ, &last, &costs);
+        assert_eq!(d.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["c", "a"]);
+    }
+
+    #[test]
+    fn licence_rules() {
+        assert_eq!(licence_check("import numpy\n# build circuits\n", None).unwrap(), DEFAULT_LICENCE);
+        assert!(licence_check("# Licensed under the Apache License, Version 2.0\n", None).is_ok());
+        assert!(licence_check("# This notebook is licensed under GPL-3.0\n", None).is_err());
+        assert!(licence_check("# Copyright 2026 X. All rights reserved.\n", None).is_err());
+        assert!(licence_check("x = 1", Some("MIT")).is_err());
+        assert!(licence_check("x = 1", Some("Apache 2.0")).is_ok());
+        // Mentions of other words without a licence statement are fine.
+        assert!(licence_check("gpl_like = 3  # unrelated comment\n", None).is_ok());
+    }
+
+    #[test]
+    fn files_fingerprint_is_order_free() {
+        let a = vec![("x".to_string(), 1u64, "d".to_string()), ("y".to_string(), 2, "e".to_string())];
+        let b = vec![a[1].clone(), a[0].clone()];
+        assert_eq!(files_fingerprint(&a), files_fingerprint(&b));
+        assert!(mirror_skips("sample_submission/dqi.kmb", 10) && mirror_skips("paper.pdf", 1) && !mirror_skips("verifiers/x.py", 1));
+    }
+
+    #[test]
+    fn goal_block_shows_headroom_and_yield() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, comp) = ws_with(d.path());
+        bank_add(&ws, &rec("a", "s1", 50.0, Some(50.0), "exp")).unwrap();
+        promote(&ws, &bank_find(&ws, "a", "s1").unwrap().unwrap(), "t").unwrap();
+        let mut p = rec("a", "p1", 25.0, Some(25.0), "public");
+        p.source = TaskSource { kind: "public".into(), public_ref: Some("x/y".into()), ..Default::default() };
+        bank_add(&ws, &p).unwrap();
+        store::append_jsonl(&ledger_tasks_path(&ws), &LedgerTaskRow { exp: "e0001".into(), ts: now(), task: "a".into(), log_ratios: Default::default(), log_gain: Some(0.1), promoted: true, candidates: vec![] }).unwrap();
+        let g = goal_block(&ws, &comp).unwrap();
+        assert!(g.contains("headroom ln 0.693"), "{g}");
+        assert!(g.contains("yield +0.1000 over the last 1 run(s)"), "{g}");
+        assert!(g.contains("calibration probe"), "{g}");
+    }
+}

@@ -23,6 +23,15 @@ pub struct ServerCtx {
     pub plan_diff: Mutex<Option<crate::model::PlanDiff>>,
     /// Ids of ideas accepted through `idea_propose` during this worker's run.
     pub proposed: Mutex<Vec<String>>,
+    /// Per-run MCP call log: sequence numbers, per-category budgets, identical-call dedup.
+    pub calls: Mutex<CallLog>,
+    /// Per-session PreToolUse/PostToolUse state (re-reads, repeated commands, error signatures).
+    pub hooks: Mutex<HookState>,
+    /// Set when a loop is detected (4th identical command, or 4th identical error signature):
+    /// `debug-failed: <signature>`. The step/engine reads it to stop and escalate.
+    pub loop_detected: Mutex<Option<String>>,
+    /// Ids of facts accepted through `verdict_submit` during this run.
+    pub facts_accepted: Mutex<Vec<String>>,
 }
 
 impl ServerCtx {
@@ -36,6 +45,10 @@ impl ServerCtx {
             verdict: Mutex::new(None),
             plan_diff: Mutex::new(None),
             proposed: Mutex::new(vec![]),
+            calls: Mutex::new(CallLog::default()),
+            hooks: Mutex::new(HookState::default()),
+            loop_detected: Mutex::new(None),
+            facts_accepted: Mutex::new(vec![]),
         }
     }
 }
@@ -59,14 +72,18 @@ fn listed_tools(role: &str) -> &'static [&'static str] {
             "idea_propose",
             "plan_diff_propose",
             "kaggle_read",
+            "read_note",
         ],
         "auditor" => &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "verdict_submit"],
+        // Fresh eyes (docs/m1-s3.md): mission, data profile, CV scheme, tombstone claims and the
+        // champion's score only; never the champion's code, the plan, the idea list or public notebooks.
+        "strategist_fresh" => &["goal_show", "profile_show", "tombstones_list", "idea_propose"],
         _ => &[],
     }
 }
 
 /// Internal tools (hooks) allowed for every role but not listed.
-const INTERNAL_TOOLS: &[&str] = &["goal_line", "goal_block"];
+const INTERNAL_TOOLS: &[&str] = &["goal_line", "goal_block", "hook_pretool", "hook_posttool", "hook_reset"];
 
 fn authorized(role: &str, tool: &str) -> bool {
     INTERNAL_TOOLS.contains(&tool) || listed_tools(role).contains(&tool)
@@ -158,12 +175,13 @@ fn all_defs() -> Vec<Value> {
                 "tombstone": {"type": "object", "properties": {
                     "claim": {"type": "string"}, "reason": {"type": "string"}
                 }, "required": ["claim", "reason"], "additionalProperties": false, "description": "A falsified claim, only with evidence."},
-                "ideas": {"type": "array", "maxItems": 5, "items": idea_draft_schema()}
+                "ideas": {"type": "array", "maxItems": 5, "items": idea_draft_schema()},
+                "facts": {"type": "array", "maxItems": 5, "items": crate::facts::draft_schema(), "description": "Up to 5 facts later runs can rely on; each number must appear in the cited evidence."}
             }, "required": ["verdict", "leakage", "claims_ok", "notes"], "additionalProperties": false}
         }),
         json!({
             "name": "kaggle_read",
-            "description": "Read-only Kaggle access for this competition. kind: topics (discussion list), topic (one discussion with comments), pages (rules/description pages), leaderboard (top teams), kernels (public notebooks), kernel (a notebook's code), search (Kaggle-wide discussion/notebook search). Results are cached for 10 minutes.",
+            "description": "Read-only Kaggle access for this competition. kind: topics (discussion list), topic (one discussion with comments), pages (rules/description pages), leaderboard (top teams), kernels (public notebooks), kernel (a notebook's code), search (Kaggle-wide discussion/notebook search). Reads are kept on disk: a notebook or discussion you read before returns its stored digest and your notes (full=true for the whole text). Long texts come in parts.",
             "inputSchema": {"type": "object", "properties": {
                 "kind": {"type": "string", "enum": ["topics", "topic", "pages", "leaderboard", "kernels", "kernel", "search"]},
                 "sort": {"type": "string", "description": "topics: hot|recent|top. kernels: voteCount|dateRun|scoreDescending."},
@@ -173,8 +191,19 @@ fn all_defs() -> Vec<Value> {
                 "n": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "leaderboard: number of teams."},
                 "ref": {"type": "string", "description": "kernel: notebook ref owner/slug."},
                 "query": {"type": "string", "maxLength": 200, "description": "search: terms."},
-                "type": {"type": "string", "enum": ["discussion", "notebook"], "default": "discussion", "description": "search: what to search."}
+                "type": {"type": "string", "enum": ["discussion", "notebook"], "default": "discussion", "description": "search: what to search."},
+                "full": {"type": "boolean", "default": false, "description": "kernel, topic: return the full text even if you read it before."},
+                "part": {"type": "integer", "minimum": 1, "default": 1, "description": "Which part of a long text."}
             }, "required": ["kind"], "additionalProperties": false}
+        }),
+        json!({
+            "name": "read_note",
+            "description": "Record what you take from a notebook or discussion you read with kaggle_read: adopt, reject or later, with a one-line note. Later reads and briefs show it, so nobody re-reads it to decide again.",
+            "inputSchema": {"type": "object", "properties": {
+                "ref": {"type": "string", "description": "Notebook ref owner/slug, or a discussion topic id."},
+                "verdict": {"type": "string", "enum": ["adopt", "reject", "later"]},
+                "note": {"type": "string", "maxLength": 500, "description": "What to adopt or why not."}
+            }, "required": ["ref", "verdict", "note"], "additionalProperties": false}
         }),
     ]
 }
@@ -273,11 +302,18 @@ pub async fn dispatch_async(ctx: Arc<ServerCtx>, tool: String, args: Value) -> (
         if let Some(r) = precheck(&ctx, &tool) {
             return r;
         }
-        let joined = tokio::spawn(async move { kaggle_read(&ctx, &args).await }).await;
-        return match joined {
+        let seq = match pre_call(&ctx, &tool, &args) {
+            Ok(seq) => seq,
+            Err(r) => return r,
+        };
+        let c2 = ctx.clone();
+        let a2 = args.clone();
+        let joined = tokio::spawn(async move { kaggle_read(&c2, &a2).await }).await;
+        let r = match joined {
             Ok(r) => r,
             Err(e) => (false, format!("internal error: handler panicked ({e})")),
         };
+        return post_call(&ctx, &tool, &args, seq, r);
     }
     match tokio::task::spawn_blocking(move || dispatch(&ctx, &tool, &args)).await {
         Ok(r) => r,
@@ -294,8 +330,12 @@ pub fn dispatch(ctx: &ServerCtx, tool: &str, args: &Value) -> (bool, String) {
     if tool == "kaggle_read" {
         return (false, "kaggle_read is only available through the async server".into());
     }
+    let seq = match pre_call(ctx, tool, args) {
+        Ok(seq) => seq,
+        Err(r) => return r,
+    };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_tool(ctx, tool, args)));
-    match r {
+    let r = match r {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => (false, format!("internal error: {e:#}")),
         Err(p) => {
@@ -306,7 +346,154 @@ pub fn dispatch(ctx: &ServerCtx, tool: &str, args: &Value) -> (bool, String) {
                 .unwrap_or_else(|| "panic".into());
             (false, format!("internal error: {msg}"))
         }
+    };
+    post_call(ctx, tool, args, seq, r)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-run call log: budgets, identical-call dedup, output caps (docs/token-efficiency.md P0 §7, P1)
+// ---------------------------------------------------------------------------------------------
+
+/// Hard cap on any tool output (chars). Longer texts are paginated (kaggle_read) or capped.
+pub const MAX_TOOL_OUTPUT: usize = 8000;
+/// Page size of long kaggle_read texts.
+pub const KREAD_PAGE: usize = 7000;
+
+/// Tool budgets per worker run: (role, category, tools, soft, hard). The soft notice is appended
+/// from the median call count observed in the Titanic transcripts (docs/token-efficiency.md), the
+/// hard refusal comes at about 3x the median (capped by the design's limits):
+/// - strategist kaggle reads: 4 observed, 2 of them failed (median ~3) → soft 3, hard 8;
+/// - strategist orientation (state the brief now carries): 5 observed, target 0 → soft 2, hard 6;
+/// - experimenter ledger/result_card: 0 observed → soft 1, hard 4;
+/// - auditor reads: 0 observed (the brief sufficed) → soft 2, hard 6.
+/// Paper reads (WebFetch/WebSearch) are budgeted by the PreToolUse hook: `PAPER_SOFT`/`PAPER_HARD`.
+pub const BUDGETS: &[(&str, &str, &[&str], u32, u32)] = &[
+    ("strategist", "kaggle reads", &["kaggle_read"], 3, 8),
+    ("strategist", "orientation calls", &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show"], 2, 6),
+    ("experimenter", "ledger/card reads", &["ledger_query", "result_card"], 1, 4),
+    ("experimenter", "orientation calls", &["goal_show", "plan_show"], 1, 3),
+    ("auditor", "reads", &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list"], 2, 6),
+    ("strategist_fresh", "orientation calls", &["goal_show", "profile_show", "tombstones_list"], 1, 3),
+];
+pub const PAPER_SOFT: u32 = 2;
+pub const PAPER_HARD: u32 = 6;
+
+/// Read-only tools whose identical repeats are answered with a pointer to the earlier result.
+const DEDUP_TOOLS: &[&str] = &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show", "kaggle_read"];
+
+#[derive(Default, Debug)]
+pub struct CallLog {
+    pub seq: u32,
+    pub counts: std::collections::HashMap<&'static str, u32>,
+    /// (tool, canonical args, result sha, call number)
+    seen: Vec<(String, String, String, u32)>,
+}
+
+fn budget_for(role: &str, tool: &str) -> Option<(&'static str, u32, u32)> {
+    BUDGETS.iter().find(|(r, _, tools, _, _)| *r == role && tools.contains(&tool)).map(|(_, c, _, s, h)| (*c, *s, *h))
+}
+
+/// Budgets left in this run, by category (for checkpoints).
+#[allow(dead_code)] // integration: checkpoint OutcomeInfo.budgets_left
+pub fn budgets_left(ctx: &ServerCtx) -> Vec<(String, i64)> {
+    let log = ctx.calls.lock().unwrap_or_else(|e| e.into_inner());
+    BUDGETS
+        .iter()
+        .filter(|(r, ..)| *r == ctx.role)
+        .map(|(_, c, _, _, h)| (c.to_string(), *h as i64 - *log.counts.get(c).unwrap_or(&0) as i64))
+        .collect()
+}
+
+fn canon(args: &Value) -> String {
+    // serde_json maps are ordered (BTreeMap) without preserve_order: the string is canonical.
+    serde_json::to_string(args).unwrap_or_default()
+}
+
+/// Before a listed tool runs: number the call, enforce the hard budget, answer identical
+/// kaggle_read repeats from the log. Err = the reply to send instead of running the tool.
+fn pre_call(ctx: &ServerCtx, tool: &str, args: &Value) -> std::result::Result<u32, (bool, String)> {
+    if INTERNAL_TOOLS.contains(&tool) {
+        return Ok(0);
     }
+    let mut log = ctx.calls.lock().unwrap_or_else(|e| e.into_inner());
+    log.seq += 1;
+    let seq = log.seq;
+    if let Some((cat, _soft, hard)) = budget_for(&ctx.role, tool) {
+        let n = log.counts.entry(cat).or_insert(0);
+        *n += 1;
+        if *n > hard {
+            return Err((false, format!("budget exhausted: {hard} {cat} per run is the limit for the {} role. Decide with what you have (your brief carries the current state).", ctx.role)));
+        }
+    }
+    if tool == "kaggle_read" {
+        let a = canon(args);
+        if let Some((_, _, _, n)) = log.seen.iter().find(|(t, ca, _, _)| t == tool && *ca == a) {
+            return Err((true, format!("(same as call #{n} above: kaggle_read {}; the result is unchanged)", crate::cards::cut_head(&a, 160))));
+        }
+    }
+    Ok(seq)
+}
+
+/// After a listed tool ran: identical-result dedup, soft budget notice, output cap.
+fn post_call(ctx: &ServerCtx, tool: &str, args: &Value, seq: u32, r: (bool, String)) -> (bool, String) {
+    if INTERNAL_TOOLS.contains(&tool) {
+        return r;
+    }
+    let (ok, mut text) = r;
+    let mut log = ctx.calls.lock().unwrap_or_else(|e| e.into_inner());
+    if ok && DEDUP_TOOLS.contains(&tool) {
+        let a = canon(args);
+        let h = store::sha256_hex(text.as_bytes());
+        if let Some((_, _, _, n)) = log.seen.iter().find(|(t, ca, rh, _)| t == tool && *ca == a && *rh == h) {
+            text = format!("(same as call #{n} above: {tool} {}; nothing changed since)", crate::cards::cut_head(&a, 160));
+        } else {
+            log.seen.push((tool.to_string(), a, h, seq));
+        }
+    }
+    if text.chars().count() > MAX_TOOL_OUTPUT {
+        text = format!("{} …[output capped at {MAX_TOOL_OUTPUT} chars; narrow the request (limit, offset, status, part)]", text.chars().take(MAX_TOOL_OUTPUT - 100).collect::<String>());
+    }
+    if let Some((cat, soft, hard)) = budget_for(&ctx.role, tool) {
+        let n = *log.counts.get(cat).unwrap_or(&0);
+        if n >= soft {
+            text.push_str(&format!("\n[budget: {n} of {hard} {cat} used this run; the brief and earlier reads usually suffice]"));
+        }
+    }
+    (ok, text)
+}
+
+/// Page `part` (1-based) of a long text, cut at line boundaries.
+pub fn paginate(text: &str, part: u32, page: usize) -> String {
+    let n = text.chars().count();
+    if n <= page && part <= 1 {
+        return text.to_string();
+    }
+    let mut pages: Vec<String> = vec![];
+    let mut cur = String::new();
+    for line in text.split_inclusive('\n') {
+        if cur.chars().count() + line.chars().count() > page && !cur.is_empty() {
+            pages.push(std::mem::take(&mut cur));
+        }
+        if line.chars().count() > page {
+            let chars: Vec<char> = line.chars().collect();
+            for ch in chars.chunks(page) {
+                pages.push(ch.iter().collect());
+            }
+        } else {
+            cur.push_str(line);
+        }
+    }
+    if !cur.is_empty() {
+        pages.push(cur);
+    }
+    let total = pages.len() as u32;
+    let i = part.clamp(1, total.max(1));
+    let body = pages.get((i - 1) as usize).cloned().unwrap_or_default();
+    if total <= 1 {
+        return body;
+    }
+    let more = if i < total { format!("; call again with part={} for the next", i + 1) } else { String::new() };
+    format!("[part {i} of {total}{more}]\n{}", body.trim_end())
 }
 
 fn run_tool(ctx: &ServerCtx, tool: &str, args: &Value) -> Result<(bool, String)> {
@@ -323,6 +510,14 @@ fn run_tool(ctx: &ServerCtx, tool: &str, args: &Value) -> Result<(bool, String)>
         "idea_propose" => idea_propose(ctx, args),
         "plan_diff_propose" => plan_diff_propose(ctx, args),
         "verdict_submit" => verdict_submit(ctx, args),
+        "read_note" => read_note(ctx, args),
+        "hook_pretool" => Ok((true, hook_pretool(ctx, args).to_string())),
+        "hook_posttool" => hook_posttool(ctx, args),
+        "hook_reset" => {
+            let sid = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            ctx.hooks.lock().unwrap_or_else(|e| e.into_inner()).sessions.remove(&sid);
+            Ok((true, "reset".into()))
+        }
         _ => bail!("unhandled tool {tool}"),
     }
 }
@@ -408,16 +603,8 @@ fn result_card(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
         return Ok((false, format!("no result card for {exp} (not finished or unknown)")));
     }
     let v: Value = store::load_json(&path)?;
-    let mut s = serde_json::to_string(&v)?;
-    if s.len() > MAX_CARD_BYTES {
-        let mut cut = MAX_CARD_BYTES;
-        while !s.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        s.truncate(cut);
-        s.push_str(" …[truncated]");
-    }
-    Ok((true, s))
+    // Compact card: header first (scores, acceptance, flags), field-level truncation, clean log.
+    Ok((true, crate::cards::render(&v, MAX_CARD_BYTES)))
 }
 
 fn experiment_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
@@ -711,13 +898,51 @@ fn verdict_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
         let ideas = parse_drafts(args, "ideas", 0, 5)?;
         Ok(crate::model::Verdict { exp: exp.into(), verdict, leakage, claims_ok, notes, tombstone, ideas })
     }
+    // Facts are validated before anything is recorded, then each goes through facts::propose.
+    let drafts = match crate::facts::parse_drafts(args.get("facts"), crate::facts::MAX_FACTS_PER_VERDICT) {
+        Ok(d) => d,
+        Err(e) => return Ok((false, e)),
+    };
     match inner(&ctx.exp, args) {
         Ok(v) => {
             *ctx.verdict.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
-            Ok((true, "recorded".into()))
+            if drafts.is_empty() {
+                return Ok((true, "recorded".into()));
+            }
+            let mut lines = vec!["recorded".to_string()];
+            for (i, d) in drafts.into_iter().enumerate() {
+                match crate::facts::propose(&ctx.ws, d, "auditor") {
+                    Ok(crate::facts::Proposal::Accepted(f)) => {
+                        ctx.facts_accepted.lock().unwrap_or_else(|e| e.into_inner()).push(f.id.clone());
+                        lines.push(format!(
+                            "fact {}: accepted {}{} (verified: {})",
+                            i + 1,
+                            f.id,
+                            f.supersedes.as_deref().map(|o| format!(", supersedes {o}")).unwrap_or_default(),
+                            trunc(&f.verified, 160)
+                        ));
+                    }
+                    Ok(crate::facts::Proposal::Rejected(r)) => lines.push(format!("fact {}: rejected: {}", i + 1, trunc(&r, 300))),
+                    Err(e) => lines.push(format!("fact {}: error: {}", i + 1, trunc(&format!("{e:#}"), 200))),
+                }
+            }
+            Ok((true, lines.join("\n")))
         }
         Err(e) => Ok((false, e)),
     }
+}
+
+fn read_note(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
+    let r = match req_str(args, "ref") {
+        Ok(r) => r,
+        Err(e) => return Ok((false, e)),
+    };
+    let verdict = args.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
+    let note = args.get("note").and_then(|v| v.as_str()).unwrap_or("");
+    Ok(match crate::reads::add_note(&ctx.ws, r, verdict, note, chrono::Utc::now())? {
+        Ok(m) => (true, m),
+        Err(m) => (false, m),
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -807,19 +1032,42 @@ pub fn parse_kaggle_read(args: &Value) -> std::result::Result<KRead, String> {
     }
 }
 
-const KREAD_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 const KREAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
-
-type KCache = Mutex<std::collections::HashMap<String, (std::time::Instant, String)>>;
-
-fn kread_cache() -> &'static KCache {
-    static C: std::sync::OnceLock<KCache> = std::sync::OnceLock::new();
-    C.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-}
+/// Most of a notebook's code the harness keeps for paging (chars).
+const KREAD_MAX_CODE: usize = 48 * 1024;
 
 fn kread_client() -> Arc<crate::kjobs::Kaggle> {
     static K: std::sync::OnceLock<Arc<crate::kjobs::Kaggle>> = std::sync::OnceLock::new();
     K.get_or_init(|| Arc::new(crate::kjobs::Kaggle::reader())).clone()
+}
+
+/// Cache identity of a request: (kind, ref). Content reads are keyed by ref; lists by their args.
+pub fn kread_key(comp: &str, req: &KRead) -> (&'static str, String) {
+    match req {
+        KRead::Kernel { kref } => ("kernel", kref.clone()),
+        KRead::Topic { id } => ("topic", id.to_string()),
+        KRead::Topics { sort, page } => ("list", format!("topics|{comp}|{sort}|{page}")),
+        KRead::Pages { name } => ("list", format!("pages|{comp}|{}", name.as_deref().unwrap_or(""))),
+        KRead::Leaderboard { n } => ("list", format!("leaderboard|{comp}|{n}")),
+        KRead::Kernels { sort, page } => ("list", format!("kernels|{comp}|{sort}|{page}")),
+        KRead::Search { query, doc_type } => ("list", format!("search|{doc_type}|{query}")),
+    }
+}
+
+fn kernel_body(ctx: &ServerCtx, kref: &str, code: &str) -> String {
+    let body = format!("notebook {kref} (code only):\n{}", crate::kjobs::bound_text(code, KREAD_MAX_CODE));
+    if crate::provenance::ideas_only(&ctx.comp) {
+        format!("{}{body}", crate::provenance::PUBLIC_NOTE)
+    } else {
+        body
+    }
+}
+
+/// The notebook's code from the harness corpus, when the daily refresh already holds it.
+fn corpus_code(ctx: &ServerCtx, kref: &str) -> Option<(String, Option<String>)> {
+    let e = crate::corpus::index(&ctx.ws).ok()?.into_iter().find(|e| e.kref == kref && e.last_pulled.is_some())?;
+    let code = std::fs::read_to_string(crate::corpus::kernels_dir(&ctx.ws).join(format!("{}.txt", e.name))).ok()?;
+    Some((code, e.last_run))
 }
 
 async fn kaggle_read(ctx: &ServerCtx, args: &Value) -> (bool, String) {
@@ -827,39 +1075,227 @@ async fn kaggle_read(ctx: &ServerCtx, args: &Value) -> (bool, String) {
         Ok(r) => r,
         Err(e) => return (false, e),
     };
+    let full = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
+    let part = args.get("part").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 1000) as u32;
     let comp = ctx.comp.competition.clone();
-    let key = format!("{comp}|{req:?}");
-    {
-        let mut c = kread_cache().lock().unwrap_or_else(|e| e.into_inner());
-        c.retain(|_, (t, _)| t.elapsed() < KREAD_CACHE_TTL);
-        if let Some((_, text)) = c.get(&key) {
-            return (true, text.clone());
-        }
+    let (kind, rref) = kread_key(&comp, &req);
+    let fkey = format!("{kind}|{rref}");
+    let now = chrono::Utc::now();
+    if let Some((t, err)) = crate::reads::failed(&ctx.ws, &fkey, now) {
+        let mins = (now - t).num_minutes();
+        return (false, format!(
+            "kaggle_read refused: {kind} {rref} failed {}h{:02}m ago with: {err}. It is not retried for {} h; use another source.",
+            mins / 60, mins % 60, crate::reads::FAILED_TTL_H
+        ));
     }
-    let k = kread_client();
-    let fut = async {
-        match &req {
-            KRead::Topics { sort, page } => k.topics_list(&comp, sort, *page).await,
-            KRead::Topic { id } => k.topic_show(&comp, *id).await,
-            KRead::Pages { name } => k.pages(&comp, name.as_deref()).await,
-            KRead::Leaderboard { n } => k.leaderboard(&comp, *n).await,
-            KRead::Kernels { sort, page } => k.kernels_list(&comp, sort, *page).await,
-            KRead::Kernel { kref } => k.kernel_pull_source(kref).await,
-            KRead::Search { query, doc_type } => k.search(query, doc_type).await,
+    if let Some(mut e) = crate::reads::get(&ctx.ws, kind, &rref).filter(|e| crate::reads::fresh(&ctx.ws, e, now)) {
+        e.reads += 1;
+        let _ = crate::reads::put(&ctx.ws, &e);
+        return if kind == "list" || full || part > 1 {
+            (true, paginate(&e.text, part, KREAD_PAGE))
+        } else {
+            (true, crate::reads::digest(&e))
+        };
+    }
+    let mut version = None;
+    let fetched: anyhow::Result<String> = if let KRead::Kernel { kref } = &req {
+        match corpus_code(ctx, kref) {
+            Some((code, lr)) => {
+                version = lr;
+                Ok(kernel_body(ctx, kref, &code))
+            }
+            None => {
+                let k = kread_client();
+                match tokio::time::timeout(KREAD_TIMEOUT, k.kernel_pull_code(kref)).await {
+                    Ok(Ok((code, _))) => {
+                        // The harness keeps every notebook a worker read (provenance corpus).
+                        if let Err(e) = crate::provenance::record_public(&ctx.ws, kref, &code) {
+                            eprintln!("kaggle_read: could not cache {kref}: {e:#}");
+                        }
+                        version = crate::reads::current_version(&ctx.ws, "kernel", kref);
+                        Ok(kernel_body(ctx, kref, &code))
+                    }
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => return (false, "kaggle_read timed out; try again later".into()),
+                }
+            }
+        }
+    } else {
+        let k = kread_client();
+        let fut = async {
+            match &req {
+                KRead::Topics { sort, page } => k.topics_list(&comp, sort, *page).await,
+                KRead::Topic { id } => k.topic_show(&comp, *id).await,
+                KRead::Pages { name } => k.pages(&comp, name.as_deref()).await,
+                KRead::Leaderboard { n } => k.leaderboard(&comp, *n).await,
+                KRead::Kernels { sort, page } => k.kernels_list(&comp, sort, *page).await,
+                KRead::Search { query, doc_type } => k.search(query, doc_type).await,
+                KRead::Kernel { .. } => unreachable!(),
+            }
+        };
+        match tokio::time::timeout(KREAD_TIMEOUT, fut).await {
+            Ok(r) => r,
+            Err(_) => return (false, "kaggle_read timed out; try again later".into()),
         }
     };
-    match tokio::time::timeout(KREAD_TIMEOUT, fut).await {
-        Ok(Ok(text)) => {
-            let mut c = kread_cache().lock().unwrap_or_else(|e| e.into_inner());
-            if c.len() >= 64 {
-                c.clear();
+    match fetched {
+        Ok(text) => {
+            if kind == "topic" {
+                version = crate::reads::topic_version_of(&text);
             }
-            c.insert(key, (std::time::Instant::now(), text.clone()));
-            (true, text)
+            let e = crate::reads::ReadEntry { kind: kind.into(), rref: rref.clone(), version, fetched: now, text: text.clone(), notes: vec![], reads: 1 };
+            if let Err(err) = crate::reads::put(&ctx.ws, &e) {
+                eprintln!("kaggle_read: could not store {kind} {rref}: {err:#}");
+            }
+            (true, paginate(&text, part, KREAD_PAGE))
         }
-        Ok(Err(e)) => (false, format!("kaggle_read failed: {}", trunc(&format!("{e:#}"), 500))),
-        Err(_) => (false, "kaggle_read timed out; try again later".into()),
+        Err(e) => {
+            let msg = trunc(&format!("{e:#}"), 500);
+            // Transient errors (rate limits, 5xx) are not remembered as failed refs.
+            if !crate::kjobs::is_transient_err(&e) {
+                let _ = crate::reads::record_failure(&ctx.ws, &fkey, &msg, now);
+            }
+            (false, format!("kaggle_read failed: {msg}"))
+        }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hook state: PreToolUse (re-reads, repeated commands, paper budgets), PostToolUse (errors)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Default, Debug)]
+pub struct HookState {
+    pub sessions: std::collections::HashMap<String, SessionHooks>,
+}
+
+#[derive(Default, Debug)]
+pub struct SessionHooks {
+    n: u32,
+    /// Read key (path|offset|limit) → (sha, call number).
+    reads: std::collections::HashMap<String, (String, u32)>,
+    /// Command signature → call numbers.
+    bash: std::collections::HashMap<String, Vec<u32>>,
+    web: u32,
+    /// Error signature → occurrences (call numbers).
+    errors: std::collections::HashMap<String, Vec<u32>>,
+}
+
+/// Repeat counts for loop stops: note on the 3rd, stop on the 4th.
+pub const LOOP_NOTE_AT: usize = 3;
+pub const LOOP_STOP_AT: usize = 4;
+
+fn norm_cmd(c: &str) -> String {
+    c.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(';').trim().to_string()
+}
+
+/// Short digest of the experiment's files: a command re-run after an edit is not a loop.
+fn exp_files_digest(ctx: &ServerCtx) -> String {
+    if !valid_exp_id(&ctx.exp) {
+        return String::new();
+    }
+    let states = crate::checkpoint::file_states(&ctx.ws, &ctx.exp);
+    store::sha256_hex(states.iter().map(|f| format!("{}:{}", f.path, f.sha)).collect::<Vec<_>>().join(",").as_bytes())[..12].to_string()
+}
+
+/// PreToolUse decision as JSON: {"decision": "allow"|"deny"|"note", "reason": "..."}.
+/// Args: session_id, tool_name, tool_input, sha (sha256 of a Read target, computed by the hook).
+pub fn hook_pretool(ctx: &ServerCtx, args: &Value) -> Value {
+    let sid = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let tool = args.get("tool_name").and_then(|v| v.as_str()).unwrap_or("");
+    let input = args.get("tool_input").cloned().unwrap_or(Value::Null);
+    let mut hs = ctx.hooks.lock().unwrap_or_else(|e| e.into_inner());
+    let s = hs.sessions.entry(sid).or_default();
+    s.n += 1;
+    let n = s.n;
+    match tool {
+        "Read" => {
+            let path = input.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
+            let sha = args.get("sha").and_then(|v| v.as_str()).unwrap_or("");
+            if path.is_empty() || sha.is_empty() {
+                return json!({"decision": "allow"});
+            }
+            let key = format!("{path}|{}|{}", input.get("offset").map(|v| v.to_string()).unwrap_or_default(), input.get("limit").map(|v| v.to_string()).unwrap_or_default());
+            match s.reads.get(&key) {
+                Some((old, at)) if old == sha => json!({"decision": "deny", "reason": format!(
+                    "{path} is already in your context (sha {}, unchanged since your read at hook call #{at}); use it instead of reading it again.", &sha[..sha.len().min(12)]
+                )}),
+                _ => {
+                    s.reads.insert(key, (sha.to_string(), n));
+                    json!({"decision": "allow"})
+                }
+            }
+        }
+        "Bash" => {
+            let cmd = norm_cmd(input.get("command").and_then(|v| v.as_str()).unwrap_or(""));
+            if cmd.is_empty() {
+                return json!({"decision": "allow"});
+            }
+            let digest = exp_files_digest(ctx);
+            let h = store::sha256_hex(format!("{cmd}\u{0}{digest}").as_bytes());
+            let sig = format!("bash `{}` #{}", crate::cards::cut_head(&cmd, 80), &h[..8]);
+            let v = s.bash.entry(h).or_default();
+            v.push(n);
+            let prior: Vec<String> = v[..v.len() - 1].iter().map(|c| format!("#{c}")).collect();
+            if v.len() >= LOOP_STOP_AT {
+                drop(hs);
+                *ctx.loop_detected.lock().unwrap_or_else(|e| e.into_inner()) = Some(sig.clone());
+                return json!({"decision": "deny", "reason": format!(
+                    "loop detected: {sig} ran {} times on unchanged files (hook calls {}). Stop repeating it: change the approach, or submit with notes explaining the blocker.",
+                    prior.len(), prior.join(", ")
+                )});
+            }
+            if v.len() >= LOOP_NOTE_AT {
+                return json!({"decision": "note", "reason": format!(
+                    "Note: this exact command already ran {} times on unchanged files (hook calls {}). If it failed the same way, change the approach; a 4th identical run is refused.",
+                    prior.len(), prior.join(", ")
+                )});
+            }
+            json!({"decision": "allow"})
+        }
+        "WebFetch" | "WebSearch" => {
+            s.web += 1;
+            if s.web > PAPER_HARD {
+                json!({"decision": "deny", "reason": format!("budget exhausted: {PAPER_HARD} paper/web reads per run. Decide with what you have.")})
+            } else if s.web >= PAPER_SOFT {
+                json!({"decision": "note", "reason": format!("[budget: {} of {PAPER_HARD} paper/web reads used this run]", s.web)})
+            } else {
+                json!({"decision": "allow"})
+            }
+        }
+        _ => json!({"decision": "allow"}),
+    }
+}
+
+/// PostToolUse: track error signatures, return the goal line plus a loop note when one repeats.
+/// Args: session_id, tool_name, response (text, bounded by the hook).
+fn hook_posttool(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
+    let goal = context::goal_line(&ctx.ws, &ctx.comp)?;
+    let sid = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let tool = args.get("tool_name").and_then(|v| v.as_str()).unwrap_or("");
+    let resp = args.get("response").and_then(|v| v.as_str()).unwrap_or("");
+    if !matches!(tool, "Bash") && !tool.ends_with("experiment_submit") {
+        return Ok((true, goal));
+    }
+    let Some(sig) = crate::checkpoint::error_signature(resp) else {
+        return Ok((true, goal));
+    };
+    let mut hs = ctx.hooks.lock().unwrap_or_else(|e| e.into_inner());
+    let s = hs.sessions.entry(sid).or_default();
+    let n = s.n;
+    let v = s.errors.entry(sig.clone()).or_default();
+    v.push(n);
+    let count = v.len();
+    let at: Vec<String> = v.iter().map(|c| format!("#{c}")).collect();
+    drop(hs);
+    if count >= LOOP_STOP_AT {
+        *ctx.loop_detected.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("error `{sig}`"));
+        return Ok((true, format!("{goal}\nLOOP: the same error `{sig}` occurred {count} times (after hook calls {}). Stop patching around it: submit with notes that explain the blocker.", at.join(", "))));
+    }
+    if count >= LOOP_NOTE_AT {
+        return Ok((true, format!("{goal}\nNote: the same error `{sig}` has now occurred {count} times (after hook calls {}). Your earlier fixes did not address it: re-think the cause before editing again.", at.join(", "))));
+    }
+    Ok((true, goal))
 }
 
 /// Client side: one request/response over the socket. Returns (ok, text).
@@ -905,6 +1341,7 @@ mod tests {
             out_of_scope: vec![],
             roles: Roles::default(),
             approved: true,
+            ..Comp::default()
         }
     }
 
@@ -927,6 +1364,7 @@ mod tests {
             banked: false,
             champion,
             kit_sha: None,
+            family: None,
         }
     }
 
@@ -982,15 +1420,21 @@ mod tests {
         assert!(ok && t.contains("of 2") && !t.contains("e0002"), "{t}");
         let (ok, _) = call(&sock, "ledger_query", json!({"limit": "x"})).await.unwrap();
         assert!(!ok);
+        // The 5th ledger/card read of the run is over the experimenter budget.
+        let (ok, t) = call(&sock, "ledger_query", json!({"limit": 2})).await.unwrap();
+        assert!(!ok && t.contains("budget exhausted: 4 ledger/card reads"), "{t}");
+        *ctx.calls.lock().unwrap() = CallLog::default();
 
         let (ok, t) = call(&sock, "result_card", json!({"exp": "e0001"})).await.unwrap();
         assert!(ok && t.contains("0.81234"), "{t}");
         for bad in ["../x", "../../x", "e0001/../../x", "e1", "/etc/passwd", ""] {
+            *ctx.calls.lock().unwrap() = CallLog::default();
             let (ok, t) = call(&sock, "result_card", json!({"exp": bad})).await.unwrap();
             assert!(!ok && t.contains("invalid exp id"), "{bad}: {t}");
         }
         let (ok, t) = call(&sock, "result_card", json!({"exp": "e0099"})).await.unwrap();
         assert!(!ok && t.contains("no result card"), "{t}");
+        *ctx.calls.lock().unwrap() = CallLog::default();
 
         let (ok, t) = call(&sock, "nonexistent_tool", json!({})).await.unwrap();
         assert!(!ok && t.contains("unknown tool"), "{t}");
@@ -1050,13 +1494,20 @@ mod tests {
     fn tool_defs_s2_roles() {
         assert_eq!(
             names("strategist"),
-            ["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show", "idea_propose", "plan_diff_propose", "kaggle_read"]
+            ["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show", "idea_propose", "plan_diff_propose", "kaggle_read", "read_note"]
         );
         assert_eq!(
             names("auditor"),
             ["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "verdict_submit"]
         );
-        for role in ["experimenter", "strategist", "auditor"] {
+        // Fresh eyes: never the champion's code/cards, the plan, the ideas or public notebooks.
+        assert_eq!(names("strategist_fresh"), ["goal_show", "tombstones_list", "profile_show", "idea_propose"]);
+        let (_h, fresh) = ctx_for("strategist_fresh", "");
+        for t in ["result_card", "plan_show", "kaggle_read", "ideas_list", "ledger_query", "plan_diff_propose"] {
+            let (ok, m) = dispatch(&fresh, t, &json!({}));
+            assert!(!ok && m.contains("not available to role"), "{t}: {m}");
+        }
+        for role in ["experimenter", "strategist", "auditor", "strategist_fresh"] {
             for t in tool_defs(role) {
                 let sch = &t["inputSchema"];
                 assert_eq!(sch["type"], "object", "{t}");
@@ -1219,9 +1670,11 @@ mod tests {
         assert!(!ok && m.contains("no data profile"), "{m}");
         let rows: Vec<Value> = (0..400).map(|i| json!({"col": format!("c{i}"), "missing": 0.1})).collect();
         std::fs::write(st.ws.split_dir().join("profile.json"), json!({"cols": rows}).to_string()).unwrap();
+        *st.calls.lock().unwrap() = CallLog::default();
         let (ok, m) = dispatch(&st, "profile_show", &json!({}));
         assert!(ok && m.len() < 4200 && m.ends_with("…[truncated]"), "{}", m.len());
         std::fs::write(st.ws.split_dir().join("profile.json"), r#"{"n": 891}"#).unwrap();
+        *st.calls.lock().unwrap() = CallLog::default();
         assert_eq!(dispatch(&st, "profile_show", &json!({})), (true, r#"{"n":891}"#.to_string()));
     }
 
@@ -1260,6 +1713,148 @@ mod tests {
         let (_h, au) = ctx_for("auditor", "e0001");
         let (ok, m) = dispatch_async(Arc::new(au), "kaggle_read".into(), json!({"kind": "topics"})).await;
         assert!(!ok && m.contains("not available"), "{m}");
+    }
+
+    // ---- token efficiency: read cache, budgets, dedup, hooks, facts ----
+
+    #[tokio::test]
+    async fn read_cache_hit_miss_digest_and_failed_ref() {
+        let (_h, st) = ctx_for("strategist", "");
+        let ws = st.ws.clone();
+        let code = format!("import pandas as pd\n{}", "x = 1\n".repeat(3000));
+        crate::corpus::record_code(&ws, "alice/wcg-nb", &code, "votes").unwrap();
+        let st = Arc::new(st);
+        // Miss: served from the harness corpus (no network), stored in intel/reads, paginated.
+        let (ok, m) = dispatch_async(st.clone(), "kaggle_read".into(), json!({"kind": "kernel", "ref": "alice/wcg-nb"})).await;
+        assert!(ok && m.starts_with("[part 1 of ") && m.contains("import pandas") && m.chars().count() <= MAX_TOOL_OUTPUT, "{}", &m[..200]);
+        assert!(crate::reads::get(&ws, "kernel", "alice/wcg-nb").is_some());
+        // Identical repeat in the same run: pointer to the earlier call.
+        let (ok, m) = dispatch_async(st.clone(), "kaggle_read".into(), json!({"kind": "kernel", "ref": "alice/wcg-nb"})).await;
+        assert!(ok && m.starts_with("(same as call #1 above: kaggle_read"), "{m}");
+        let (ok, m) = dispatch_async(st.clone(), "kaggle_read".into(), json!({"kind": "kernel", "ref": "alice/wcg-nb", "part": 2})).await;
+        assert!(ok && m.starts_with("[part 2 of "), "{}", &m[..100]);
+        // A later run: the stored digest plus notes, unless full=true.
+        assert!(dispatch(&st, "read_note", &json!({"ref": "alice/wcg-nb", "verdict": "adopt", "note": "family groups by surname+ticket"})).0);
+        let (_h2, st2) = ctx_for("strategist", "");
+        let st2 = Arc::new(ServerCtx::new(ws.clone(), st2.comp.clone(), "strategist", ""));
+        let (ok, m) = dispatch_async(st2.clone(), "kaggle_read".into(), json!({"kind": "kernel", "ref": "alice/wcg-nb"})).await;
+        assert!(ok && m.starts_with("[already read: kernel alice/wcg-nb") && m.contains("adopt: family groups") && m.len() < 2400, "{m}");
+        let (ok, m) = dispatch_async(st2.clone(), "kaggle_read".into(), json!({"kind": "kernel", "ref": "alice/wcg-nb", "full": true})).await;
+        assert!(ok && m.starts_with("[part 1 of "), "{}", &m[..100]);
+        // Failed refs are refused for 24 h with the earlier error, without a network call.
+        crate::reads::record_failure(&ws, "kernel|bob/gone", "pull produced no source file", chrono::Utc::now()).unwrap();
+        let (ok, m) = dispatch_async(st2.clone(), "kaggle_read".into(), json!({"kind": "kernel", "ref": "bob/gone"})).await;
+        assert!(!ok && m.contains("refused") && m.contains("pull produced no source file"), "{m}");
+        // read_note validation.
+        let (ok, m) = dispatch(&st2, "read_note", &json!({"ref": "carol/never-read", "verdict": "reject", "note": "x"}));
+        assert!(!ok && m.contains("no cached read"), "{m}");
+        // The strategist brief lists the read with its note.
+        assert!(crate::reads::brief_section(&ws, 5).contains("kernel alice/wcg-nb"));
+    }
+
+    #[test]
+    fn budgets_soft_notice_and_hard_refusal() {
+        let (_h, au) = ctx_for("auditor", "e0001");
+        let mut notes = 0;
+        for i in 1..=6 {
+            let (ok, m) = dispatch(&au, "ledger_query", &json!({"limit": i}));
+            assert!(ok, "{m}");
+            if m.contains("[budget: ") {
+                notes += 1;
+            }
+        }
+        assert_eq!(notes, 5, "soft notice from the 2nd read (the median) on");
+        let (ok, m) = dispatch(&au, "tombstones_list", &json!({}));
+        assert!(!ok && m.contains("budget exhausted: 6 reads"), "{m}");
+        // Write tools are never budgeted or deduplicated.
+        let (ok, _) = dispatch(&au, "verdict_submit", &json!({"verdict": "pass", "leakage": "none", "claims_ok": true, "notes": "n"}));
+        assert!(ok);
+        assert_eq!(budgets_left(&au), vec![("reads".to_string(), -1)]);
+    }
+
+    #[test]
+    fn identical_calls_point_to_the_earlier_result() {
+        let (_h, st) = ctx_for("strategist", "");
+        let (ok, a) = dispatch(&st, "tombstones_list", &json!({}));
+        assert!(ok && a.starts_with("tombstones"), "{a}");
+        let (ok, b) = dispatch(&st, "tombstones_list", &json!({}));
+        assert!(ok && b.starts_with("(same as call #1 above: tombstones_list {}"), "{b}");
+        // A changed result is returned in full.
+        crate::ideas::add_tombstone(&st.ws, "ticket prefix helps", "e0004 shows none", vec![], "auditor").unwrap();
+        let (ok, c) = dispatch(&st, "tombstones_list", &json!({}));
+        assert!(ok && c.contains("ticket prefix helps"), "{c}");
+        assert!(paginate(&"line\n".repeat(5000), 1, 7000).starts_with("[part 1 of 4; call again with part=2"));
+        assert_eq!(paginate("short", 1, 7000), "short");
+    }
+
+    #[test]
+    fn pretool_rereads_and_loops() {
+        let (_h, ex) = ctx_for("experimenter", "e0007");
+        std::fs::create_dir_all(ex.ws.exp_dir("e0007")).unwrap();
+        std::fs::write(ex.ws.exp_dir("e0007").join("solution.py"), "a = 1\n").unwrap();
+        let read = |sha: &str| hook_pretool(&ex, &json!({"session_id": "s1", "tool_name": "Read", "tool_input": {"file_path": "/w/e0006/solution.py"}, "sha": sha}));
+        assert_eq!(read("aaaa")["decision"], "allow");
+        let d = read("aaaa");
+        assert_eq!(d["decision"], "deny");
+        assert!(d["reason"].as_str().unwrap().contains("already in your context (sha aaaa"), "{d}");
+        assert_eq!(read("bbbb")["decision"], "allow", "a changed file may be read again");
+        // Another session (a fresh restart) has its own state.
+        assert_eq!(hook_pretool(&ex, &json!({"session_id": "s2", "tool_name": "Read", "tool_input": {"file_path": "/w/e0006/solution.py"}, "sha": "bbbb"}))["decision"], "allow");
+        // A partial read of another range is a different read.
+        assert_eq!(hook_pretool(&ex, &json!({"session_id": "s1", "tool_name": "Read", "tool_input": {"file_path": "/w/e0006/solution.py", "offset": 50}, "sha": "bbbb"}))["decision"], "allow");
+
+        let bash = || hook_pretool(&ex, &json!({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "python3  _sample/run_local.py e0007/solution.py ;"}}));
+        assert_eq!(bash()["decision"], "allow");
+        assert_eq!(bash()["decision"], "allow");
+        let n = bash();
+        assert_eq!(n["decision"], "note");
+        assert!(n["reason"].as_str().unwrap().contains("already ran 2 times"), "{n}");
+        let d = bash();
+        assert_eq!(d["decision"], "deny");
+        assert!(d["reason"].as_str().unwrap().starts_with("loop detected: bash `python3 _sample/run_local.py e0007/solution.py`"), "{d}");
+        assert!(ex.loop_detected.lock().unwrap().as_deref().unwrap().starts_with("bash `python3"));
+        // After an edit to the experiment's files the same command is not a loop.
+        std::fs::write(ex.ws.exp_dir("e0007").join("solution.py"), "a = 2\n").unwrap();
+        assert_eq!(bash()["decision"], "allow");
+        // Paper/web reads: note from the 2nd, refused after 6.
+        let web = || hook_pretool(&ex, &json!({"session_id": "s1", "tool_name": "WebFetch", "tool_input": {"url": "https://arxiv.org/abs/1"}}));
+        let ds: Vec<String> = (0..7).map(|_| web()["decision"].as_str().unwrap().to_string()).collect();
+        assert_eq!(ds, ["allow", "note", "note", "note", "note", "note", "deny"]);
+        // Through the dispatcher (internal tool, any role).
+        let (ok, t) = dispatch(&ex, "hook_pretool", &json!({"session_id": "s9", "tool_name": "Glob", "tool_input": {}}));
+        assert!(ok && t.contains("allow"), "{t}");
+        let (ok, _) = dispatch(&ex, "hook_reset", &json!({"session_id": "s1"}));
+        assert!(ok);
+        assert_eq!(read("bbbb")["decision"], "allow", "state forgotten after a compaction reset");
+    }
+
+    #[test]
+    fn posttool_error_signature_loop() {
+        let (_h, ex) = ctx_for("experimenter", "e0007");
+        store::save_json(&ex.ws.comp_json(), &comp()).unwrap();
+        let post = || dispatch(&ex, "hook_posttool", &json!({"session_id": "s1", "tool_name": "Bash", "response": "Traceback (most recent call last):\nKeyError: 'Title_3'"}));
+        let r: Vec<String> = (0..4).map(|_| post().1).collect();
+        assert!(r[0].starts_with("GOAL:") && !r[1].contains("Note:"), "{r:?}");
+        assert!(r[2].contains("the same error `KeyError: 'Title_N'` has now occurred 3 times"), "{}", r[2]);
+        assert!(r[3].contains("LOOP:"), "{}", r[3]);
+        assert_eq!(ex.loop_detected.lock().unwrap().as_deref(), Some("error `KeyError: 'Title_N'`"));
+    }
+
+    #[test]
+    fn verdict_facts_are_verified() {
+        let (_h, au) = ctx_for("auditor", "e0005");
+        std::fs::write(au.ws.cards_dir().join("e0005.json"), r#"{"exp":"e0005","holdout":0.8435754189944135,"reports":[{"cv_wcg":0.8174157303370787,"cv_gender":0.7893258426966292}]}"#).unwrap();
+        let v = json!({"verdict": "pass", "leakage": "none", "claims_ok": true, "notes": "n", "facts": [
+            {"kind": "cv", "key": "wcg_vs_gender_cv", "claim": "WCG beats gender by +0.028 CV", "value": 0.028, "evidence": [{"exp": "e0005", "key": "cv_wcg"}, {"exp": "e0005", "key": "cv_gender"}]},
+            {"kind": "metric", "claim": "holdout 0.90", "value": 0.90, "evidence": [{"exp": "e0005", "key": "holdout"}]}
+        ]});
+        let (ok, m) = dispatch(&au, "verdict_submit", &v);
+        assert!(ok && m.starts_with("recorded\nfact 1: accepted f0001") && m.contains("fact 2: rejected: value 0.9 does not appear"), "{m}");
+        assert_eq!(au.facts_accepted.lock().unwrap().as_slice(), ["f0001"]);
+        let mut bad = v.clone();
+        bad["facts"] = json!(vec![json!({}); 6]);
+        let (ok, m) = dispatch(&au, "verdict_submit", &bad);
+        assert!(!ok && m.contains("at most 5"), "{m}");
     }
 
     // ---- real read-only Kaggle (cargo test -p harnessd -- --ignored kaggle_read) ----
