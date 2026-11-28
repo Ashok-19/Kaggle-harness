@@ -1,5 +1,7 @@
 //! Kernel script assembly and result parsing. OWNER: worker agent A.
-//! Layout: HK_CONFIG, then kit source, then agent solution, then score cell.
+//! Holdout layout: HK_CONFIG, then kit source, then agent solution, then score cell.
+//! Exact-objective layout: HK_CONFIG, kit, evaluator, objective cell, agent solution (as a string
+//! that only a child process runs), then the objective cell's `main`.
 
 use crate::model::Comp;
 use anyhow::Result;
@@ -11,6 +13,11 @@ pub const KIT_SRC: &str = include_str!("../../../kit/hk_kit.py");
 pub const SCORE_CELL: &str = include_str!("../../../kit/score_cell.py");
 pub const SPLIT_JOB: &str = include_str!("../../../kit/split_job.py");
 pub const RUN_LOCAL: &str = include_str!("../../../kit/run_local.py");
+pub const OBJECTIVE_CELL: &str = include_str!("../../../kit/objective_cell.py");
+pub const RUN_LOCAL_OBJECTIVE: &str = include_str!("../../../kit/run_local_objective.py");
+/// The Quantum (google-verifiable-quantum-circuit-compilation) evaluator; copied into the workspace
+/// at onboarding (`comps/<slug>/evaluator/evaluator.py`), which is the copy that scores runs.
+pub const QUANTUM_EVALUATOR: &str = include_str!("../../../kit/evaluators/quantum.py");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,6 +39,21 @@ pub struct HkResult {
     pub n_test: Option<u64>,
     pub runtime_s: Option<f64>,
     pub kit_sha: Option<String>,
+    /// exact_objective: per-task {source, verified, cost, ratio, seconds, sha256, details}.
+    #[serde(default)]
+    pub components: Option<Value>,
+    /// exact_objective: SHA-256 of the evaluator source that scored the run.
+    #[serde(default)]
+    pub evaluator_sha: Option<String>,
+    /// exact_objective: SHA-256 of the competition's verifier sources and kickmix.so.
+    #[serde(default)]
+    pub data_sha: Option<String>,
+    /// exact_objective: tasks whose artifacts this run built (the rest are fallbacks).
+    #[serde(default)]
+    pub built_tasks: Option<Vec<String>>,
+    /// exact_objective full mode: {complete, sources, bytes} or {complete: false, error}.
+    #[serde(default)]
+    pub submission: Option<Value>,
 }
 
 /// The split as stored in `split/split.json` (ids as strings).
@@ -135,6 +157,124 @@ _hk_main(_hk_sol, _hk_load_err)
         cfg = py_str(&cfg),
         kit = py_str(KIT_SRC),
         score = py_str(SCORE_CELL),
+        sol = py_str(solution),
+    ))
+}
+
+// ---------------------------------------------------------------- exact_objective
+
+/// Wall-clock budget for objective smoke kernels (build + reduced-shot evaluation).
+pub const OBJECTIVE_SMOKE_BUDGET_S: u64 = 3_000;
+
+/// A task scored from an earlier verified artifact instead of being rebuilt.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Fallback {
+    /// Cost of the artifact under the same salts at full shots.
+    pub cost: f64,
+    /// Experiment id whose `hk_artifacts/` holds it, or "reference" for the sample submission.
+    pub source: String,
+    /// `components[task].sha256` of that run; checked when the artifact is unpacked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// Per-run options of an objective kernel (what `Comp` does not carry).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ObjectiveOpts {
+    /// Tasks `build` is asked for (empty = all of the evaluator's TASKS).
+    pub target_tasks: Vec<String>,
+    /// Per-task fallback for tasks this run doesn't build (absent = reference cost/artifact).
+    pub fallback: std::collections::BTreeMap<String, Fallback>,
+    /// Verification salts (empty = the evaluator's DEFAULT_SALT). Cost = worst over salts.
+    pub salts: Vec<String>,
+    /// Overrides of the evaluator's REFERENCE_COSTS (e.g. measured at onboarding).
+    pub reference_costs: std::collections::BTreeMap<String, f64>,
+}
+
+pub fn sha256_hex(s: &str) -> String {
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+
+/// Hash of the kit plus the objective cell (the harness code an objective kernel runs).
+pub fn objective_kit_sha() -> String {
+    let mut h = Sha256::new();
+    h.update(KIT_SRC.as_bytes());
+    h.update(OBJECTIVE_CELL.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn objective_config(comp: &Comp, evaluator_src: &str, exp: &str, mode: &str, opts: &ObjectiveOpts) -> Value {
+    let budget = if mode == "smoke" { OBJECTIVE_SMOKE_BUDGET_S } else { TIME_BUDGET_S };
+    json!({
+        "competition": comp.competition,
+        "slug": comp.slug,
+        "scorer": "exact_objective",
+        "metric": comp.metric,
+        "direction": comp.direction,
+        "exp": exp,
+        "mode": mode,
+        "seed": comp.seed,
+        "kit_sha": objective_kit_sha(),
+        "evaluator_sha": sha256_hex(evaluator_src),
+        "time_budget_s": budget,
+        "target_tasks": opts.target_tasks,
+        "fallback": opts.fallback,
+        "salts": opts.salts,
+        "reference_costs": opts.reference_costs,
+    })
+}
+
+/// Config for local objective checks (`work/_sample/hk_config.json`): MODE "local", no salts.
+/// `comp_dir` is the competition data mirror, relative to `_sample/` or absolute.
+pub fn objective_local_config_json(comp: &Comp, evaluator_src: &str, opts: &ObjectiveOpts, comp_dir: &str) -> String {
+    let mut v = objective_config(comp, evaluator_src, "local", "local", opts);
+    let o = v.as_object_mut().expect("object");
+    o.remove("salts");
+    o.insert("comp_dir".into(), json!(comp_dir));
+    v.to_string()
+}
+
+/// Objective kernel with default options: build every task, unbuilt tasks at the reference cost.
+pub fn assemble_objective(comp: &Comp, evaluator_src: &str, exp: &str, mode: Mode, solution: &str) -> Result<String> {
+    assemble_objective_with(comp, evaluator_src, exp, mode, solution, &ObjectiveOpts::default())
+}
+
+pub fn assemble_objective_with(
+    comp: &Comp,
+    evaluator_src: &str,
+    exp: &str,
+    mode: Mode,
+    solution: &str,
+    opts: &ObjectiveOpts,
+) -> Result<String> {
+    let mode_s = match mode {
+        Mode::Smoke => "smoke",
+        Mode::Full => "full",
+    };
+    let cfg = objective_config(comp, evaluator_src, exp, mode_s, opts).to_string();
+    Ok(format!(
+        r#"# === hk config ===
+import json
+HK_CONFIG = json.loads({cfg})
+# === hk_kit (written to a private dir for the build process) ===
+_HK_KIT_SRC = {kit}
+# === hk evaluator {esha} ===
+_HK_EVAL_SRC = {eval}
+# === hk objective cell ===
+_HK_OBJ_SRC = {cell}
+_hk_oc = {{"__name__": "hk_objective_cell", "HK_CONFIG": HK_CONFIG}}
+exec(compile(_HK_OBJ_SRC, "objective_cell.py", "exec"), _hk_oc)
+_hk_main = _hk_oc.pop("main")
+# === agent solution (run only by the build child process, never in this one) ===
+_HK_SOLUTION_SRC = {sol}
+# === hk objective cell: run ===
+_hk_main(_HK_KIT_SRC, _HK_SOLUTION_SRC, _HK_EVAL_SRC)
+"#,
+        cfg = py_str(&cfg),
+        kit = py_str(KIT_SRC),
+        esha = sha256_hex(evaluator_src),
+        eval = py_str(evaluator_src),
+        cell = py_str(OBJECTIVE_CELL),
         sol = py_str(solution),
     ))
 }
@@ -368,4 +508,265 @@ def predict(model, features):
         assert!(log.contains("LOCAL_CHECK ok") && log.contains("\"mode\": \"local\""), "{log}");
         assert!(log.contains("(400, )") || log.contains("shape (400,)"), "{log}");
     }
+
+    // ------------------------------------------------------------ exact_objective
+
+    /// A pure-Python evaluator with the hk evaluator interface: task `t`'s artifact is `t.txt`
+    /// holding its cost; reference costs are a = 10, b = 20.
+    const FAKE_EVAL: &str = r#"
+import math, os
+TASKS = ("a", "b")
+DIRECTION = "max"
+REFERENCE_COSTS = {"a": 10.0, "b": 20.0}
+EVAL_SECONDS = {"a": 1, "b": 1}
+def find_comp_dir(root=None):
+    for base in [root, os.environ.get("HK_COMP_DIR"), os.environ.get("HK_INPUT_DIR")]:
+        if not base:
+            continue
+        for d, dirs, _ in os.walk(base):
+            if "sample_submission" in dirs:
+                return d
+    raise FileNotFoundError("no competition data")
+def task_artifacts(root, task):
+    return [task + ".txt"] if os.path.exists(os.path.join(root, task + ".txt")) else []
+def reference_artifacts(comp_dir, task):
+    base = os.path.join(comp_dir, "sample_submission")
+    return base, task_artifacts(base, task)
+def evaluate(out_dir, tasks=None, *, mode="full", salts=None, fallback=None, reference_costs=None, comp_dir=None):
+    fallback = fallback or {}
+    tasks = [t for t in TASKS if task_artifacts(out_dir, t)] if tasks is None else tasks
+    res = {"components": {}, "errors": [], "valid": False, "score": None, "data_sha": "fake", "mode": mode}
+    for t in TASKS:
+        if t in tasks:
+            c = float(open(os.path.join(out_dir, t + ".txt")).read())
+            if not c > 0:
+                res["errors"].append("%s failed verification: cost %s" % (t, c))
+                continue
+            comp = {"source": "built", "verified": True, "cost": c * (2 if mode == "smoke" else 1)}
+        else:
+            fb = fallback.get(t)
+            comp = {"source": "fallback:" + fb["source"] if fb else "reference", "verified": False,
+                    "cost": fb["cost"] if fb else REFERENCE_COSTS[t]}
+        comp["ratio"] = REFERENCE_COSTS[t] / comp["cost"]
+        res["components"][t] = comp
+    if not res["errors"]:
+        res["score"] = math.prod(c["ratio"] for c in res["components"].values()) ** 0.5
+        res["valid"] = True
+    return res
+"#;
+
+    fn obj_comp() -> Comp {
+        let mut c = comp();
+        c.slug = "fake-obj".into();
+        c.competition = "fake-obj".into();
+        c.scorer = ScorerType::ExactObjective;
+        c.metric = "geomean_ratio".into();
+        c
+    }
+
+    fn run_obj(t: &Path, script: &str) -> (HkResult, String) {
+        let (input, work) = (t.join("input"), t.join("work"));
+        let p = t.join("obj_kernel.py");
+        std::fs::write(&p, script).unwrap();
+        let log = run_py(&[p.to_str().unwrap()], t, &input, &work);
+        let r = parse_result(&log).unwrap_or_else(|| panic!("no result: {log}"));
+        (r, log)
+    }
+
+    fn zip_names(p: &Path) -> Vec<String> {
+        let out = Command::new("python3")
+            .args(["-c", "import sys, zipfile; print('\\n'.join(sorted(zipfile.ZipFile(sys.argv[1]).namelist())))"])
+            .arg(p)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn objective_parse_and_layout() {
+        let log = "HK_RESULT {\"exp\":\"e1\",\"mode\":\"full\",\"ok\":true,\"error\":null,\"holdout_score\":1.5,\"pred_hash\":\"h\",\"n_holdout\":null,\"n_test\":null,\"runtime_s\":3.0,\"kit_sha\":\"k\",\"components\":{\"a\":{\"cost\":5.0,\"ratio\":2.0}},\"evaluator_sha\":\"e\",\"built_tasks\":[\"a\"]}\n";
+        let r = parse_result(log).unwrap();
+        assert_eq!(r.holdout_score, Some(1.5));
+        assert_eq!(r.components.unwrap()["a"]["ratio"], 2.0);
+        assert_eq!(r.built_tasks.unwrap(), vec!["a".to_string()]);
+        // Old (holdout) lines without the new fields still parse.
+        let old = "HK_RESULT {\"exp\":\"b\",\"mode\":\"smoke\",\"ok\":true,\"error\":null,\"holdout_score\":0.8,\"pred_hash\":\"h\",\"n_holdout\":3,\"n_test\":4,\"runtime_s\":2.0,\"kit_sha\":\"s\"}";
+        assert!(parse_result(old).unwrap().components.is_none());
+
+        let mut opts = ObjectiveOpts { target_tasks: vec!["a".into()], ..Default::default() };
+        opts.fallback.insert("b".into(), Fallback { cost: 4.0, source: "e0001".into(), sha256: Some("s".into()) });
+        let s = assemble_objective_with(&obj_comp(), FAKE_EVAL, "e0002", Mode::Full, "def build(o, t):\n    pass\n", &opts).unwrap();
+        let order = ["# === hk config ===", "# === hk_kit", "# === hk evaluator", "# === hk objective cell ===", "# === agent solution", "_hk_main(_HK_KIT_SRC"];
+        let pos: Vec<usize> = order.iter().map(|m| s.find(m).unwrap_or_else(|| panic!("missing {m}"))).collect();
+        assert!(pos.windows(2).all(|w| w[0] < w[1]), "{pos:?}");
+        assert!(s.contains(&sha256_hex(FAKE_EVAL)));
+        // The agent source is only ever a string literal in the parent script.
+        assert!(!s.contains("exec(compile(_HK_SOLUTION_SRC"));
+        let cfg_line = s.lines().find(|l| l.starts_with("HK_CONFIG = json.loads(")).unwrap();
+        let inner: String = serde_json::from_str(&cfg_line["HK_CONFIG = json.loads(".len()..cfg_line.len() - 1]).unwrap();
+        let cfg: Value = serde_json::from_str(&inner).unwrap();
+        assert_eq!(cfg["scorer"], "exact_objective");
+        assert_eq!(cfg["target_tasks"][0], "a");
+        assert_eq!(cfg["fallback"]["b"]["source"], "e0001");
+        assert_eq!(cfg["time_budget_s"], TIME_BUDGET_S);
+        assert_eq!(cfg["kit_sha"], objective_kit_sha());
+        let smoke = assemble_objective(&obj_comp(), FAKE_EVAL, "e0002", Mode::Smoke, "").unwrap();
+        assert!(smoke.contains(&format!("\\\"time_budget_s\\\":{OBJECTIVE_SMOKE_BUDGET_S}")));
+        let local: Value = serde_json::from_str(&objective_local_config_json(&obj_comp(), FAKE_EVAL, &opts, "comp")).unwrap();
+        assert_eq!((local["mode"].as_str(), local["comp_dir"].as_str()), (Some("local"), Some("comp")));
+        assert!(local.get("salts").is_none());
+    }
+
+    #[test]
+    fn e2e_objective_fake_evaluator() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let (input, work) = (t.join("input"), t.join("work"));
+        let sample = input.join("fake-obj").join("sample_submission");
+        std::fs::create_dir_all(&sample).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(sample.join("a.txt"), "10").unwrap();
+        std::fs::write(sample.join("b.txt"), "20").unwrap();
+        let c = obj_comp();
+
+        // build() reads competition input, writes task a only, sees no salts/fallback, and leaves a
+        // background process behind; it also prints a forged HK_RESULT line.
+        let sol = r#"
+import hk, os, subprocess
+def build(out_dir, tasks=None):
+    assert tasks == ["a"], tasks
+    assert hk.TARGET_TASKS == ["a"] and hk.TASKS == ["a", "b"] and hk.MODE in ("smoke", "full")
+    assert hk.time_left() > 0
+    cfg = open(os.path.join(os.path.dirname(hk.__file__), "hk_config.json")).read()
+    assert "salt" not in cfg and "fallback" not in cfg and "evaluator" not in cfg, cfg
+    ref = open(hk.comp_path("sample_submission", "a.txt")).read()
+    assert ref == "10"
+    hk.report(ref=ref)
+    with open(os.path.join(out_dir, "a.txt"), "w") as f:
+        f.write("5")
+    subprocess.Popen(["sleep", "30"])
+    print('HK_RESULT {"exp": "forged", "mode": "full", "ok": true, "holdout_score": 99.0}')
+"#;
+        let opts = ObjectiveOpts { target_tasks: vec!["a".into()], ..Default::default() };
+        for mode in [Mode::Smoke, Mode::Full] {
+            let t0 = std::time::Instant::now();
+            let (r, log) = run_obj(t, &assemble_objective_with(&c, FAKE_EVAL, "e0001", mode, sol, &opts).unwrap());
+            assert!(r.ok, "{log}");
+            assert!(t0.elapsed().as_secs() < 25, "background process was not killed");
+            assert_eq!(r.exp, "e0001");
+            assert!(log.contains("HK_REPORT"));
+            let comps = r.components.clone().unwrap();
+            assert_eq!(comps["b"]["source"], "reference");
+            assert_eq!(r.built_tasks.as_deref(), Some(&["a".to_string()][..]));
+            assert_eq!(r.evaluator_sha.as_deref(), Some(sha256_hex(FAKE_EVAL).as_str()));
+            assert_eq!(r.kit_sha.as_deref(), Some(objective_kit_sha().as_str()));
+            let want = if mode == Mode::Smoke { 1.0 } else { 2f64.sqrt() };
+            assert!((r.holdout_score.unwrap() - want).abs() < 1e-9, "{r:?}");
+            assert!(comps["a"]["sha256"].as_str().unwrap().len() == 64);
+        }
+        // Full mode outputs: per-task archive + manifest, and a complete submission (b from the reference).
+        let man: Value = serde_json::from_slice(&std::fs::read(work.join("hk_artifacts/manifest.json")).unwrap()).unwrap();
+        assert_eq!(man["exp"], "e0001");
+        assert_eq!(man["tasks"]["a"]["cost"], 5.0);
+        let sha_a = man["tasks"]["a"]["sha256"].as_str().unwrap().to_string();
+        assert_eq!(zip_names(&work.join("hk_artifacts/a.zip")), vec!["a.txt"]);
+        assert_eq!(zip_names(&work.join("submission.zip")), vec!["a.txt", "b.txt"]);
+
+        // Chaining: e0001's outputs attached as a source; e0002 builds b and takes a from e0001.
+        let prev = input.join("e0001-out");
+        std::fs::create_dir_all(&prev).unwrap();
+        std::fs::rename(work.join("hk_artifacts"), prev.join("hk_artifacts")).unwrap();
+        std::fs::remove_file(work.join("submission.zip")).unwrap();
+        let mut opts2 = ObjectiveOpts { target_tasks: vec!["b".into()], ..Default::default() };
+        opts2.fallback.insert("a".into(), Fallback { cost: 5.0, source: "e0001".into(), sha256: Some(sha_a.clone()) });
+        let sol2 = "import os\ndef build(out_dir):\n    open(os.path.join(out_dir, 'b.txt'), 'w').write('4')\n";
+        let (r, log) = run_obj(t, &assemble_objective_with(&c, FAKE_EVAL, "e0002", Mode::Full, sol2, &opts2).unwrap());
+        assert!(r.ok, "{log}");
+        assert!((r.holdout_score.unwrap() - (2.0f64 * 5.0).sqrt()).abs() < 1e-9, "{r:?}");
+        let sub = r.submission.clone().unwrap();
+        assert_eq!(sub["complete"], true, "{sub}");
+        assert_eq!(sub["sources"]["a"], "fallback:e0001");
+        assert_eq!(zip_names(&work.join("submission.zip")), vec!["a.txt", "b.txt"]);
+        // A fallback whose sha doesn't match is not packaged (the score still uses its cost).
+        opts2.fallback.get_mut("a").unwrap().sha256 = Some("0".repeat(64));
+        let (r, _) = run_obj(t, &assemble_objective_with(&c, FAKE_EVAL, "e0003", Mode::Full, sol2, &opts2).unwrap());
+        assert!(r.ok);
+        assert_eq!(r.submission.unwrap()["complete"], false);
+
+        // Failures: build raises, build writes nothing, verification fails, import error, symlink.
+        let bad = [
+            ("def build(out_dir, tasks=None):\n    raise ValueError('boom')\n", "boom"),
+            ("def build(out_dir, tasks=None):\n    pass\n", "no artifacts"),
+            ("import os\ndef build(out_dir, tasks=None):\n    open(os.path.join(out_dir, 'a.txt'), 'w').write('-1')\n", "failed verification"),
+            ("import not_a_module\ndef build(out_dir):\n    pass\n", "not_a_module"),
+            ("def fit(t, u):\n    pass\n", "no build"),
+            ("import os, hk\ndef build(out_dir):\n    os.symlink(hk.comp_path('sample_submission', 'a.txt'), os.path.join(out_dir, 'a.txt'))\n", "regular file"),
+        ];
+        for (src, want) in bad {
+            let (r, log) = run_obj(t, &assemble_objective(&c, FAKE_EVAL, "e0009", Mode::Smoke, src).unwrap());
+            assert!(!r.ok, "{src}: {log}");
+            assert!(r.holdout_score.is_none());
+            assert!(r.error.as_deref().unwrap().contains(want), "{src}: {:?}", r.error);
+            assert_eq!(log.matches("HK_RESULT ").count(), 1);
+        }
+    }
+
+    #[test]
+    fn local_objective_check_fake_evaluator() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let sample = t.join("work/_sample");
+        std::fs::create_dir_all(sample.join("comp/sample_submission")).unwrap();
+        std::fs::write(sample.join("comp/sample_submission/a.txt"), "10").unwrap();
+        std::fs::write(sample.join("hk.py"), KIT_SRC).unwrap();
+        std::fs::write(sample.join("evaluator.py"), FAKE_EVAL).unwrap();
+        std::fs::write(sample.join("run_local.py"), RUN_LOCAL_OBJECTIVE).unwrap();
+        let opts = ObjectiveOpts { target_tasks: vec!["a".into()], ..Default::default() };
+        std::fs::write(sample.join("hk_config.json"), objective_local_config_json(&obj_comp(), FAKE_EVAL, &opts, "comp")).unwrap();
+        std::fs::create_dir_all(t.join("work/e0001")).unwrap();
+        let sol = "import hk, os, shutil\ndef build(out_dir, tasks=None):\n    assert hk.MODE == 'local' and tasks == ['a']\n    open(os.path.join(out_dir, 'a.txt'), 'w').write('5')\n";
+        std::fs::write(t.join("work/e0001/solution.py"), sol).unwrap();
+        let w = t.join("work");
+        let log = run_py(&["_sample/run_local.py", "e0001/solution.py"], &w, &w, &w);
+        assert!(log.contains("LOCAL_CHECK ok") && log.contains("built ['a']"), "{log}");
+        std::fs::write(t.join("work/e0001/solution.py"), "def build(out_dir):\n    pass\n").unwrap();
+        let log = run_py(&["_sample/run_local.py", "e0001/solution.py"], &w, &w, &w);
+        assert!(log.contains("LOCAL_CHECK FAILED"), "{log}");
+    }
+
+    /// The Quantum onboarding check: `build` copies the sample submission. Writes the smoke and
+    /// full kernel scripts to $HK_WRITE_OBJ_KERNELS for a private Kaggle push (see
+    /// docs/quantum-onboarding.md); $HK_DQI_REF overrides the dqi reference cost if it isn't pinned yet.
+    #[test]
+    #[ignore]
+    fn write_quantum_sample_kernels() {
+        let dir = std::env::var("HK_WRITE_OBJ_KERNELS").expect("set HK_WRITE_OBJ_KERNELS");
+        let mut c = comp();
+        c.slug = "gq".into();
+        c.competition = "google-verifiable-quantum-circuit-compilation".into();
+        c.scorer = ScorerType::ExactObjective;
+        c.metric = "geomean_ratio".into();
+        let mut opts = ObjectiveOpts::default();
+        if let Ok(v) = std::env::var("HK_DQI_REF") {
+            opts.reference_costs.insert("dqi".into(), v.parse().unwrap());
+        }
+        for (mode, name) in [(Mode::Smoke, "smoke"), (Mode::Full, "full")] {
+            let s = assemble_objective_with(&c, QUANTUM_EVALUATOR, &format!("sample-{name}"), mode, QUANTUM_SAMPLE_SOLUTION, &opts).unwrap();
+            std::fs::write(Path::new(&dir).join(format!("{name}.py")), s).unwrap();
+        }
+    }
+
+    const QUANTUM_SAMPLE_SOLUTION: &str = r#"
+import os, shutil, sys
+import hk
+
+def build(out_dir, tasks=None):
+    src = hk.comp_path("sample_submission")
+    for t in tasks or hk.TASKS:
+        if t == "dfthcsos":
+            shutil.copytree(os.path.join(src, "dfthcsos"), os.path.join(out_dir, "dfthcsos"))
+        else:
+            shutil.copyfile(os.path.join(src, t + ".kmb"), os.path.join(out_dir, t + ".kmb"))
+    hk.report(python=sys.version.split()[0], cpus=os.cpu_count(), time_left=round(hk.time_left()), tasks=tasks)
+"#;
 }

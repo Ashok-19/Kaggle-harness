@@ -5,6 +5,7 @@ mod context;
 mod daemon;
 mod engine;
 mod ideas;
+mod limits;
 mod kernel;
 mod kjobs;
 mod lint;
@@ -113,6 +114,11 @@ enum Cmd {
     Lb { slug: String, exp: String },
     /// Refresh the frontier (top-3 public LB).
     Frontier { slug: String },
+    /// Local compute limits for agent workers (enforced by cgroups; agents can't change them).
+    Limits {
+        #[command(subcommand)]
+        cmd: LimitsCmd,
+    },
     /// Show Kaggle GPU/TPU quota.
     Quota,
     /// Debugging aids.
@@ -190,6 +196,86 @@ enum CompCmd {
     Resume { slug: String },
     /// List workspaces.
     List,
+}
+
+#[derive(clap::Args, Clone, Default)]
+struct LimitArgs {
+    /// CPU cores (hard quota, fractional allowed).
+    #[arg(long)]
+    cpus: Option<f64>,
+    /// RAM in GB for the whole worker, no swap.
+    #[arg(long)]
+    memory_gb: Option<f64>,
+    /// on | off
+    #[arg(long)]
+    gpu: Option<String>,
+    /// VRAM cap in MiB, or "none".
+    #[arg(long)]
+    gpu_mem_mb: Option<String>,
+    #[arg(long)]
+    tasks: Option<u32>,
+    #[arg(long)]
+    work_disk_gb: Option<f64>,
+    #[arg(long)]
+    tmp_mb: Option<u64>,
+}
+
+impl LimitArgs {
+    fn apply(&self, l: &mut limits::Limits) -> Result<()> {
+        if let Some(v) = self.cpus { l.cpus = v; }
+        if let Some(v) = self.memory_gb { l.memory_gb = v; }
+        if let Some(v) = &self.gpu {
+            l.gpu = match v.as_str() { "on" | "true" | "yes" => true, "off" | "false" | "no" => false, _ => anyhow::bail!("--gpu on|off") };
+        }
+        if let Some(v) = &self.gpu_mem_mb {
+            l.gpu_mem_mb = if v == "none" { None } else { Some(v.parse()?) };
+        }
+        if let Some(v) = self.tasks { l.tasks = v; }
+        if let Some(v) = self.work_disk_gb { l.work_disk_gb = v; }
+        if let Some(v) = self.tmp_mb { l.tmp_mb = v; }
+        Ok(())
+    }
+}
+
+#[derive(Subcommand)]
+enum LimitsCmd {
+    /// Show the default profile, time windows, and which one is active now.
+    Show,
+    /// Change the default profile.
+    Set {
+        #[command(flatten)]
+        l: LimitArgs,
+    },
+    /// Window commands.
+    Window {
+        #[command(subcommand)]
+        cmd: WindowCmd,
+    },
+    /// Prove the active limits hold on this machine (CPU burn and memory canaries).
+    Test,
+    /// Running worker scopes and their current usage.
+    Status,
+}
+
+#[derive(Subcommand)]
+enum WindowCmd {
+    /// Add or replace a time window (unset limits inherit the default profile).
+    Add {
+        name: String,
+        /// Local time HH:MM.
+        #[arg(long)]
+        start: String,
+        /// Local time HH:MM (may be earlier than start: crosses midnight).
+        #[arg(long)]
+        end: String,
+        /// e.g. mon-fri, sat,sun, all.
+        #[arg(long, default_value = "all")]
+        days: String,
+        #[command(flatten)]
+        l: LimitArgs,
+    },
+    /// Remove a time window.
+    Rm { name: String },
 }
 
 #[derive(Subcommand)]
@@ -369,6 +455,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Lb { slug, exp } => ops::lb_fetch(&Ws::open(&slug)?, &exp).await?,
         Cmd::Frontier { slug } => ops::frontier(&Ws::open(&slug)?).await?,
+        Cmd::Limits { cmd } => limits_cmd(cmd).await?,
         Cmd::Quota => {
             let q = kjobs::Kaggle::new()?.quota().await?;
             println!("{}", serde_json::to_string_pretty(&q)?);
@@ -395,3 +482,70 @@ async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+
+async fn limits_cmd(cmd: LimitsCmd) -> Result<()> {
+    let mut cfg = limits::load()?;
+    match cmd {
+        LimitsCmd::Show => {
+            let (name, l) = limits::active_now(&cfg);
+            println!("default: {}", limits::describe(&cfg.default));
+            for w in &cfg.windows {
+                println!(
+                    "window {}: {}-{} {} → {}",
+                    w.name,
+                    w.start,
+                    w.end,
+                    if w.days.is_empty() { "every day".to_string() } else { w.days.join(",") },
+                    limits::describe(&w.limits)
+                );
+            }
+            println!("active now: {name} ({})", limits::describe(&l));
+            println!("config: {} (hidden from workers)", limits::cfg_path().display());
+        }
+        LimitsCmd::Set { l } => {
+            l.apply(&mut cfg.default)?;
+            limits::save(&cfg)?;
+            println!("default: {}", limits::describe(&cfg.default));
+        }
+        LimitsCmd::Window { cmd } => match cmd {
+            WindowCmd::Add { name, start, end, days, l } => {
+                let mut lim = cfg.default.clone();
+                l.apply(&mut lim)?;
+                let w = limits::Window { name: name.clone(), days: limits::parse_days(&days)?, start, end, limits: lim };
+                cfg.windows.retain(|x| x.name != name);
+                cfg.windows.push(w);
+                limits::save(&cfg)?;
+                println!("window {name} saved; windows are checked in order, first match wins");
+            }
+            WindowCmd::Rm { name } => {
+                let n = cfg.windows.len();
+                cfg.windows.retain(|x| x.name != name);
+                anyhow::ensure!(cfg.windows.len() < n, "no window {name}");
+                limits::save(&cfg)?;
+                println!("removed window {name}");
+            }
+        },
+        LimitsCmd::Test => {
+            let (name, l) = limits::active_now(&cfg);
+            println!("testing profile '{name}': {}", limits::describe(&l));
+            println!("{}", limits::canary(&l).await?);
+        }
+        LimitsCmd::Status => {
+            let out = std::process::Command::new("systemctl")
+                .args(["--user", "list-units", "--type=scope", "--no-legend", "--plain", "hk-*"])
+                .output()?;
+            let s = String::from_utf8_lossy(&out.stdout);
+            if s.trim().is_empty() {
+                println!("no running worker scopes");
+            }
+            for line in s.lines() {
+                let unit = line.split_whitespace().next().unwrap_or("");
+                if let Some(cg) = limits::scope_cgroup(unit).await {
+                    let (cpu, mem) = limits::scope_usage(&cg);
+                    println!("{unit}: cpu {:.0} s total, memory {:.2} GB, {} procs", cpu as f64 / 1e6, mem as f64 / 1e9, limits::scope_pids(&cg).len());
+                }
+            }
+        }
+    }
+    Ok(())
+}

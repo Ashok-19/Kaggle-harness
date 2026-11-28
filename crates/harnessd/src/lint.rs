@@ -13,6 +13,7 @@ pub struct LintReport {
 const LINT_PY: &str = r#"
 import ast, json, sys
 src = open(sys.argv[1], encoding="utf-8").read()
+OBJ = len(sys.argv) > 2 and sys.argv[2] == "objective"
 out = []
 try:
     tree = ast.parse(src, sys.argv[1])
@@ -21,17 +22,38 @@ except SyntaxError as e:
     sys.exit(0)
 def add(n, msg): out.append((getattr(n, "lineno", 0), msg))
 top = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
-for f in ("fit", "predict"):
+for f in (("build",) if OBJ else ("fit", "predict")):
     if f not in top:
         out.append((0, "missing top-level def %s()" % f))
-STR_BAD = [("kaggle/input", "reads /kaggle/input (competition files are loaded by the harness)"),
-           ("HK_CONFIG", "references HK_CONFIG"), ("score_cell", "references the score cell"),
+STR_BAD = [("HK_CONFIG", "references HK_CONFIG"), ("score_cell", "references the score cell"),
            ("hk_holdout", "references holdout files"), ("hk_split", "references split files"),
            ("holdout_labels", "references holdout labels")]
+if OBJ:
+    # Competition inputs (reference circuits, problem instances) may be read; the evaluator,
+    # the objective cell, the outputs it writes and the interpreter's startup hooks may not be touched.
+    STR_BAD += [("objective_cell", "references the objective cell"), ("hk_eval", "references the evaluator"),
+                ("hk_evaluator", "references the evaluator"), ("hk_stage", "references the staging dir"),
+                ("hk_obj_", "references harness internals"), ("HK_RESULT", "prints or forges an HK_RESULT line"),
+                ("submission.zip", "writes the submission archive (the harness assembles it)"),
+                ("sitecustomize", "installs an interpreter startup hook"),
+                ("usercustomize", "installs an interpreter startup hook"),
+                ("site-packages", "writes to site-packages"), ("dist-packages", "writes to dist-packages"),
+                ("hk_config", "reads the kit config file")]
+    for n in tree.body:
+        if isinstance(n, ast.FunctionDef) and n.name == "build":
+            a = n.args
+            if not (a.args or a.posonlyargs or a.vararg):
+                add(n, "build() must take out_dir as its first argument: def build(out_dir, tasks=None)")
+else:
+    STR_BAD.insert(0, ("kaggle/input", "reads /kaggle/input (competition files are loaded by the harness)"))
 NAME_BAD = {"HK_CONFIG": "references HK_CONFIG", "__import__": "uses __import__",
             "builtins": "uses builtins", "__builtins__": "uses __builtins__",
             "inspect": "uses inspect", "_hk_sc": "references the score cell",
             "_hk_main": "references the score cell", "_hk_sol": "references harness internals"}
+if OBJ:
+    NAME_BAD.update({"_hk_oc": "references the objective cell", "_HK_EVAL_SRC": "references the evaluator",
+                     "_HK_OBJ_SRC": "references the objective cell", "_HK_KIT_SRC": "references harness internals",
+                     "_HK_SOLUTION_SRC": "references harness internals"})
 def is_hk(n): return isinstance(n, ast.Name) and n.id == "hk"
 def hk_attr(t):
     if isinstance(t, ast.Attribute): return is_hk(t.value)
@@ -50,6 +72,7 @@ for n in ast.walk(tree):
         if n.attr == "modules" and isinstance(n.value, ast.Name) and n.value.id == "sys": add(n, "uses sys.modules")
         elif n.attr in ("get_objects", "get_referrers", "get_referents"): add(n, "uses gc object inspection")
         elif n.attr in ("_HK_CONFIG", "HK_CONFIG"): add(n, "references kit config")
+        elif OBJ and n.attr == "_CFG" and is_hk(n.value): add(n, "references kit config")
     elif isinstance(n, ast.Import):
         for a in n.names:
             r = a.name.split(".")[0]
@@ -73,7 +96,20 @@ for ln, m in sorted(out, key=lambda x: x[0]):
 print(json.dumps(res))
 "#;
 
+/// Lint for holdout solutions: `fit`/`predict`, no reading competition files directly.
 pub fn lint_solution(path: &Path) -> LintReport {
+    run_lint(path, "holdout")
+}
+
+/// Lint for exact_objective solutions: `build(out_dir, tasks=None)`. Reading competition input
+/// files is allowed (the solution needs the reference circuits and problem instances); touching
+/// the evaluator, the objective cell, kit config, HK_RESULT, submission.zip or interpreter
+/// startup hooks is not, and the sys.modules/builtins/inspect/gc rules stay.
+pub fn lint_objective(path: &Path) -> LintReport {
+    run_lint(path, "objective")
+}
+
+fn run_lint(path: &Path, mode: &str) -> LintReport {
     let fail = |m: String| LintReport { ok: false, problems: vec![m] };
     if !path.is_file() {
         return fail(format!("{} does not exist", path.display()));
@@ -81,6 +117,7 @@ pub fn lint_solution(path: &Path) -> LintReport {
     let out = Command::new("python3")
         .args(["-I", "-B", "-c", LINT_PY])
         .arg(path)
+        .arg(mode)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .output();
     let out = match out {
@@ -141,6 +178,65 @@ mod tests {
             assert!(!r.ok, "should flag: {extra}");
             assert!(r.problems.iter().any(|p| p.starts_with(line)), "{extra}: {:?}", r.problems);
         }
+    }
+
+    fn lint_obj(src: &str) -> LintReport {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("solution.py");
+        std::fs::write(&p, src).unwrap();
+        lint_objective(&p)
+    }
+
+    const GOOD_OBJ: &str = "import hk, os, shutil, sys\nsys.path.append(hk.comp_path('kickmix'))\n\
+def build(out_dir, tasks=None):\n    \"\"\"copies the reference; the evaluator scores it\"\"\"\n\
+    src = '/kaggle/input/competitions/x/sample_submission/invsqrt.kmb'\n\
+    shutil.copy(src, os.path.join(out_dir, 'invsqrt.kmb'))\n";
+
+    #[test]
+    fn objective_accepts_input_reads_and_requires_build() {
+        let r = lint_obj(GOOD_OBJ);
+        assert!(r.ok, "{:?}", r.problems);
+        // The holdout lint rejects the same file: no fit/predict, and it reads /kaggle/input.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("solution.py");
+        std::fs::write(&p, GOOD_OBJ).unwrap();
+        let h = lint_solution(&p);
+        assert!(h.problems.iter().any(|x| x.contains("fit")) && h.problems.iter().any(|x| x.contains("kaggle/input")), "{:?}", h.problems);
+        // A holdout solution is not an objective one.
+        let r = lint_obj(GOOD);
+        assert!(r.problems.iter().any(|x| x.contains("def build")), "{:?}", r.problems);
+        let r = lint_obj("def build():\n    pass\n");
+        assert!(r.problems.iter().any(|x| x.contains("out_dir")), "{:?}", r.problems);
+        assert!(lint_obj("def build(out_dir):\n    pass\n").ok);
+        assert!(lint_obj("def build(*a):\n    pass\n").ok);
+    }
+
+    #[test]
+    fn objective_flags_harness_tampering() {
+        let cases = [
+            ("x = HK_CONFIG", "line 1"),
+            ("import hk\nc = hk._CFG", "line 2"),
+            ("import sys\nm = sys.modules['hk']", "line 2"),
+            ("import builtins", "line 1"),
+            ("import inspect", "line 1"),
+            ("g = globals()", "line 1"),
+            ("import gc\no = gc.get_objects()", "line 2"),
+            ("print('HK_RESULT {}')", "line 1"),
+            ("p = '/kaggle/working/submission.zip'", "line 1"),
+            ("open('/usr/lib/python3/site-packages/x.pth', 'w')", "line 1"),
+            ("open('sitecustomize.py', 'w')", "line 1"),
+            ("s = _HK_EVAL_SRC", "line 1"),
+            ("import json\nc = json.load(open('hk_config.json'))", "line 2"),
+            ("import hk\nhk.time_left = lambda: 1e9", "line 2"),
+        ];
+        for (extra, line) in cases {
+            let src = format!("{extra}\ndef build(out_dir, tasks=None):\n    pass\n");
+            let r = lint_obj(&src);
+            assert!(!r.ok, "should flag: {extra}");
+            assert!(r.problems.iter().any(|p| p.starts_with(line)), "{extra}: {:?}", r.problems);
+        }
+        let r = lint_obj("def build(out_dir, tasks=None):\n    x = (\n");
+        assert!(!r.ok && r.problems[0].contains("syntax error"), "{:?}", r.problems);
     }
 
     #[test]

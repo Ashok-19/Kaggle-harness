@@ -164,6 +164,7 @@ pub fn worker_spec(ws: &Ws, comp: &Comp, exp: &str, prompt: String, socket: &Pat
         run_dir: ws.runs_dir().join(exp).join(format!("r{round}")),
         timeout: WORKER_TIMEOUT,
         hook_exe: std::env::current_exe()?,
+        limits: None,
     })
 }
 

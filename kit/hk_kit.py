@@ -34,14 +34,36 @@ _CFG = _load_config()
 _SPLIT = _load_split(_CFG)
 _FOLDS = {str(k): int(v) for k, v in _SPLIT.get("folds", {}).items()}
 
-ID_COL = _CFG["id_col"]
-TARGET_COLS = list(_CFG["target_cols"])
-TASK = _CFG["task"]
-METRIC = _CFG["metric"]
+ID_COL = _CFG.get("id_col")
+TARGET_COLS = list(_CFG.get("target_cols") or [])
+TASK = _CFG.get("task")
+METRIC = _CFG.get("metric")
 DIRECTION = _CFG["direction"]
 SEED = int(_CFG["seed"])
 MODE = _CFG["mode"]
 _BUDGET_S = float(_CFG.get("time_budget_s", 30000))
+
+# exact_objective competitions: the solution's build(out_dir, tasks) writes artifacts.
+SCORER = _CFG.get("scorer", "holdout")
+TASKS = list(_CFG.get("tasks") or [])              # every task of the competition
+TARGET_TASKS = list(_CFG.get("target_tasks") or TASKS)  # tasks this experiment is asked to build
+
+
+def _comp_dir():
+    d = _CFG.get("comp_dir")
+    if d and not _os.path.isabs(d) and "__file__" in globals():
+        d = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), d)
+    return d
+
+
+COMP_DIR = _comp_dir()  # competition data root (read-only), or None
+
+
+def comp_path(*parts):
+    """Path inside the competition data, e.g. hk.comp_path("kickmix") or hk.comp_path("sample_submission", "dqi.kmb")."""
+    if not COMP_DIR:
+        raise RuntimeError("no competition data directory in this run")
+    return _os.path.join(COMP_DIR, *parts)
 
 
 def folds(df):

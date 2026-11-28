@@ -200,8 +200,12 @@ pub fn experimenter_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, parent: O
          If experiment_submit returns lint problems, fix them and call it again.\n\
          Stop right after an accepted submit. The harness runs the smoke and full kernels and scores the holdout;\n\
          if the run fails you will be resumed with the log tail.\n\n\
-         {parent}\n\n{ledger}\n\n\
+         {limits}\n\n{parent}\n\n{ledger}\n\n\
          REMINDER: {goal_line} Your task now: implement and submit `{exp}` for the idea above.",
+        limits = {
+            let (n, l) = crate::limits::active_now(&crate::limits::load()?);
+            crate::limits::brief_line(&n, &l)
+        },
         contract = contract_digest(comp),
         plan = plan_text(ws)?,
         goal = goal_block(ws, comp)?,

@@ -61,6 +61,8 @@ pub struct WorkerSpec {
     /// (the MCP server) and `<hook_exe> hook goal --socket <S> --event <E>` (hooks).
     /// It is ro-bound into the jail at its own path, so it may live under a hidden dir.
     pub hook_exe: PathBuf,
+    /// Local compute limits (profile name, limits). None = the profile active at spawn time.
+    pub limits: Option<(String, crate::limits::Limits)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -305,9 +307,11 @@ pub fn build_command(spec: &WorkerSpec, session_id: &str) -> (String, Vec<String
         "/dev",
         "--proc",
         "/proc",
-        "--tmpfs",
-        "/tmp",
     ]);
+    if let Some((_, l)) = &spec.limits {
+        push(&["--size", &(l.tmp_mb * 1024 * 1024).to_string()]);
+    }
+    push(&["--tmpfs", "/tmp"]);
     push(&["--unshare-pid", "--die-with-parent"]);
 
     // Mounts are applied parents-first (by path depth), tmpfs before binds at equal depth, so
@@ -369,9 +373,20 @@ pub fn build_command(spec: &WorkerSpec, session_id: &str) -> (String, Vec<String
         a.extend(["--remount-ro".into(), p]);
     }
     a.extend(["--chdir".into(), ps(&spec.cwd)]);
+    // GPU: --dev /dev gives a minimal /dev without GPU nodes; expose them only when allowed.
+    let gpu_on = spec.limits.as_ref().map(|(_, l)| l.gpu).unwrap_or(false);
+    if gpu_on {
+        for d in crate::limits::gpu_devices() {
+            let p = ps(&d);
+            a.extend(["--dev-bind".into(), p.clone(), p]);
+        }
+    }
     a.push("--clearenv".into());
     for (k, v) in worker_env() {
         a.extend(["--setenv".into(), k, v]);
+    }
+    if !gpu_on {
+        a.extend(["--setenv".into(), "CUDA_VISIBLE_DEVICES".into(), "".into()]);
     }
     a.push("--".into());
 
@@ -577,6 +592,74 @@ pub fn prepare_run_dir(spec: &WorkerSpec) -> Result<()> {
     Ok(())
 }
 
+fn note(path: &std::path::Path, msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{} {msg}", chrono::Utc::now().format("%H:%M:%S"));
+    }
+}
+
+/// Enforces what cgroups can't, every 15 s: live profile switches (CPU/RAM; a switch that turns
+/// the GPU off kills the worker's GPU processes), the VRAM cap (kills the offending processes),
+/// and the disk cap on writable dirs (kills the whole worker).
+async fn watchdog(
+    unit: String,
+    mut profile: String,
+    mut lim: crate::limits::Limits,
+    writable: Vec<PathBuf>,
+    log: PathBuf,
+    root_pid: Option<u32>,
+    kill: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+) {
+    use crate::limits;
+    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        // 1. Time-of-day profile switch, applied live.
+        if let Ok(cfg) = limits::load() {
+            let (name, l) = limits::active_now(&cfg);
+            if l != lim {
+                match limits::apply_live(&unit, &l).await {
+                    Ok(()) => note(&log, &format!("profile '{profile}' -> '{name}': {}", limits::describe(&l))),
+                    Err(e) => note(&log, &format!("live update to '{name}' failed: {e:#}")),
+                }
+                if lim.gpu && !l.gpu {
+                    note(&log, "GPU now disallowed: GPU processes will be killed");
+                }
+                profile = name;
+                lim = l;
+            }
+        }
+        let Some(cg) = limits::scope_cgroup(&unit).await else { continue };
+        let pids = limits::scope_pids(&cg);
+        // 2. VRAM.
+        if lim.gpu_mem_mb.is_some() || !lim.gpu {
+            let usage: Vec<(u32, u64)> = limits::gpu_mem_by_pid().await.into_iter().filter(|(p, _)| pids.contains(p)).collect();
+            let total: u64 = usage.iter().map(|(_, m)| m).sum();
+            let over = if !lim.gpu { total > 0 } else { lim.gpu_mem_mb.map(|cap| total > cap).unwrap_or(false) };
+            if over {
+                for (p, m) in &usage {
+                    if Some(*p) != root_pid {
+                        let _ = Command::new("kill").args(["-KILL", &p.to_string()]).status().await;
+                        note(&log, &format!("killed pid {p} using {m} MiB VRAM (worker total {total} MiB, cap {:?})", lim.gpu_mem_mb));
+                    }
+                }
+            }
+        }
+        // 3. Disk.
+        let cap = (lim.work_disk_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+        let used: u64 = writable.iter().map(|w| limits::dir_size(w)).sum();
+        if used > cap {
+            let why = format!("writable dirs use {:.2} GB > cap {} GB", used as f64 / 1e9, lim.work_disk_gb);
+            note(&log, &why);
+            *kill.lock().unwrap() = Some(why);
+            limits::stop(&unit).await;
+            return;
+        }
+    }
+}
+
 /// SIGKILL the worker's process group (bwrap and everything in its pid namespace).
 async fn kill_tree(child: &mut Child) {
     if let Some(pid) = child.id() {
@@ -590,12 +673,26 @@ async fn kill_tree(child: &mut Child) {
 }
 
 pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
+    // Local compute limits: resolve the profile now, run inside a limited cgroup scope.
+    let mut spec_l = spec.clone();
+    let cfg = crate::limits::load()?;
+    if spec_l.limits.is_none() {
+        spec_l.limits = Some(crate::limits::active_now(&cfg));
+    }
+    let spec = &spec_l;
+    let (profile, lim) = spec.limits.clone().expect("limits resolved");
+    let unit = crate::limits::unit_name(&spec.role);
     prepare_run_dir(spec)?;
     let session_id = spec
         .resume
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let (prog, args) = build_command(spec, &session_id);
+    let (bprog, bargs) = build_command(spec, &session_id);
+    let (prog, args) = crate::limits::wrap(&unit, &lim, &bprog, &bargs);
+    let _ = std::fs::write(
+        spec.run_dir.join("limits.txt"),
+        format!("unit {unit}\nprofile {profile}: {}\n", crate::limits::describe(&lim)),
+    );
     let transcript = spec.run_dir.join("transcript.jsonl");
     let mut out = WorkerOutcome {
         session_id: session_id.clone(),
@@ -614,6 +711,23 @@ pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
         .kill_on_drop(true);
     let mut child = cmd.spawn().with_context(|| format!("spawn {prog}"))?;
     let deadline = Instant::now() + spec.timeout;
+
+    // Fail closed: no verified limits, no worker.
+    if let Err(e) = crate::limits::verify(&unit, &lim).await {
+        kill_tree(&mut child).await;
+        crate::limits::stop(&unit).await;
+        anyhow::bail!("local compute limits could not be enforced, worker not started: {e:#}");
+    }
+    let limit_kill: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
+    let watchdog = tokio::spawn(watchdog(
+        unit.clone(),
+        profile.clone(),
+        lim.clone(),
+        spec.writable.clone(),
+        spec.run_dir.join("limits.txt"),
+        child.id(),
+        limit_kill.clone(),
+    ));
 
     // stderr -> stderr.log, keep a tail for error reports.
     let mut stderr = child.stderr.take().context("no stderr")?;
@@ -693,7 +807,8 @@ pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
         }
     }
 
-    if violation.is_some() || timed_out {
+    let limit_hit = limit_kill.lock().unwrap().clone();
+    if violation.is_some() || timed_out || limit_hit.is_some() {
         kill_tree(&mut child).await;
     } else {
         match tokio::time::timeout_at(
@@ -714,7 +829,13 @@ pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
         .and_then(|r| r.ok())
         .unwrap_or_default();
 
-    if let Some(e) = violation {
+    watchdog.abort();
+    crate::limits::stop(&unit).await;
+    if let Some(why) = limit_hit {
+        out.is_error = true;
+        out.subtype = "limit_exceeded".into();
+        out.result_text = format!("worker killed by the local compute limits: {why}");
+    } else if let Some(e) = violation {
         out.is_error = true;
         out.subtype = "init_violation".into();
         out.result_text = format!("fail-closed init check: {e}");
@@ -761,6 +882,7 @@ mod tests {
             run_dir: "/h/comps/x/runs/r1".into(),
             timeout: Duration::from_secs(60),
             hook_exe: "/opt/hk".into(),
+            limits: None,
         }
     }
 
@@ -1159,6 +1281,7 @@ mod tests {
             run_dir: f.home.join("runs").join(run),
             timeout: Duration::from_secs(180),
             hook_exe: f.hook.clone(),
+            limits: None,
         }
     }
 

@@ -29,7 +29,8 @@ Non-goals:
 | Model access | Unmodified `claude` CLI, headless (`claude -p`, stream-json), on the user's own subscription login. Never `--bare`, never `ANTHROPIC_API_KEY`. | Research [06], checked against Anthropic's legal and support pages |
 | Compute | Kaggle kernels via the Kaggle CLI, **CPU kernels by default**, GPU/TPU rationed. Local machine only for lint/syntax checks and small scoring; minimal local storage. | User; review |
 | Core | One Rust binary, `harnessd` (daemon + `mcp` subcommand + CLI). The orchestrator loop is code, not an LLM. | Research [01][04][06]; review |
-| UI | Tauri 2 + Svelte client, milestone 2. | User |
+| UI | Native Rust, GPU-rendered desktop client modelled on the Claude Code desktop app (§14), milestone 2. No web view. | User (2026-11-28, replaces Tauri 2 + Svelte) |
+| Local compute | Hard limits on every worker, enforced by cgroups and a watchdog, with user-defined time-of-day profiles (§9.1). Never a prompt rule. | User (2026-11-28) |
 | Human gates | Objective contract, CV-scheme changes, the 2 final submissions. Direction changes notify the user and go ahead unless vetoed within a timeout. | User |
 | Milestone 1 | The core loop + CLI, proven on one competition chosen for compute feasibility. | User; review |
 | Hackathons | Milestone 2; the core must not block it. | User |
@@ -39,7 +40,7 @@ Non-goals:
 ## 3. System overview
 
 ```
- hk CLI (M1)                     Desktop app (Tauri+Svelte, M2)
+ hk CLI (M1)                     Desktop app (native Rust, M2)
      \                                   /
       core API (Rust library) ── M2: JSON-RPC over Unix socket
                           |
@@ -409,6 +410,21 @@ M0 finding ([spikes](spikes/m0-results.md)): Claude Code's built-in sandbox fail
 
 **Permission mode:** `dontAsk` with explicit allow lists. Anything unlisted is denied.
 
+### 9.1 Local compute limits
+
+Earlier harnesses got local limits as prompt rules. The agents followed them for a day or two and then used the whole machine. Here a limit is something the kernel enforces, which the agent cannot change:
+
+- **Scope.** Every worker (`claude` and every process it starts) runs in a transient systemd user scope with cgroup v2 limits: a CPU quota, a memory cap with swap off (MemoryHigh at 92% first, so the kernel throttles and reclaims before it kills), a task cap, and CPU weight 20 so the user's own programs win under contention. `nice` and `ionice` lower its priority further.
+- **GPU.** The jail's `/dev` has no GPU nodes unless the active profile allows the GPU; then only the NVIDIA nodes are exposed. A watchdog enforces a VRAM cap per worker by killing the offending processes (cgroups can't limit VRAM).
+- **Disk.** The watchdog caps the size of the worker's writable dirs and kills the worker past the cap. `/tmp` in the jail is a size-limited tmpfs counted toward RAM.
+- **Schedules.** A default profile plus user-defined time windows (days and HH:MM ranges, which may cross midnight). The first matching window wins. A profile switch is applied live to running workers within 15 s. Turning the GPU off mid-run kills the worker's GPU processes.
+- **Fail closed.** The scope's `cpu.max`, `memory.max` and `pids.max` are read back after spawn. If they don't match the profile, the worker is killed before its first turn.
+- **Out of the agents' reach.** The config (`limits.json`) lives in the harness home, which is hidden in the jail. Only `hk limits` (and the app's compute pane) change it.
+- **Proof.** `hk limits test` runs a CPU burn on every core and an over-cap allocation inside the same kind of scope, and reports the measured cores and the kill.
+- **Token cost.** One line in the experimenter's brief states the active limits, so it plans within them instead of discovering them by being killed.
+
+Defaults (user's choice): 4 cores, 4 GB RAM, GPU on with a 3 GB VRAM cap, 512 tasks, `work/` ≤ 2 GB, 1 GB `/tmp`.
+
 ## 10. kjobs: the Kaggle runner
 
 **Job types:** `smoke` (CPU subsample), `train` (CPU/GPU/TPU), `analysis` (CPU), `foreign` (public notebook unchanged), `package` (internet-off code-competition submit kernel; in M1), `refit` (M2).
@@ -467,7 +483,7 @@ M0 finding ([spikes](spikes/m0-results.md)): Claude Code's built-in sandbox fail
   - `hk ledger`
   - `hk jobs`
   - `hk debug context <role>`, which shows the exact prompt a worker would get
-- **M2:** JSON-RPC 2.0 over a Unix socket in Codex's Thread/Turn/Item shape, with push events, for the Tauri app. The protocol types are exported to TypeScript.
+- **M2:** JSON-RPC 2.0 over a Unix socket in Codex's Thread/Turn/Item shape, with push events, for the desktop app. The protocol types are shared as a Rust crate.
 - **Operations:**
   - a systemd user unit, so the daemon survives reboots
   - alerts by desktop notification
@@ -475,24 +491,31 @@ M0 finding ([spikes](spikes/m0-results.md)): Claude Code's built-in sandbox fail
 
 ## 14. Desktop app (milestone 2)
 
-The app is a Tauri 2 + Svelte thin client. Its views:
-- the competition list
-- a streaming transcript
-- the ledger, with a CV vs LB chart
-- the ideas and tombstones board
-- jobs
-- the gates inbox
-- a diff viewer
-- governor status
+A native Rust, GPU-rendered thin client modelled on the Claude Code desktop app: the same layout and feel, minus everything this harness doesn't need. It holds no state of its own. It talks to `harnessd` over the JSON-RPC socket (§13) and renders push events, so it can be closed and reopened at any time without affecting a run.
 
-There's no editor, no plugins, and no theming beyond light/dark.
+**Layout (as in the Claude Code desktop app):**
+- **Left sidebar:** competitions in place of sessions, each with its live status (running / waiting on a gate / paused / limit-paused), the champion score and the gap to the frontier. Pinning, sections and search. A badge for open gates.
+- **Centre:** the live transcript of the competition: every worker turn (strategist, experimenter, auditor) streamed as it happens, tool calls collapsed to one line and expandable, phase and chapter dividers with a floating table of contents, and jump-to-experiment links.
+- **Composer at the bottom:** add an idea (`hk idea`), message the strategist, approve or reject a gate inline, pause or resume. Slash commands mirror the CLI.
+- **Right panes, toggled and resizable:** ledger with the CV vs LB chart, ideas and tombstones board, plan with its pending diffs, jobs and Kaggle quota, diff viewer (experiment vs parent), gates inbox, and compute (live CPU/RAM/GPU per worker against the active limits profile, with a profile editor and the time-window schedule).
+- **Split view** for two competitions side by side.
+
+**Feel:** the budgets are hard requirements, measured in CI on this laptop:
+- first frame under 300 ms from launch; idle RSS under 100 MB;
+- smooth scrolling at the display's refresh rate on a 10,000-item transcript (virtualised list; frame time under 8 ms);
+- keystroke-to-screen under 16 ms;
+- **zero CPU when idle**: no polling, only daemon push events; streamed tokens are appended without re-laying-out the transcript.
+
+**Customisation, without bloat:** one settings file (plus a settings view) for theme (light/dark/system, accent colour), UI and code fonts and sizes, density, a fully rebindable keymap with a command palette, pane layout and which panes open by default, notification rules (which events notify, quiet hours), and per-competition default views. No plugin system, no embedded editor, no browser, no terminal emulator.
+
+**Toolkit.** Native Rust with GPU rendering, no web view. The first M2 step is a spike that builds the same long-transcript view and the ledger table in GPUI (with gpui-component) and in iced, measures the budgets above on this laptop, and picks the winner by those numbers.
 
 ## 15. Tech stack
 
 - **Rust:**
   - `tokio`, `serde`/`serde_json`, `rusqlite`
   - an MCP crate (`rmcp`), `keyring`, `tracing`
-  - in M2: `jsonrpsee` or a small hand-rolled JSON-RPC layer, plus `ts-rs`
+  - in M2: a small hand-rolled JSON-RPC layer; the UI toolkit chosen by the §14 spike (GPUI with gpui-component first, iced as the fallback)
 - **Python (`hk-kit`):** numpy, pandas, scikit-learn.
 - **External, pinned:**
   - `claude` CLI
@@ -506,7 +529,7 @@ Kaggle-harness/
   crates/harnessd/   # one binary: daemon, `mcp` subcommand, `hk` CLI
   kit/               # hk-kit Python package + score cell + guards
   prompts/           # role system prompts + brief templates (short, versioned)
-  app/               # Tauri 2 + Svelte client (M2)
+  crates/hk-app/     # native desktop client (M2)
   docs/              # research, architecture, decision records
   eval/              # H2H-12 harness evaluation (M3)
 ```
@@ -539,7 +562,7 @@ M1 is built in two slices. S1, the shortest end-to-end path, is specified in [m1
 - **Success test:** 5+ unattended days with no idle gaps. Every score in the ledger comes from harness scoring. CV/LB transfer is tracked. The goal is never lost (judged from the drift reviews).
 
 **M2:**
-- the Tauri app and the JSON-RPC protocol
+- the native desktop app and the JSON-RPC protocol
 - hackathon mode
 - full Ensemble and Endgame phases, plus refit
 - L3 memory
@@ -556,7 +579,7 @@ M1 is built in two slices. S1, the shortest end-to-end path, is specified in [m1
 - **Soft hide is tamper-evident, not tamper-proof.** That's accepted, given the spot checks and auditor review.
 - **Unknowns:** Kaggle session caps, concurrent session limits and T4×2 billing are unverified. M0-2 measures them.
 - **Novelty from a Claude-only setup is unproven.** M3 measures it.
-- **WebKitGTK quirks for Tauri on Ubuntu.** Ship as `.deb` with the documented environment fallbacks. GPUI stays the fallback client.
+- **Native UI toolkit maturity.** GPUI's API still moves and its docs are thin; iced is the fallback. The M2 spike measures both on this laptop (hybrid Intel + RTX 3050, Vulkan) before committing.
 
 ## 19. Review log (v0.1 → v0.2)
 

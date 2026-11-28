@@ -137,6 +137,7 @@ async fn run_role(ws: &Ws, comp: &Comp, role: &str, exp: &str, prompt: String) -
         run_dir,
         timeout: Duration::from_secs(40 * 60),
         hook_exe: std::env::current_exe()?,
+        limits: None,
     };
     let _slot = acquire_slot().await?;
     println!("  {role}: running ({} / {})", spec.model, spec.effort);
