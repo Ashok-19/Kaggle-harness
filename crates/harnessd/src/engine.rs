@@ -44,6 +44,8 @@ pub struct WorkerSpec {
     pub cwd: PathBuf,
     /// Paths writable inside the jail (besides ~/.claude).
     pub writable: Vec<PathBuf>,
+    /// Paths visible read-only inside the jail (e.g. work/ for the auditor).
+    pub readonly: Vec<PathBuf>,
     /// Paths replaced by empty tmpfs inside the jail (harness home, ~/.kaggle, ...).
     /// A hidden *file* is masked with `/dev/null` instead. Missing paths are skipped.
     pub hidden: Vec<PathBuf>,
@@ -331,6 +333,9 @@ pub fn build_command(spec: &WorkerSpec, session_id: &str) -> (String, Vec<String
     }
     for w in &spec.writable {
         mounts.push(Mount::Bind(w.clone()));
+    }
+    for r in &spec.readonly {
+        mounts.push(Mount::RoBind(r.clone()));
     }
     mounts.push(Mount::RoBind(spec.run_dir.clone()));
     // Bind the socket itself when it exists (so a socket that lives in a hidden dir does not
@@ -749,6 +754,7 @@ mod tests {
             max_turns: 4,
             cwd: "/h/comps/x/work".into(),
             writable: vec!["/h/comps/x/work".into()],
+            readonly: vec![],
             hidden: vec!["/h".into(), "/nonexistent-kaggle".into()],
             socket: "/run/hk/hk.sock".into(),
             resume: None,
@@ -1146,6 +1152,7 @@ mod tests {
             max_turns: 6,
             cwd: f.work.clone(),
             writable: vec![f.work.clone()],
+            readonly: vec![],
             hidden: vec![f.home.clone(), home().join(".kaggle")],
             socket: f.home.join("sock/hk.sock"),
             resume: None,

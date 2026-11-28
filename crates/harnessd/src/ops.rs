@@ -149,6 +149,7 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
                 }
             }
         }
+        "plan_diff" => apply_plan_diff(ws, &g, "approved by user")?,
         other => bail!("unknown gate kind {other}"),
     }
     Ok(())
@@ -347,6 +348,73 @@ pub fn jobs(ws: &Ws, n: usize) -> Result<()> {
             j.elapsed_s.map(|e| format!("{e:.0}")).unwrap_or("-".into()),
             j.kernel_ref
         );
+    }
+    Ok(())
+}
+
+// ---------- S2: notifications, plan diffs, pause ----------
+
+/// Desktop notification (best effort) plus stderr.
+pub fn notify(title: &str, body: &str) {
+    eprintln!("[notify] {title}: {body}");
+    let _ = std::process::Command::new("notify-send")
+        .arg("--app-name=hk")
+        .arg(title)
+        .arg(body)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+pub fn apply_plan_diff(ws: &Ws, g: &Gate, via: &str) -> Result<()> {
+    let diff: PlanDiff = serde_json::from_value(g.data.get("diff").cloned().context("plan_diff gate without diff")?)?;
+    store::save_json(&ws.plan_json(), &diff.proposed)?;
+    decide(ws, g, GateStatus::Approved, g.data.clone())?;
+    event(ws, "plan_applied", json!({"gate": g.id, "via": via}))?;
+    notify(&format!("hk {}: plan updated", ws.slug), &diff.proposed.bet);
+    Ok(())
+}
+
+pub fn set_paused(ws: &Ws, paused: bool) -> Result<()> {
+    let mut st = context::load_state(ws)?;
+    st.paused = paused;
+    store::save_json(&ws.state_json(), &st)?;
+    event(ws, if paused { "paused" } else { "resumed" }, json!({}))
+}
+
+pub fn ideas_print(ws: &Ws, all: bool) -> Result<()> {
+    let list = crate::ideas::list(ws)?;
+    let mut n = 0;
+    for i in &list {
+        if !all && !matches!(i.status, IdeaStatus::Queued | IdeaStatus::Running) {
+            continue;
+        }
+        n += 1;
+        let text: String = i.draft.text.chars().take(90).collect();
+        println!(
+            "{} {:<10} p{} {:<8} {}{}{}",
+            i.id,
+            format!("{:?}", i.source).to_lowercase(),
+            i.draft.priority.unwrap_or(3),
+            format!("{:?}", i.status).to_lowercase(),
+            text,
+            i.exp.as_deref().map(|e| format!(" → {e}")).unwrap_or_default(),
+            i.reason.as_deref().map(|r| format!(" [{}]", r.chars().take(60).collect::<String>())).unwrap_or_default()
+        );
+    }
+    if n == 0 {
+        println!("no {}ideas", if all { "" } else { "queued " });
+    }
+    Ok(())
+}
+
+pub fn tombstones_print(ws: &Ws) -> Result<()> {
+    let t = crate::ideas::tombstones(ws)?;
+    if t.is_empty() {
+        println!("no tombstones");
+    }
+    for x in t {
+        println!("{} {} — {} [{}]", x.id, x.claim, x.reason.chars().take(100).collect::<String>(), x.evidence.join(","));
     }
     Ok(())
 }

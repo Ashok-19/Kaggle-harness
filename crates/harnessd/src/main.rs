@@ -1,7 +1,10 @@
 //! `hk`: the Kaggle harness CLI (M1 thin slice). See docs/m1-thin-slice.md.
 
+mod accept;
 mod context;
+mod daemon;
 mod engine;
+mod ideas;
 mod kernel;
 mod kjobs;
 mod lint;
@@ -53,6 +56,40 @@ enum Cmd {
         #[arg(long)]
         reason: String,
     },
+    /// Run the autonomous loop (strategist → experiments → auditor), or one iteration with --once.
+    Run {
+        slug: String,
+        #[arg(long)]
+        once: bool,
+    },
+    /// Add your own idea to the queue (reserved share, 48 h deadline).
+    Idea {
+        slug: String,
+        text: String,
+        /// Build on this experiment.
+        #[arg(long)]
+        parent: Option<String>,
+        #[arg(long, default_value_t = 2)]
+        priority: u8,
+    },
+    /// List ideas (queued and running; --all for every idea).
+    Ideas {
+        slug: String,
+        #[arg(long)]
+        all: bool,
+    },
+    /// List tombstones (falsified paths).
+    Tombstones { slug: String },
+    /// Run the strategist now.
+    Strategist {
+        slug: String,
+        #[arg(long, default_value = "manual run")]
+        reason: String,
+        #[arg(long)]
+        diverge: bool,
+    },
+    /// Audit a scored experiment now.
+    Audit { slug: String, exp: String },
     /// Show the ledger, newest first.
     Ledger {
         slug: String,
@@ -147,6 +184,10 @@ enum CompCmd {
     },
     /// Goal block, counts and open gates.
     Status { slug: String },
+    /// Pause the loop for this competition.
+    Pause { slug: String },
+    /// Resume the loop.
+    Resume { slug: String },
     /// List workspaces.
     List,
 }
@@ -255,13 +296,15 @@ async fn run(cli: Cli) -> Result<()> {
                     target,
                     deadline,
                     out_of_scope: vec![],
-                    roles: Roles { experimenter: RoleCfg { model, effort, max_turns } },
+                    roles: Roles { experimenter: RoleCfg { model, effort, max_turns }, ..Roles::default() },
                     approved: false,
                 };
                 let ws = ops::comp_new(comp)?;
                 println!("created {}\nreview {} then `hk gate list {slug}`", ws.root.display(), ws.mission_md().display());
             }
             CompCmd::Status { slug } => ops::status(&Ws::open(&slug)?)?,
+            CompCmd::Pause { slug } => ops::set_paused(&Ws::open(&slug)?, true)?,
+            CompCmd::Resume { slug } => ops::set_paused(&Ws::open(&slug)?, false)?,
             CompCmd::List => {
                 let dir = paths::hk_home().join("comps");
                 if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -286,6 +329,31 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Rerun { slug, exp, reason } => {
             let row = step::rerun(&Ws::open(&slug)?, &exp, &reason).await?;
             println!("{} {:?} holdout {}", row.exp, row.status, row.holdout.map(|h| format!("{h:.5}")).unwrap_or("-".into()));
+        }
+        Cmd::Run { slug, once } => daemon::run(&Ws::open(&slug)?, once).await?,
+        Cmd::Idea { slug, text, parent, priority } => {
+            let ws = Ws::open(&slug)?;
+            let draft = IdeaDraft { text, parent, priority: Some(priority), ..Default::default() };
+            match ideas::add(&ws, draft, IdeaSource::User)? {
+                Ok(i) => println!(
+                    "added {} (deadline {}){}",
+                    i.id,
+                    i.deadline.map(|d| d.format("%m-%d %H:%M UTC").to_string()).unwrap_or_default(),
+                    i.reason.map(|r| format!("\n  {r}")).unwrap_or_default()
+                ),
+                Err(r) => println!("refused: {}\n  {}", r.reason, r.evidence.join("\n  ")),
+            }
+        }
+        Cmd::Ideas { slug, all } => ops::ideas_print(&Ws::open(&slug)?, all)?,
+        Cmd::Tombstones { slug } => ops::tombstones_print(&Ws::open(&slug)?)?,
+        Cmd::Strategist { slug, reason, diverge } => {
+            daemon::run_strategist(&Ws::open(&slug)?, &reason, diverge).await?;
+        }
+        Cmd::Audit { slug, exp } => {
+            let ws = Ws::open(&slug)?;
+            let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
+            let row = rows.into_iter().rev().find(|r| r.exp == exp).ok_or_else(|| anyhow::anyhow!("{exp} not in ledger"))?;
+            daemon::run_auditor(&ws, &row).await?;
         }
         Cmd::Ledger { slug, n } => ops::ledger(&Ws::open(&slug)?, n)?,
         Cmd::Jobs { slug, n } => ops::jobs(&Ws::open(&slug)?, n)?,

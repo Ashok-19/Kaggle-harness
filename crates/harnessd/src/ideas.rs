@@ -1,0 +1,389 @@
+//! Idea queue and tombstones (architecture §5.5, §7). OWNER: S2 worker agent 1.
+//! ideas.jsonl and tombstones.jsonl are append-only; the latest row per id wins.
+
+use crate::model::{Idea, IdeaDraft, IdeaSource, IdeaStatus, Tombstone};
+use crate::paths::Ws;
+use crate::store;
+use anyhow::{bail, Result};
+use chrono::{DateTime, Duration, Utc};
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+
+/// Why a proposal was refused, with the evidence shown to the proposer.
+#[derive(Clone, Debug)]
+pub struct Rejection {
+    pub reason: String,
+    pub evidence: Vec<String>,
+}
+
+/// Hours a user idea may wait before it must run or be rejected with evidence.
+pub const USER_IDEA_DEADLINE_H: i64 = 48;
+/// Reserved share: at least one user idea every N dispatched experiments when any is queued.
+pub const USER_SHARE_EVERY: u32 = 4;
+/// A user idea whose deadline is within this many hours jumps the queue.
+pub const USER_URGENT_H: i64 = 12;
+/// Jaccard similarity at or above which a proposal matches a tombstone.
+pub const TOMBSTONE_SIM: f64 = 0.6;
+/// Jaccard similarity at or above which a proposal duplicates a queued/running/done idea.
+pub const DUPLICATE_SIM: f64 = 0.75;
+pub const MIN_TEXT_CHARS: usize = 10;
+pub const MIN_MECHANISM_CHARS: usize = 15;
+pub const MIN_TEST_CHARS: usize = 10;
+
+pub fn ideas_path(ws: &Ws) -> PathBuf {
+    ws.root.join("ideas.jsonl")
+}
+pub fn tombstones_path(ws: &Ws) -> PathBuf {
+    ws.root.join("tombstones.jsonl")
+}
+
+/// Latest row per idea id, ordered by id.
+pub fn list(ws: &Ws) -> Result<Vec<Idea>> {
+    let rows: Vec<Idea> = store::read_jsonl(&ideas_path(ws))?;
+    let mut m: BTreeMap<String, Idea> = BTreeMap::new();
+    for r in rows {
+        m.insert(r.id.clone(), r);
+    }
+    Ok(m.into_values().collect())
+}
+
+pub fn get(ws: &Ws, id: &str) -> Result<Option<Idea>> {
+    Ok(list(ws)?.into_iter().find(|i| i.id == id))
+}
+
+const STOP: &[&str] = &[
+    "a", "an", "the", "and", "or", "of", "to", "in", "on", "for", "with", "by", "is", "are", "be", "it", "its",
+    "this", "that", "as", "at", "from", "we", "use", "using", "try", "add", "than", "then", "so", "can", "will",
+];
+
+fn stem(w: &str) -> String {
+    let n = w.chars().count();
+    if n > 5 && w.ends_with("ing") {
+        w[..w.len() - 3].to_string()
+    } else if n > 4 && w.ends_with("ed") {
+        w[..w.len() - 2].to_string()
+    } else if n > 3 && w.ends_with('s') && !w.ends_with("ss") {
+        w[..w.len() - 1].to_string()
+    } else {
+        w.to_string()
+    }
+}
+
+/// Normalized token set: lowercase, punctuation stripped, stopwords dropped, light stemming.
+pub fn tokens(s: &str) -> HashSet<String> {
+    let cleaned: String = s.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    cleaned.split_whitespace().filter(|w| !STOP.contains(w)).map(stem).collect()
+}
+
+pub fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f64;
+    inter / (a.union(b).count() as f64)
+}
+
+fn draft_tokens(d: &IdeaDraft) -> HashSet<String> {
+    tokens(&format!("{} {}", d.text, d.mechanism))
+}
+
+fn short(s: &str, n: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(n).collect::<String>())
+    }
+}
+
+/// Tombstones matching a draft: (tombstone, similarity).
+fn tombstone_matches(ws: &Ws, draft: &IdeaDraft) -> Result<Vec<(Tombstone, f64)>> {
+    let dt = draft_tokens(draft);
+    let mut out = vec![];
+    for t in tombstones(ws)? {
+        let sim = jaccard(&dt, &tokens(&format!("{} {}", t.claim, t.reason)));
+        if sim >= TOMBSTONE_SIM {
+            out.push((t, sim));
+        }
+    }
+    Ok(out)
+}
+
+/// Tombstone and near-duplicate check, without adding. User ideas are never refused for matching
+/// (see `add`, which records the matches as a warning), but still need enough text.
+pub fn gate_check(ws: &Ws, draft: &IdeaDraft, source: IdeaSource) -> Result<Option<Rejection>> {
+    let mut missing = vec![];
+    if draft.text.trim().chars().count() < MIN_TEXT_CHARS {
+        missing.push(format!("text (>= {MIN_TEXT_CHARS} chars)"));
+    }
+    if source != IdeaSource::User {
+        if draft.mechanism.trim().chars().count() < MIN_MECHANISM_CHARS {
+            missing.push(format!("mechanism (>= {MIN_MECHANISM_CHARS} chars: why it should work on this data)"));
+        }
+        if draft.test.trim().chars().count() < MIN_TEST_CHARS {
+            missing.push(format!("test (>= {MIN_TEST_CHARS} chars: the pre-registered result that confirms or refutes it)"));
+        }
+    }
+    if !missing.is_empty() {
+        return Ok(Some(Rejection {
+            reason: format!("proposal incomplete: missing or too short: {}", missing.join(", ")),
+            evidence: vec![],
+        }));
+    }
+    // User ideas are never refused by tombstones (add() attaches a warning instead), but an
+    // exact repeat of a queued or finished idea is still a duplicate.
+    if source != IdeaSource::User {
+        if let Some((t, sim)) = tombstone_matches(ws, draft)?.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+            let mut evidence = vec![format!("{}: claim: {} | reason: {}", t.id, t.claim, t.reason)];
+            evidence.extend(t.evidence.iter().cloned());
+            return Ok(Some(Rejection {
+                reason: format!("matches tombstone {} (similarity {sim:.2}): this path was already falsified", t.id),
+                evidence,
+            }));
+        }
+    }
+    let dt = draft_tokens(draft);
+    let mut best: Option<(Idea, f64)> = None;
+    for i in list(ws)? {
+        if i.status == IdeaStatus::Rejected {
+            continue;
+        }
+        let sim = jaccard(&dt, &draft_tokens(&i.draft));
+        if sim >= DUPLICATE_SIM && best.as_ref().map_or(true, |b| sim > b.1) {
+            best = Some((i, sim));
+        }
+    }
+    if let Some((i, sim)) = best {
+        let state = match (&i.exp, i.status) {
+            (Some(e), s) => format!("{s:?} as {e}"),
+            (None, s) => format!("{s:?}"),
+        };
+        let mut evidence = vec![format!("{}: {} [{}]", i.id, short(&i.draft.text, 160), state)];
+        if let Some(r) = &i.reason {
+            evidence.push(format!("outcome: {r}"));
+        }
+        return Ok(Some(Rejection {
+            reason: format!("duplicate of idea {} (similarity {sim:.2}, {state})", i.id),
+            evidence,
+        }));
+    }
+    Ok(None)
+}
+
+/// Server-side gate + append. Ok(Err(..)) = refused proposal (not an error).
+pub fn add(ws: &Ws, draft: IdeaDraft, source: IdeaSource) -> Result<std::result::Result<Idea, Rejection>> {
+    if let Some(r) = gate_check(ws, &draft, source)? {
+        return Ok(Err(r));
+    }
+    let ts = Utc::now();
+    let n = list(ws)?.len() + 1;
+    let mut reason = None;
+    let mut deadline = None;
+    if source == IdeaSource::User {
+        deadline = Some(ts + Duration::hours(USER_IDEA_DEADLINE_H));
+        let m = tombstone_matches(ws, &draft)?;
+        if !m.is_empty() {
+            let parts: Vec<String> = m.iter().map(|(t, _)| format!("matches {}: {}", t.id, short(&t.claim, 120))).collect();
+            reason = Some(format!("warning: {}", parts.join("; ")));
+        }
+    }
+    let mut draft = draft;
+    draft.priority = Some(draft.priority.unwrap_or(3).clamp(1, 5));
+    let idea = Idea { id: format!("i{n:04}"), ts, source, draft, status: IdeaStatus::Queued, deadline, exp: None, reason };
+    store::append_jsonl(&ideas_path(ws), &idea)?;
+    Ok(Ok(idea))
+}
+
+pub fn set_status(ws: &Ws, id: &str, status: IdeaStatus, exp: Option<&str>, reason: Option<&str>) -> Result<()> {
+    let Some(mut i) = get(ws, id)? else { bail!("unknown idea '{id}'") };
+    i.status = status;
+    if let Some(e) = exp {
+        i.exp = Some(e.to_string());
+    }
+    if let Some(r) = reason {
+        i.reason = Some(r.to_string());
+    }
+    store::append_jsonl(&ideas_path(ws), &i)
+}
+
+fn prio(i: &Idea) -> u8 {
+    i.draft.priority.unwrap_or(3)
+}
+
+/// Next idea to run. `since_user` = experiments dispatched since the last user idea ran.
+pub fn pick_next(ws: &Ws, since_user: u32, now: DateTime<Utc>) -> Result<Option<Idea>> {
+    let mut queued: Vec<Idea> = list(ws)?.into_iter().filter(|i| i.status == IdeaStatus::Queued).collect();
+    queued.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.id.cmp(&b.id)));
+    if let Some(u) = queued.iter().find(|i| i.source == IdeaSource::User) {
+        let urgent = u.deadline.map_or(false, |d| d - now <= Duration::hours(USER_URGENT_H));
+        if since_user + 1 >= USER_SHARE_EVERY || urgent {
+            return Ok(Some(u.clone()));
+        }
+    }
+    // Stable sort: ties keep oldest-first order.
+    queued.sort_by_key(prio);
+    Ok(queued.into_iter().next())
+}
+
+/// Queued user ideas past their deadline (to escalate).
+pub fn overdue_user_ideas(ws: &Ws, now: DateTime<Utc>) -> Result<Vec<Idea>> {
+    Ok(list(ws)?
+        .into_iter()
+        .filter(|i| i.source == IdeaSource::User && i.status == IdeaStatus::Queued && i.deadline.map_or(false, |d| d < now))
+        .collect())
+}
+
+pub fn tombstones(ws: &Ws) -> Result<Vec<Tombstone>> {
+    let rows: Vec<Tombstone> = store::read_jsonl(&tombstones_path(ws))?;
+    let mut m: BTreeMap<String, Tombstone> = BTreeMap::new();
+    for r in rows {
+        m.insert(r.id.clone(), r);
+    }
+    Ok(m.into_values().collect())
+}
+
+pub fn add_tombstone(ws: &Ws, claim: &str, reason: &str, evidence: Vec<String>, source: &str) -> Result<Tombstone> {
+    let n = tombstones(ws)?.len() + 1;
+    let t = Tombstone {
+        id: format!("t{n:04}"),
+        ts: Utc::now(),
+        claim: claim.to_string(),
+        reason: reason.to_string(),
+        evidence,
+        source: source.to_string(),
+    };
+    store::append_jsonl(&tombstones_path(ws), &t)?;
+    Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(text: &str, mech: &str, test: &str) -> IdeaDraft {
+        IdeaDraft { text: text.into(), mechanism: mech.into(), test: test.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn idea_queue() {
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HK_HOME", home.path());
+        let ws = Ws::create("t-ideas").unwrap();
+
+        // Missing mechanism / test.
+        let r = add(&ws, d("train a gradient boosted model on tabular data", "", ""), IdeaSource::Worker).unwrap().unwrap_err();
+        assert!(r.reason.contains("mechanism") && r.reason.contains("test"), "{}", r.reason);
+        let r = add(&ws, d("short", "x", "y"), IdeaSource::Strategist).unwrap().unwrap_err();
+        assert!(r.reason.contains("text"));
+
+        // Clear idea passes, priority default and clamp, ids.
+        let a = add(
+            &ws,
+            d("target encode high cardinality categorical columns", "categoricals carry signal that one hot loses", "holdout gain above noise"),
+            IdeaSource::Strategist,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(a.id, "i0001");
+        assert_eq!(a.draft.priority, Some(3));
+        assert_eq!(a.status, IdeaStatus::Queued);
+        assert!(a.deadline.is_none());
+        let mut p = d("tune learning rate schedule for the booster", "lower rate with more trees reduces variance", "cv improves");
+        p.priority = Some(9);
+        let b = add(&ws, p, IdeaSource::Worker).unwrap().unwrap();
+        assert_eq!(b.draft.priority, Some(5));
+
+        // Near-duplicate refused with id and evidence.
+        let dup = add(
+            &ws,
+            d("target encoding of high cardinality categorical columns", "categoricals carry signal that one hot loses", "gain on holdout"),
+            IdeaSource::Worker,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(dup.reason.contains("i0001"), "{}", dup.reason);
+        assert!(dup.evidence[0].contains("i0001"));
+
+        // Clearly different idea passes.
+        let c = add(
+            &ws,
+            d("blend predictions of two different model families", "errors are weakly correlated across families", "blend beats best single"),
+            IdeaSource::Auditor,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(c.id, "i0003");
+
+        // Tombstone match refusal with evidence.
+        let t = add_tombstone(&ws, "pseudo labeling the test set improves holdout", "leaked test rows inflate the score", vec!["exp e0007 gain vanished on LB".into()], "auditor").unwrap();
+        assert_eq!(t.id, "t0001");
+        let r = add(
+            &ws,
+            d("pseudo labeling the test set to improve holdout", "leaked test rows inflate the score nicely", "holdout rises"),
+            IdeaSource::Strategist,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(r.reason.contains("t0001"));
+        assert!(r.evidence.iter().any(|e| e.contains("pseudo") ) && r.evidence.iter().any(|e| e.contains("e0007")));
+
+        // User idea: warning, not refusal; deadline set; no mechanism needed.
+        let u = add(&ws, d("try pseudo labeling the test set to improve holdout", "", ""), IdeaSource::User).unwrap().unwrap();
+        assert_eq!(u.source, IdeaSource::User);
+        let dl = u.deadline.unwrap();
+        assert_eq!((dl - u.ts).num_hours(), USER_IDEA_DEADLINE_H);
+        assert!(u.reason.as_deref().unwrap().contains("t0001"));
+
+        // set_status latest wins.
+        set_status(&ws, "i0001", IdeaStatus::Running, Some("e0001"), None).unwrap();
+        set_status(&ws, "i0001", IdeaStatus::Done, None, Some("gain 0.01")).unwrap();
+        let g = get(&ws, "i0001").unwrap().unwrap();
+        assert_eq!(g.status, IdeaStatus::Done);
+        assert_eq!(g.exp.as_deref(), Some("e0001"));
+        assert_eq!(g.reason.as_deref(), Some("gain 0.01"));
+        assert_eq!(list(&ws).unwrap().len(), 4);
+        assert!(set_status(&ws, "i9999", IdeaStatus::Done, None, None).is_err());
+        // Done ideas still block duplicates, with outcome.
+        let dup = add(
+            &ws,
+            d("target encode high cardinality categorical columns", "categoricals carry signal that one hot loses", "holdout gain above noise"),
+            IdeaSource::Worker,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(dup.evidence.iter().any(|e| e.contains("gain 0.01")));
+
+        // Priority ordering: i0002 (prio 5) vs i0003 (prio 3), user i0004 (prio 3, newest). since_user=0.
+        let now = Utc::now();
+        assert_eq!(pick_next(&ws, 0, now).unwrap().unwrap().id, "i0003");
+        // Reserved share: after 3 dispatched without a user idea, the user idea goes.
+        assert_eq!(pick_next(&ws, 2, now).unwrap().unwrap().id, "i0003");
+        assert_eq!(pick_next(&ws, 3, now).unwrap().unwrap().id, "i0004");
+        // Deadline within 12h forces the user idea.
+        assert_eq!(pick_next(&ws, 0, dl - Duration::hours(11)).unwrap().unwrap().id, "i0004");
+        assert_eq!(pick_next(&ws, 0, dl - Duration::hours(13)).unwrap().unwrap().id, "i0003");
+
+        // Overdue.
+        assert!(overdue_user_ideas(&ws, dl - Duration::hours(1)).unwrap().is_empty());
+        assert_eq!(overdue_user_ideas(&ws, dl + Duration::hours(1)).unwrap()[0].id, "i0004");
+        set_status(&ws, "i0004", IdeaStatus::Running, Some("e0002"), None).unwrap();
+        assert!(overdue_user_ideas(&ws, dl + Duration::hours(1)).unwrap().is_empty());
+
+        // Sequence: with a user idea queued, the share is honoured every USER_SHARE_EVERY picks.
+        let u2 = add(&ws, d("sweep the batch size of the neural network", "", ""), IdeaSource::User).unwrap().unwrap();
+        let mut since = 0u32;
+        let mut picks = vec![];
+        for _ in 0..3 {
+            let p = pick_next(&ws, since, now).unwrap().unwrap();
+            if p.source == IdeaSource::User {
+                since = 0;
+            } else {
+                since += 1;
+            }
+            picks.push(p.id.clone());
+            set_status(&ws, &p.id, IdeaStatus::Done, None, None).unwrap();
+        }
+        assert_eq!(picks, vec!["i0003".to_string(), u2.id.clone(), "i0002".to_string()]);
+        assert!(pick_next(&ws, 0, now).unwrap().is_none());
+    }
+}

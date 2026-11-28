@@ -188,8 +188,18 @@ pub fn check_allowed(args: &[&str]) -> Result<()> {
     let a0 = args.first().copied().unwrap_or("");
     let a1 = args.get(1).copied().unwrap_or("");
     let ok = match a0 {
-        "kernels" => matches!(a1, "push" | "status" | "output" | "pull"),
-        "competitions" => matches!(a1, "submit" | "submissions" | "leaderboard" | "files" | "list"),
+        "kernels" => matches!(a1, "push" | "status" | "output" | "pull" | "list"),
+        "competitions" => match a1 {
+            "submit" | "submissions" | "leaderboard" | "files" | "list" => true,
+            // Read-only: `topics list|show`; `pages` only with an explicit `list` (never create/update/delete).
+            "topics" => matches!(args.get(2).copied().unwrap_or(""), "list" | "show"),
+            "pages" => {
+                args.iter().skip(2).any(|a| *a == "list")
+                    && !args.iter().skip(2).any(|a| matches!(*a, "create" | "update" | "delete"))
+            }
+            _ => false,
+        },
+        "search" => true,
         "quota" => true,
         _ => false,
     };
@@ -712,6 +722,347 @@ impl Kaggle {
     }
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Read-only Kaggle access for the strategist (`kaggle_read`)
+// ---------------------------------------------------------------------------------------------
+
+/// Replace HTML with readable plain text: block tags become newlines, links keep their URL,
+/// entities are decoded, scripts and styles dropped.
+pub fn html_to_text(html: &str) -> String {
+    use std::sync::OnceLock;
+    static RES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    let res = RES.get_or_init(|| {
+        let r = |p: &str, rep: &'static str| (Regex::new(p).unwrap(), rep);
+        vec![
+            r(r"(?is)<(script|style)\b.*?</(script|style)\s*>", ""),
+            r(r#"(?is)<a\s[^>]*?href\s*=\s*"(https?://[^"]+)"[^>]*>(.*?)</a\s*>"#, "$2 ($1)"),
+            r(r"(?is)<br\s*/?>", "\n"),
+            r(r"(?is)<li\b[^>]*>", "\n- "),
+            r(r"(?is)</?(p|div|ul|ol|pre|blockquote|tr|table|h[1-6])\b[^>]*>", "\n"),
+            r(r"(?s)</?[A-Za-z][^>]*>", ""),
+        ]
+    });
+    let mut t = html.to_string();
+    for (re, rep) in res {
+        t = re.replace_all(&t, *rep).into_owned();
+    }
+    // Entities (numeric first, then the common named ones; &amp; last).
+    let num = Regex::new(r"&#(x[0-9a-fA-F]+|[0-9]+);").unwrap();
+    t = num
+        .replace_all(&t, |c: &regex::Captures| {
+            let g = &c[1];
+            let code = if let Some(h) = g.strip_prefix('x') { u32::from_str_radix(h, 16).ok() } else { g.parse::<u32>().ok() };
+            code.and_then(char::from_u32).map(|ch| ch.to_string()).unwrap_or_default()
+        })
+        .into_owned();
+    for (e, r) in [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")] {
+        t = t.replace(e, r);
+    }
+    // Trim lines, collapse blank runs.
+    let mut out = String::new();
+    let mut blank = 0;
+    for line in t.lines() {
+        let l = line.trim_end();
+        if l.trim().is_empty() {
+            blank += 1;
+            continue;
+        }
+        if blank > 0 && !out.is_empty() {
+            out.push('\n');
+        }
+        blank = 0;
+        out.push_str(l.trim_start_matches(' '));
+        out.push('\n');
+    }
+    out.trim().to_string()
+}
+
+/// Keep at most `max` bytes (char-safe); say so when something was cut.
+pub fn bound_text(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut cut = max;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\n…[truncated: showing {} of {} bytes]", &s[..cut], cut, s.len())
+}
+
+/// Code cells of a notebook as plain text (outputs, metadata and markdown dropped).
+pub fn ipynb_to_code(raw: &str) -> Result<String> {
+    let v: Value = serde_json::from_str(raw).context("not a valid .ipynb")?;
+    let cells = v.get("cells").and_then(|c| c.as_array()).ok_or_else(|| anyhow!("ipynb has no cells"))?;
+    let mut out = String::new();
+    let mut n = 0;
+    for c in cells {
+        if c.get("cell_type").and_then(|t| t.as_str()) != Some("code") {
+            continue;
+        }
+        let src = match c.get("source") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str()).collect::<String>(),
+            _ => String::new(),
+        };
+        if src.trim().is_empty() {
+            continue;
+        }
+        n += 1;
+        out.push_str(&format!("# --- cell {n} ---\n{}\n\n", src.trim_end()));
+    }
+    Ok(out.trim_end().to_string())
+}
+
+fn jstr(v: &Value, k: &str) -> String {
+    match v.get(k) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn jnum(v: &Value, k: &str) -> i64 {
+    match v.get(k) {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn day(ts: &str) -> &str {
+    ts.get(..10).unwrap_or(ts)
+}
+
+fn clip(s: &str, max: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        let mut t: String = flat.chars().take(max.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+
+fn json_array(out: &ExecOut, what: &str) -> Result<Vec<Value>> {
+    match parse_json_output(&out.stdout)? {
+        Some(Value::Array(a)) => Ok(a),
+        _ => bail!("{what}: no JSON list in CLI output: {}", tail(out.stdout.trim(), 200)),
+    }
+}
+
+fn valid_comp_slug(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 100 && !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// "<owner>/<slug>" of a public notebook.
+pub fn valid_kernel_ref(s: &str) -> bool {
+    let mut it = s.split('/');
+    let ok = |p: &str| !p.is_empty() && p.len() <= 100 && !p.starts_with('-') && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    match (it.next(), it.next(), it.next()) {
+        (Some(a), Some(b), None) => ok(a) && ok(b),
+        _ => false,
+    }
+}
+
+impl Kaggle {
+    /// A client for read-only calls; does not need the username.
+    pub fn reader() -> Self {
+        Self::with_username(read_username().unwrap_or_default())
+    }
+
+    /// Discussion topics of a competition. sort: hot|recent|top. `page` starts at 1.
+    pub async fn topics_list(&self, competition: &str, sort: &str, page: u32) -> Result<String> {
+        if !valid_comp_slug(competition) {
+            bail!("invalid competition slug");
+        }
+        let p = page.max(1).to_string();
+        let out = self.exec(&["competitions", "topics", "list", competition, "-s", sort, "-p", &p, "--format", "json"]).await?;
+        let arr = json_array(&out, "topics")?;
+        let mut s = format!("topics ({sort}, page {page}): id | title | votes | comments | date\n");
+        for t in arr.iter().take(30) {
+            s.push_str(&format!(
+                "{} | {} | {} | {} | {}\n",
+                jstr(t, "id"),
+                clip(&jstr(t, "title"), 100),
+                jnum(t, "votes"),
+                jnum(t, "commentCount"),
+                day(&jstr(t, "postDate"))
+            ));
+        }
+        if arr.is_empty() {
+            s.push_str("(no topics)\n");
+        }
+        Ok(s.trim_end().to_string())
+    }
+
+    /// One topic with its comments as plain text, about 8 KB at most.
+    pub async fn topic_show(&self, competition: &str, id: u64) -> Result<String> {
+        if !valid_comp_slug(competition) {
+            bail!("invalid competition slug");
+        }
+        let ids = id.to_string();
+        let out = self.exec(&["competitions", "topics", "show", competition, &ids, "--format", "json"]).await?;
+        let v = parse_json_output(&out.stdout)?.ok_or_else(|| anyhow!("topic: no JSON in CLI output"))?;
+        Ok(format_topic(&v))
+    }
+
+    /// Without `name`: the page names. With `name`: that page's content as plain text, about 8 KB.
+    /// The competition must be passed twice to the CLI, otherwise it silently uses the default one.
+    pub async fn pages(&self, competition: &str, name: Option<&str>) -> Result<String> {
+        if !valid_comp_slug(competition) {
+            bail!("invalid competition slug");
+        }
+        let mut args = vec!["competitions", "pages", competition, "list", competition, "--format", "json"];
+        if name.is_some() {
+            args.push("--content");
+        }
+        let out = self.exec(&args).await?;
+        let arr = json_array(&out, "pages")?;
+        match name {
+            None => {
+                let names: Vec<String> = arr.iter().map(|p| jstr(p, "name")).filter(|n| !n.is_empty()).collect();
+                Ok(format!("pages of {competition}: {}", names.join(", ")))
+            }
+            Some(n) => {
+                let want = n.trim().to_lowercase();
+                let hit = arr.iter().find(|p| jstr(p, "name").to_lowercase() == want);
+                match hit {
+                    Some(p) => {
+                        let body = html_to_text(&jstr(p, "content"));
+                        Ok(format!("page '{}':\n{}", jstr(p, "name"), bound_text(&body, 8 * 1024)))
+                    }
+                    None => {
+                        let names: Vec<String> = arr.iter().map(|p| jstr(p, "name")).collect();
+                        bail!("no page named '{n}'; available: {}", names.join(", "))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Top `n` leaderboard entries: team and score.
+    pub async fn leaderboard(&self, competition: &str, n: usize) -> Result<String> {
+        if !valid_comp_slug(competition) {
+            bail!("invalid competition slug");
+        }
+        let n = n.clamp(1, 50);
+        let ps = n.to_string();
+        let out = self.exec(&["competitions", "leaderboard", competition, "-s", "--format", "json", "--page-size", &ps]).await?;
+        let arr = json_array(&out, "leaderboard")?;
+        let mut s = format!("leaderboard top {}: rank | team | score\n", arr.len().min(n));
+        for (i, r) in arr.iter().take(n).enumerate() {
+            s.push_str(&format!("{} | {} | {}\n", i + 1, clip(&jstr(r, "teamName"), 60), jstr(r, "score")));
+        }
+        Ok(s.trim_end().to_string())
+    }
+
+    /// Public notebooks of a competition. sort: voteCount|dateRun|scoreDescending.
+    pub async fn kernels_list(&self, competition: &str, sort: &str, page: u32) -> Result<String> {
+        if !valid_comp_slug(competition) {
+            bail!("invalid competition slug");
+        }
+        let p = page.max(1).to_string();
+        let out = self
+            .exec(&["kernels", "list", "--competition", competition, "--sort-by", sort, "-p", &p, "--page-size", "20", "--format", "json"])
+            .await?;
+        let arr = json_array(&out, "kernels")?;
+        let mut s = format!("notebooks ({sort}, page {page}): ref | title | votes | last run\n");
+        for k in arr.iter().take(30) {
+            s.push_str(&format!("{} | {} | {} | {}\n", jstr(k, "ref"), clip(&jstr(k, "title"), 80), jnum(k, "totalVotes"), day(&jstr(k, "lastRunTime"))));
+        }
+        if arr.is_empty() {
+            s.push_str("(none)\n");
+        }
+        Ok(s.trim_end().to_string())
+    }
+
+    /// Pull a public notebook and return its code as plain text (about 12 KB at most).
+    pub async fn kernel_pull_source(&self, kernel_ref: &str) -> Result<String> {
+        if !valid_kernel_ref(kernel_ref) {
+            bail!("invalid notebook ref, expected owner/slug");
+        }
+        let tmp = std::env::temp_dir().join(format!("hk-kread-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp)?;
+        let tmps = tmp.to_string_lossy().to_string();
+        let res = self.exec(&["kernels", "pull", kernel_ref, "-p", &tmps]).await;
+        let text = match res {
+            Ok(_) => read_pulled_source(&tmp),
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(format!("notebook {kernel_ref} (code only):\n{}", bound_text(&text?, 12 * 1024)))
+    }
+
+    /// Search Kaggle content (discussion or notebook). Returns type | ref | title | owner | votes.
+    pub async fn search(&self, query: &str, doc_type: &str) -> Result<String> {
+        let out = self.exec(&["search", query, "-t", doc_type, "--page-size", "15", "--format", "json"]).await?;
+        let arr = json_array(&out, "search")?;
+        let mut s = String::from("search results: type | ref | title | owner | votes\n");
+        for r in arr.iter().take(20) {
+            s.push_str(&format!(
+                "{} | {} | {} | {} | {}\n",
+                jstr(r, "type"),
+                jstr(r, "ref"),
+                clip(&jstr(r, "title"), 100),
+                jstr(r, "owner"),
+                jnum(r, "votes")
+            ));
+        }
+        if arr.is_empty() {
+            s.push_str("(no results)\n");
+        }
+        Ok(s.trim_end().to_string())
+    }
+}
+
+fn read_pulled_source(dir: &Path) -> Result<String> {
+    let mut best: Option<PathBuf> = None;
+    for e in std::fs::read_dir(dir)? {
+        let p = e?.path();
+        let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+        if matches!(ext.as_str(), "ipynb" | "py" | "r" | "rmd" | "jl" | "sql") {
+            best = Some(p);
+            break;
+        }
+    }
+    let p = best.ok_or_else(|| anyhow!("pull produced no source file"))?;
+    let raw = std::fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+    if p.extension().and_then(|x| x.to_str()) == Some("ipynb") {
+        ipynb_to_code(&raw)
+    } else {
+        Ok(raw)
+    }
+}
+
+/// Topic JSON `{topic, comments[]}` as plain text, bounded to about 8 KB.
+pub fn format_topic(v: &Value) -> String {
+    let t = v.get("topic").cloned().unwrap_or(Value::Null);
+    let mut s = format!(
+        "topic {} | {} | {} votes | {} comments | {} | by {}\n",
+        jstr(&t, "id"),
+        clip(&jstr(&t, "title"), 160),
+        jnum(&t, "votes"),
+        jnum(&t, "commentCount"),
+        day(&jstr(&t, "postDate")),
+        jstr(&t, "authorName")
+    );
+    for key in ["content", "body"] {
+        let c = jstr(&t, key);
+        if !c.is_empty() {
+            s.push_str(&format!("\n{}\n", html_to_text(&c)));
+        }
+    }
+    if let Some(cs) = v.get("comments").and_then(|c| c.as_array()) {
+        for c in cs {
+            let body = html_to_text(&jstr(c, "content"));
+            s.push_str(&format!("\n--- {} ({} votes, {})\n{}\n", jstr(c, "authorName"), jnum(c, "votes"), day(&jstr(c, "postDate")), bound_text(&body, 1500)));
+        }
+    }
+    bound_text(&s, 8 * 1024)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -962,5 +1313,67 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&o.files[0]).unwrap(), "hello");
         assert!(!out.path().join("junk.bin").exists());
                 eprintln!("elapsed {:.1}s, image {:?}", o.elapsed_s, k.docker_image(&o.kernel_ref));
+    }
+
+    #[test]
+    fn allowlist_read_only_additions() {
+        assert!(check_allowed(&["competitions", "topics", "list", "titanic", "-s", "hot"]).is_ok());
+        assert!(check_allowed(&["competitions", "topics", "show", "titanic", "1"]).is_ok());
+        assert!(check_allowed(&["competitions", "topics", "create", "titanic"]).is_err());
+        assert!(check_allowed(&["competitions", "pages", "titanic", "list", "titanic", "--content"]).is_ok());
+        assert!(check_allowed(&["competitions", "pages", "titanic", "create", "titanic"]).is_err());
+        assert!(check_allowed(&["competitions", "pages", "titanic", "delete"]).is_err());
+        assert!(check_allowed(&["competitions", "pages", "titanic", "list", "update"]).is_err());
+        assert!(check_allowed(&["competitions", "pages", "titanic"]).is_err());
+        assert!(check_allowed(&["kernels", "list", "--competition", "titanic"]).is_ok());
+        assert!(check_allowed(&["kernels", "delete", "a/b"]).is_err());
+        assert!(check_allowed(&["search", "titanic", "-t", "discussion"]).is_ok());
+        assert!(check_allowed(&["forums", "topics", "list"]).is_err());
+        assert!(check_allowed(&["kernels", "list", "--public"]).is_err());
+    }
+
+    #[test]
+    fn html_to_text_cases() {
+        let h = "<p>Hi &amp; welcome, <b>all</b>!</p>\n\n<ul><li>one &lt;1&gt;</li><li>two</li></ul><script>evil()</script>\
+                 <p>See <a href=\"https://x.org/a?b=1&amp;c=2\">the docs</a> &#39;ok&#39; &#x41;<br>next&nbsp;line</p><pre><code>a &lt; b\n  indented</code></pre>";
+        let t = html_to_text(h);
+        assert!(t.contains("Hi & welcome, all!"), "{t}");
+        assert!(t.contains("- one <1>") && t.contains("- two"), "{t}");
+        assert!(!t.contains("evil") && !t.contains('<') || t.contains("a < b"), "{t}");
+        assert!(t.contains("the docs (https://x.org/a?b=1&c=2)"), "{t}");
+        assert!(t.contains("'ok' A") && t.contains("\nnext line"), "{t}");
+        assert!(t.contains("a < b"), "{t}");
+        assert!(!t.contains("\n\n\n"));
+        assert_eq!(html_to_text("plain a < b text"), "plain a < b text");
+    }
+
+    #[test]
+    fn ipynb_fixture_to_code() {
+        let nb = r##"{"cells":[
+            {"cell_type":"markdown","source":["# Title\n"],"metadata":{}},
+            {"cell_type":"code","source":["import pandas as pd\n","df = pd.read_csv('x')"],"outputs":[{"output_type":"stream","text":["SECRET OUTPUT"]}],"metadata":{"trusted":true},"execution_count":1},
+            {"cell_type":"code","source":"","outputs":[]},
+            {"cell_type":"code","source":"print(df.shape)","outputs":[]}
+        ],"metadata":{"kernelspec":{"name":"python3"}},"nbformat":4}"##;
+        let c = ipynb_to_code(nb).unwrap();
+        assert_eq!(c, "# --- cell 1 ---\nimport pandas as pd\ndf = pd.read_csv('x')\n\n# --- cell 2 ---\nprint(df.shape)");
+        assert!(ipynb_to_code("{}").is_err());
+        assert!(ipynb_to_code("nope").is_err());
+    }
+
+    #[test]
+    fn bound_and_topic_format() {
+        let s = "é".repeat(100);
+        let b = bound_text(&s, 51);
+        assert!(b.contains("truncated") && b.starts_with("éé"));
+        assert_eq!(bound_text("abc", 10), "abc");
+        let v = json!({"topic": {"id": 7, "title": "T", "votes": 3, "commentCount": 2, "postDate": "2020-01-02T03:04:05", "authorName": "bob"},
+                       "comments": [{"authorName": "al", "votes": 1, "postDate": "2020-01-03T00:00:00", "content": "<p>hello &amp; bye</p>"},
+                                    {"authorName": "cy", "votes": 0, "postDate": "x", "content": format!("<p>{}</p>", "w ".repeat(20000))}]});
+        let t = format_topic(&v);
+        assert!(t.starts_with("topic 7 | T | 3 votes | 2 comments | 2020-01-02 | by bob"), "{t}");
+        assert!(t.contains("--- al (1 votes, 2020-01-03)\nhello & bye"), "{t}");
+        assert!(t.len() < 8400);
+        assert!(valid_kernel_ref("a-b/c_d.e") && !valid_kernel_ref("a/b/c") && !valid_kernel_ref("a") && !valid_kernel_ref("/b") && !valid_kernel_ref("-a/b"));
     }
 }

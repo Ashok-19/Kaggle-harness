@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// Minimal CSV reader for simple numeric/label files (no quoted commas expected in these files).
-fn read_csv(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>)> {
+pub(crate) fn read_csv(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>)> {
     let s = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let mut lines = s.lines().filter(|l| !l.trim().is_empty());
     let header: Vec<String> = lines
@@ -21,19 +21,19 @@ fn read_csv(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>)> {
     Ok((header, rows))
 }
 
-fn col(header: &[String], name: &str) -> Result<usize> {
+pub(crate) fn col(header: &[String], name: &str) -> Result<usize> {
     header.iter().position(|h| h == name).with_context(|| format!("column '{name}' missing"))
 }
 
 /// Canonical id key: "3" and "3.0" match.
-fn id_key(s: &str) -> String {
+pub(crate) fn id_key(s: &str) -> String {
     match s.parse::<f64>() {
         Ok(f) if f.fract() == 0.0 && f.abs() < 1e15 => format!("{}", f as i64),
         _ => s.to_string(),
     }
 }
 
-fn num(s: &str) -> Result<f64> {
+pub(crate) fn num(s: &str) -> Result<f64> {
     match s.to_ascii_lowercase().as_str() {
         "true" => Ok(1.0),
         "false" => Ok(0.0),
@@ -140,7 +140,7 @@ pub fn score_one(metric: &str, y: &[String], p: &[String]) -> Result<f64> {
 }
 
 /// Rank-based AUC with average ranks for ties.
-fn auc(y: &[f64], p: &[f64]) -> Result<f64> {
+pub(crate) fn auc(y: &[f64], p: &[f64]) -> Result<f64> {
     let mut idx: Vec<usize> = (0..p.len()).collect();
     idx.sort_by(|&a, &b| p[a].partial_cmp(&p[b]).unwrap_or(std::cmp::Ordering::Equal));
     let mut ranks = vec![0.0; p.len()];

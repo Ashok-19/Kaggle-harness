@@ -3,6 +3,7 @@
 //! step: experimenter worker → lint → smoke kernel → full kernel → (debug by resuming the same
 //! session on failure, bounded) → spot re-score → result card → ledger row → champion update.
 
+use crate::accept;
 use crate::context;
 use crate::engine::{self, WorkerSpec};
 use crate::kernel::{self, Mode, Split};
@@ -17,11 +18,13 @@ use crate::store;
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Debug rounds (resumes of the same session) per experiment.
 const MAX_DEBUG_ROUNDS: u32 = 3;
+/// Minimum relative gain for deterministic (exact-objective) scorers.
+const MIN_REL_EFFECT: f64 = 1e-4;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const FULL_TIMEOUT: Duration = Duration::from_secs(3 * 3600);
@@ -154,6 +157,7 @@ pub fn worker_spec(ws: &Ws, comp: &Comp, exp: &str, prompt: String, socket: &Pat
         // S1: the whole work/ dir is writable (the brief confines writes to <exp>/); the
         // harness keeps its own copy of every pushed script under jobs/.
         writable: vec![ws.work_dir()],
+        readonly: vec![],
         hidden: vec![paths::hk_home(), home.join(".kaggle")],
         socket: socket.to_path_buf(),
         resume: None,
@@ -249,13 +253,7 @@ pub async fn step(ws: &Ws, idea: &str, parent: Option<&str>) -> Result<LedgerRow
     let rt = paths::runtime_dir();
     paths::ensure_dir(&rt)?;
     let socket = rt.join(format!("{}-{exp}.sock", ws.slug));
-    let ctx = Arc::new(ServerCtx {
-        ws: ws.clone(),
-        comp: comp.clone(),
-        role: "experimenter".into(),
-        exp: exp.clone(),
-        submitted: Mutex::new(None),
-    });
+    let ctx = Arc::new(ServerCtx::new(ws.clone(), comp.clone(), "experimenter", &exp));
     let server_handle = server::serve(socket.clone(), ctx.clone()).await?;
 
     let result = step_inner(ws, &comp, &kg, &split, &exp, idea, parent, &socket, &ctx).await;
@@ -408,7 +406,6 @@ fn finish(
     let mut st = context::load_state(ws)?;
     let champ = st.champion.clone();
     let gain = champ.as_ref().map(|c| comp.direction.gain(holdout, c.holdout));
-    let candidate = gain.map(|g| g > context::MIN_EFFECT).unwrap_or(true);
 
     // Spot check: always for champion candidates (S1 also checks every scored run: it is cheap).
     let preds = kr.out_dir.join("hk_holdout_preds.csv");
@@ -433,11 +430,60 @@ fn finish(
     }
     let status = if spot_ok == Some(false) { ExpStatus::ScoreMismatch } else { ExpStatus::Scored };
     let banked = status == ExpStatus::Scored && gain.map(|g| g >= 0.0).unwrap_or(true);
-    let is_champion = status == ExpStatus::Scored && candidate && spot_ok != Some(false);
+
+    // Acceptance rule (§8.3): paired bootstrap on holdout rows, or relative gain for
+    // deterministic scorers. The first scored run becomes champion.
+    let acceptance = match (&champ, status) {
+        (_, s) if s != ExpStatus::Scored => None,
+        (None, _) => None,
+        (Some(c), _) => Some(match comp.scorer {
+            ScorerType::Holdout => {
+                let champ_preds = ws.jobs_dir().join(&c.exp).join("full").join("out").join("hk_holdout_preds.csv");
+                match accept::paired_bootstrap(
+                    &comp.metric,
+                    &comp.id_col,
+                    &comp.target_cols,
+                    &preds,
+                    &champ_preds,
+                    &labels,
+                    comp.direction,
+                    context::MIN_EFFECT,
+                    accept::MIN_P_BETTER,
+                    accept::BOOTSTRAP_B,
+                    comp.seed,
+                ) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let g = comp.direction.gain(holdout, c.holdout);
+                        accept::Acceptance {
+                            accept: false,
+                            gain: g,
+                            p_better: f64::NAN,
+                            ci_low: g,
+                            ci_high: g,
+                            detail: format!("bootstrap unavailable ({e}); not promoted"),
+                        }
+                    }
+                }
+            }
+            _ => accept::deterministic(holdout, c.holdout, comp.direction, MIN_REL_EFFECT),
+        }),
+    };
+    let is_champion = status == ExpStatus::Scored
+        && spot_ok != Some(false)
+        && match &acceptance {
+            None => champ.is_none(),
+            Some(a) => a.accept,
+        };
     if is_champion {
+        st.prev_champion = st.champion.clone();
         st.champion = Some(Champion { exp: exp.into(), holdout, lb: None });
-        store::save_json(&ws.state_json(), &st)?;
+        st.champion_changed = true;
+        st.stall = 0;
+    } else if status == ExpStatus::Scored {
+        st.stall += 1;
     }
+    store::save_json(&ws.state_json(), &st)?;
 
     let card = json!({
         "exp": exp,
@@ -447,6 +493,7 @@ fn finish(
         "holdout": holdout,
         "smoke_holdout": smoke_score,
         "gain_vs_champion": gain,
+        "acceptance": acceptance.as_ref().map(|a| json!({"accept": a.accept, "p_better": a.p_better, "ci": [a.ci_low, a.ci_high], "detail": a.detail})),
         "previous_champion": champ.as_ref().map(|c| &c.exp),
         "champion": is_champion,
         "banked": banked,

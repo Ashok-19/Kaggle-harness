@@ -59,12 +59,26 @@ pub struct RoleCfg {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Roles {
     pub experimenter: RoleCfg,
+    #[serde(default = "default_strategist")]
+    pub strategist: RoleCfg,
+    #[serde(default = "default_auditor")]
+    pub auditor: RoleCfg,
+}
+
+fn default_strategist() -> RoleCfg {
+    RoleCfg { model: "opus".into(), effort: "high".into(), max_turns: 40 }
+}
+
+fn default_auditor() -> RoleCfg {
+    RoleCfg { model: "sonnet".into(), effort: "medium".into(), max_turns: 25 }
 }
 
 impl Default for Roles {
     fn default() -> Self {
         Roles {
             experimenter: RoleCfg { model: "sonnet".into(), effort: "medium".into(), max_turns: 40 },
+            strategist: default_strategist(),
+            auditor: default_auditor(),
         }
     }
 }
@@ -137,6 +151,33 @@ pub struct State {
     pub transfer: Vec<TransferPoint>,
     #[serde(default)]
     pub paused: bool,
+    // ---- S2 loop bookkeeping ----
+    /// Champion before the latest promotion (restored if an audit fails it).
+    #[serde(default)]
+    pub prev_champion: Option<Champion>,
+    #[serde(default)]
+    pub strategist_runs: u32,
+    #[serde(default)]
+    pub last_strategist: Option<DateTime<Utc>>,
+    /// Ideas the last strategist run got accepted.
+    #[serde(default)]
+    pub last_proposals: u32,
+    #[serde(default)]
+    pub exps_since_strategist: u32,
+    /// Consecutive scored experiments without a champion promotion.
+    #[serde(default)]
+    pub stall: u32,
+    /// A promotion happened since the strategist last ran.
+    #[serde(default)]
+    pub champion_changed: bool,
+    /// Experiments dispatched since the last user idea ran.
+    #[serde(default)]
+    pub since_user: u32,
+    /// User ideas already escalated as overdue.
+    #[serde(default)]
+    pub escalated: Vec<String>,
+    #[serde(default)]
+    pub last_rate: Option<RateLimit>,
 }
 
 /// The single live plan.
@@ -247,4 +288,119 @@ pub struct JobRecord {
     pub status: String,
     pub elapsed_s: Option<f64>,
     pub accel: String,
+}
+
+// ---------- S2: ideas, tombstones, verdicts, plan diffs ----------
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IdeaSource {
+    User,
+    Worker,
+    Strategist,
+    Research,
+    Auditor,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IdeaStatus {
+    Queued,
+    Running,
+    Done,
+    Rejected,
+}
+
+/// What a proposer supplies; the harness assigns id, source, status and deadline.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct IdeaDraft {
+    pub text: String,
+    /// Why it should work here. Required except for user ideas.
+    #[serde(default)]
+    pub mechanism: String,
+    /// Pre-registered test: what result would confirm or refute it.
+    #[serde(default)]
+    pub test: String,
+    #[serde(default)]
+    pub family: Option<String>,
+    /// Experiment to build on.
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// 1 (highest) .. 5. Default 3.
+    #[serde(default)]
+    pub priority: Option<u8>,
+    /// Source references (paper, writeup, exp id).
+    #[serde(default)]
+    pub refs: Vec<String>,
+}
+
+/// Append-only; the latest row per id wins.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Idea {
+    pub id: String,
+    pub ts: DateTime<Utc>,
+    pub source: IdeaSource,
+    pub draft: IdeaDraft,
+    pub status: IdeaStatus,
+    /// User ideas must run or be rejected with evidence by this time.
+    pub deadline: Option<DateTime<Utc>>,
+    pub exp: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// A falsified path. Enforced server-side at `idea_propose`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Tombstone {
+    pub id: String,
+    pub ts: DateTime<Utc>,
+    pub claim: String,
+    pub reason: String,
+    pub evidence: Vec<String>,
+    pub source: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VerdictKind {
+    Pass,
+    Flag,
+    Fail,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Leakage {
+    None,
+    Suspected,
+    Confirmed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TombstoneDraft {
+    pub claim: String,
+    pub reason: String,
+}
+
+/// Auditor output, fixed schema.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Verdict {
+    pub exp: String,
+    pub verdict: VerdictKind,
+    pub leakage: Leakage,
+    /// Do the worker's claims match the harness evidence?
+    pub claims_ok: bool,
+    pub notes: String,
+    #[serde(default)]
+    pub tombstone: Option<TombstoneDraft>,
+    #[serde(default)]
+    pub ideas: Vec<IdeaDraft>,
+}
+
+/// A proposed change to the single live plan. Applied after the veto timeout unless rejected.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlanDiff {
+    pub proposed: Plan,
+    pub rationale: String,
+    pub expected_gain: String,
+    pub evidence: Vec<String>,
 }

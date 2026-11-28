@@ -221,3 +221,71 @@ pub fn debug_message(exp: &str, stage: &str, error: &str, log_tail: &str) -> Str
         store::tail(log_tail, 4000)
     )
 }
+
+pub const STRATEGIST_SYSTEM: &str = include_str!("../../../prompts/strategist.md");
+pub const AUDITOR_SYSTEM: &str = include_str!("../../../prompts/auditor.md");
+
+/// The strategist's brief. `reason` is the wake trigger.
+pub fn strategist_brief(ws: &Ws, comp: &Comp, reason: &str, diverge: bool) -> Result<String> {
+    let ideas = crate::ideas::list(ws)?;
+    let queued: Vec<_> = ideas.iter().filter(|i| i.status == crate::model::IdeaStatus::Queued).collect();
+    let user_q = queued.iter().filter(|i| i.source == crate::model::IdeaSource::User).count();
+    let tomb = crate::ideas::tombstones(ws)?.len();
+    let diverge_txt = if diverge {
+        "\nDIVERGE: propose at least two ideas from outside the current champion family.\n"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "{contract}\n\n{plan}\n\n{goal}\n\n\
+         STRATEGIST BRIEF\n\
+         Why you were woken: {reason}.{diverge_txt}\n\
+         Queue: {nq} queued ideas ({user_q} from the user, who has a reserved share), {tomb} tombstones.\n\
+         Task: read the evidence (ledger, result cards, ideas, tombstones, data profile, Kaggle discussions and\n\
+         public notebooks, papers), then add the ideas the evidence supports with `idea_propose` (aim for 3-6\n\
+         strong ones, each with mechanism, pre-registered test, family and refs), and propose a plan diff only if\n\
+         the evidence says the plan is wrong or missing. Then stop with a short summary.\n\n\
+         {ledger}\n\n\
+         REMINDER: {goal_line} Your task now: decide what is worth testing next, and why.",
+        contract = contract_digest(comp),
+        plan = plan_text(ws)?,
+        goal = goal_block(ws, comp)?,
+        nq = queued.len(),
+        ledger = recent_ledger(ws, 10)?,
+        goal_line = goal_line(ws, comp)?,
+    ))
+}
+
+/// Unified diff of an experiment's solution against its parent's (bounded), or the full file.
+pub fn solution_diff(ws: &Ws, exp: &str, parent: Option<&str>) -> String {
+    let cur = ws.exp_dir(exp).join("solution.py");
+    if let Some(p) = parent {
+        let prev = ws.exp_dir(p).join("solution.py");
+        if let Ok(out) = std::process::Command::new("diff").arg("-u").arg(&prev).arg(&cur).output() {
+            let d = String::from_utf8_lossy(&out.stdout).to_string();
+            return format!("DIFF {p} → {exp}:\n{}", store::tail(&d, 8000));
+        }
+    }
+    let src = std::fs::read_to_string(&cur).unwrap_or_else(|e| format!("(unreadable: {e})"));
+    format!("SOLUTION {exp} (no parent):\n{}", store::tail(&src, 8000))
+}
+
+/// The auditor's brief for one scored experiment.
+pub fn auditor_brief(ws: &Ws, comp: &Comp, exp: &str, parent: Option<&str>) -> Result<String> {
+    let card_p = ws.cards_dir().join(format!("{exp}.json"));
+    let card = std::fs::read_to_string(&card_p).unwrap_or_else(|_| "(no card)".into());
+    Ok(format!(
+        "{contract}\n\n{goal}\n\n\
+         AUDIT BRIEF ({exp})\n\
+         Audit experiment `{exp}`. Its code is `{exp}/solution.py` (read-only for you; other experiments are\n\
+         readable too). The harness result card (harness-computed scores, worker notes, log tail):\n{card}\n\n\
+         {diff}\n\n\
+         Check leakage, claims and outcome as your instructions say, then call `verdict_submit` once and stop.\n\n\
+         REMINDER: {goal_line} Your task now: audit `{exp}`.",
+        contract = contract_digest(comp),
+        goal = goal_block(ws, comp)?,
+        card = store::tail(&card, 4000),
+        diff = solution_diff(ws, exp, parent),
+        goal_line = goal_line(ws, comp)?,
+    ))
+}
