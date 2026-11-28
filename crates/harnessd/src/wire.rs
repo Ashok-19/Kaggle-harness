@@ -3,27 +3,30 @@
 //! `ops::fire` calls hooks synchronously; this module turns each event into a message on one
 //! queue, processed in order by a background task, so git history follows the ledger exactly
 //! and a slow network call never blocks the loop. `flush()` drains the queue before exit.
-//! `background()` runs the periodic jobs of `hk run`: Slack polling (commands, gate reactions),
-//! daily digests and hourly pushes.
+//! Slack messages go through the outbox (slackout.rs): pings at once, posts and thread replies
+//! batched per competition and held in quiet hours. `background()` runs the periodic jobs of
+//! `hk run`: the Slack input owner (slackrt.rs), daily digests and hourly pushes.
 
 use crate::gitsync;
-use crate::ideas;
 use crate::model::*;
-use crate::notify::{self, Command};
+use crate::notify::{self, Client};
 use crate::ops::{self, Happening};
 use crate::paths::Ws;
-use crate::{context, digest};
+use crate::slackfmt::{self, Level, Msg};
+use crate::slackout::{self, Outbox};
+use crate::{digest, slackcmd, slackrt};
 use serde_json::json;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
-enum Msg {
+enum WMsg {
     Ev(Ws, Happening),
-    Text(String),
+    Note(Msg),
     Flush(oneshot::Sender<()>),
 }
 
-static TX: OnceLock<mpsc::UnboundedSender<Msg>> = OnceLock::new();
+static TX: OnceLock<mpsc::UnboundedSender<WMsg>> = OnceLock::new();
 
 /// Start the event worker and register the hook. Call once, inside the tokio runtime.
 pub fn init() {
@@ -37,41 +40,114 @@ pub fn init() {
     tokio::spawn(worker(rx));
     ops::add_hook(Box::new(|ws: &Ws, h: &Happening| {
         if let Some(tx) = TX.get() {
-            let _ = tx.send(Msg::Ev(ws.clone(), h.clone()));
+            let _ = tx.send(WMsg::Ev(ws.clone(), h.clone()));
         }
     }));
 }
 
-/// Forward a notification to Slack (quiet hours respected by notify::post_info).
-pub fn slack_text(text: String) {
+/// Queue a notification for Slack at its level.
+pub fn slack_msg(m: Msg) {
     if let Some(tx) = TX.get() {
-        let _ = tx.send(Msg::Text(text));
+        let _ = tx.send(WMsg::Note(m));
     }
 }
 
-/// Wait until every queued event has been handled (call before the process exits).
+/// Wait until every queued event has been handled and the outbox is sent (or, in quiet hours,
+/// spooled). Call before the process exits.
 pub async fn flush() {
     let Some(tx) = TX.get() else { return };
     let (s, r) = oneshot::channel();
-    if tx.send(Msg::Flush(s)).is_ok() {
+    if tx.send(WMsg::Flush(s)).is_ok() {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(600), r).await;
     }
 }
 
-async fn worker(mut rx: mpsc::UnboundedReceiver<Msg>) {
-    while let Some(m) = rx.recv().await {
-        match m {
-            Msg::Ev(ws, h) => {
-                if let Err(e) = handle(&ws, &h).await {
-                    eprintln!("[wire] {}: {e:#}", ws.slug);
-                    let _ = ops::event(&ws, "wire_error", json!({"error": format!("{e:#}"), "happening": h}));
+/// Submit gates wait this long before their ping: an automatic probe decides them itself.
+const SUBMIT_SETTLE: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct Out {
+    outbox: Outbox,
+    /// Gate pings waiting to settle: (when, slug, gate).
+    delayed: Vec<(Instant, String, String)>,
+}
+
+impl Out {
+    async fn deliver(&mut self, force: bool) {
+        let Some(c) = Client::load() else {
+            // Not configured: nothing to send, nothing to keep.
+            self.outbox.take_all();
+            self.delayed.clear();
+            return;
+        };
+        let quiet = notify::quiet_now();
+        if !quiet {
+            self.outbox.extend(slackout::claim_held(&c.home));
+        }
+        let now = Instant::now();
+        let ready: Vec<(String, String)> = self.delayed.iter().filter(|d| force || d.0 <= now).map(|d| (d.1.clone(), d.2.clone())).collect();
+        self.delayed.retain(|d| !(force || d.0 <= now));
+        for (slug, gate) in ready {
+            post_gate(&c, &slug, &gate).await;
+        }
+        for m in self.outbox.take_due(chrono::Utc::now(), quiet, force) {
+            if let Err(e) = slackout::send(&c, &m).await {
+                eprintln!("[slack] send: {e:#}");
+            }
+        }
+        if force && self.outbox.len() > 0 {
+            if let Err(e) = slackout::spool(&c.home, &self.outbox.take_all()) {
+                eprintln!("[slack] spool: {e:#}");
+            }
+        }
+    }
+
+    fn queue(&mut self, m: Msg) {
+        self.outbox.push(m, chrono::Utc::now());
+    }
+}
+
+async fn post_gate(c: &Client, slug: &str, gate: &str) {
+    let Some(g) = notify::gate_now(&c.home, slug, gate) else { return };
+    if g.status != GateStatus::Open {
+        return;
+    }
+    if let Err(e) = c.post_gate(slug, &g).await {
+        eprintln!("[slack] gate {slug}/{gate}: {e:#}");
+    }
+}
+
+async fn worker(mut rx: mpsc::UnboundedReceiver<WMsg>) {
+    let mut out = Out::default();
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        tokio::select! {
+            m = rx.recv() => {
+                let Some(m) = m else { break };
+                match m {
+                    WMsg::Ev(ws, h) => {
+                        if let Err(e) = handle(&ws, &h, &mut out).await {
+                            eprintln!("[wire] {}: {e:#}", ws.slug);
+                            let _ = ops::event(&ws, "wire_error", json!({"error": format!("{e:#}"), "happening": h}));
+                        }
+                    }
+                    WMsg::Note(m) => {
+                        let ping = m.level == Level::Ping;
+                        out.queue(m);
+                        if ping {
+                            out.deliver(false).await;
+                        }
+                    }
+                    WMsg::Flush(s) => {
+                        out.deliver(true).await;
+                        let _ = s.send(());
+                    }
                 }
             }
-            Msg::Text(t) => {
-                let _ = notify::post_info(&t).await;
-            }
-            Msg::Flush(s) => {
-                let _ = s.send(());
+            _ = tick.tick() => {
+                if out.outbox.len() > 0 || !out.delayed.is_empty() || (slackout::has_held(&crate::paths::hk_home()) && !notify::quiet_now()) {
+                    out.deliver(false).await;
+                }
             }
         }
     }
@@ -87,7 +163,7 @@ async fn commit(ws: &Ws, msg: &str, trailers: &[(&str, &str)]) -> anyhow::Result
         Ok(sha) => Ok(sha),
         Err(e) => {
             // Scanner refusals and git errors never stop the loop; the user is told.
-            ops::notify(&format!("hk {}: git commit refused", ws.slug), &format!("{e:#}"));
+            ops::notify_level(Level::Thread, &format!("hk {}: git commit refused", ws.slug), &format!("{e:#}"));
             Err(e)
         }
     }
@@ -99,9 +175,8 @@ async fn push(ws: &Ws, reason: &str) {
     }
 }
 
-async fn handle(ws: &Ws, h: &Happening) -> anyhow::Result<()> {
+async fn handle(ws: &Ws, h: &Happening, out: &mut Out) -> anyhow::Result<()> {
     let git = git_on(ws);
-    let s = &ws.slug;
     match h {
         Happening::LedgerRow { exp, idea_id, status, holdout, .. } => {
             if git {
@@ -116,7 +191,7 @@ async fn handle(ws: &Ws, h: &Happening) -> anyhow::Result<()> {
                 let _ = commit(ws, &msg, &tr).await;
             }
         }
-        Happening::NewChampion { exp, holdout, previous } => {
+        Happening::NewChampion { exp, .. } => {
             if git {
                 let sha = match gitsync::exp_commit(ws, exp) {
                     Some(x) => Some(x),
@@ -127,57 +202,54 @@ async fn handle(ws: &Ws, h: &Happening) -> anyhow::Result<()> {
                 }
                 push(ws, "champion").await;
             }
-            let _ = notify::post_info(&format!(
-                "*{s}*: new champion `{exp}` holdout {holdout:.5}{}",
-                previous.as_ref().map(|p| format!(" (was `{p}`)")).unwrap_or_default()
-            ))
-            .await;
         }
-        Happening::ChampionRevoked { exp, restored } => {
-            let _ = notify::post(&format!("*{s}*: champion `{exp}` revoked by the audit; restored {:?}", restored), None).await;
-        }
-        Happening::Submitted { exp, via, .. } => {
+        Happening::Submitted { exp, via, gate, .. } => {
             if git {
                 let _ = commit(ws, &format!("{exp}: submitted ({via})"), &[]).await;
                 push(ws, "submission").await;
             }
-            let _ = notify::post_info(&format!("*{s}*: submitted `{exp}` ({via})")).await;
+            // An automatic probe decided its own gate: no ping for it.
+            if via == "auto" {
+                out.delayed.retain(|d| !(d.1 == ws.slug && &d.2 == gate));
+            }
         }
-        Happening::LbScore { exp, holdout, lb } => {
+        Happening::LbScore { exp, lb, .. } => {
             if git {
                 if let Some(sha) = gitsync::exp_commit(ws, exp) {
                     gitsync::tag(ws, &format!("lb/{exp}-{lb:.5}"), &sha).await?;
                     push(ws, "lb").await;
                 }
             }
-            let _ = notify::post_info(&format!(
-                "*{s}*: `{exp}` LB {lb:.5}{}",
-                holdout.map(|h| format!(" (holdout {h:.5})")).unwrap_or_default()
-            ))
-            .await;
         }
-        Happening::GateOpened { id, .. } => {
-            if let Some(g) = ops::gates(ws)?.get(id) {
-                let _ = notify::post_gate(s, g).await;
+        Happening::GateOpened { id, kind, .. } => {
+            let wait = if kind == "submit" { SUBMIT_SETTLE } else { Duration::ZERO };
+            out.delayed.push((Instant::now() + wait, ws.slug.clone(), id.clone()));
+            if wait.is_zero() {
+                out.deliver(false).await;
             }
+            return Ok(());
         }
         Happening::GateDecided { id, kind, status } => {
             if git {
                 let _ = commit(ws, &format!("gate {id} ({kind}): {status:?}"), &[]).await;
             }
+            out.delayed.retain(|d| !(d.1 == ws.slug && &d.2 == id));
+            if let Some(c) = Client::load() {
+                let auto = ops::gates(ws).ok().and_then(|g| g.get(id).map(|g| g.data.get("via").and_then(|v| v.as_str()) == Some("auto"))).unwrap_or(false);
+                let via = slackcmd::take_via(&ws.slug, id).unwrap_or_else(|| if auto { "automatically".into() } else { "from the CLI".into() });
+                if let Err(e) = c.gate_decided(&ws.slug, id, &via).await {
+                    eprintln!("[slack] gate {}/{id}: {e:#}", ws.slug);
+                }
+            }
+            return Ok(());
         }
         Happening::PlanApplied { via, .. } => {
             if git {
                 let _ = commit(ws, &format!("plan updated ({via})"), &[]).await;
                 push(ws, "plan").await;
             }
-            let plan = context::plan_text(ws).unwrap_or_default();
-            let _ = notify::post_info(&format!("*{s}*: plan updated ({via})\n{plan}")).await;
         }
-        Happening::PhaseChanged { from, to } => {
-            let _ = notify::post(&format!("*{s}*: phase {} → *{to}*", from.as_deref().unwrap_or("-")), None).await;
-        }
-        Happening::FinalPicks { gate, picks, due } => {
+        Happening::FinalPicks { picks, .. } => {
             if git {
                 for (i, p) in picks.iter().enumerate().take(2) {
                     if let Some(sha) = gitsync::exp_commit(ws, p) {
@@ -186,113 +258,39 @@ async fn handle(ws: &Ws, h: &Happening) -> anyhow::Result<()> {
                 }
                 push(ws, "finals").await;
             }
-            let _ = notify::post(
-                &format!(
-                    "*{s}*: FINAL PICKS proposed ({gate}): {}. Default applies {}. You must tick the two finals on the Kaggle website.",
-                    picks.join(", "),
-                    due.format("%Y-%m-%d %H:%M UTC")
-                ),
-                None,
-            )
-            .await;
         }
-        Happening::BankPruned { .. } => {}
+        Happening::ChampionRevoked { .. } | Happening::PhaseChanged { .. } | Happening::BankPruned { .. } => {}
+    }
+    if notify::configured() {
+        if let Some(m) = slackfmt::happening(&slackfmt::Ctx::load(ws), h) {
+            let ping = m.level == Level::Ping;
+            out.queue(m);
+            if ping {
+                out.deliver(false).await;
+            }
+        }
     }
     Ok(())
 }
 
 // ---------- periodic jobs for `hk run` ----------
 
-fn status_text(slug: Option<&str>) -> String {
-    let slugs: Vec<String> = match slug {
-        Some(s) => vec![s.to_string()],
-        None => std::fs::read_dir(crate::paths::hk_home().join("comps"))
-            .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect())
-            .unwrap_or_default(),
-    };
-    let mut out = vec![];
-    for s in slugs {
-        let line = (|| -> anyhow::Result<String> {
-            let ws = Ws::open(&s)?;
-            let comp = ops::load_comp(&ws)?;
-            let st = context::load_state(&ws)?;
-            let open = ops::gates(&ws)?.values().filter(|g| g.status == GateStatus::Open).count();
-            Ok(format!(
-                "*{s}* [{}{}] {} | open gates {open}",
-                st.phase,
-                if st.paused { ", paused" } else { "" },
-                context::goal_line(&ws, &comp)?.trim_start_matches("GOAL: ")
-            ))
-        })();
-        out.push(line.unwrap_or_else(|e| format!("*{s}*: {e}")));
-    }
-    if out.is_empty() {
-        "no competitions".into()
-    } else {
-        out.join("\n")
-    }
-}
+static OWNER: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
 
-async fn exec(cmd: Command) {
-    let reply = match cmd {
-        Command::Status(slug) => status_text(slug.as_deref()),
-        Command::Pause(s) => match Ws::open(&s).and_then(|ws| ops::set_paused(&ws, true)) {
-            Ok(()) => format!("paused {s}"),
-            Err(e) => format!("pause {s}: {e}"),
-        },
-        Command::Resume(s) => match Ws::open(&s).and_then(|ws| ops::set_paused(&ws, false)) {
-            Ok(()) => format!("resumed {s}"),
-            Err(e) => format!("resume {s}: {e}"),
-        },
-        Command::Idea { slug, text } => match Ws::open(&slug) {
-            Ok(ws) => {
-                let draft = IdeaDraft { text, priority: Some(2), ..Default::default() };
-                match ideas::add(&ws, draft, IdeaSource::User) {
-                    Ok(Ok(i)) => format!("{slug}: added {} (deadline {})", i.id, i.deadline.map(|d| d.format("%m-%d %H:%M UTC").to_string()).unwrap_or_default()),
-                    Ok(Err(r)) => format!("{slug}: refused: {}", r.reason),
-                    Err(e) => format!("{slug}: {e}"),
-                }
-            }
-            Err(e) => format!("{slug}: {e}"),
-        },
-        Command::Approve { slug, gate } => decide(&slug, &gate, true).await,
-        Command::Reject { slug, gate } => decide(&slug, &gate, false).await,
-        Command::Help | Command::Unknown(_) => return, // answered inside notify::poll_once
-    };
-    let _ = notify::post(&reply, None).await;
-}
-
-async fn decide(slug: &str, gate: &str, approve: bool) -> String {
-    let ws = match Ws::open(slug) {
-        Ok(w) => w,
-        Err(e) => return format!("{slug}: {e}"),
-    };
-    match ops::gate_decide(&ws, gate, approve).await {
-        Ok(()) => format!("{slug}: {} {gate}", if approve { "approved" } else { "rejected" }),
-        Err(e) => format!("{slug}: {gate}: {e:#}"),
-    }
-}
-
-/// Periodic jobs while `hk run` is alive: Slack commands and gate reactions, the daily digest,
-/// and hourly git pushes. Errors are logged, never fatal.
+/// Periodic jobs while `hk run` is alive: the Slack input owner (if this process gets the
+/// lock), the daily digest and hourly git pushes. Errors are logged, never fatal.
 pub async fn background(slug: String) {
-    let mut last_poll = std::time::Instant::now() - notify::poll_interval();
-    loop {
-        if notify::configured() && last_poll.elapsed() >= notify::poll_interval() {
-            last_poll = std::time::Instant::now();
-            match notify::poll_once().await {
-                Ok(cmds) => {
-                    for c in cmds {
-                        exec(c).await;
-                    }
-                }
-                Err(e) => eprintln!("[wire] slack poll: {e:#}"),
-            }
+    if OWNER.get().is_none() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        if OWNER.set(tx).is_ok() {
+            tokio::spawn(slackrt::owner_loop(rx));
         }
+    }
+    loop {
         if let Ok(ws) = Ws::open(&slug) {
-            if notify::configured() && digest::due(&ws, chrono::Local::now()) {
-                if let Ok(text) = digest::build(&ws) {
-                    if notify::post(&text, None).await.is_ok() {
+            if notify::configured() && !notify::quiet_now() && digest::due(&ws, chrono::Local::now()) {
+                if let (Some(c), Ok(m)) = (Client::load(), digest::build_msg(&ws, chrono::Utc::now())) {
+                    if c.post_msg(&m, None).await.is_ok() {
                         let _ = digest::mark_sent(&ws);
                     }
                 }

@@ -6,11 +6,12 @@ use crate::ideas;
 use crate::model::*;
 use crate::ops;
 use crate::paths::Ws;
+use crate::slackfmt::{self, Button, Level, Msg};
 use crate::store;
+use crate::usage;
 use anyhow::Result;
 use chrono::{DateTime, Duration, Local, NaiveDateTime, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -42,233 +43,130 @@ pub fn mark_sent(ws: &Ws) -> Result<()> {
     store::save_json(&state_path(ws), &DigestState { last_sent: Some(Utc::now()) })
 }
 
-fn tok(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1e6)
-    } else if n >= 1000 {
-        format!("{:.0}k", n as f64 / 1e3)
-    } else {
-        n.to_string()
-    }
-}
-
-fn hours(secs: f64) -> String {
-    format!("{:.1}h", secs / 3600.0)
-}
-
-fn usage_from_value(v: &Value) -> Usage {
-    let g = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-    Usage {
-        input_tokens: g("input_tokens"),
-        output_tokens: g("output_tokens"),
-        cache_read_tokens: g("cache_read_tokens"),
-        cache_creation_tokens: g("cache_creation_tokens"),
-        cost_usd: v.get("cost_usd").and_then(|x| x.as_f64()).unwrap_or(0.0),
-        turns: g("turns") as u32,
-    }
-}
-
-fn usage_line(role: &str, u: &Usage, runs: usize) -> Option<String> {
-    if runs == 0 {
-        return None;
-    }
-    Some(format!(
-        "{role} x{runs}: in {} (+{} cached) out {} ~${:.2}",
-        tok(u.input_tokens + u.cache_creation_tokens),
-        tok(u.cache_read_tokens),
-        tok(u.output_tokens),
-        u.cost_usd
-    ))
-}
-
-fn fmt_score(x: f64) -> String {
-    format!("{x:.5}")
-}
-
-/// The digest for the 24 hours before now.
+/// The digest for the 24 hours before now, as text (`hk digest`).
 pub fn build(ws: &Ws) -> Result<String> {
     build_at(ws, Utc::now())
 }
 
 pub fn build_at(ws: &Ws, now: DateTime<Utc>) -> Result<String> {
+    let m = build_msg(ws, now)?;
+    let mut l = vec![slackfmt::headline(&m, "")];
+    l.extend(m.lines.iter().cloned());
+    l.extend(m.context.iter().cloned());
+    Ok(l.join("\n"))
+}
+
+/// Four lines (docs/slack.md, "Digest"):
+/// 1. champion, LB, gap; 2. runs, promotions, failures with causes; 3. what needs you, with
+/// buttons; 4. Claude usage against pace, and GPU hours.
+pub fn build_msg(ws: &Ws, now: DateTime<Utc>) -> Result<Msg> {
     let since = now - Duration::hours(24);
     let inwin = |t: DateTime<Utc>| t > since && t <= now;
     let comp = ops::load_comp(ws)?;
     let st = context::load_state(ws)?;
+    let c = slackfmt::Ctx::load(ws);
     let ledger: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
     let events: Vec<Event> = store::read_jsonl(&ws.events())?;
     let jobs: Vec<JobRecord> = store::read_jsonl(&ws.jobs())?;
-    let idea_list = ideas::list(ws)?;
     let rows: Vec<&LedgerRow> = ledger.iter().filter(|r| inwin(r.ts)).collect();
     let evs: Vec<&Event> = events.iter().filter(|e| inwin(e.ts)).collect();
     let n_ev = |k: &str| evs.iter().filter(|e| e.kind == k).count();
 
-    let mut l: Vec<String> = vec![];
-    l.push(format!(
-        "*hk digest: {}* ({}, {} {}) to {}",
-        ws.slug,
-        comp.competition,
-        comp.metric,
-        if comp.direction == Direction::Max { "higher is better" } else { "lower is better" },
-        now.with_timezone(&Local).format("%a %H:%M")
-    ));
-
-    // Champion and gap to the frontier.
-    let champ = match &st.champion {
-        Some(c) => {
-            let lb = c.lb.map(|x| format!(", LB {}", fmt_score(x))).unwrap_or_else(|| ", no LB probe yet".into());
-            format!("champion *{}* holdout {}{lb}", c.exp, fmt_score(c.holdout))
+    // 1. Headline.
+    let head = match &st.champion {
+        Some(ch) => {
+            let before = ledger.iter().filter(|r| r.champion && r.ts <= since).filter_map(|r| r.holdout).last();
+            let d = before.filter(|b| (b - ch.holdout).abs() > 0.0).map(|b| format!(" ({} today)", slackfmt::delta(&c.metric, comp.direction, ch.holdout, b))).unwrap_or_default();
+            let lb = ch.lb.map(|l| format!(" · LB {}", c.sc(l))).unwrap_or_else(|| " · no LB probe yet".into());
+            let gap = match (ch.lb, st.frontier.top3_lb) {
+                (Some(lb), Some(top)) => {
+                    let g = comp.direction.gain(top, lb);
+                    if g > 0.0 { format!(" · {} behind top 3", c.sc(g)) } else { format!(" · {} ahead of top 3", c.sc(-g)) }
+                }
+                _ => String::new(),
+            };
+            format!("digest: champion {} {}{d}{lb}{gap}", c.exp(&ch.exp), c.sc(ch.holdout))
         }
-        None => "no champion yet".into(),
+        None => "digest: no champion yet".into(),
     };
-    let mut fr = vec![];
-    if let Some(x) = st.frontier.top3_lb {
-        fr.push(format!("top-3 LB {}", fmt_score(x)));
-    }
-    if let Some(x) = st.frontier.best_public {
-        fr.push(format!("best public {}", fmt_score(x)));
-    }
-    let gap = match (&st.champion, st.frontier.top3_lb) {
-        (Some(c), Some(f)) => match c.lb {
-            Some(lb) => format!(", gap to top-3 {:+.5} ({})", comp.direction.gain(f, lb), if comp.direction.better(f, lb) { "behind" } else { "ahead" }),
-            None => format!(", holdout vs top-3 LB {:+.5} (not comparable until probed)", comp.direction.gain(f, c.holdout)),
-        },
-        _ => String::new(),
-    };
-    l.push(format!("{champ}{}{gap}", if fr.is_empty() { String::new() } else { format!(" | {}", fr.join(", ")) }));
-    l.push(format!("phase {}{}", st.phase, if st.paused { " | *PAUSED*" } else { "" }));
+    let mut m = Msg::new(Some(&ws.slug), Level::Post, format!("{head}{}", if st.paused { " · *paused*" } else { "" })).rank(4);
 
-    // Experiments.
+    // 2. Runs, promotions, failures with their causes.
     let scored = rows.iter().filter(|r| r.status == ExpStatus::Scored).count();
-    let mut failed: BTreeMap<String, usize> = BTreeMap::new();
+    let mut failed: BTreeMap<String, (usize, Option<String>)> = BTreeMap::new();
     for r in rows.iter().filter(|r| r.status != ExpStatus::Scored) {
-        *failed.entry(format!("{:?}", r.status)).or_default() += 1;
+        let e = failed.entry(format!("{:?}", r.status)).or_default();
+        e.0 += 1;
+        if e.1.is_none() {
+            e.1 = r.failure.as_deref().map(|f| slackfmt::esc(&slackfmt::cap(f.lines().next().unwrap_or(f), 60)));
+        }
     }
-    let failed_n: usize = failed.values().sum();
-    let best = rows
-        .iter()
-        .filter(|r| r.status == ExpStatus::Scored)
-        .filter_map(|r| r.holdout.map(|h| (r.exp.as_str(), h)))
-        .fold(None::<(&str, f64)>, |b, (e, h)| match b {
-            Some((_, bh)) if !comp.direction.better(h, bh) => b,
-            _ => Some((e, h)),
-        });
-    l.push(format!(
-        "experiments {}: {} scored, {} failed{}{}",
-        rows.len(),
-        scored,
-        failed_n,
-        if failed.is_empty() { String::new() } else { format!(" ({})", failed.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")) },
-        best.map(|(e, h)| format!(" | best {e} {}", fmt_score(h))).unwrap_or_default()
-    ));
+    let failed_n: usize = failed.values().map(|v| v.0).sum();
     let promoted: Vec<&str> = rows.iter().filter(|r| r.champion).map(|r| r.exp.as_str()).collect();
     let revoked = n_ev("champion_revoked");
-    l.push(format!(
-        "promotions {}{}{}",
-        promoted.len(),
-        if promoted.is_empty() { String::new() } else { format!(" ({})", promoted.join(", ")) },
-        if revoked > 0 { format!(", {revoked} revoked by audit") } else { String::new() }
-    ));
-    let probes: Vec<String> = evs
-        .iter()
-        .filter(|e| e.kind == "lb_score")
-        .map(|e| format!("{} {}", e.data["exp"].as_str().unwrap_or("?"), e.data["lb"].as_f64().map(fmt_score).unwrap_or_else(|| "?".into())))
-        .collect();
-    let spot_fail = n_ev("spot_check_failed");
-    l.push(format!(
-        "LB probes {}{}{}",
-        probes.len(),
-        if probes.is_empty() { String::new() } else { format!(" ({})", probes.join(", ")) },
-        if spot_fail > 0 { format!(" | spot-check failures {spot_fail}") } else { String::new() }
-    ));
-
-    // Ideas.
-    let added: Vec<&Idea> = idea_list.iter().filter(|i| inwin(i.ts)).collect();
-    let mut by_src: BTreeMap<String, usize> = BTreeMap::new();
-    for i in &added {
-        *by_src.entry(format!("{:?}", i.source).to_lowercase()).or_default() += 1;
+    let probes = n_ev("lb_score");
+    let mut l2 = format!("24h: {} run{}, {scored} scored", rows.len(), if rows.len() == 1 { "" } else { "s" });
+    l2.push_str(&format!(", {} promotion{}{}", promoted.len(), if promoted.len() == 1 { "" } else { "s" }, if promoted.is_empty() { String::new() } else { format!(" ({})", promoted.join(", ")) }));
+    if revoked > 0 {
+        l2.push_str(&format!(", {revoked} revoked by audit"));
     }
-    let ran = n_ev("step_start");
-    let refused = idea_list.iter().filter(|i| i.status == IdeaStatus::Rejected && inwin(i.ts)).count();
-    let queued = idea_list.iter().filter(|i| i.status == IdeaStatus::Queued).count();
-    l.push(format!(
-        "ideas: +{} added{}, {} run, {} rejected, {} queued",
-        added.len(),
-        if by_src.is_empty() { String::new() } else { format!(" ({})", by_src.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")) },
-        ran,
-        refused,
-        queued
-    ));
+    if probes > 0 {
+        l2.push_str(&format!(", {probes} LB probe{}", if probes == 1 { "" } else { "s" }));
+    }
+    if failed_n > 0 {
+        let causes: Vec<String> = failed.iter().map(|(k, (n, why))| format!("{k} {n}{}", why.as_ref().map(|w| format!(": {w}")).unwrap_or_default())).collect();
+        l2.push_str(&format!(", {failed_n} failed ({})", causes.join("; ")));
+    }
+    m = m.line(l2);
+
+    // 3. What needs you.
+    let open: Vec<Gate> = ops::gates(ws)?.into_values().filter(|g| g.status == GateStatus::Open).collect();
     let overdue = ideas::overdue_user_ideas(ws, now)?;
+    let mut needs = vec![];
+    if !open.is_empty() {
+        let ids: Vec<String> = open.iter().map(|g| format!("{} {}", g.id, slackfmt::esc(&g.kind))).collect();
+        needs.push(format!("{} open gate{} ({})", open.len(), if open.len() == 1 { "" } else { "s" }, ids.join(", ")));
+    }
     if !overdue.is_empty() {
-        let list: Vec<String> = overdue.iter().take(3).map(|i| format!("{} \"{}\"", i.id, i.draft.text.chars().take(50).collect::<String>())).collect();
-        l.push(format!(":warning: *{} overdue user idea(s)*: {}", overdue.len(), list.join("; ")));
+        let ids: Vec<&str> = overdue.iter().take(3).map(|i| i.id.as_str()).collect();
+        needs.push(format!("{} overdue idea{} of yours ({})", overdue.len(), if overdue.len() == 1 { "" } else { "s" }, ids.join(", ")));
     }
-    let open_gates = ops::gates(ws)?.values().filter(|g| g.status == GateStatus::Open).count();
-    if open_gates > 0 {
-        l.push(format!(":raised_hand: {open_gates} open gate(s): `hk gate-list {}`", ws.slug));
+    m = m.line(if needs.is_empty() { "Needs you: nothing".to_string() } else { format!(":raised_hand: Needs you: {}", needs.join(", ")) });
+    for g in open.iter().take(3) {
+        let v = slackfmt::gate_value(&ws.slug, &g.id);
+        let (a, r) = if g.kind == "plan_diff" { ("Apply now", "Veto") } else { ("Approve", "Reject") };
+        m = m.button(Button::new(&format!("{a} {}", g.id), "gate_approve", &v).style("primary"));
+        m = m.button(Button::new(&format!("{r} {}", g.id), "gate_reject", &v).style("danger"));
     }
 
-    // Idle and governor.
-    let idle = n_ev("idle");
-    let gov: Vec<f64> = evs.iter().filter(|e| e.kind == "governor_pause").map(|e| e.data["seconds"].as_f64().unwrap_or(0.0)).collect();
-    // Each idle tick sleeps about 10 minutes.
-    l.push(format!(
-        "idle {} events (~{}) | governor pauses {} (~{}) | step errors {}",
-        idle,
-        hours(idle as f64 * 600.0),
-        gov.len(),
-        hours(gov.iter().sum()),
-        n_ev("step_error") + n_ev("tick_error")
-    ));
-
-    // Claude usage by role.
-    let mut exp_u = Usage::default();
-    for r in &rows {
-        exp_u.add(&r.usage);
-    }
-    let mut role_u: BTreeMap<String, (Usage, usize)> = BTreeMap::new();
-    for e in &evs {
-        let Some(role) = e.kind.strip_suffix("_done").filter(|r| *r != "step" && *r != "split") else { continue };
-        if let Some(u) = e.data.get("usage").filter(|u| u.is_object()) {
-            let ent = role_u.entry(role.to_string()).or_default();
-            ent.0.add(&usage_from_value(u));
-            ent.1 += 1;
-        }
-    }
-    let mut total = exp_u.cost_usd;
-    let mut ul = vec![];
-    ul.extend(usage_line("experimenter", &exp_u, rows.len()));
-    for (role, (u, n)) in &role_u {
-        total += u.cost_usd;
-        ul.extend(usage_line(role, u, *n));
-    }
-    if ul.is_empty() {
-        l.push("claude: no runs".into());
-    } else {
-        l.push(format!("claude (est. cost if metered ${total:.2}):"));
-        for x in ul {
-            l.push(format!("  {x}"));
-        }
-    }
+    // 4. Claude usage against pace, GPU hours.
+    let mut l4 = vec![];
     if let Some(rl) = &st.last_rate {
-        let f = |x: Option<f64>| x.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "?".into());
-        l.push(format!("claude window: 5h {} | 7d {}", f(rl.five_hour), f(rl.seven_day)));
+        let cfg = usage::load_cfg_or_default();
+        let (seven, pace, share) = usage::pace(rl, &cfg, now);
+        let pct = |x: Option<f64>| x.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "?".into());
+        l4.push(format!("Claude 7d {} vs pace {} (share {:.0}%) · 5h {}", pct(seven), pct(pace), share * 100.0, pct(rl.five_hour)));
+    } else {
+        l4.push("Claude usage: no reading yet".into());
     }
-
-    // Kaggle jobs.
-    let js: Vec<&JobRecord> = jobs.iter().filter(|j| inwin(j.ts)).collect();
-    let el: f64 = js.iter().filter_map(|j| j.elapsed_s).sum();
-    let jf = js.iter().filter(|j| !matches!(j.status.as_str(), "complete" | "COMPLETE" | "ok" | "done")).count();
-    l.push(format!("kaggle jobs {} ({} not complete), {} elapsed", js.len(), jf, hours(el)));
-
-    Ok(l.join("\n"))
+    let gpu: f64 = jobs.iter().filter(|j| inwin(j.ts) && j.accel.to_lowercase().contains("gpu")).filter_map(|j| j.elapsed_s).fold(0.0, |a, b| a + b) / 3600.0;
+    let all: f64 = jobs.iter().filter(|j| inwin(j.ts)).filter_map(|j| j.elapsed_s).fold(0.0, |a, b| a + b) / 3600.0;
+    l4.push(format!("GPU {gpu:.1}h ({all:.1}h Kaggle in all)"));
+    let gov: f64 = evs.iter().filter(|e| e.kind == "governor_pause").map(|e| e.data["seconds"].as_f64().unwrap_or(0.0)).fold(0.0, |a, b| a + b) / 3600.0;
+    if gov > 0.0 {
+        l4.push(format!("paced {gov:.1}h"));
+    }
+    let errs = n_ev("step_error") + n_ev("tick_error");
+    if errs > 0 {
+        l4.push(format!("{errs} loop error{}", if errs == 1 { "" } else { "s" }));
+    }
+    Ok(m.ctx(l4.join(" · ")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     fn ledger_row(exp: &str, ts: DateTime<Utc>, status: ExpStatus, holdout: Option<f64>, champion: bool) -> LedgerRow {
         LedgerRow {
@@ -374,26 +272,35 @@ mod tests {
     fn digest_on_a_synthetic_workspace() {
         let now = Utc::now();
         let (_t, ws) = synth(now);
+        let m = build_msg(&ws, now).unwrap();
         let d = build_at(&ws, now).unwrap();
         println!("{d}");
-        assert!(d.lines().count() <= 25, "{} lines", d.lines().count());
-        assert!(d.contains("*hk digest: titanic*"));
-        assert!(d.contains("champion *e0004* holdout 0.84210, LB 0.77990"));
-        assert!(d.contains("top-3 LB 0.81000") && d.contains("best public 0.80000"));
-        assert!(d.contains("gap to top-3 +0.03010 (behind)"), "{d}");
-        assert!(d.contains("experiments 4: 2 scored, 2 failed (LintFailed 1, RunFailed 1) | best e0004 0.84210"), "{d}");
-        assert!(d.contains("promotions 1 (e0004), 1 revoked by audit"), "{d}");
-        assert!(d.contains("LB probes 1 (e0004 0.77990)"));
-        assert!(d.contains("ideas: +3 added (strategist 1, user 1, worker 1), 2 run, 1 rejected, 2 queued"), "{d}");
-        assert!(d.contains("1 overdue user idea(s)") && d.contains("stack with catboost"));
-        assert!(d.contains("1 open gate"));
-        assert!(d.contains("idle 2 events (~0.3h)") && d.contains("governor pauses 1 (~1.5h)"), "{d}");
-        // Usage: experimenter rows (4 x 0.5) + strategist 1.25 + audit 0.1; step_done is not a role.
-        assert!(d.contains("est. cost if metered $3.35"), "{d}");
-        assert!(d.contains("experimenter x4") && d.contains("strategist x1") && d.contains("audit x1"));
-        assert!(!d.contains("99999") && !d.contains("100k"));
-        assert!(d.contains("claude window: 5h 47% | 7d 49%"));
-        assert!(d.contains("kaggle jobs 2 (1 not complete), 1.0h elapsed"), "{d}");
+        assert_eq!(d.lines().count(), 4, "four lines:\n{d}");
+        let l: Vec<&str> = d.lines().collect();
+        assert!(l[0].starts_with("*titanic* digest: champion e0004 an idea 0.8421 (+0.0421 today) · LB 0.7799 · 0.0301 behind top 3"), "{}", l[0]);
+        assert!(l[1].starts_with("24h: 4 runs, 2 scored, 1 promotion (e0004), 1 revoked by audit, 1 LB probe, 2 failed (LintFailed 1; RunFailed 1)"), "{}", l[1]);
+        assert!(l[2].contains("Needs you: 1 open gate (g001 submit), 1 overdue idea of yours (i0002)"), "{}", l[2]);
+        assert!(l[3].starts_with("Claude 7d 49% vs pace") && l[3].contains("5h 47%") && l[3].contains("GPU 1.0h") && l[3].contains("paced 1.5h"), "{}", l[3]);
+        // Buttons for what needs the user, from harness code only.
+        assert_eq!(m.buttons.len(), 2);
+        assert_eq!(m.buttons[0].value, "titanic g001");
+        let (text, blocks) = slackfmt::render(&m, "U1");
+        assert!(text.starts_with("titanic: digest: champion e0004"), "{text}");
+        assert!(blocks.as_array().unwrap().iter().any(|b| b["type"] == "actions"));
+        assert!(!d.contains("hk digest") && !d.contains('['));
+    }
+
+    #[test]
+    fn failure_causes_are_escaped_and_short() {
+        let now = Utc::now();
+        let (_t, ws) = synth(now);
+        let mut r = ledger_row("e0009", now - Duration::minutes(5), ExpStatus::SmokeFailed, None, false);
+        r.failure = Some(format!("<script> {}", "boom ".repeat(50)));
+        store::append_jsonl(&ws.ledger(), &r).unwrap();
+        let d = build_at(&ws, now).unwrap();
+        let l1 = d.lines().nth(1).unwrap();
+        assert!(l1.contains("SmokeFailed 1: &lt;script&gt; boom") && !l1.contains("<script>"), "{l1}");
+        assert!(l1.len() < 400);
     }
 
     #[test]
@@ -403,7 +310,7 @@ mod tests {
         let (_t, ws0) = synth(Utc::now());
         std::fs::copy(ws0.comp_json(), ws.comp_json()).unwrap();
         let d = build_at(&ws, Utc::now()).unwrap();
-        assert!(d.contains("no champion yet") && d.contains("experiments 0") && d.contains("claude: no runs"), "{d}");
+        assert!(d.contains("no champion yet") && d.contains("24h: 0 runs") && d.contains("Needs you: nothing") && d.contains("no reading yet"), "{d}");
     }
 
     #[test]

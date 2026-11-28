@@ -6,6 +6,11 @@ mod context;
 mod daemon;
 mod engine;
 mod notify;
+mod slackcmd;
+mod slackfmt;
+mod slackout;
+mod slackrt;
+mod socket;
 mod digest;
 mod usage;
 mod gitsync;
@@ -369,6 +374,14 @@ enum SlackCmd {
     Setup,
     /// Post a test message.
     Test,
+    /// Poll Slack once: run any commands you sent and apply gate reactions.
+    Poll,
+    /// Open a harmless test gate in a competition and post it to Slack (react 👍 or 👎).
+    PingGate { slug: String },
+    /// Print the Slack app manifest for Socket Mode (paste it at api.slack.com/apps).
+    Manifest,
+    /// Own Slack input in the foreground (Socket Mode or polling) until Ctrl-C.
+    Serve,
 }
 
 #[derive(Subcommand)]
@@ -782,9 +795,22 @@ async fn run(cli: Cli) -> Result<()> {
         },
         Cmd::Slack { cmd } => match cmd {
             SlackCmd::Setup => notify::setup_interactive().await?,
+            SlackCmd::PingGate { slug } => {
+                let ws = Ws::open(&slug)?;
+                let id = ops::open_gate(&ws, "ping", "Test gate: react 👍 or 👎, or tap a button (does nothing)", serde_json::json!({}))?;
+                println!("opened {id}; it is posted to Slack via the event queue");
+            }
+            SlackCmd::Poll => {
+                println!("handled {} input(s)", slackrt::poll_once_cli().await?);
+            }
+            SlackCmd::Manifest => print!("{}", notify::manifest()),
+            SlackCmd::Serve => slackrt::serve().await?,
             SlackCmd::Test => {
                 anyhow::ensure!(notify::configured(), "Slack is not set up: run `hk slack setup`");
-                notify::post("hk: test message from the Kaggle harness", None).await?;
+                let c = notify::Client::load().expect("configured");
+                let mode = if c.cfg.socket_ready() { "Socket Mode" } else { "polling (no app token yet)" };
+                let m = slackfmt::Msg::new(None, slackfmt::Level::Post, "Test message from the Kaggle harness").ctx(format!("{mode} · {}", slackfmt::when(chrono::Utc::now())));
+                c.post_msg(&m, None).await?;
                 println!("sent");
             }
         },
@@ -819,7 +845,8 @@ async fn run(cli: Cli) -> Result<()> {
             let ws = Ws::open(&slug)?;
             let text = digest::build(&ws)?;
             if send {
-                notify::post(&text, None).await?;
+                let c = notify::Client::load().ok_or_else(|| anyhow::anyhow!("Slack is not set up: run `hk slack setup`"))?;
+                c.post_msg(&digest::build_msg(&ws, chrono::Utc::now())?, None).await?;
                 digest::mark_sent(&ws)?;
                 println!("sent");
             } else {
@@ -1019,6 +1046,9 @@ async fn limits_cmd(cmd: LimitsCmd) -> Result<()> {
                     if w.days.is_empty() { "every day".to_string() } else { w.days.join(",") },
                     limits::describe(&w.limits)
                 );
+            }
+            if let Some(o) = cfg.override_.as_ref().filter(|o| o.expires_at > chrono::Utc::now()) {
+                println!("override: {} until {} (set via {})", o.profile.as_deref().unwrap_or("custom"), o.expires_at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"), o.set_via);
             }
             println!("active now: {name} ({})", limits::describe(&l));
             println!("config: {} (hidden from workers)", limits::cfg_path().display());

@@ -58,6 +58,21 @@ pub struct LimitsCfg {
     pub default: Limits,
     #[serde(default)]
     pub windows: Vec<Window>,
+    /// A temporary override (`/hk limits <profile> for 2h`), honoured until it expires.
+    #[serde(default, rename = "override", skip_serializing_if = "Option::is_none")]
+    pub override_: Option<Override>,
+}
+
+/// A temporary limits override. Raising limits through it needs a confirmation (Slack).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Override {
+    /// The profile it copies ("default" or a window name), if any.
+    #[serde(default)]
+    pub profile: Option<String>,
+    pub limits: Limits,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    /// Who set it ("slack", "cli").
+    pub set_via: String,
 }
 
 pub fn cfg_path() -> PathBuf {
@@ -102,6 +117,9 @@ fn validate_limits(l: &Limits, what: &str) -> Result<()> {
 
 pub fn validate(c: &LimitsCfg) -> Result<()> {
     validate_limits(&c.default, "default")?;
+    if let Some(o) = &c.override_ {
+        validate_limits(&o.limits, "override")?;
+    }
     for w in &c.windows {
         validate_limits(&w.limits, &format!("window {}", w.name))?;
         parse_hm(&w.start)?;
@@ -177,10 +195,47 @@ pub fn active_at(c: &LimitsCfg, wd: u32, t: NaiveTime) -> (String, Limits) {
     ("default".into(), c.default.clone())
 }
 
+/// The profile in force now: an unexpired override first, then the time windows.
 pub fn active_now(c: &LimitsCfg) -> (String, Limits) {
-    let n = Local::now();
+    active_at_time(c, chrono::Utc::now())
+}
+
+pub fn active_at_time(c: &LimitsCfg, now: chrono::DateTime<chrono::Utc>) -> (String, Limits) {
+    if let Some(o) = c.override_.as_ref().filter(|o| o.expires_at > now) {
+        return (format!("override {}", o.profile.as_deref().unwrap_or("custom")), o.limits.clone());
+    }
+    let n = now.with_timezone(&Local);
     let t = NaiveTime::from_hms_opt(n.hour(), n.minute(), 0).unwrap_or_default();
     active_at(c, n.weekday().num_days_from_monday(), t)
+}
+
+/// The limits of a named profile: "default" or a window name.
+pub fn profile(c: &LimitsCfg, name: &str) -> Option<Limits> {
+    if name == "default" {
+        return Some(c.default.clone());
+    }
+    c.windows.iter().find(|w| w.name == name).map(|w| w.limits.clone())
+}
+
+/// Does `new` allow more than `old` on any axis? (Then a confirmation is needed.)
+pub fn is_raise(old: &Limits, new: &Limits) -> bool {
+    let vram = |l: &Limits| if l.gpu { l.gpu_mem_mb.map(|m| m as f64).unwrap_or(f64::INFINITY) } else { 0.0 };
+    new.cpus > old.cpus
+        || new.memory_gb > old.memory_gb
+        || (new.gpu && !old.gpu)
+        || vram(new) > vram(old)
+        || new.tasks > old.tasks
+        || new.work_disk_gb > old.work_disk_gb
+        || new.tmp_mb > old.tmp_mb
+}
+
+/// Set (or with `None`, clear) the override and save. Returns (before, after) in force now.
+pub fn set_override(o: Option<Override>) -> Result<((String, Limits), (String, Limits))> {
+    let mut c = load()?;
+    let before = active_now(&c);
+    c.override_ = o;
+    save(&c)?;
+    Ok((before, active_now(&c)))
 }
 
 // ---------- cgroup scope ----------
@@ -402,6 +457,32 @@ pub fn describe(l: &Limits) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn override_wins_until_it_expires() {
+        let now = chrono::Utc::now();
+        let low = Limits { cpus: 1.0, gpu: false, ..Limits::default() };
+        let mut c = LimitsCfg { default: Limits::default(), windows: vec![], override_: None };
+        assert_eq!(active_at_time(&c, now).0, "default");
+        c.override_ = Some(Override { profile: Some("quiet".into()), limits: low.clone(), expires_at: now + chrono::Duration::hours(2), set_via: "slack".into() });
+        let (n, l) = active_at_time(&c, now);
+        assert_eq!((n.as_str(), l.cpus, l.gpu), ("override quiet", 1.0, false));
+        // Expired: back to the normal profile, no clean-up needed.
+        assert_eq!(active_at_time(&c, now + chrono::Duration::hours(3)).0, "default");
+        // It survives a save/load round trip and old files without it still load.
+        let j = serde_json::to_string(&c).unwrap();
+        assert!(j.contains("\"override\""));
+        let back: LimitsCfg = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.override_, c.override_);
+        let old: LimitsCfg = serde_json::from_str(&serde_json::to_string(&LimitsCfg::default()).unwrap()).unwrap();
+        assert!(old.override_.is_none());
+        // Raising is any axis going up.
+        assert!(!is_raise(&Limits::default(), &low));
+        assert!(is_raise(&low, &Limits::default()));
+        assert!(is_raise(&Limits { gpu_mem_mb: Some(1000), ..Limits::default() }, &Limits { gpu_mem_mb: None, ..Limits::default() }));
+        assert_eq!(profile(&c, "default"), Some(Limits::default()));
+        assert!(profile(&c, "nope").is_none());
+    }
+
     fn w(name: &str, days: &str, s: &str, e: &str, cpus: f64) -> Window {
         Window {
             name: name.into(),
@@ -424,6 +505,7 @@ mod tests {
         let c = LimitsCfg {
             default: Limits::default(),
             windows: vec![w("night", "", "23:00", "08:00", 12.0), w("work", "mon-fri", "09:00", "18:00", 2.0)],
+            override_: None,
         };
         assert_eq!(active_at(&c, 2, t(23, 30)).0, "night");
         assert_eq!(active_at(&c, 2, t(7, 59)).0, "night");
@@ -431,7 +513,7 @@ mod tests {
         assert_eq!(active_at(&c, 0, t(10, 0)).0, "work");
         assert_eq!(active_at(&c, 5, t(10, 0)).0, "default"); // Saturday
         // Weekday-only window crossing midnight: Friday 23:00-Saturday 02:00 counts, Saturday night doesn't.
-        let c2 = LimitsCfg { default: Limits::default(), windows: vec![w("late", "mon-fri", "23:00", "02:00", 8.0)] };
+        let c2 = LimitsCfg { default: Limits::default(), windows: vec![w("late", "mon-fri", "23:00", "02:00", 8.0)], override_: None };
         assert_eq!(active_at(&c2, 5, t(1, 0)).0, "late");
         assert_eq!(active_at(&c2, 6, t(1, 0)).0, "default");
     }

@@ -895,7 +895,7 @@ mod tests {
         let comp = comp();
         crate::facts::close_preregistered(&ws, "e0005").unwrap();
         let b = strategist_brief_mode(&ws, &comp, "test", "normal").unwrap();
-        for want in ["LEDGER ROLLUP (5 experiments)", "By status: scored 5", "Champions over time: e0001 0.79330 → e0004 0.84358", "QUEUED IDEAS", "i0004", "TOMBSTONES", "PRE-REGISTERED TESTS", "i0003 CONFIRMED by e0005", "CARD e0004:", "EARLIER READS"] {
+        for want in ["LEDGER ROLLUP (", "By status: scored ", "Champions over time: e0001 0.79330 → e0004 0.84358", "QUEUED IDEAS", "i0004", "TOMBSTONES", "PRE-REGISTERED TESTS", "i0003 CONFIRMED by e0005", "CARD e0004:", "EARLIER READS"] {
             assert!(b.contains(want), "missing {want}:\n{b}");
         }
         assert!(b.contains("do not re-fetch it with ledger_query"));

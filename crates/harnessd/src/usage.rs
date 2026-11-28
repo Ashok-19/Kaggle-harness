@@ -147,6 +147,11 @@ pub fn load_cfg() -> Result<UsageCfg> {
     Ok(c)
 }
 
+/// The config if there is one, else the defaults (never writes).
+pub fn load_cfg_or_default() -> UsageCfg {
+    store::load_json(&cfg_path()).ok().filter(|c| validate(c).is_ok()).unwrap_or_default()
+}
+
 pub fn save_cfg(c: &UsageCfg) -> Result<()> {
     validate(c)?;
     store::save_json(&cfg_path(), c)
@@ -311,6 +316,22 @@ pub fn describe(w: &Windows, cfg: &UsageCfg, now: DateTime<Utc>) -> String {
         f(&w.seven_day),
         share * 100.0
     )
+}
+
+/// Seven-day utilization and what the pacing curve allows right now (for Slack).
+pub fn pace(rl: &crate::model::RateLimit, cfg: &UsageCfg, now: DateTime<Utc>) -> (Option<f64>, Option<f64>, f64) {
+    let (_, share, _) = effective_local(cfg, now);
+    let allowed_now = rl.seven_day_resets_at.map(|r| allowed(share, cfg.floor, r - SEVEN_DAY_SECS, r, now.timestamp()));
+    (rl.seven_day, allowed_now, share)
+}
+
+/// Change the default seven-day share (`/hk usage share X`). Returns the share before.
+pub fn set_share(x: f64) -> Result<f64> {
+    let mut c = load_cfg()?;
+    let before = c.seven_day_share;
+    c.seven_day_share = x;
+    save_cfg(&c)?;
+    Ok(before)
 }
 
 #[allow(dead_code)]

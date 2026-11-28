@@ -828,6 +828,21 @@ impl Kaggle {
     }
 
     pub async fn submit(&self, competition: &str, file: &Path, message: &str) -> Result<()> {
+        // Kaggle rejects CreateSubmission (HTTP 400) for files not named like the expected
+        // submission (seen live: a content-hash-named zip). Stage it as `submission.<ext>`.
+        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("csv");
+        let staged_dir = std::env::temp_dir().join(format!("hk-submit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&staged_dir)?;
+        let staged = staged_dir.join(format!("submission.{ext}"));
+        if std::fs::hard_link(file, &staged).is_err() {
+            std::fs::copy(file, &staged).with_context(|| format!("stage {}", file.display()))?;
+        }
+        let r = self.submit_staged(competition, &staged, message).await;
+        let _ = std::fs::remove_dir_all(&staged_dir);
+        r
+    }
+
+    async fn submit_staged(&self, competition: &str, file: &Path, message: &str) -> Result<()> {
         let f = file.to_string_lossy().to_string();
         let out = self
             .exec_with(&["competitions", "submit", competition, "-f", &f, "-m", message], Duration::from_secs(300), Retry::SafeOnly)

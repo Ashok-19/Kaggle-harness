@@ -236,6 +236,11 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
             decide(ws, &g, GateStatus::Approved, data)?;
         }
         "plan_diff" => apply_plan_diff(ws, &g, "approved by user")?,
+        // A no-op gate for testing approval channels (Slack reactions).
+        "ping" => {
+            decide(ws, &g, GateStatus::Approved, g.data.clone())?;
+            println!("ping gate {id} approved");
+        }
         // Acknowledged by the user (the revocation already happened).
         "audit_review" => decide(ws, &g, GateStatus::Approved, g.data.clone())?,
         other => bail!("unknown gate kind {other}"),
@@ -500,7 +505,7 @@ pub async fn submit_finals(ws: &Ws, g: &Gate, via: &str) -> Result<Value> {
         picks.iter().map(|p| tag(p)).collect::<Vec<_>>().join(" and ")
     );
     event(ws, "finals_ready", json!({"picks": picks, "submitted": submitted, "via": via}))?;
-    notify(&format!("hk {}: SELECT YOUR FINAL SUBMISSIONS", ws.slug), &body);
+    notify_level(crate::slackfmt::Level::Ping, &format!("hk {}: select your final submissions on Kaggle", ws.slug), &body);
     println!("{body}");
     Ok(json!({"picks": picks, "submitted": submitted, "via": via, "user_must_select": true}))
 }
@@ -524,7 +529,7 @@ pub async fn entry_check(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<()> {
                 c = comp.competition
             );
             event(ws, "not_entered", json!({"error": format!("{e:#}")}))?;
-            notify(&format!("hk {}: competition not entered", ws.slug), &msg);
+            notify_level(crate::slackfmt::Level::Ping, &format!("hk {}: competition not entered", ws.slug), &msg);
             bail!("{msg}")
         }
         Err(e) => {
@@ -654,10 +659,17 @@ pub fn jobs(ws: &Ws, n: usize) -> Result<()> {
 
 // ---------- S2: notifications, plan diffs, pause ----------
 
-/// Desktop notification (best effort) plus stderr.
+/// Desktop notification (best effort) plus stderr and Slack, at the level its title implies
+/// (slackfmt::classify_title). Call sites that know their level use `notify_level`.
 pub fn notify(title: &str, body: &str) {
+    let (_, rest) = crate::slackfmt::split_title(title);
+    notify_level(crate::slackfmt::classify_title(&rest), title, body);
+}
+
+/// Ping (needs the user, ignores quiet hours), Post, or Thread (daily thread).
+pub fn notify_level(level: crate::slackfmt::Level, title: &str, body: &str) {
     eprintln!("[notify] {title}: {body}");
-    crate::wire::slack_text(format!("*{title}*\n{body}"));
+    crate::wire::slack_msg(crate::slackfmt::from_notify(level, title, body));
     let _ = std::process::Command::new("notify-send")
         .arg("--app-name=hk")
         .arg(title)
@@ -672,8 +684,8 @@ pub fn apply_plan_diff(ws: &Ws, g: &Gate, via: &str) -> Result<()> {
     store::save_json(&ws.plan_json(), &diff.proposed)?;
     decide(ws, g, GateStatus::Approved, g.data.clone())?;
     event(ws, "plan_applied", json!({"gate": g.id, "via": via}))?;
+    // Slack hears about it once, from the PlanApplied happening.
     fire(ws, &Happening::PlanApplied { gate: Some(g.id.clone()), via: via.into() });
-    notify(&format!("hk {}: plan updated", ws.slug), &diff.proposed.bet);
     Ok(())
 }
 

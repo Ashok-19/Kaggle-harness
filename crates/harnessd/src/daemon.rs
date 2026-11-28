@@ -156,7 +156,7 @@ async fn run_role(ws: &Ws, comp: &Comp, role: &str, exp: &str, prompt: String) -
     }
     if let Some(v) = &outcome.init_violation {
         ops::event(ws, "init_violation", json!({"role": role, "violation": v}))?;
-        ops::notify(&format!("hk {}: worker killed", ws.slug), &format!("{role} failed the fail-closed check: {v}"));
+        ops::notify_level(crate::slackfmt::Level::Ping, &format!("hk {}: worker killed", ws.slug), &format!("{role} failed the fail-closed check: {v}"));
     }
     Ok(RoleRun { ctx, outcome })
 }
@@ -197,17 +197,18 @@ pub async fn run_strategist_mode(ws: &Ws, reason: &str, mode: &str) -> Result<u3
             // No plan yet: nothing to drift from. Apply now and tell the user.
             store::save_json(&ws.plan_json(), &d.proposed)?;
             ops::event(ws, "plan_applied", json!({"diff": d, "via": "first plan"}))?;
+            // Slack hears about it once, from the PlanApplied happening.
             ops::fire(ws, &ops::Happening::PlanApplied { gate: None, via: "first plan".into() });
-            ops::notify(&format!("hk {}: first plan set", ws.slug), &d.proposed.bet);
         } else {
             let due = now() + CDuration::hours(PLAN_VETO_H);
+            // The gate message (with Veto / Apply now) is the one notification.
             let id = ops::open_gate(
                 ws,
                 "plan_diff",
                 &format!("Plan change (auto-applies {}): {}", due.format("%m-%d %H:%M UTC"), d.proposed.bet.chars().take(80).collect::<String>()),
                 json!({"diff": d, "due": due}),
             )?;
-            ops::notify(&format!("hk {}: plan change proposed ({id})", ws.slug), &format!("Veto with `hk gate reject {} {id}` within {PLAN_VETO_H} h", ws.slug));
+            println!("plan change proposed ({id}); veto with `hk gate reject {} {id}` within {PLAN_VETO_H} h", ws.slug);
         }
     }
     println!("strategist: {} ideas accepted", proposed.len());
@@ -457,10 +458,8 @@ async fn deadlines(ws: &Ws, comp: &Comp) -> Result<String> {
         }
         save_state(ws, &st)?;
         ops::event(ws, "phase", json!({"from": from, "to": phase, "final_deadline": fd}))?;
+        // Slack hears about it once, from the PhaseChanged happening (with the deadline).
         ops::fire(ws, &ops::Happening::PhaseChanged { from: from.clone(), to: phase.clone() });
-        if from.is_some() || phase != "explore" {
-            ops::notify(&format!("hk {}: phase {phase}", ws.slug), &format!("final deadline {}", fd.map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or("not set".into())));
-        }
     }
     for (name, dl) in [("entry", comp.entry_deadline.as_deref()), ("merger", comp.merger_deadline.as_deref())] {
         let Some(d) = dl.and_then(parse_deadline) else { continue };
@@ -507,11 +506,8 @@ async fn final_pick(ws: &Ws, comp: &Comp, fd: chrono::DateTime<chrono::Utc>) -> 
             )?;
             st.final_gate = Some(id.clone());
             save_state(ws, &st)?;
+            // The final_pick gate message (a ping with the picks and the due time) says it all.
             ops::fire(ws, &ops::Happening::FinalPicks { gate: id.clone(), picks: picks.clone(), due });
-            ops::notify(
-                &format!("hk {}: choose your 2 final submissions ({id})", ws.slug),
-                &format!("Default: {}. Approve with `hk gate approve {} {id}` or reject and pick on the website. Applied automatically at {}.", picks.join(" + "), ws.slug, due.format("%m-%d %H:%M UTC")),
-            );
             id
         }
     };
@@ -522,7 +518,7 @@ async fn final_pick(ws: &Ws, comp: &Comp, fd: chrono::DateTime<chrono::Utc>) -> 
                 Ok(data) => ops::decide(ws, &g, GateStatus::Approved, json!({"applied": "default at T-24h", "result": data, "picks": g.data["picks"]}))?,
                 Err(e) => {
                     ops::event(ws, "finals_failed", json!({"error": format!("{e:#}")}))?;
-                    ops::notify(&format!("hk {}: FINAL SUBMISSIONS FAILED", ws.slug), &format!("{e:#}. Select your finals on the website now."));
+                    ops::notify_level(crate::slackfmt::Level::Ping, &format!("hk {}: final submissions failed", ws.slug), &format!("{e:#}. Select your finals on the website now."));
                 }
             }
         }
@@ -567,13 +563,12 @@ async fn after_row(ws: &Ws, comp: &Comp, idea: Option<&Idea>, c: &step::Committe
     }
     if row.champion && still_champion && audited_ok && comp.scorer != ScorerType::LbOnly && !crate::twins::is_twin(ws, &row.exp) {
         match ops::auto_probe(ws, &row.exp).await {
-            Ok(ops::Probe::Submitted { gate, lb }) => ops::notify(
-                &format!("hk {}: new champion {} probed", ws.slug, row.exp),
-                &format!("auto LB probe ({gate}): {}", lb.map(|l| format!("LB {l:.5}")).unwrap_or("score pending".into())),
-            ),
-            Ok(ops::Probe::Gate { gate, why }) => ops::notify(
-                &format!("hk {}: new champion {}", ws.slug, row.exp),
-                &format!("LB probe needs you ({why}): `hk gate approve {} {gate}`", ws.slug),
+            // NewChampion, Submitted and LbScore already tell Slack; the gate pings by itself.
+            Ok(ops::Probe::Submitted { gate, lb }) => println!("auto LB probe ({gate}): {}", lb.map(|l| format!("LB {l:.5}")).unwrap_or("score pending".into())),
+            Ok(ops::Probe::Gate { gate, why }) => ops::notify_level(
+                crate::slackfmt::Level::Thread,
+                &format!("hk {}: LB probe of {} waits for you ({gate})", ws.slug, row.exp),
+                &why,
             ),
             Err(e) => println!("no LB probe for {}: {e:#}", row.exp),
         }
@@ -596,8 +591,8 @@ async fn after_row_objective(ws: &Ws, row: &LedgerRow, audit: bool) -> Result<()
                 // salt-specific code) also goes to the user: the verifier may need a report.
                 if !audited_ok && v.tombstone.is_some() {
                     let t = v.tombstone.clone().unwrap();
-                    let id = ops::open_gate(ws, "audit_review", &format!("audit failed {}: {}", row.exp, t.claim), json!({"exp": row.exp, "claim": t.claim, "reason": t.reason, "notes": v.notes}))?;
-                    ops::notify(&format!("hk {}: audit failed {} (gate {id})", ws.slug, row.exp), &t.reason.chars().take(300).collect::<String>());
+                    // The audit_review gate message (claim and reason) is the one notification.
+                    ops::open_gate(ws, "audit_review", &format!("audit failed {}: {}", row.exp, t.claim), json!({"exp": row.exp, "claim": t.claim, "reason": t.reason, "notes": v.notes}))?;
                 }
             }
             Ok(None) => {}
@@ -611,13 +606,11 @@ async fn after_row_objective(ws: &Ws, row: &LedgerRow, audit: bool) -> Result<()
         return Ok(());
     }
     match ops::auto_probe_objective(ws).await {
-        Ok(ops::Probe::Submitted { gate, lb }) => ops::notify(
-            &format!("hk {}: task champion {} probed", ws.slug, row.exp),
-            &format!("one-task-delta probe ({gate}): {}", lb.map(|l| format!("LB {l:.5}")).unwrap_or("score pending".into())),
-        ),
-        Ok(ops::Probe::Gate { gate, why }) => ops::notify(
-            &format!("hk {}: task champion {}", ws.slug, row.exp),
-            &format!("LB probe needs you ({why}): `hk gate approve {} {gate}`", ws.slug),
+        Ok(ops::Probe::Submitted { gate, lb }) => println!("one-task-delta probe ({gate}): {}", lb.map(|l| format!("LB {l:.5}")).unwrap_or("score pending".into())),
+        Ok(ops::Probe::Gate { gate, why }) => ops::notify_level(
+            crate::slackfmt::Level::Thread,
+            &format!("hk {}: LB probe of task champion {} waits for you ({gate})", ws.slug, row.exp),
+            &why,
         ),
         Err(e) => println!("no LB probe for {}: {e:#}", row.exp),
     }
@@ -1329,13 +1322,20 @@ pub async fn reconcile_cmd(ws: &Ws) -> Result<()> {
 pub async fn run(ws: &Ws, once: bool) -> Result<()> {
     let _lock = daemon_lock(ws)?;
     ops::event(ws, "daemon_start", json!({"pid": std::process::id(), "once": once}))?;
+    // Loop errors go to the daily thread; repeated ones (3 in a row) ping.
+    let mut errors_in_a_row = 0u32;
     loop {
         let sleep = match tick(ws).await {
-            Ok(s) => s,
+            Ok(s) => {
+                errors_in_a_row = 0;
+                s
+            }
             Err(e) => {
                 println!("tick error: {e:#}");
                 ops::event(ws, "tick_error", json!({"error": format!("{e:#}")}))?;
-                ops::notify(&format!("hk {}: loop error", ws.slug), &format!("{e:#}"));
+                errors_in_a_row += 1;
+                let level = if errors_in_a_row == 3 { crate::slackfmt::Level::Ping } else { crate::slackfmt::Level::Thread };
+                ops::notify_level(level, &format!("hk {}: loop error", ws.slug), &format!("{e:#}"));
                 if once {
                     return Err(e);
                 }
