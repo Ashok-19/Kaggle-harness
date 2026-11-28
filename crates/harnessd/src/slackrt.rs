@@ -319,6 +319,19 @@ impl Driver for SocketDriver {
     }
 }
 
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// After a suspend or an outage: reconnect Socket Mode now, or poll now when polling.
+pub fn resume_kick() {
+    socket::kick();
+    WAKE.notify_waiters();
+}
+
+/// Is this process the Slack input owner right now?
+pub fn owner_here() -> bool {
+    OwnerLock::holder(&crate::paths::hk_home()) == Some(std::process::id())
+}
+
 /// Own Slack input while this lock is held: Socket Mode if set up, else polling.
 async fn own(lock: OwnerLock, mut stop: watch::Receiver<bool>) {
     let Some(client) = Client::load() else { return };
@@ -341,6 +354,7 @@ async fn own(lock: OwnerLock, mut stop: watch::Receiver<bool>) {
             rt.poll_and_apply().await;
             tokio::select! {
                 _ = tokio::time::sleep(notify::poll_interval()) => {}
+                _ = WAKE.notified() => {}
                 _ = stop.changed() => break,
             }
             if *stop.borrow() {
@@ -401,17 +415,6 @@ pub async fn poll_once_cli() -> Result<usize> {
         rt.tick();
     }
     Ok(n)
-}
-
-/// `hk slack serve`: own Slack input in the foreground until Ctrl-C.
-pub async fn serve() -> Result<()> {
-    anyhow::ensure!(notify::configured(), "Slack is not set up: run `hk slack setup`");
-    let (tx, rx) = watch::channel(false);
-    let h = tokio::spawn(owner_loop(rx));
-    tokio::signal::ctrl_c().await?;
-    let _ = tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(10), h).await;
-    Ok(())
 }
 
 #[cfg(test)]

@@ -151,6 +151,35 @@ pub fn comp_new(comp: Comp) -> Result<Ws> {
     Ok(ws)
 }
 
+/// Kickoff (docs/serve-kickoff.md B): write the drafted contract into the workspace and open
+/// the `kickoff` gate, which replaces the `mission` gate for competitions created by `hk new`.
+/// Re-run after an edit: rewrites the files, keeps the open gate. Returns the gate id.
+pub fn kickoff_contract(ws: &Ws, comp: &Comp, mission: &str, plan: &Plan, summary: &str) -> Result<String> {
+    if let Ok(old) = load_comp(ws) {
+        if old.approved {
+            bail!("{} is already approved; edit it with `hk comp` / `hk directions`", ws.slug);
+        }
+    }
+    for d in [ws.split_dir(), ws.work_dir(), ws.raw_dir(), ws.jobs_dir(), ws.cards_dir(), ws.runs_dir()] {
+        crate::paths::ensure_dir(&d)?;
+    }
+    let first = !ws.comp_json().exists();
+    store::save_json(&ws.comp_json(), comp)?;
+    std::fs::write(ws.mission_md(), mission)?;
+    store::save_json(&ws.plan_json(), plan)?;
+    if !ws.state_json().exists() {
+        store::save_json(&ws.state_json(), &State { phase: "onboard".into(), ..Default::default() })?;
+    }
+    if first {
+        event(ws, "comp_created", json!({"competition": comp.competition, "via": "kickoff"}))?;
+    }
+    if let Some(g) = gates(ws)?.into_values().find(|g| g.kind == "kickoff" && g.status == GateStatus::Open) {
+        event(ws, "kickoff_draft_updated", json!({"gate": g.id}))?;
+        return Ok(g.id);
+    }
+    open_gate(ws, "kickoff", summary, json!({"draft": "kickoff/draft.json"}))
+}
+
 // ---------- gates ----------
 
 /// Latest row per gate id.
@@ -243,6 +272,16 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
         }
         // Acknowledged by the user (the revocation already happened).
         "audit_review" => decide(ws, &g, GateStatus::Approved, g.data.clone())?,
+        // Kickoff (hk new): approving writes the directions and seed ideas and approves the contract.
+        "kickoff" => {
+            let applied = crate::kickoff::apply_approval(ws).await?;
+            let mut data = g.data.clone();
+            data["applied"] = json!(applied);
+            decide(ws, &g, GateStatus::Approved, data)?;
+            println!("kickoff approved{}", if applied.is_empty() { String::new() } else { format!(":\n{applied}") });
+        }
+        // A user direction the auditor says was violated: acknowledged by the user.
+        "direction_drift" => decide(ws, &g, GateStatus::Approved, g.data.clone())?,
         other => bail!("unknown gate kind {other}"),
     }
     Ok(())

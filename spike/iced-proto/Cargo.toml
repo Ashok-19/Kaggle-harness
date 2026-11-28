@@ -1,0 +1,17 @@
+[package]
+name = "iced-proto"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone workspace: keeps the spike out of the main hk workspace.
+[workspace]
+
+[dependencies]
+iced = { version = "=0.14.0", default-features = false, features = ["wgpu", "crisp", "thread-pool", "x11", "markdown", "advanced", "tokio"] }
+libc = "0.2"
+env_logger = { version = "0.11", default-features = false }
+serde_json = "1"
+
+[profile.release]
+debug = 1

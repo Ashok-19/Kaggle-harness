@@ -643,6 +643,9 @@ pub struct Tombstone {
     pub reason: String,
     pub evidence: Vec<String>,
     pub source: String,
+    /// Retired (a user `avoid` direction that was retired or edited). Ignored by the gate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -680,6 +683,9 @@ pub struct Verdict {
     pub tombstone: Option<TombstoneDraft>,
     #[serde(default)]
     pub ideas: Vec<IdeaDraft>,
+    /// Per-direction drift check (P1): honoured | violated | n/a, each with an evidence id.
+    #[serde(default)]
+    pub directions: Vec<DirectionCheck>,
 }
 
 /// A proposed change to the single live plan. Applied after the veto timeout unless rejected.
@@ -994,4 +1000,77 @@ pub struct ExpAnalysis {
     /// Completed a full run (scored).
     #[serde(default)]
     pub full_run: bool,
+}
+
+// ---------- kickoff: user directions (directions.jsonl) ----------
+
+/// How a user direction is enforced (docs/serve-kickoff.md "What the kickoff produces").
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum DirClass {
+    /// Compiled into enforced settings (allowed sources, autonomy, policy).
+    Constraint,
+    /// A user tombstone, refused at the server-side idea gate.
+    Avoid,
+    /// A user idea in the reserved share.
+    Idea,
+    /// Advisory text.
+    Preference,
+}
+
+impl DirClass {
+    pub fn parse(s: &str) -> Option<DirClass> {
+        match s.trim().to_lowercase().as_str() {
+            "constraint" => Some(DirClass::Constraint),
+            "avoid" => Some(DirClass::Avoid),
+            "idea" => Some(DirClass::Idea),
+            "preference" => Some(DirClass::Preference),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DirClass::Constraint => "constraint",
+            DirClass::Avoid => "avoid",
+            DirClass::Idea => "idea",
+            DirClass::Preference => "preference",
+        }
+    }
+}
+
+/// One user direction. `text` is the user's words, verbatim; the model only classifies it.
+/// Append-only; the latest row per id wins. Agents never write this file.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct UserDirection {
+    /// "D1", "D2", ...
+    pub id: String,
+    pub ts: DateTime<Utc>,
+    pub text: String,
+    pub class: DirClass,
+    /// active | retired
+    pub status: String,
+    /// How it is enforced, in words (shown on the approval screen and in prompts).
+    pub enforcement: String,
+    /// Constraint: the compiled settings. Avoid: `{"terms": [...]}` used for matching.
+    #[serde(default)]
+    pub compiled: Value,
+    /// Avoid: the user tombstone id. Idea: the user idea id.
+    #[serde(default)]
+    pub link: Option<String>,
+    /// kickoff | cli | slack | app
+    #[serde(default)]
+    pub source: String,
+    /// Preference escalated as stale (no linked idea or experiment after 7 days).
+    #[serde(default)]
+    pub escalated: bool,
+}
+
+/// Auditor drift check for one direction.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DirectionCheck {
+    pub id: String,
+    /// honoured | violated | n/a
+    pub status: String,
+    #[serde(default)]
+    pub evidence: String,
 }

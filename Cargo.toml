@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/harnessd"]
+members = ["crates/harnessd", "crates/hk-proto"]
 
 [profile.release]
 opt-level = 3

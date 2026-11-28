@@ -61,6 +61,12 @@ pub struct LimitsCfg {
     /// A temporary override (`/hk limits <profile> for 2h`), honoured until it expires.
     #[serde(default, rename = "override", skip_serializing_if = "Option::is_none")]
     pub override_: Option<Override>,
+    /// On battery (every `/sys/class/power_supply/AC*/online` is 0): these limits, or when
+    /// unset a derived profile (half the default CPUs, no GPU). `battery_off` disables it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery: Option<Limits>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub battery_off: bool,
 }
 
 /// A temporary limits override. Raising limits through it needs a confirmation (Slack).
@@ -117,6 +123,9 @@ fn validate_limits(l: &Limits, what: &str) -> Result<()> {
 
 pub fn validate(c: &LimitsCfg) -> Result<()> {
     validate_limits(&c.default, "default")?;
+    if let Some(b) = &c.battery {
+        validate_limits(b, "battery")?;
+    }
     if let Some(o) = &c.override_ {
         validate_limits(&o.limits, "override")?;
     }
@@ -195,9 +204,56 @@ pub fn active_at(c: &LimitsCfg, wd: u32, t: NaiveTime) -> (String, Limits) {
     ("default".into(), c.default.clone())
 }
 
-/// The profile in force now: an unexpired override first, then the time windows.
+/// The profile in force now: an unexpired override first, then the battery profile when the
+/// laptop runs on battery, then the time windows.
 pub fn active_now(c: &LimitsCfg) -> (String, Limits) {
-    active_at_time(c, chrono::Utc::now())
+    active_with_power(c, chrono::Utc::now(), on_battery(&power_supply_dir()))
+}
+
+pub fn power_supply_dir() -> PathBuf {
+    std::env::var_os("HK_POWER_SUPPLY").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/sys/class/power_supply"))
+}
+
+/// True when at least one mains adapter (`AC*`, `ADP*`, or type "Mains") exists and none is
+/// online. A desktop without adapters is never "on battery".
+pub fn on_battery(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    let mut seen = false;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let p = e.path();
+        let mains = name.starts_with("AC") || name.starts_with("ADP") || std::fs::read_to_string(p.join("type")).map(|t| t.trim() == "Mains").unwrap_or(false);
+        if !mains {
+            continue;
+        }
+        match std::fs::read_to_string(p.join("online")) {
+            Ok(v) => {
+                seen = true;
+                if v.trim() == "1" {
+                    return false;
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+    seen
+}
+
+/// The battery profile in force (explicit, or derived from the default).
+pub fn battery_limits(c: &LimitsCfg) -> Limits {
+    c.battery.clone().unwrap_or_else(|| {
+        let mut l = c.default.clone();
+        l.cpus = (l.cpus / 2.0).max(1.0).min(l.cpus);
+        l.gpu = false;
+        l
+    })
+}
+
+pub fn active_with_power(c: &LimitsCfg, now: chrono::DateTime<chrono::Utc>, battery: bool) -> (String, Limits) {
+    if c.override_.as_ref().map(|o| o.expires_at > now).unwrap_or(false) || !battery || c.battery_off {
+        return active_at_time(c, now);
+    }
+    ("battery".into(), battery_limits(c))
 }
 
 pub fn active_at_time(c: &LimitsCfg, now: chrono::DateTime<chrono::Utc>) -> (String, Limits) {
@@ -213,6 +269,9 @@ pub fn active_at_time(c: &LimitsCfg, now: chrono::DateTime<chrono::Utc>) -> (Str
 pub fn profile(c: &LimitsCfg, name: &str) -> Option<Limits> {
     if name == "default" {
         return Some(c.default.clone());
+    }
+    if name == "battery" {
+        return Some(battery_limits(c));
     }
     c.windows.iter().find(|w| w.name == name).map(|w| w.limits.clone())
 }
@@ -461,7 +520,7 @@ mod tests {
     fn override_wins_until_it_expires() {
         let now = chrono::Utc::now();
         let low = Limits { cpus: 1.0, gpu: false, ..Limits::default() };
-        let mut c = LimitsCfg { default: Limits::default(), windows: vec![], override_: None };
+        let mut c = LimitsCfg { default: Limits::default(), windows: vec![], override_: None, ..Default::default() };
         assert_eq!(active_at_time(&c, now).0, "default");
         c.override_ = Some(Override { profile: Some("quiet".into()), limits: low.clone(), expires_at: now + chrono::Duration::hours(2), set_via: "slack".into() });
         let (n, l) = active_at_time(&c, now);
@@ -506,6 +565,7 @@ mod tests {
             default: Limits::default(),
             windows: vec![w("night", "", "23:00", "08:00", 12.0), w("work", "mon-fri", "09:00", "18:00", 2.0)],
             override_: None,
+            ..Default::default()
         };
         assert_eq!(active_at(&c, 2, t(23, 30)).0, "night");
         assert_eq!(active_at(&c, 2, t(7, 59)).0, "night");
@@ -513,7 +573,7 @@ mod tests {
         assert_eq!(active_at(&c, 0, t(10, 0)).0, "work");
         assert_eq!(active_at(&c, 5, t(10, 0)).0, "default"); // Saturday
         // Weekday-only window crossing midnight: Friday 23:00-Saturday 02:00 counts, Saturday night doesn't.
-        let c2 = LimitsCfg { default: Limits::default(), windows: vec![w("late", "mon-fri", "23:00", "02:00", 8.0)], override_: None };
+        let c2 = LimitsCfg { default: Limits::default(), windows: vec![w("late", "mon-fri", "23:00", "02:00", 8.0)], override_: None, ..Default::default() };
         assert_eq!(active_at(&c2, 5, t(1, 0)).0, "late");
         assert_eq!(active_at(&c2, 6, t(1, 0)).0, "default");
     }
@@ -540,6 +600,52 @@ mod tests {
         c.default.cpus = 2.0;
         c.windows.push(w("bad", "", "25:00", "08:00", 2.0));
         assert!(validate(&c).is_err());
+    }
+
+    #[test]
+    fn battery_profile_switches_on_ac_state() {
+        let d = tempfile::tempdir().unwrap();
+        let ps = d.path();
+        let set_ac = |v: &str| {
+            std::fs::create_dir_all(ps.join("AC0")).unwrap();
+            std::fs::write(ps.join("AC0/online"), v).unwrap();
+        };
+        // A desktop without adapters is never on battery.
+        assert!(!on_battery(ps));
+        std::fs::create_dir_all(ps.join("BAT0")).unwrap();
+        std::fs::write(ps.join("BAT0/type"), "Battery\n").unwrap();
+        assert!(!on_battery(ps));
+        set_ac("1\n");
+        assert!(!on_battery(ps));
+        set_ac("0\n");
+        assert!(on_battery(ps));
+        // A second adapter online wins.
+        std::fs::create_dir_all(ps.join("ADP1")).unwrap();
+        std::fs::write(ps.join("ADP1/online"), "1").unwrap();
+        assert!(!on_battery(ps));
+        std::fs::write(ps.join("ADP1/online"), "0").unwrap();
+        assert!(on_battery(ps));
+
+        let now = chrono::Utc::now();
+        let mut c = LimitsCfg::default();
+        assert_eq!(active_with_power(&c, now, false).0, "default");
+        let (n, l) = active_with_power(&c, now, true);
+        assert_eq!(n, "battery");
+        assert!(!l.gpu && l.cpus == 2.0, "derived: half the CPUs, no GPU: {l:?}");
+        c.battery = Some(Limits { cpus: 1.0, ..Limits::default() });
+        assert_eq!(active_with_power(&c, now, true).1.cpus, 1.0);
+        assert_eq!(profile(&c, "battery").unwrap().cpus, 1.0);
+        c.battery_off = true;
+        assert_eq!(active_with_power(&c, now, true).0, "default");
+        c.battery_off = false;
+        // An explicit override beats the battery profile.
+        c.override_ = Some(Override { profile: None, limits: Limits { cpus: 3.0, ..Limits::default() }, expires_at: now + chrono::Duration::hours(1), set_via: "cli".into() });
+        assert_eq!(active_with_power(&c, now, true).1.cpus, 3.0);
+        // Serialized config stays backward compatible.
+        let j = serde_json::to_string(&LimitsCfg::default()).unwrap();
+        assert!(!j.contains("battery"), "{j}");
+        let back: LimitsCfg = serde_json::from_str(r#"{"default":{"cpus":4.0,"memory_gb":4.0,"gpu":true,"gpu_mem_mb":3072,"tasks":512,"work_disk_gb":2.0,"tmp_mb":1024},"windows":[]}"#).unwrap();
+        assert!(back.battery.is_none() && !back.battery_off);
     }
 }
 

@@ -1,0 +1,12 @@
+[package]
+name = "hk-ui"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Reusable iced 0.14 widgets for the hk desktop app: selectable markdown transcript, virtual list, streaming tail."
+
+[dependencies]
+# iced is pinned exactly: hk-ui draws raw cosmic-text buffers through iced_graphics,
+# whose API is not covered by semver guarantees.
+iced = { version = "=0.14.0", default-features = false, features = ["advanced", "wgpu", "x11", "crisp"] }
+pulldown-cmark = { version = "0.13", default-features = false }

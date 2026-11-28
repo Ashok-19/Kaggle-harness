@@ -176,7 +176,12 @@ fn all_defs() -> Vec<Value> {
                     "claim": {"type": "string"}, "reason": {"type": "string"}
                 }, "required": ["claim", "reason"], "additionalProperties": false, "description": "A falsified claim, only with evidence."},
                 "ideas": {"type": "array", "maxItems": 5, "items": idea_draft_schema()},
-                "facts": {"type": "array", "maxItems": 5, "items": crate::facts::draft_schema(), "description": "Up to 5 facts later runs can rely on; each number must appear in the cited evidence."}
+                "facts": {"type": "array", "maxItems": 5, "items": crate::facts::draft_schema(), "description": "Up to 5 facts later runs can rely on; each number must appear in the cited evidence."},
+                "directions": {"type": "array", "maxItems": 12, "description": "Drift check: one entry per user direction (D-id) in your system prompt.", "items": {"type": "object", "properties": {
+                    "id": {"type": "string", "description": "Direction id, e.g. D2."},
+                    "status": {"type": "string", "enum": ["honoured", "violated", "n/a"]},
+                    "evidence": {"type": "string", "maxLength": 300, "description": "Evidence id: exp id, file:line or card field. Required unless n/a."}
+                }, "required": ["id", "status"], "additionalProperties": false}}
             }, "required": ["verdict", "leakage", "claims_ok", "notes"], "additionalProperties": false}
         }),
         json!({
@@ -896,7 +901,14 @@ fn verdict_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
             }
         };
         let ideas = parse_drafts(args, "ideas", 0, 5)?;
-        Ok(crate::model::Verdict { exp: exp.into(), verdict, leakage, claims_ok, notes, tombstone, ideas })
+        let directions = match args.get("directions") {
+            None | Some(Value::Null) => vec![],
+            Some(v) => serde_json::from_value::<Vec<crate::model::DirectionCheck>>(v.clone()).map_err(|e| format!("directions: each entry needs id and status (honoured|violated|n/a): {e}"))?,
+        };
+        if directions.len() > 12 {
+            return Err("directions: at most 12 entries".into());
+        }
+        Ok(crate::model::Verdict { exp: exp.into(), verdict, leakage, claims_ok, notes, tombstone, ideas, directions })
     }
     // Facts are validated before anything is recorded, then each goes through facts::propose.
     let drafts = match crate::facts::parse_drafts(args.get("facts"), crate::facts::MAX_FACTS_PER_VERDICT) {
@@ -905,11 +917,14 @@ fn verdict_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
     };
     match inner(&ctx.exp, args) {
         Ok(v) => {
+            // Per-direction drift check (P1): a violation opens a gate and pings the user.
+            let dir_lines = if v.directions.is_empty() { vec![] } else { crate::directions::record_checks(&ctx.ws, &ctx.exp, &v.directions)? };
             *ctx.verdict.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
-            if drafts.is_empty() {
+            if drafts.is_empty() && dir_lines.is_empty() {
                 return Ok((true, "recorded".into()));
             }
             let mut lines = vec!["recorded".to_string()];
+            lines.extend(dir_lines.into_iter().map(|l| format!("direction {l}")));
             for (i, d) in drafts.into_iter().enumerate() {
                 match crate::facts::propose(&ctx.ws, d, "auditor") {
                     Ok(crate::facts::Proposal::Accepted(f)) => {
@@ -1521,6 +1536,32 @@ mod tests {
                 assert!(!names(role).iter().any(|n| n == "goal_line" || n == "goal_block"));
             }
         }
+    }
+
+    #[test]
+    fn verdict_drift_check_per_direction() {
+        let (_h, au) = ctx_for("auditor", "e0003");
+        crate::store::save_json(&au.ws.comp_json(), &comp()).unwrap();
+        crate::directions::add(&au.ws, "No neural networks.", DirClass::Avoid, json!({"terms": ["neural network"]}), "kickoff").unwrap();
+        crate::directions::add(&au.ws, "Prefer explainable models.", DirClass::Preference, Value::Null, "kickoff").unwrap();
+        let base = json!({"verdict": "flag", "leakage": "none", "claims_ok": true, "notes": "uses an MLP"});
+        let mut a = base.clone();
+        a["directions"] = json!([{"id": "D1", "status": "violated", "evidence": "e0003 solution.py:14 MLPClassifier"}, {"id": "D2", "status": "honoured", "evidence": "e0003 card"}]);
+        let (ok, m) = dispatch(&au, "verdict_submit", &a);
+        assert!(ok && m.contains("direction D1: violated recorded") && m.contains("D2: honoured"), "{m}");
+        assert_eq!(au.verdict.lock().unwrap().as_ref().unwrap().directions.len(), 2);
+        let g = crate::ops::gates(&au.ws).unwrap();
+        assert!(g.values().any(|g| g.kind == "direction_drift" && g.data["direction"] == "D1"));
+        let mut bad = base.clone();
+        bad["directions"] = json!([{"id": "D1", "status": "maybe"}]);
+        let (ok, m) = dispatch(&au, "verdict_submit", &bad);
+        assert!(ok && m.contains("status must be"), "{m}");
+        bad["directions"] = json!([{"status": "honoured"}]);
+        let (ok, m) = dispatch(&au, "verdict_submit", &bad);
+        assert!(!ok && m.contains("directions"), "{m}");
+        // Without directions: unchanged reply.
+        let (ok, m) = dispatch(&au, "verdict_submit", &base);
+        assert!(ok && m == "recorded", "{m}");
     }
 
     #[test]

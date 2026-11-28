@@ -104,6 +104,28 @@ pub const ENV_FORCED: &[(&str, &str)] = &[
     ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1"),
 ];
 
+/// The `hk` binary workers run as their MCP server and hooks, resolved once per process to the
+/// real (versioned) path, so a later upgrade that repoints `~/.local/bin/hk` never changes the
+/// binary under a running supervisor's workers.
+static HOOK_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Resolve and pin `hook_exe` now (the supervisor calls this at startup).
+pub fn pin_hook_exe() -> anyhow::Result<PathBuf> {
+    if let Some(p) = HOOK_EXE.get() {
+        return Ok(p.clone());
+    }
+    let exe = std::env::current_exe()?;
+    let s = exe.to_string_lossy().to_string();
+    anyhow::ensure!(!s.ends_with(" (deleted)"), "the running hk binary was replaced on disk ({s}); restart it");
+    let real = std::fs::canonicalize(&exe).unwrap_or(exe);
+    Ok(HOOK_EXE.get_or_init(|| real).clone())
+}
+
+/// The pinned `hook_exe` (pinned on first use).
+pub fn hook_exe() -> anyhow::Result<PathBuf> {
+    pin_hook_exe()
+}
+
 /// Hook events wired to `<hook_exe> hook goal`.
 pub const HOOK_EVENTS: &[&str] = &["UserPromptSubmit", "PostToolUse", "SessionStart"];
 

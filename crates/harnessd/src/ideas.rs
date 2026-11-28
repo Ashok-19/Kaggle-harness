@@ -146,6 +146,15 @@ pub fn gate_check(ws: &Ws, draft: &IdeaDraft, source: IdeaSource) -> Result<Opti
             return Ok(Some(Rejection { reason: format!("public code: {r}"), evidence: vec![] }));
         }
     }
+    // The user's own `avoid` directions: refused for every proposer but the user.
+    if source != IdeaSource::User {
+        if let Some((t, term)) = user_avoid_match(ws, draft)? {
+            return Ok(Some(Rejection {
+                reason: format!("refused by the user's direction (user direction {}, tombstone {}: \"{}\"): matches \"{term}\"", t.reason.trim_start_matches("user direction ").trim_end_matches(": avoid"), t.id, short(&t.claim, 120)),
+                evidence: vec![format!("{}: {}", t.id, t.claim)],
+            }));
+        }
+    }
     // Harness ideas (ablation-first) are generated per champion; similarity checks don't apply.
     if source == IdeaSource::Harness {
         return Ok(None);
@@ -201,7 +210,12 @@ pub fn add(ws: &Ws, draft: IdeaDraft, source: IdeaSource) -> Result<std::result:
     let mut deadline = None;
     if source == IdeaSource::User {
         deadline = Some(ts + Duration::hours(USER_IDEA_DEADLINE_H));
-        let m = tombstone_matches(ws, &draft)?;
+        let mut m = tombstone_matches(ws, &draft)?;
+        if let Some((t, _)) = user_avoid_match(ws, &draft)? {
+            if !m.iter().any(|(x, _)| x.id == t.id) {
+                m.push((t, 1.0));
+            }
+        }
         if !m.is_empty() {
             let parts: Vec<String> = m.iter().map(|(t, _)| format!("matches {}: {}", t.id, short(&t.claim, 120))).collect();
             reason = Some(format!("warning: {}", parts.join("; ")));
@@ -253,13 +267,35 @@ pub fn overdue_user_ideas(ws: &Ws, now: DateTime<Utc>) -> Result<Vec<Idea>> {
         .collect())
 }
 
+/// Active tombstones (latest row per id; retired ones left out).
 pub fn tombstones(ws: &Ws) -> Result<Vec<Tombstone>> {
+    Ok(tombstones_all(ws)?.into_iter().filter(|t| !t.retired).collect())
+}
+
+/// Every tombstone, retired ones included (latest row per id).
+pub fn tombstones_all(ws: &Ws) -> Result<Vec<Tombstone>> {
     let rows: Vec<Tombstone> = store::read_jsonl(&tombstones_path(ws))?;
     let mut m: BTreeMap<String, Tombstone> = BTreeMap::new();
     for r in rows {
         m.insert(r.id.clone(), r);
     }
     Ok(m.into_values().collect())
+}
+
+/// A user `avoid` tombstone (source "user") whose match term is wholly contained in the draft's
+/// text or mechanism: (tombstone, term). Terms are stored as `term:<phrase>` evidence entries.
+pub fn user_avoid_match(ws: &Ws, draft: &IdeaDraft) -> Result<Option<(Tombstone, String)>> {
+    let dt = draft_tokens(draft);
+    for t in tombstones(ws)?.into_iter().filter(|t| t.source == "user") {
+        let terms: Vec<String> = t.evidence.iter().filter_map(|e| e.strip_prefix("term:")).map(String::from).collect();
+        for term in terms {
+            let tt = tokens(&term);
+            if !tt.is_empty() && tt.is_subset(&dt) {
+                return Ok(Some((t, term)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub fn add_tombstone(ws: &Ws, claim: &str, reason: &str, evidence: Vec<String>, source: &str) -> Result<Tombstone> {
@@ -271,6 +307,7 @@ pub fn add_tombstone(ws: &Ws, claim: &str, reason: &str, evidence: Vec<String>, 
         reason: reason.to_string(),
         evidence,
         source: source.to_string(),
+        retired: false,
     };
     store::append_jsonl(&tombstones_path(ws), &t)?;
     Ok(t)

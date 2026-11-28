@@ -20,6 +20,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Loop output is tagged with the competition slug when it runs under the supervisor
+/// (one journal for every competition): this shadows `println!` in this module.
+macro_rules! println {
+    ($($t:tt)*) => { ::std::println!("{}{}", crate::serve::tag(), format_args!($($t)*)) };
+}
+
 const STRATEGIST_TOOLS: &[&str] = &["WebSearch", "WebFetch"];
 const STRATEGIST_MCP: &[&str] = &[
     "goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list",
@@ -44,12 +50,35 @@ fn save_state(ws: &Ws, st: &State) -> Result<()> {
 
 // ---------- global worker slots (cross-competition cap) ----------
 
-pub struct Slot(PathBuf);
+/// A claude slot: a permit of the in-process FIFO semaphore (fair across the supervisor's
+/// competitions) plus one of the cross-process slot files (dev tools still count).
+pub struct Slot(PathBuf, #[allow(dead_code)] tokio::sync::OwnedSemaphorePermit);
 
 impl Drop for Slot {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+fn slot_sem() -> Arc<tokio::sync::Semaphore> {
+    static S: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(CLAUDE_SLOTS))).clone()
+}
+
+static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stop dispatching: no new claude worker starts in this process (shutdown and drain).
+pub fn set_stopping(on: bool) {
+    STOPPING.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn stopping() -> bool {
+    STOPPING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// (claude slots in use in this process, total).
+pub fn slots_in_use() -> (usize, usize) {
+    (CLAUDE_SLOTS - slot_sem().available_permits(), CLAUDE_SLOTS)
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -58,10 +87,18 @@ fn pid_alive(pid: u32) -> bool {
 
 /// Take one of CLAUDE_SLOTS lock files (O_EXCL create; stale locks of dead pids are reclaimed).
 pub async fn acquire_slot() -> Result<Slot> {
+    if stopping() {
+        bail!("the supervisor is stopping: no new workers");
+    }
+    let permit = slot_sem().acquire_owned().await?;
+    if stopping() {
+        bail!("the supervisor is stopping: no new workers");
+    }
     let dir = paths::hk_home().join("locks");
     paths::ensure_dir(&dir)?;
     let mut waited = false;
     loop {
+        crate::serve::beat();
         for i in 0..CLAUDE_SLOTS {
             let p = dir.join(format!("claude-slot-{i}.lock"));
             if let Ok(s) = std::fs::read_to_string(&p) {
@@ -74,14 +111,17 @@ pub async fn acquire_slot() -> Result<Slot> {
             if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
                 use std::io::Write;
                 let _ = write!(f, "{}", std::process::id());
-                return Ok(Slot(p));
+                return Ok(Slot(p, permit));
             }
         }
         if !waited {
-            println!("all {CLAUDE_SLOTS} claude slots busy; waiting");
+            println!("all {CLAUDE_SLOTS} claude slots busy (other hk processes); waiting");
             waited = true;
         }
         tokio::time::sleep(Duration::from_secs(30)).await;
+        if stopping() {
+            bail!("the supervisor is stopping: no new workers");
+        }
     }
 }
 
@@ -140,7 +180,7 @@ async fn run_role(ws: &Ws, comp: &Comp, role: &str, exp: &str, prompt: String) -
         resume: None,
         run_dir,
         timeout: Duration::from_secs(40 * 60),
-        hook_exe: std::env::current_exe()?,
+        hook_exe: crate::engine::hook_exe()?,
         limits: None,
     };
     let _slot = acquire_slot().await?;
@@ -1302,6 +1342,9 @@ fn daemon_lock(ws: &Ws) -> Result<DaemonLock> {
     let p = ws.root.join("daemon.lock");
     if let Some(pid) = std::fs::read_to_string(&p).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
         if pid != std::process::id() && pid_alive(pid) {
+            if crate::serve::supervisor_pid() == Some(pid) {
+                bail!("the supervisor (hk serve, pid {pid}) runs {}; pause it there (`hk comp pause {}`) or `hk stop` first", ws.slug, ws.slug);
+            }
             bail!("another hk loop (pid {pid}) is running for {}", ws.slug);
         }
     }
@@ -1320,22 +1363,71 @@ pub async fn reconcile_cmd(ws: &Ws) -> Result<()> {
 }
 
 pub async fn run(ws: &Ws, once: bool) -> Result<()> {
+    run_with(ws, once, LoopCtl::default()).await
+}
+
+/// What a supervisor hands its loops: a stop signal (checked between ticks), a wake signal
+/// (cuts a sleep short: resume from suspend, a gate decided) and a heartbeat (monotonic
+/// seconds, `serve::mono_secs`, of the last activity, or of the planned wake-up while sleeping).
+#[derive(Clone, Default)]
+pub struct LoopCtl {
+    pub stop: Option<tokio::sync::watch::Receiver<bool>>,
+    pub wake: Option<Arc<tokio::sync::Notify>>,
+    pub beat: Option<Arc<std::sync::atomic::AtomicI64>>,
+}
+
+impl LoopCtl {
+    fn stopped(&self) -> bool {
+        self.stop.as_ref().map(|s| *s.borrow()).unwrap_or(false) || (self.stop.is_some() && stopping())
+    }
+
+    fn beat_at(&self, t: i64) {
+        if let Some(b) = &self.beat {
+            b.store(t, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    async fn sleep(&self, secs: u64) {
+        let mut stop = self.stop.clone();
+        let wake = self.wake.clone();
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+            _ = async { match &mut stop { Some(s) => { let _ = s.changed().await; } None => std::future::pending().await } } => {}
+            _ = async { match &wake { Some(w) => w.notified().await, None => std::future::pending().await } } => {}
+        }
+    }
+}
+
+pub async fn run_with(ws: &Ws, once: bool, ctl: LoopCtl) -> Result<()> {
     let _lock = daemon_lock(ws)?;
-    ops::event(ws, "daemon_start", json!({"pid": std::process::id(), "once": once}))?;
+    ops::event(ws, "daemon_start", json!({"pid": std::process::id(), "once": once, "supervised": ctl.stop.is_some()}))?;
     // Loop errors go to the daily thread; repeated ones (3 in a row) ping.
     let mut errors_in_a_row = 0u32;
     loop {
+        if ctl.stopped() {
+            ops::event(ws, "daemon_stop", json!({"pid": std::process::id()}))?;
+            return Ok(());
+        }
+        ctl.beat_at(crate::serve::mono_secs());
         let sleep = match tick(ws).await {
             Ok(s) => {
                 errors_in_a_row = 0;
                 s
             }
             Err(e) => {
-                println!("tick error: {e:#}");
-                ops::event(ws, "tick_error", json!({"error": format!("{e:#}")}))?;
+                let text = format!("{e:#}");
+                println!("tick error: {text}");
+                ops::event(ws, "tick_error", json!({"error": text}))?;
+                // Expired credentials: pause this competition and ping; the service stays up.
+                if ctl.stop.is_some() {
+                    if let Some(which) = crate::serve::auth_failure(&text) {
+                        crate::serve::auth_pause(ws, which, &text)?;
+                        return Ok(());
+                    }
+                }
                 errors_in_a_row += 1;
                 let level = if errors_in_a_row == 3 { crate::slackfmt::Level::Ping } else { crate::slackfmt::Level::Thread };
-                ops::notify_level(level, &format!("hk {}: loop error", ws.slug), &format!("{e:#}"));
+                ops::notify_level(level, &format!("hk {}: loop error", ws.slug), &text);
                 if once {
                     return Err(e);
                 }
@@ -1345,8 +1437,9 @@ pub async fn run(ws: &Ws, once: bool) -> Result<()> {
         if once {
             return Ok(());
         }
-        if sleep > 0 {
-            tokio::time::sleep(Duration::from_secs(sleep)).await;
+        ctl.beat_at(crate::serve::mono_secs() + sleep as i64);
+        if sleep > 0 && !ctl.stopped() {
+            ctl.sleep(sleep).await;
         }
     }
 }

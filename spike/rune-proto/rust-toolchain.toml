@@ -1,0 +1,3 @@
+[toolchain]
+# Rune (and opencode-rune) pin 1.99.1.
+channel = "1.99.1"

@@ -9,6 +9,10 @@
 //! - `HK_RETRY_SCHEDULE`: comma list of seconds between transient-error retries.
 //! - `HK_KAGGLE_BIN`: path of the kaggle executable (default `kaggle`).
 //! - `KAGGLE_USERNAME` / `KAGGLE_CONFIG_DIR`: account lookup (else `~/.kaggle/kaggle.json`).
+//! - `HK_KAGGLE_GPU_SESSIONS` / `HK_KAGGLE_CPU_SESSIONS`: the session governor's caps (2 / 4).
+//!
+//! Every client in a process shares one CLI-call semaphore and one session governor, so the
+//! supervisor's competitions together never run more than the caps of kernels at once.
 
 use anyhow::{anyhow, bail, Context, Result};
 use regex::Regex;
@@ -478,6 +482,99 @@ enum Retry {
     SafeOnly,
 }
 
+// ---------- the shared session governor ----------
+
+/// Caps concurrent Kaggle kernel sessions per process (GPU <= 2, CPU <= N), across every
+/// competition. A session is taken (FIFO) before a push and held under the kernel ref until the
+/// kernel is seen terminal, collected, or its timeout passes.
+pub struct Governor {
+    gpu: Arc<Semaphore>,
+    cpu: Arc<Semaphore>,
+    pub gpu_cap: usize,
+    pub cpu_cap: usize,
+    held: Mutex<HashMap<String, (tokio::sync::OwnedSemaphorePermit, Accel, Instant)>>,
+}
+
+/// A session taken but not yet registered under a kernel ref (dropping it gives it back).
+pub struct Session {
+    permit: tokio::sync::OwnedSemaphorePermit,
+    accel: Accel,
+}
+
+impl Governor {
+    pub fn new(gpu_cap: usize, cpu_cap: usize) -> Governor {
+        Governor {
+            gpu: Arc::new(Semaphore::new(gpu_cap)),
+            cpu: Arc::new(Semaphore::new(cpu_cap)),
+            gpu_cap,
+            cpu_cap,
+            held: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn sem(&self, a: Accel) -> &Arc<Semaphore> {
+        if a == Accel::Cpu { &self.cpu } else { &self.gpu }
+    }
+
+    /// Wait (FIFO) for a session of this kind.
+    pub async fn acquire(&self, accel: Accel) -> Session {
+        self.expire();
+        let permit = self.sem(accel).clone().acquire_owned().await.expect("governor semaphore closed");
+        Session { permit, accel }
+    }
+
+    /// Hold the session under `kref` until `release(kref)` or `ttl`.
+    pub fn hold(&self, kref: &str, s: Session, ttl: Duration) {
+        self.held.lock().unwrap().insert(kref.to_string(), (s.permit, s.accel, Instant::now() + ttl));
+    }
+
+    pub fn release(&self, kref: &str) -> bool {
+        self.held.lock().unwrap().remove(kref).is_some()
+    }
+
+    /// Drop sessions past their ttl (a kernel nobody collected).
+    pub fn expire(&self) {
+        let now = Instant::now();
+        self.held.lock().unwrap().retain(|_, v| v.2 > now);
+    }
+
+    /// (gpu in use, cpu in use).
+    pub fn in_use(&self) -> (usize, usize) {
+        (self.gpu_cap - self.gpu.available_permits(), self.cpu_cap - self.cpu.available_permits())
+    }
+
+    pub fn held_refs(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.held.lock().unwrap().keys().cloned().collect();
+        v.sort();
+        v
+    }
+}
+
+fn env_usize(k: &str, d: usize) -> usize {
+    std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).filter(|n: &usize| *n > 0).unwrap_or(d)
+}
+
+/// The process-wide governor.
+pub fn governor() -> &'static Governor {
+    static G: std::sync::OnceLock<Governor> = std::sync::OnceLock::new();
+    G.get_or_init(|| Governor::new(env_usize("HK_KAGGLE_GPU_SESSIONS", 2), env_usize("HK_KAGGLE_CPU_SESSIONS", 4)))
+}
+
+/// The process-wide CLI-call semaphore.
+fn call_sem() -> Arc<Semaphore> {
+    static S: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Arc::new(Semaphore::new(4))).clone()
+}
+
+/// Releases a kernel's session when a collect ends, however it ends.
+struct ReleaseOnDrop<'a>(&'a str);
+
+impl Drop for ReleaseOnDrop<'_> {
+    fn drop(&mut self) {
+        governor().release(self.0);
+    }
+}
+
 struct ExecOut {
     stdout: String,
     stderr: String,
@@ -510,7 +607,7 @@ impl Kaggle {
         Kaggle {
             username,
             bin: std::env::var("HK_KAGGLE_BIN").unwrap_or_else(|_| "kaggle".to_string()),
-            sem: Arc::new(Semaphore::new(2)),
+            sem: call_sem(),
             call_timeout: Duration::from_secs(180),
             backoff: parse_schedule("HK_RETRY_SCHEDULE", &[5, 15, 45, 120, 120]),
             images: Mutex::new(HashMap::new()),
@@ -556,6 +653,7 @@ impl Kaggle {
 
     async fn exec_once(&self, args: &[&str], timeout: Duration) -> std::result::Result<ExecOut, KError> {
         let _permit = self.sem.acquire().await.map_err(|e| KError::Permanent(e.to_string()))?;
+        crate::serve::beat();
         let mut cmd = tokio::process::Command::new(&self.bin);
         cmd.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
         let fut = cmd.output();
@@ -595,6 +693,8 @@ impl Kaggle {
         let meta = build_metadata(&self.username, spec);
         std::fs::write(build_dir.join("kernel-metadata.json"), serde_json::to_string_pretty(&meta)?)?;
         let kref = format!("{}/{}", self.username, spec.slug);
+        // A session of the shared governor, before anything reaches Kaggle.
+        let session = governor().acquire(spec.accel).await;
 
         let dir = build_dir.to_string_lossy().to_string();
         let mut args: Vec<String> = vec!["kernels".into(), "push".into(), "-p".into(), dir];
@@ -647,6 +747,9 @@ impl Kaggle {
         if let Some(i) = &image {
             self.images.lock().unwrap().insert(kref.clone(), i.clone());
         }
+        // Kaggle's hard limit is 12 h; a kernel nobody collects frees its session after that.
+        let ttl = Duration::from_secs(kernel_timeout.unwrap_or(12 * 3600) + 3600);
+        governor().hold(&kref, session, ttl);
         Ok((kref, image))
     }
 
@@ -655,7 +758,12 @@ impl Kaggle {
         let out = self.exec(&["kernels", "status", kernel_ref]).await?;
         let text = format!("{}\n{}", out.stdout, out.stderr);
         match parse_status(&text) {
-            Some(s) => Ok(s),
+            Some(s) => {
+                if s.is_terminal() {
+                    governor().release(kernel_ref);
+                }
+                Ok(s)
+            }
             None => match classify_failure(&text) {
                 FailClass::Transient => Err(KError::Transient(tail(text.trim(), 300)).into()),
                 FailClass::Permanent => Ok(KStatus::Unknown(tail(text.trim(), 200))),
@@ -785,6 +893,7 @@ impl Kaggle {
 
     /// wait + output for an already pushed kernel (also used to re-attach after a restart).
     pub async fn collect(&self, kref: &str, out_dir: &Path, timeout: Duration, allow: &[&str]) -> Result<JobOutcome> {
+        let _release = ReleaseOnDrop(kref);
         let t0 = Instant::now();
         // Already finished (e.g. it completed while the harness was down): no initial sleep.
         let status = match self.status(kref).await {
@@ -809,6 +918,8 @@ impl Kaggle {
     pub async fn run(&self, spec: &JobSpec, build_dir: &Path, out_dir: &Path, timeout: Duration, allow: &[&str]) -> Result<JobOutcome> {
         let t0 = Instant::now();
         let (kref, _img) = self.push_inner(spec, build_dir, Some(timeout.as_secs())).await?;
+        let held = kref.clone();
+        let _release = ReleaseOnDrop(&held);
         let status = self.wait(&kref, timeout.saturating_sub(t0.elapsed())).await?;
         let (log_text, files) = self.output(&kref, out_dir, allow).await?;
         Ok(JobOutcome {
@@ -1584,5 +1695,47 @@ mod tests {
         assert!(t.contains("--- al (1 votes, 2020-01-03)\nhello & bye"), "{t}");
         assert!(t.len() < 8400);
         assert!(valid_kernel_ref("a-b/c_d.e") && !valid_kernel_ref("a/b/c") && !valid_kernel_ref("a") && !valid_kernel_ref("/b") && !valid_kernel_ref("-a/b"));
+    }
+
+    #[tokio::test]
+    async fn governor_caps_sessions_across_competitions() {
+        let g = Arc::new(Governor::new(2, 1));
+        // Two competitions push GPU kernels: the first two get sessions, the third waits.
+        let a = g.acquire(Accel::T4x2).await;
+        g.hold("u/hk-comp-a-e0001-full", a, Duration::from_secs(3600));
+        let b = g.acquire(Accel::P100).await;
+        g.hold("u/hk-comp-b-e0001-full", b, Duration::from_secs(3600));
+        assert_eq!(g.in_use(), (2, 0));
+        let g2 = g.clone();
+        let third = tokio::spawn(async move {
+            let s = g2.acquire(Accel::T4x2).await;
+            g2.hold("u/hk-comp-c-e0001-full", s, Duration::from_secs(3600));
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!third.is_finished(), "a third GPU session must wait");
+        // CPU sessions are capped separately.
+        let c = g.acquire(Accel::Cpu).await;
+        assert_eq!(g.in_use(), (2, 1));
+        assert!(tokio::time::timeout(Duration::from_millis(100), g.acquire(Accel::Cpu)).await.is_err());
+        drop(c);
+        assert!(tokio::time::timeout(Duration::from_millis(500), g.acquire(Accel::Cpu)).await.is_ok());
+        // Competition a's kernel finishes: c gets the session.
+        assert!(g.release("u/hk-comp-a-e0001-full"));
+        tokio::time::timeout(Duration::from_secs(2), third).await.unwrap().unwrap();
+        assert_eq!(g.held_refs(), vec!["u/hk-comp-b-e0001-full".to_string(), "u/hk-comp-c-e0001-full".to_string()]);
+        // An uncollected kernel frees its session after its ttl.
+        let d = Governor::new(1, 1);
+        let s = d.acquire(Accel::T4x2).await;
+        d.hold("u/k", s, Duration::from_millis(10));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(tokio::time::timeout(Duration::from_millis(500), d.acquire(Accel::T4x2)).await.is_ok());
+    }
+
+    #[test]
+    fn clients_share_one_governor_and_call_cap() {
+        let a = Kaggle::with_bin("u", "/bin/false");
+        let b = Kaggle::with_bin("u", "/bin/false");
+        assert!(Arc::ptr_eq(&a.sem, &b.sem));
+        assert!(std::ptr::eq(governor(), governor()));
     }
 }

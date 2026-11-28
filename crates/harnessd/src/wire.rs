@@ -277,28 +277,66 @@ async fn handle(ws: &Ws, h: &Happening, out: &mut Out) -> anyhow::Result<()> {
 
 static OWNER: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
 
-/// Periodic jobs while `hk run` is alive: the Slack input owner (if this process gets the
-/// lock), the daily digest and hourly git pushes. Errors are logged, never fatal.
-pub async fn background(slug: String) {
+/// Start the Slack input owner loop once per process (it takes the lock when it can).
+fn start_owner() {
     if OWNER.get().is_none() {
         let (tx, rx) = tokio::sync::watch::channel(false);
         if OWNER.set(tx).is_ok() {
             tokio::spawn(slackrt::owner_loop(rx));
         }
     }
-    loop {
-        if let Ok(ws) = Ws::open(&slug) {
-            if notify::configured() && !notify::quiet_now() && digest::due(&ws, chrono::Local::now()) {
-                if let (Some(c), Ok(m)) = (Client::load(), digest::build_msg(&ws, chrono::Utc::now())) {
-                    if c.post_msg(&m, None).await.is_ok() {
-                        let _ = digest::mark_sent(&ws);
-                    }
+}
+
+/// Stop owning Slack input (closes the socket, releases the lock). Used on shutdown.
+pub fn stop_owner() {
+    if let Some(tx) = OWNER.get() {
+        let _ = tx.send(true);
+    }
+}
+
+/// One competition's periodic jobs: the daily digest and the hourly push.
+async fn periodic(slug: &str) {
+    if let Ok(ws) = Ws::open(slug) {
+        if notify::configured() && !notify::quiet_now() && digest::due(&ws, chrono::Local::now()) {
+            if let (Some(c), Ok(m)) = (Client::load(), digest::build_msg(&ws, chrono::Utc::now())) {
+                if c.post_msg(&m, None).await.is_ok() {
+                    let _ = digest::mark_sent(&ws);
                 }
             }
-            if git_on(&ws) && gitsync::push_due(&ws) {
-                push(&ws, "hourly").await;
-            }
         }
+        if git_on(&ws) && gitsync::push_due(&ws) {
+            push(&ws, "hourly").await;
+        }
+        // Your preferences that nothing acted on for 7 days are escalated (docs/serve-kickoff.md).
+        let _ = crate::directions::escalate_stale(&ws);
+    }
+}
+
+/// Periodic jobs while `hk run` is alive: the Slack input owner (if this process gets the
+/// lock), the daily digest and hourly git pushes. Errors are logged, never fatal.
+pub async fn background(slug: String) {
+    start_owner();
+    loop {
+        periodic(&slug).await;
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+}
+
+/// The supervisor's one timer loop over all its competitions (`slugs()` is asked every
+/// round): digests and hourly pushes, plus the Slack input owner. Replaces `background(slug)`
+/// under `hk serve`. Ends when `stop` turns true.
+pub async fn timers_all(slugs: impl Fn() -> Vec<String> + Send + 'static, mut stop: tokio::sync::watch::Receiver<bool>) {
+    start_owner();
+    loop {
+        for slug in slugs() {
+            periodic(&slug).await;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            _ = stop.changed() => return,
+        }
+        if *stop.borrow() {
+            return;
+        }
     }
 }

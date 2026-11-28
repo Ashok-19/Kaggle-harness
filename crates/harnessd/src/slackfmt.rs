@@ -527,7 +527,7 @@ pub fn happening(c: &Ctx, h: &Happening) -> Option<Msg> {
 
 /// Gates whose approval cannot be undone: a 👍 waits 60 s.
 pub fn irreversible(kind: &str) -> bool {
-    matches!(kind, "submit" | "final_pick" | "mission")
+    matches!(kind, "submit" | "final_pick" | "mission" | "kickoff")
 }
 
 pub fn gate_value(slug: &str, gate: &str) -> String {
@@ -569,6 +569,7 @@ pub fn gate_msg(c: &Ctx, g: &Gate) -> Msg {
             ("choose your 2 final submissions".to_string(), l, "Submit finals", "Reject")
         }
         "mission" => ("approve the objective contract".to_string(), vec![summary.clone()], "Approve", "Reject"),
+        "kickoff" => ("approve the kickoff draft".to_string(), vec![summary.clone(), "Approving writes your directions and seed ideas and starts the loop. 👍 waits 60 s.".into()], "Approve", "Reject"),
         "audit_review" => ("audit failed, review needed".to_string(), vec![agent("Claim", g.data["claim"].as_str().unwrap_or(&g.summary)), agent("Reason", g.data["reason"].as_str().unwrap_or(""))], "Acknowledge", "Reject"),
         _ => (format!("gate {} needs you", g.id), vec![summary.clone()], "Approve", "Reject"),
     };

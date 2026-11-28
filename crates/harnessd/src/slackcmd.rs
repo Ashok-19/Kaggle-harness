@@ -863,6 +863,7 @@ mod tests {
             default: lo.clone(),
             windows: vec![limits::Window { name: "big".into(), days: vec![], start: "00:00".into(), end: "00:01".into(), limits: hi.clone() }],
             override_: None,
+            ..Default::default()
         };
         let env = Env { share: 0.5, limits: cfg.clone(), now: Utc::now() };
         // Raising needs a yes; lowering is one tap.

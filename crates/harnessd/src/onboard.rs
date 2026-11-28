@@ -1,0 +1,970 @@
+//! Kickoff onboarding (docs/serve-kickoff.md B, step 2): the facts card.
+//!
+//! Code, deterministic: entry, deadlines, limits, files, sample-submission columns, the probe
+//! kernel, task type, metric → direction (registry), scorer type, feasibility, public-code and
+//! CV defaults. Sonnet (no tools) only extracts metric / code-competition / internet /
+//! external-data / timeline facts from page text, and every value must quote the page or it
+//! falls back to "ask the user".
+//!
+//! Every step's result is saved in `kickoff/facts.json`, so a restarted kickoff resumes.
+
+use crate::kjobs::{self, Kaggle};
+use crate::metrics;
+use crate::model::*;
+use crate::paths::Ws;
+use crate::store;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Where a contract value came from (shown on the approval screen).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Tag {
+    /// Straight from the Kaggle CLI, a file, the probe kernel, or a verified page quote.
+    Fact,
+    /// Derived by code from facts (task type from the target dtype, CV default).
+    Inferred,
+    /// The user's answer.
+    Answer,
+    /// Not asked: the harness default.
+    Default,
+    /// Unknown: the user must say.
+    Ask,
+}
+
+impl Tag {
+    pub fn word(self) -> &'static str {
+        match self {
+            Tag::Fact => "fact",
+            Tag::Inferred => "inferred",
+            Tag::Answer => "your answer",
+            Tag::Default => "default (not asked)",
+            Tag::Ask => "ASK",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Field {
+    pub value: Value,
+    pub tag: Tag,
+    #[serde(default)]
+    pub evidence: String,
+}
+
+impl Field {
+    pub fn new(value: Value, tag: Tag, evidence: impl Into<String>) -> Field {
+        Field { value, tag, evidence: evidence.into() }
+    }
+    pub fn str(&self) -> String {
+        match &self.value {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            v => v.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Facts {
+    pub competition: String,
+    pub fields: BTreeMap<String, Field>,
+    /// Steps finished (resume skips them): meta, files, pages, extract, probe, derive.
+    #[serde(default)]
+    pub done: Vec<String>,
+    /// Probe flags that make CV a question: "time: ...", "group: ...".
+    #[serde(default)]
+    pub cv_flags: Vec<String>,
+    #[serde(default)]
+    pub feasibility: Vec<String>,
+    /// Set when the scorer is not supported in M1 (LB-only, simulator).
+    #[serde(default)]
+    pub unsupported: Option<String>,
+    #[serde(default)]
+    pub probe: Option<Value>,
+    /// Extractor token usage.
+    #[serde(default)]
+    pub usage: Usage,
+}
+
+impl Facts {
+    pub fn get(&self, k: &str) -> Option<&Field> {
+        self.fields.get(k)
+    }
+    pub fn s(&self, k: &str) -> String {
+        self.get(k).map(|f| f.str()).unwrap_or_default()
+    }
+    pub fn set(&mut self, k: &str, f: Field) {
+        self.fields.insert(k.to_string(), f);
+    }
+    /// Set only if the key is missing or still "ask".
+    pub fn fill(&mut self, k: &str, f: Field) {
+        if self.get(k).map_or(true, |x| x.tag == Tag::Ask) {
+            self.set(k, f);
+        }
+    }
+    pub fn is_done(&self, step: &str) -> bool {
+        self.done.iter().any(|d| d == step)
+    }
+}
+
+pub fn kickoff_dir(ws: &Ws) -> PathBuf {
+    ws.root.join("kickoff")
+}
+
+pub fn facts_path(ws: &Ws) -> PathBuf {
+    kickoff_dir(ws).join("facts.json")
+}
+
+pub fn load_facts(ws: &Ws) -> Result<Option<Facts>> {
+    let p = facts_path(ws);
+    if !p.exists() {
+        return Ok(None);
+    }
+    Ok(Some(store::load_json(&p)?))
+}
+
+pub fn save_facts(ws: &Ws, f: &Facts) -> Result<()> {
+    crate::paths::ensure_dir(&kickoff_dir(ws))?;
+    store::save_json(&facts_path(ws), f)
+}
+
+/// `https://www.kaggle.com/competitions/<c>/...`, `kaggle.com/c/<c>`, or a bare slug → `<c>`.
+pub fn parse_comp_ref(s: &str) -> Result<String> {
+    let t = s.trim().trim_end_matches('/');
+    let slug = if t.contains("kaggle.com") {
+        let after = t.split("kaggle.com/").nth(1).unwrap_or("");
+        let mut parts = after.split('/');
+        match parts.next() {
+            Some("competitions") | Some("c") => parts.next().unwrap_or("").to_string(),
+            _ => bail!("not a Kaggle competition URL: {s}"),
+        }
+    } else {
+        t.to_string()
+    };
+    let slug = slug.split(['?', '#']).next().unwrap_or("").to_lowercase();
+    if slug.is_empty() || slug.len() > 100 || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        bail!("cannot read a competition slug from {s:?}");
+    }
+    Ok(slug)
+}
+
+/// A workspace slug (≤ 40 chars, lowercase, digits, '-') from a competition slug.
+pub fn ws_slug_for(comp: &str) -> String {
+    let s: String = comp.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let mut s = s.trim_matches('-').to_string();
+    if s.len() > 40 {
+        s.truncate(40);
+        s = s.trim_end_matches('-').to_string();
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------------------------
+// Read-only Kaggle CLI calls not wrapped by kjobs (allowlist still enforced)
+// ---------------------------------------------------------------------------------------------
+
+async fn kaggle_ro(args: &[&str]) -> Result<String> {
+    kjobs::check_allowed(args)?;
+    let bin = std::env::var("HK_KAGGLE_BIN").unwrap_or_else(|_| "kaggle".to_string());
+    let mut last = String::new();
+    for attempt in 0..3 {
+        let out = tokio::time::timeout(Duration::from_secs(180), tokio::process::Command::new(&bin).args(args).stdin(std::process::Stdio::null()).kill_on_drop(true).output()).await;
+        match out {
+            Ok(Ok(o)) if o.status.success() => return Ok(String::from_utf8_lossy(&o.stdout).to_string()),
+            Ok(Ok(o)) => {
+                last = format!("{}\n{}", String::from_utf8_lossy(&o.stderr).trim(), String::from_utf8_lossy(&o.stdout).trim());
+                if kjobs::classify_failure(&last) == kjobs::FailClass::Permanent {
+                    break;
+                }
+            }
+            Ok(Err(e)) => bail!("cannot run kaggle: {e}"),
+            Err(_) => last = "timed out".into(),
+        }
+        tokio::time::sleep(Duration::from_secs(5 * (attempt + 1))).await;
+    }
+    bail!("kaggle {}: {}", args.join(" "), kjobs::tail(last.trim(), 400))
+}
+
+/// The `competitions list -s` row whose ref is exactly this competition.
+pub fn pick_listing(rows: &[Value], comp: &str) -> Option<Value> {
+    rows.iter().find(|r| r.get("ref").and_then(|x| x.as_str()).map(|x| x.trim_end_matches('/').rsplit('/').next() == Some(comp)).unwrap_or(false)).cloned()
+}
+
+/// All pages with content in ONE call. CLI quirk: only the trailing positional is honoured, so
+/// the competition goes in twice (`pages <c> list <c>`).
+async fn fetch_pages(comp: &str) -> Result<Vec<(String, String)>> {
+    let out = kaggle_ro(&["competitions", "pages", comp, "list", comp, "--format", "json", "--content"]).await?;
+    let v = kjobs::parse_json_output(&out)?.context("pages: no JSON in CLI output")?;
+    let arr = v.as_array().cloned().unwrap_or_default();
+    Ok(arr
+        .iter()
+        .filter_map(|p| {
+            let name = p.get("name")?.as_str()?.to_string();
+            let html = p.get("content").and_then(|c| c.as_str()).unwrap_or("");
+            Some((name, kjobs::html_to_text(html)))
+        })
+        .collect())
+}
+
+/// About 6k tokens per page.
+pub const PAGE_MAX_BYTES: usize = 24 * 1024;
+
+fn page_file(name: &str) -> String {
+    let s: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    format!("{}.txt", s.trim_matches('_'))
+}
+
+pub fn load_pages(ws: &Ws) -> Vec<(String, String)> {
+    let p: Option<Vec<(String, String)>> = std::fs::read_to_string(kickoff_dir(ws).join("pages.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+    p.unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Quotes
+// ---------------------------------------------------------------------------------------------
+
+fn norm(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Is `quote` (≥ 8 chars after normalisation) a substring of one of the pages? Returns the page name.
+pub fn quote_in_pages<'a>(quote: &str, pages: &'a [(String, String)]) -> Option<&'a str> {
+    let q = norm(quote.trim().trim_matches('"').trim_end_matches('…').trim_end_matches("..."));
+    if q.chars().count() < 8 {
+        return None;
+    }
+    pages.iter().find(|(_, t)| norm(t).contains(&q)).map(|(n, _)| n.as_str())
+}
+
+/// Dates the rules and timeline use, to YYYY-MM-DD.
+pub fn parse_date(s: &str) -> Option<String> {
+    let t = s.trim().trim_end_matches(['.', ',']);
+    for f in ["%B %d, %Y", "%b %d, %Y", "%m/%d/%Y", "%Y-%m-%d", "%d %B %Y"] {
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(t, f) {
+            return Some(d.format("%Y-%m-%d").to_string());
+        }
+    }
+    let head: String = t.chars().take(10).collect();
+    chrono::NaiveDate::parse_from_str(&head, "%Y-%m-%d").ok().map(|d| d.format("%Y-%m-%d").to_string())
+}
+
+/// Facts code can read straight off the pages, each with its quote.
+pub fn regex_facts(pages: &[(String, String)]) -> Vec<(String, Field)> {
+    let mut out = vec![];
+    let res: Vec<(&str, regex::Regex)> = vec![
+        ("daily_submission_cap", regex::Regex::new(r"(?i)(?:maximum|up to|at most)\s+(?:of\s+)?(\d+)\s+(?:entries|submissions)\s+per\s+day").unwrap()),
+        ("final_picks", regex::Regex::new(r"(?i)select\s+up\s+to\s+(\d+)\s+final\s+submissions?").unwrap()),
+        ("code_competition", regex::Regex::new(r"(?i)(this is a code competition|submissions to this competition must be made through notebooks)").unwrap()),
+        ("internet", regex::Regex::new(r"(?i)internet access\s+(?:is\s+)?(disabled|enabled|not allowed|allowed)").unwrap()),
+        ("runtime_limit", regex::Regex::new(r"(?i)(CPU|GPU) Notebook\s*<=\s*(\d+)\s*hours run-?time").unwrap()),
+    ];
+    let date_re = regex::Regex::new(r"(?i)(entry deadline|team merger deadline|final submission deadline)\s*[:\-–]?\s*([A-Z][a-z]+\.? \d{1,2}, \d{4}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})").unwrap();
+    for (name, text) in pages {
+        for (key, re) in &res {
+            if out.iter().any(|(k, _): &(String, Field)| k == key) {
+                continue;
+            }
+            if let Some(c) = re.captures(text) {
+                let quote = c.get(0).unwrap().as_str().to_string();
+                let value = match *key {
+                    "daily_submission_cap" | "final_picks" => json!(c[1].parse::<u64>().unwrap_or(0)),
+                    "code_competition" => json!(true),
+                    "internet" => json!(matches!(c[1].to_lowercase().as_str(), "enabled" | "allowed")),
+                    "runtime_limit" => json!(format!("{} {} h", &c[1], &c[2])),
+                    _ => Value::Null,
+                };
+                out.push((key.to_string(), Field::new(value, Tag::Fact, format!("{name}: \"{quote}\""))));
+            }
+        }
+        for c in date_re.captures_iter(text) {
+            let key = match c[1].to_lowercase().as_str() {
+                "entry deadline" => "entry_deadline",
+                "team merger deadline" => "merger_deadline",
+                _ => "final_deadline",
+            };
+            if out.iter().any(|(k, _)| k == key) {
+                continue;
+            }
+            if let Some(d) = parse_date(&c[2]) {
+                out.push((key.to_string(), Field::new(json!(d), Tag::Fact, format!("{name}: \"{}\"", &c[0]))));
+            }
+        }
+    }
+    out
+}
+
+/// Apply the Sonnet extractor's output: keep only values whose quote is in a page.
+pub fn apply_extraction(facts: &mut Facts, ex: &Value, pages: &[(String, String)]) -> Vec<String> {
+    let mut notes = vec![];
+    let q = |v: &Value| v.get("quote").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    // Metric: the quote is matched against the registry by code; the model's name is ignored.
+    if let Some(m) = ex.get("metric") {
+        let quote = q(m);
+        match (quote_in_pages(&quote, pages), metrics::match_quote(&quote)) {
+            (Some(page), Some(spec)) => {
+                facts.fill("metric", Field::new(json!(spec.name), Tag::Fact, format!("{page}: \"{}\"", quote.trim())));
+            }
+            (None, _) if !quote.is_empty() => notes.push(format!("metric quote not found on any page: \"{}\"", crate::kickoff::clip(&quote, 80))),
+            _ => {}
+        }
+    }
+    for key in ["code_competition", "internet"] {
+        if let Some(v) = ex.get(key) {
+            let quote = q(v);
+            match (quote_in_pages(&quote, pages), v.get("value").and_then(|x| x.as_bool())) {
+                (Some(page), Some(b)) => facts.fill(key, Field::new(json!(b), Tag::Fact, format!("{page}: \"{}\"", quote.trim()))),
+                (None, Some(_)) if !quote.is_empty() => notes.push(format!("{key}: quote not on any page; ask")),
+                _ => {}
+            }
+        }
+    }
+    if let Some(v) = ex.get("external_data") {
+        let quote = q(v);
+        let val = v.get("value").and_then(|x| x.as_str()).unwrap_or("");
+        if matches!(val, "allowed" | "not_allowed" | "allowed_with_conditions") {
+            match quote_in_pages(&quote, pages) {
+                Some(page) => facts.fill("external_data_rules", Field::new(json!(val), Tag::Fact, format!("{page}: \"{}\"", quote.trim()))),
+                None => notes.push("external data: quote not on any page; ask".into()),
+            }
+        }
+    }
+    if let Some(arr) = ex.get("timeline").and_then(|t| t.as_array()) {
+        for t in arr {
+            let quote = q(t);
+            let key = match t.get("event").and_then(|e| e.as_str()).unwrap_or("") {
+                "entry_deadline" => "entry_deadline",
+                "merger_deadline" => "merger_deadline",
+                "final_deadline" => "final_deadline",
+                _ => continue,
+            };
+            let date = t.get("date").and_then(|d| d.as_str()).and_then(parse_date);
+            if let (Some(page), Some(d)) = (quote_in_pages(&quote, pages), date) {
+                facts.fill(key, Field::new(json!(d), Tag::Fact, format!("{page}: \"{}\"", quote.trim())));
+            }
+        }
+    }
+    notes
+}
+
+// ---------------------------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------------------------
+
+/// Modality from file extensions (by bytes).
+pub fn modality(files: &[(String, u64)]) -> &'static str {
+    let mut by: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for (n, b) in files {
+        let ext = n.rsplit('.').next().unwrap_or("").to_lowercase();
+        let k = match ext.as_str() {
+            "csv" | "parquet" | "feather" | "tsv" | "xlsx" => "tabular",
+            "jpg" | "jpeg" | "png" | "tif" | "tiff" | "dcm" | "bmp" | "webp" => "image",
+            "wav" | "mp3" | "ogg" | "flac" => "audio",
+            "mp4" | "avi" | "mov" => "video",
+            "txt" | "json" | "jsonl" => "text",
+            "npy" | "npz" | "h5" | "hdf5" | "pkl" => "arrays",
+            "zip" | "gz" | "7z" | "tar" => "archive",
+            _ => "other",
+        };
+        *by.entry(k).or_default() += b.max(&1);
+    }
+    by.into_iter().max_by_key(|(_, b)| *b).map(|(k, _)| k).unwrap_or("unknown")
+}
+
+/// Train / test / sample-submission names guessed from the file list.
+pub fn guess_files(names: &[String]) -> (Option<String>, Option<String>, Option<String>) {
+    let tab = |n: &&String| {
+        let l = n.to_lowercase();
+        l.ends_with(".csv") || l.ends_with(".parquet")
+    };
+    let base = |n: &String| n.rsplit('/').next().unwrap_or(n).to_lowercase();
+    let sample = names.iter().filter(tab).find(|n| base(n).contains("sample_submission") || base(n).contains("sample-submission"))
+        .or_else(|| names.iter().filter(tab).find(|n| base(n).contains("submission")))
+        .cloned();
+    let train = names.iter().filter(tab).find(|n| base(n) == "train.csv" || base(n) == "train.parquet").or_else(|| names.iter().filter(tab).find(|n| base(n).contains("train"))).cloned();
+    let test = names.iter().filter(tab).find(|n| base(n) == "test.csv" || base(n) == "test.parquet").or_else(|| names.iter().filter(tab).find(|n| base(n).contains("test") && Some(*n) != sample.as_ref())).cloned();
+    let b = |o: Option<String>| o.map(|n| n.rsplit('/').next().unwrap_or(&n).to_string());
+    (b(train), b(test), b(sample))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Probe kernel (harness-written, run before approval as a private CPU kernel)
+// ---------------------------------------------------------------------------------------------
+
+pub const PROBE_PY: &str = r#####"
+import json, os
+import pandas as pd
+ROOT = "/kaggle/input"
+cfg = HK_CONFIG
+files = []
+for d, _ds, fs in os.walk(ROOT):
+    for f in fs:
+        files.append(os.path.join(d, f))
+def find(name):
+    if not name:
+        return None
+    for p in files:
+        if os.path.basename(p) == name:
+            return p
+    return None
+def nrows(p):
+    if p.endswith(".parquet"):
+        import pyarrow.parquet as pq
+        return pq.ParquetFile(p).metadata.num_rows
+    with open(p, "rb") as f:
+        return max(sum(1 for _ in f) - 1, 0)
+def load(p, n=None):
+    if p.endswith(".parquet"):
+        df = pd.read_parquet(p)
+        return df if n is None else df.head(n)
+    return pd.read_csv(p, nrows=n, low_memory=False)
+out = {"n_files": len(files), "files": [{"path": os.path.relpath(p, ROOT), "bytes": os.path.getsize(p)} for p in files[:300]]}
+frames = {}
+for role in ["train", "test", "sample_submission"]:
+    p = find(cfg.get(role))
+    if not p:
+        out[role] = None
+        continue
+    big = os.path.getsize(p) > 400e6
+    df = load(p, 300000 if big else None)
+    frames[role] = df
+    r = {"path": os.path.relpath(p, ROOT), "bytes": os.path.getsize(p), "rows": nrows(p), "sampled": bool(big)}
+    r["columns"] = [{"name": str(c), "dtype": str(df[c].dtype), "nunique": int(df[c].nunique()), "nulls": int(df[c].isna().sum())} for c in df.columns[:300]]
+    r["n_columns"] = int(df.shape[1])
+    r["head"] = [[str(x)[:40] for x in row] for row in df.head(3).values.tolist()]
+    times = []
+    for c in df.columns[:300]:
+        lc = str(c).lower()
+        if any(k in lc for k in ["date", "time", "timestamp"]) or lc in ("ts", "dt"):
+            try:
+                t = pd.to_datetime(df[c], errors="coerce")
+                if t.notna().mean() > 0.9:
+                    times.append({"col": str(c), "min": str(t.min()), "max": str(t.max())})
+            except Exception:
+                pass
+    r["time_cols"] = times
+    out[role] = r
+ss = frames.get("sample_submission")
+tr = frames.get("train")
+te = frames.get("test")
+if ss is not None:
+    cols = [str(c) for c in ss.columns]
+    out["sample_header"] = cols
+    out["sample_rows"] = int(len(ss))
+    if tr is not None:
+        tg = {}
+        for c in cols[1:]:
+            if c in tr.columns:
+                s = tr[c]
+                vc = s.value_counts().head(10)
+                tg[c] = {"dtype": str(s.dtype), "nunique": int(s.nunique()), "nulls": int(s.isna().sum()),
+                         "top": {str(k): int(v) for k, v in vc.items()} if s.nunique() <= 50 else None,
+                         "min": float(s.min()) if s.dtype.kind in "if" else None, "max": float(s.max()) if s.dtype.kind in "if" else None}
+        out["targets"] = tg
+        idc = cols[0]
+        out["id_in_train"] = idc in tr.columns
+        out["id_in_test"] = te is not None and idc in te.columns
+if tr is not None and te is not None:
+    order = []
+    for c in (out.get("train") or {}).get("time_cols", []):
+        if c["col"] in te.columns:
+            a = pd.to_datetime(tr[c["col"]], errors="coerce"); b = pd.to_datetime(te[c["col"]], errors="coerce")
+            order.append({"col": c["col"], "train_max": str(a.max()), "test_min": str(b.min()), "test_after_train": bool(b.min() >= a.max())})
+    out["time_order"] = order
+    idc = out.get("sample_header", [None])[0]
+    groups = []
+    keys = ["id", "group", "user", "patient", "session", "customer", "store", "site", "subject", "player", "device", "building"]
+    for c in tr.columns[:300]:
+        lc = str(c).lower()
+        if c == idc or c not in te.columns or not any(k in lc for k in keys):
+            continue
+        nu = tr[c].nunique()
+        if 1 < nu < 0.5 * len(tr):
+            overlap = float(te[c].isin(set(tr[c].dropna().unique())).mean())
+            groups.append({"col": str(c), "nunique": int(nu), "rows_per_group": round(len(tr) / max(nu, 1), 2), "test_overlap": round(overlap, 3)})
+    out["group_candidates"] = groups[:10]
+with open("/kaggle/working/hk_probe.json", "w") as f:
+    json.dump(out, f)
+print("HK_PROBE " + json.dumps(out), flush=True)
+"#####;
+
+pub fn probe_code(train: Option<&str>, test: Option<&str>, sample: Option<&str>) -> String {
+    let cfg = json!({"train": train, "test": test, "sample_submission": sample}).to_string();
+    format!("# === hk probe config ===\nimport json\nHK_CONFIG = json.loads({cfg:?})\n# === hk probe ===\n{PROBE_PY}")
+}
+
+/// Fields the probe settles: id and target columns (sample-submission header), rows, task
+/// type (target dtype), CV flags (time order, group structure) and the CV default.
+pub fn apply_probe(facts: &mut Facts, p: &Value) {
+    let ss_name = facts.s("sample_submission");
+    if let Some(h) = p.get("sample_header").and_then(|h| h.as_array()) {
+        let cols: Vec<String> = h.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+        if let Some((id, rest)) = cols.split_first() {
+            let ev = format!("{ss_name} header: {}", cols.join(","));
+            facts.set("id_col", Field::new(json!(id), Tag::Fact, ev.clone()));
+            facts.set("target_cols", Field::new(json!(rest), Tag::Fact, ev));
+        }
+    }
+    for (role, key) in [("train", "rows_train"), ("test", "rows_test")] {
+        if let Some(n) = p.pointer(&format!("/{role}/rows")).and_then(|x| x.as_u64()) {
+            facts.set(key, Field::new(json!(n), Tag::Fact, format!("probe kernel: {} rows", n)));
+        }
+    }
+    let metric = metrics::by_name(&facts.s("metric"));
+    if let Some(tg) = p.get("targets").and_then(|t| t.as_object()) {
+        if let Some((name, t)) = tg.iter().next() {
+            let dtype = t.get("dtype").and_then(|x| x.as_str()).unwrap_or("?");
+            let nu = t.get("nunique").and_then(|x| x.as_u64()).unwrap_or(0);
+            let task = metrics::task_from_target(dtype, nu, metric);
+            let tasks = if tg.len() > 1 && task == Task::Regression { " (several targets)" } else { "" };
+            facts.set("task", Field::new(json!(task), Tag::Inferred, format!("target `{name}` {dtype}, {nu} distinct values{tasks}")));
+        }
+    } else if facts.get("target_cols").is_some() {
+        facts.set("task", Field::new(Value::Null, Tag::Ask, "target columns not in train (LB-only?)"));
+    }
+    facts.cv_flags.clear();
+    for o in p.get("time_order").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
+        if o.get("test_after_train").and_then(|x| x.as_bool()) == Some(true) {
+            facts.cv_flags.push(format!(
+                "time: test starts after train ends on `{}` (train max {}, test min {})",
+                o["col"].as_str().unwrap_or("?"),
+                o["train_max"].as_str().unwrap_or("?"),
+                o["test_min"].as_str().unwrap_or("?")
+            ));
+        }
+    }
+    for g in p.get("group_candidates").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
+        let rpg = g.get("rows_per_group").and_then(|x| x.as_f64()).unwrap_or(1.0);
+        let ov = g.get("test_overlap").and_then(|x| x.as_f64()).unwrap_or(1.0);
+        if rpg >= 2.0 && ov < 0.5 {
+            facts.cv_flags.push(format!("group: `{}` repeats ({rpg} rows per value) and {:.0}% of test values are unseen in train", g["col"].as_str().unwrap_or("?"), (1.0 - ov) * 100.0));
+        }
+    }
+    let strat = matches!(facts.get("task").and_then(|f| serde_json::from_value::<Task>(f.value.clone()).ok()), Some(Task::Binary | Task::Multiclass));
+    let cv = if strat { "stratified" } else { "random" };
+    let why = if facts.cv_flags.is_empty() {
+        format!("no time order or group structure found by the probe; {cv} 20% holdout + 5 folds")
+    } else {
+        format!("probe flags: {}; the M1 split kernel builds {cv} splits only, so this needs your decision", facts.cv_flags.join("; "))
+    };
+    facts.set("cv", Field::new(json!(cv), if facts.cv_flags.is_empty() { Tag::Inferred } else { Tag::Ask }, why));
+    facts.probe = Some(p.clone());
+}
+
+/// Known exact-objective competitions (built-in evaluators) → (evaluator, metric kernel).
+pub const EXACT_OBJECTIVE: &[(&str, &str, &str)] = &[("google-verifiable-quantum-circuit-compilation", "quantum", "metric/google-quantum-ai-metric")];
+
+/// Scorer type: exact_objective with a built-in evaluator, else holdout; LB-only and simulator
+/// competitions are "unsupported in M1".
+pub fn scorer_for(comp: &str, category: &str, has_train_targets: Option<bool>) -> (ScorerType, String, Option<String>) {
+    if let Some((_, ev, _)) = EXACT_OBJECTIVE.iter().find(|(c, _, _)| *c == comp) {
+        return (ScorerType::ExactObjective, format!("built-in evaluator `{ev}`"), None);
+    }
+    if category.to_lowercase().contains("simulation") {
+        return (ScorerType::Simulator, format!("category {category}"), Some("simulator competitions are unsupported in M1".into()));
+    }
+    if has_train_targets == Some(false) {
+        return (ScorerType::LbOnly, "the sample-submission targets are not in train".into(), Some("LB-only competitions are unsupported in M1".into()));
+    }
+    (ScorerType::Holdout, "labelled train file: harness-scored holdout".into(), None)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The pipeline
+// ---------------------------------------------------------------------------------------------
+
+#[allow(dead_code)]
+pub enum Outcome {
+    Ready(Facts),
+    /// The user has not joined the competition / accepted its rules.
+    NeedsEntry(Facts),
+}
+
+pub const EXTRACTOR_SYSTEM: &str = include_str!("../../../prompts/extractor.md");
+
+/// Run (or resume) onboarding. `progress(key, line)` is called once per finished item.
+pub async fn run(ws: &Ws, comp: &str, progress: &(dyn Fn(&str, &str) + Send + Sync)) -> Result<Outcome> {
+    let mut f = load_facts(ws)?.unwrap_or_else(|| Facts { competition: comp.to_string(), ..Default::default() });
+    let say = |k: &str, f: &Facts| {
+        if let Some(x) = f.get(k) {
+            progress(k, &format!("{k}: {} [{}; {}]", x.str(), x.tag.word(), crate::kickoff::clip(&x.evidence, 140)));
+        }
+    };
+    // 1. Entry status and deadline (re-checked on every resume until entered).
+    if !f.is_done("meta") || f.get("entered").map(|e| e.value != json!(true)).unwrap_or(true) {
+        let out = kaggle_ro(&["competitions", "list", "-s", comp, "--format", "json"]).await?;
+        let rows = kjobs::parse_json_output(&out)?.and_then(|v| v.as_array().cloned()).unwrap_or_default();
+        let row = pick_listing(&rows, comp).with_context(|| format!("competition '{comp}' not found by `kaggle competitions list -s {comp}`"))?;
+        let entered = row.get("userHasEntered").and_then(|x| x.as_bool()).unwrap_or(false);
+        f.set("entered", Field::new(json!(entered), Tag::Fact, format!("kaggle competitions list: userHasEntered={entered}")));
+        for (k, j) in [("deadline", "deadline"), ("category", "category"), ("reward", "reward"), ("teams", "teamCount")] {
+            if let Some(v) = row.get(j).filter(|v| !v.is_null()) {
+                let v = if k == "deadline" { json!(v.as_str().map(|s| s.chars().take(10).collect::<String>()).unwrap_or_default()) } else { v.clone() };
+                f.set(k, Field::new(v.clone(), Tag::Fact, format!("kaggle competitions list: {j}={v}")));
+            }
+        }
+        if !f.is_done("meta") {
+            f.done.push("meta".into());
+        }
+        save_facts(ws, &f)?;
+        for k in ["entered", "deadline", "category"] {
+            say(k, &f);
+        }
+        if !entered {
+            return Ok(Outcome::NeedsEntry(f));
+        }
+    }
+    let kg = Kaggle::reader();
+    // 2. Files, sizes, modality.
+    if !f.is_done("files") {
+        let files = kg.comp_files(comp).await?;
+        let pairs: Vec<(String, u64)> = files.iter().map(|(n, b, _)| (n.clone(), *b)).collect();
+        let total: u64 = pairs.iter().map(|(_, b)| b).sum();
+        let names: Vec<String> = pairs.iter().map(|(n, _)| n.clone()).collect();
+        let listed = names.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
+        f.set("files", Field::new(json!(names), Tag::Fact, format!("kaggle competitions files: {} files{}", names.len(), if names.len() > 12 { format!(", first: {listed}") } else { format!(": {listed}") })));
+        f.set("data_mb", Field::new(json!((total as f64 / 1e6 * 10.0).round() / 10.0), Tag::Fact, format!("sum of {} file sizes (first page of the listing)", names.len())));
+        f.set("modality", Field::new(json!(modality(&pairs)), Tag::Inferred, "largest share of bytes by file extension"));
+        let (tr, te, ss) = guess_files(&names);
+        for (k, v) in [("train_file", tr), ("test_file", te), ("sample_submission", ss)] {
+            match v {
+                Some(n) => f.set(k, Field::new(json!(n), Tag::Fact, "file listing")),
+                None => f.set(k, Field::new(Value::Null, Tag::Ask, "no such file in the listing")),
+            }
+        }
+        f.done.push("files".into());
+        save_facts(ws, &f)?;
+        for k in ["files", "data_mb", "modality", "train_file", "test_file", "sample_submission"] {
+            say(k, &f);
+        }
+    }
+    // 3. Pages (one CLI call), stored for quotes; deterministic regex facts.
+    let mut pages = load_pages(ws);
+    if !f.is_done("pages") {
+        pages = fetch_pages(comp).await?.into_iter().map(|(n, t)| (n, kjobs::bound_text(&t, PAGE_MAX_BYTES))).collect();
+        let dir = kickoff_dir(ws).join("pages");
+        crate::paths::ensure_dir(&dir)?;
+        for (n, t) in &pages {
+            std::fs::write(dir.join(page_file(n)), t)?;
+        }
+        store::save_json(&kickoff_dir(ws).join("pages.json"), &pages)?;
+        for (k, v) in regex_facts(&pages) {
+            f.set(&k, v);
+        }
+        f.done.push("pages".into());
+        save_facts(ws, &f)?;
+        progress("pages", &format!("pages: {} ({} KB of text)", pages.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "), pages.iter().map(|(_, t)| t.len()).sum::<usize>() / 1024));
+        for k in ["daily_submission_cap", "final_picks", "code_competition", "internet", "runtime_limit", "entry_deadline", "final_deadline"] {
+            say(k, &f);
+        }
+    }
+    // 4. Sonnet extraction with quotes (metric, code competition, internet, external data, timeline).
+    if !f.is_done("extract") {
+        let wanted: Vec<&(String, String)> = pages.iter().filter(|(n, _)| {
+            let l = n.to_lowercase();
+            ["eval", "rule", "overview", "description", "timeline", "code", "data"].iter().any(|k| l.contains(k))
+        }).collect();
+        let mut prompt = String::from("Extract the facts from these competition pages. Reply with the JSON object only.\n\n");
+        for (n, t) in wanted.iter().take(6) {
+            prompt.push_str(&format!("=== PAGE: {n} ===\n{}\n\n", kjobs::bound_text(t, PAGE_MAX_BYTES)));
+        }
+        match crate::kickoff::ask_json(ws, "extractor", "sonnet", "low", EXTRACTOR_SYSTEM, &prompt).await {
+            Ok((Some(v), u)) => {
+                f.usage.add(&u);
+                for n in apply_extraction(&mut f, &v, &pages) {
+                    progress("extract", &n);
+                }
+            }
+            Ok((None, u)) => {
+                f.usage.add(&u);
+                progress("extract", "extractor gave no JSON; falling back to the page scan");
+            }
+            Err(e) => progress("extract", &format!("extractor failed ({e:#}); falling back to the page scan")),
+        }
+        // Deterministic fallback for the metric: scan the Evaluation page against the registry.
+        if f.get("metric").is_none() {
+            if let Some((page, text)) = pages.iter().find(|(n, _)| n.to_lowercase().contains("eval")) {
+                if let Some((m, sent)) = metrics::scan_page(text) {
+                    f.set("metric", Field::new(json!(m.name), Tag::Fact, format!("{page}: \"{sent}\"")));
+                }
+            }
+        }
+        match f.get("metric").cloned() {
+            Some(m) => {
+                let spec = metrics::by_name(&m.str());
+                if let Some(spec) = spec {
+                    let d = match spec.direction {
+                        Direction::Max => "max",
+                        Direction::Min => "min",
+                    };
+                    f.set("direction", Field::new(json!(d), Tag::Fact, format!("metric registry: {} is {}", spec.name, if d == "max" { "higher-is-better" } else { "lower-is-better" })));
+                    if !spec.supported {
+                        f.set("metric", Field::new(m.value.clone(), Tag::Ask, format!("{} — the kit does not implement {} yet (unsupported in M1)", m.evidence, spec.name)));
+                    }
+                }
+            }
+            None => {
+                f.set("metric", Field::new(Value::Null, Tag::Ask, "no page quote names a metric the registry knows"));
+                f.set("direction", Field::new(Value::Null, Tag::Ask, "follows the metric"));
+            }
+        }
+        f.done.push("extract".into());
+        save_facts(ws, &f)?;
+        for k in ["metric", "direction", "external_data_rules"] {
+            say(k, &f);
+        }
+    }
+    // 5. Probe kernel: rows, dtypes, time span, train/test time order → CV default.
+    if !f.is_done("probe") {
+        let tr = f.get("train_file").filter(|x| x.tag != Tag::Ask).map(|x| x.str());
+        let te = f.get("test_file").filter(|x| x.tag != Tag::Ask).map(|x| x.str());
+        let ss = f.get("sample_submission").filter(|x| x.tag != Tag::Ask).map(|x| x.str());
+        progress("probe", "probe kernel: pushing a private CPU kernel (rows, dtypes, time span, sample-submission header) ...");
+        match run_probe(ws, comp, tr.as_deref(), te.as_deref(), ss.as_deref()).await {
+            Ok(p) => {
+                apply_probe(&mut f, &p);
+                f.done.push("probe".into());
+                save_facts(ws, &f)?;
+                for k in ["id_col", "target_cols", "rows_train", "rows_test", "task", "cv"] {
+                    say(k, &f);
+                }
+            }
+            Err(e) => {
+                progress("probe", &format!("probe kernel failed: {e:#} (id/target/task become questions; `hk new` again retries it)"));
+                for k in ["id_col", "target_cols", "task"] {
+                    f.fill(k, Field::new(Value::Null, Tag::Ask, "probe kernel failed"));
+                }
+                save_facts(ws, &f)?;
+            }
+        }
+    }
+    // 6. Scorer, feasibility, public-code and CV defaults (always recomputed: cheap).
+    let has_targets = f.probe.as_ref().and_then(|p| p.get("targets")).and_then(|t| t.as_object()).map(|o| !o.is_empty());
+    let (scorer, why, unsupported) = scorer_for(comp, &f.s("category"), has_targets);
+    f.set("scorer", Field::new(json!(scorer), Tag::Inferred, why));
+    f.unsupported = unsupported;
+    let policy = if scorer == ScorerType::ExactObjective { "ensemble_allowed" } else { "ideas_only" };
+    f.set("public_code", Field::new(json!(policy), Tag::Default, format!("{scorer:?} scorer default (docs/m1-s3.md)")));
+    f.feasibility = feasibility(&f, &kg).await;
+    f.fill("daily_submission_cap", Field::new(json!(5), Tag::Ask, "no submission limit found on the pages"));
+    if !f.is_done("derive") {
+        f.done.push("derive".into());
+    }
+    save_facts(ws, &f)?;
+    say("scorer", &f);
+    say("public_code", &f);
+    for l in &f.feasibility {
+        progress("feasibility", &format!("feasibility: {l}"));
+    }
+    if let Some(u) = &f.unsupported {
+        progress("scorer", &format!("UNSUPPORTED: {u}"));
+    }
+    Ok(Outcome::Ready(f))
+}
+
+async fn run_probe(ws: &Ws, comp: &str, tr: Option<&str>, te: Option<&str>, ss: Option<&str>) -> Result<Value> {
+    let kg = Kaggle::new()?;
+    let c = Comp { slug: ws.slug.clone(), competition: comp.to_string(), ..Default::default() };
+    let spec = crate::step::job_spec(ws, &c, "probe", probe_code(tr, te, ss))?;
+    let dir = ws.jobs_dir().join("probe");
+    let (build, out) = (dir.join("build"), dir.join("out"));
+    crate::paths::ensure_dir(&build)?;
+    crate::paths::ensure_dir(&out)?;
+    let o = kg.run(&spec, &build, &out, Duration::from_secs(25 * 60), &["hk_probe.json"]).await?;
+    std::fs::write(ws.raw_dir().join("probe.log"), store::tail(&o.log_text, 100_000))?;
+    store::append_jsonl(&ws.jobs(), &JobRecord { ts: now(), exp: None, kind: "probe".into(), kernel_ref: o.kernel_ref.clone(), status: format!("{:?}", o.status), elapsed_s: Some(o.elapsed_s), accel: "Cpu".into() })?;
+    if o.status != kjobs::KStatus::Complete {
+        bail!("probe kernel ended {:?}: {}", o.status, kjobs::tail(&o.log_tail, 600));
+    }
+    if let Ok(t) = std::fs::read_to_string(out.join("hk_probe.json")) {
+        if let Ok(v) = serde_json::from_str(&t) {
+            return Ok(v);
+        }
+    }
+    let line = o.log_text.lines().rev().find_map(|l| l.find("HK_PROBE ").map(|i| l[i + 9..].to_string())).context("probe kernel printed no HK_PROBE line")?;
+    Ok(serde_json::from_str(&line)?)
+}
+
+/// Feasibility against the Kaggle quota and local limits (one line each).
+async fn feasibility(f: &Facts, kg: &Kaggle) -> Vec<String> {
+    let mut out = vec![];
+    let mb = f.get("data_mb").and_then(|x| x.value.as_f64()).unwrap_or(0.0);
+    let modality = f.s("modality");
+    let heavy = matches!(modality.as_str(), "image" | "audio" | "video") || mb > 20_000.0;
+    out.push(format!(
+        "data {mb:.1} MB, {modality}: {}",
+        if heavy { "GPU likely needed; check the Kaggle GPU quota below" } else if mb < 5_000.0 { "CPU-feasible on Kaggle kernels" } else { "large but CPU-feasible with care" }
+    ));
+    match kg.quota().await {
+        Ok(q) => {
+            let rows = q.as_array().cloned().unwrap_or_default();
+            let parts: Vec<String> = rows
+                .iter()
+                .map(|r| format!("{} {} left of {}", r.get("resource").and_then(|x| x.as_str()).unwrap_or("?"), r.get("remaining").map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).unwrap_or_default(), r.get("total").map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).unwrap_or_default()))
+                .collect();
+            out.push(format!("Kaggle quota: {}", if parts.is_empty() { q.to_string() } else { parts.join(", ") }));
+        }
+        Err(e) => out.push(format!("Kaggle quota unavailable: {}", crate::kickoff::clip(&format!("{e:#}"), 120))),
+    }
+    if let Ok(cfg) = crate::limits::load() {
+        let (name, l) = crate::limits::active_now(&cfg);
+        out.push(format!("local worker limits ({name}): {}", crate::limits::describe(&l)));
+    }
+    if let Some(r) = f.get("runtime_limit") {
+        out.push(format!("code competition runtime: {}", r.str()));
+    }
+    out
+}
+
+/// The compact facts card for prompts (about 1k tokens).
+pub fn card_text(f: &Facts) -> String {
+    let mut s = format!("FACTS CARD for Kaggle competition `{}` (tag: fact = from Kaggle/page quote/probe; inferred = derived by code; ask = unknown)\n", f.competition);
+    for (k, v) in &f.fields {
+        if k == "files" {
+            continue;
+        }
+        s.push_str(&format!("- {k}: {} [{}] {}\n", crate::kickoff::clip(&v.str(), 120), v.tag.word(), crate::kickoff::clip(&v.evidence, 140)));
+    }
+    if !f.cv_flags.is_empty() {
+        s.push_str(&format!("- CV flags from the probe: {}\n", f.cv_flags.join("; ")));
+    }
+    for l in &f.feasibility {
+        s.push_str(&format!("- feasibility: {l}\n"));
+    }
+    if let Some(u) = &f.unsupported {
+        s.push_str(&format!("- UNSUPPORTED: {u}\n"));
+    }
+    if let Some(p) = &f.probe {
+        if let Some(cols) = p.pointer("/train/columns").and_then(|c| c.as_array()) {
+            let c: Vec<String> = cols.iter().take(60).map(|c| format!("{} {} {}", c["name"].as_str().unwrap_or("?"), c["dtype"].as_str().unwrap_or("?"), c["nunique"])).collect();
+            s.push_str(&format!("- train columns (name dtype nunique): {}{}\n", c.join(" | "), if cols.len() > 60 { format!(" … {} more", cols.len() - 60) } else { String::new() }));
+        }
+        if let Some(t) = p.get("targets") {
+            s.push_str(&format!("- target stats: {}\n", crate::kickoff::clip(&t.to_string(), 400)));
+        }
+    }
+    s.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pages() -> Vec<(String, String)> {
+        vec![
+            ("Evaluation".into(), "Goal\nIt is your job to predict if a passenger survived.\nMetric\nYour score is the percentage of passengers you correctly predict. This is known as accuracy.".into()),
+            ("rules".into(), "### Submission Limits\n\nYou may submit a maximum of 10 entries per day.\n\nYou may select up to 5 final submissions for judging.\nEntry Deadline: January 13, 2027\nFinal Submission Deadline: 1/20/2027\nInternet access disabled\nExternal data: You may use data other than the Competition Data, provided it is publicly available.".into()),
+        ]
+    }
+
+    #[test]
+    fn comp_refs_and_slugs() {
+        assert_eq!(parse_comp_ref("https://www.kaggle.com/competitions/titanic/overview").unwrap(), "titanic");
+        assert_eq!(parse_comp_ref("kaggle.com/c/titanic").unwrap(), "titanic");
+        assert_eq!(parse_comp_ref("titanic").unwrap(), "titanic");
+        assert_eq!(parse_comp_ref("https://www.kaggle.com/competitions/playground-series-s5e1?tab=x").unwrap(), "playground-series-s5e1");
+        assert!(parse_comp_ref("https://www.kaggle.com/datasets/x/y").is_err());
+        assert!(parse_comp_ref("bad slug!").is_err());
+        assert_eq!(ws_slug_for("google-verifiable-quantum-circuit-compilation"), "google-verifiable-quantum-circuit-compil");
+        let rows = vec![json!({"ref": "https://www.kaggle.com/competitions/spaceship-titanic", "userHasEntered": false}), json!({"ref": "https://www.kaggle.com/competitions/titanic", "userHasEntered": true})];
+        assert_eq!(pick_listing(&rows, "titanic").unwrap()["userHasEntered"], json!(true));
+        assert!(pick_listing(&rows, "tita").is_none());
+    }
+
+    #[test]
+    fn regex_facts_carry_their_quotes() {
+        let p = pages();
+        let f: BTreeMap<String, Field> = regex_facts(&p).into_iter().collect();
+        assert_eq!(f["daily_submission_cap"].value, json!(10));
+        assert!(f["daily_submission_cap"].evidence.contains("maximum of 10 entries per day"));
+        assert_eq!(f["final_picks"].value, json!(5));
+        assert_eq!(f["entry_deadline"].value, json!("2027-01-13"));
+        assert_eq!(f["final_deadline"].value, json!("2027-01-20"));
+        assert_eq!(f["internet"].value, json!(false));
+        assert!(!f.contains_key("code_competition"));
+        for v in f.values() {
+            assert_eq!(v.tag, Tag::Fact);
+        }
+    }
+
+    #[test]
+    fn extraction_requires_quotes_on_the_page() {
+        let p = pages();
+        let mut f = Facts::default();
+        let ex = json!({
+            "metric": {"value": "accuracy", "quote": "This is known as accuracy."},
+            "code_competition": {"value": true, "quote": "This is a code competition with a hidden test set"},
+            "internet": {"value": false, "quote": "Internet access   disabled"},
+            "external_data": {"value": "allowed", "quote": "You may use data other than the Competition Data, provided it is publicly available"},
+            "timeline": [{"event": "entry_deadline", "date": "2027-01-13", "quote": "Entry Deadline: January 13, 2027"}, {"event": "final_deadline", "date": "2027-01-20", "quote": "made up deadline text"}]
+        });
+        let notes = apply_extraction(&mut f, &ex, &p);
+        assert_eq!(f.s("metric"), "accuracy");
+        assert!(f.get("metric").unwrap().evidence.starts_with("Evaluation:"));
+        assert!(f.get("code_competition").is_none(), "invented quote must not become a fact");
+        assert!(notes.iter().any(|n| n.contains("code_competition")));
+        assert_eq!(f.get("internet").unwrap().value, json!(false), "whitespace-normalised quote matches");
+        assert_eq!(f.s("external_data_rules"), "allowed");
+        assert_eq!(f.s("entry_deadline"), "2027-01-13");
+        assert!(f.get("final_deadline").is_none());
+        // The metric comes from the quote via the registry, never from the model's name.
+        let mut g = Facts::default();
+        apply_extraction(&mut g, &json!({"metric": {"value": "auc", "quote": "This is known as accuracy."}}), &p);
+        assert_eq!(g.s("metric"), "accuracy");
+        let mut h = Facts::default();
+        apply_extraction(&mut h, &json!({"metric": {"value": "auc", "quote": "short"}}), &p);
+        assert!(h.get("metric").is_none());
+        assert!(quote_in_pages("accuracy", &p).is_some() && quote_in_pages("acc", &p).is_none());
+    }
+
+    #[test]
+    fn files_modality_and_probe() {
+        let names: Vec<String> = ["gender_submission.csv", "test.csv", "train.csv"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(guess_files(&names), (Some("train.csv".into()), Some("test.csv".into()), Some("gender_submission.csv".into())));
+        assert_eq!(modality(&[("a.csv".into(), 10), ("b.png".into(), 5)]), "tabular");
+        assert_eq!(modality(&[("a.csv".into(), 10), ("img/1.jpg".into(), 500)]), "image");
+        let mut f = Facts::default();
+        f.set("metric", Field::new(json!("accuracy"), Tag::Fact, "q"));
+        f.set("sample_submission", Field::new(json!("gender_submission.csv"), Tag::Fact, "file listing"));
+        let probe = json!({
+            "sample_header": ["PassengerId", "Survived"],
+            "train": {"rows": 891}, "test": {"rows": 418},
+            "targets": {"Survived": {"dtype": "int64", "nunique": 2}},
+            "time_order": [], "group_candidates": [{"col": "Ticket", "rows_per_group": 1.3, "test_overlap": 0.2}]
+        });
+        apply_probe(&mut f, &probe);
+        assert_eq!(f.s("id_col"), "PassengerId");
+        assert_eq!(f.get("target_cols").unwrap().value, json!(["Survived"]));
+        assert_eq!(f.get("task").unwrap().value, json!("binary"));
+        assert_eq!(f.get("task").unwrap().tag, Tag::Inferred);
+        assert!(f.cv_flags.is_empty(), "1.3 rows per group is not group structure");
+        assert_eq!(f.s("cv"), "stratified");
+        assert_eq!(f.get("cv").unwrap().tag, Tag::Inferred);
+        // Time order and group structure flag CV as a question.
+        let probe2 = json!({"sample_header": ["id", "y"], "targets": {"y": {"dtype": "float64", "nunique": 900}},
+            "time_order": [{"col": "date", "train_max": "2020-01-01", "test_min": "2020-02-01", "test_after_train": true}],
+            "group_candidates": [{"col": "user_id", "rows_per_group": 12.0, "test_overlap": 0.0}]});
+        let mut g = Facts::default();
+        apply_probe(&mut g, &probe2);
+        assert_eq!(g.cv_flags.len(), 2);
+        assert_eq!(g.get("cv").unwrap().tag, Tag::Ask);
+        assert_eq!(g.s("cv"), "random");
+        assert!(card_text(&g).contains("CV flags"));
+        assert!(probe_code(Some("train.csv"), None, Some("s.csv")).contains("HK_PROBE"));
+    }
+
+    #[test]
+    fn scorer_types() {
+        assert_eq!(scorer_for("titanic", "Getting Started", Some(true)).0, ScorerType::Holdout);
+        let (s, _, u) = scorer_for("google-verifiable-quantum-circuit-compilation", "Featured", None);
+        assert!(s == ScorerType::ExactObjective && u.is_none());
+        assert!(scorer_for("lux-ai", "Simulations", None).2.unwrap().contains("unsupported"));
+        assert_eq!(scorer_for("x", "Featured", Some(false)).0, ScorerType::LbOnly);
+        assert_eq!(parse_date("September 28, 2012").as_deref(), Some("2012-09-28"));
+        assert_eq!(parse_date("2030-01-01T00:00:00").as_deref(), Some("2030-01-01"));
+    }
+}

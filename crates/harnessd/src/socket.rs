@@ -346,6 +346,13 @@ async fn handle(driver: &Arc<dyn Driver>, cfg: &Cfg, conn: &Conn, text: &str) ->
     }
 }
 
+static RECONNECT: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Drop the current connection and reconnect now (after a suspend or a network change).
+pub fn kick() {
+    RECONNECT.notify_waiters();
+}
+
 /// Run until `stop` turns true. Never returns an error: everything reconnects.
 pub async fn run(driver: Arc<dyn Driver>, cfg: Cfg, mut stop: watch::Receiver<bool>) {
     let mut backoff = cfg.backoff_min;
@@ -367,6 +374,7 @@ pub async fn run(driver: Arc<dyn Driver>, cfg: Cfg, mut stop: watch::Receiver<bo
                 backoff = (backoff * 2).min(cfg.backoff_max);
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {}
+                    _ = RECONNECT.notified() => backoff = cfg.backoff_min,
                     _ = stop.changed() => return,
                 }
                 continue;
@@ -377,6 +385,10 @@ pub async fn run(driver: Arc<dyn Driver>, cfg: Cfg, mut stop: watch::Receiver<bo
         loop {
             let m = tokio::select! {
                 m = conn.rx.recv() => m,
+                _ = RECONNECT.notified() => {
+                    eprintln!("[slack] reconnecting now (resume or network change)");
+                    None
+                }
                 _ = stop.changed() => {
                     conn.close();
                     return;
@@ -405,6 +417,7 @@ pub async fn run(driver: Arc<dyn Driver>, cfg: Cfg, mut stop: watch::Receiver<bo
         down_since = Instant::now();
         tokio::select! {
             _ = tokio::time::sleep(jitter(backoff)) => {}
+            _ = RECONNECT.notified() => backoff = cfg.backoff_min,
             _ = stop.changed() => return,
         }
         backoff = (backoff * 2).min(cfg.backoff_max);

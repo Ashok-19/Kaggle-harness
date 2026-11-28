@@ -41,6 +41,17 @@ mod facts;
 mod hklib;
 mod reads;
 mod tokens;
+// hk serve (docs/serve-kickoff.md part A)
+mod ctl;
+mod doctor;
+mod sdnotify;
+mod serve;
+mod service;
+mod kickoff;
+// hk new: kickoff (docs/serve-kickoff.md part B)
+mod directions;
+mod metrics;
+mod onboard;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -61,6 +72,26 @@ enum Cmd {
     Comp {
         #[command(subcommand)]
         cmd: CompCmd,
+    },
+    /// Kick off a competition: your goals, onboarding facts, a short interview, then approval.
+    New {
+        /// Competition URL or slug, e.g. https://www.kaggle.com/competitions/titanic.
+        target: String,
+        /// Workspace slug (default: from the competition).
+        #[arg(long)]
+        slug: Option<String>,
+        /// Your goals and directions (otherwise read from stdin; a blank line ends it).
+        #[arg(long)]
+        text: Option<String>,
+        /// Scripted run (tests): a JSON file with text, per-round answers and whether to approve.
+        #[arg(long, hide = true)]
+        answers: Option<PathBuf>,
+    },
+    /// Your directions for a competition: list, add, retire, edit (enforced by the harness).
+    Directions {
+        slug: String,
+        #[command(subcommand)]
+        cmd: Option<DirectionsCmd>,
     },
     /// Run the harness-owned split kernel (holdout, folds, local sample).
     Split { slug: String },
@@ -198,6 +229,31 @@ enum Cmd {
         #[command(subcommand)]
         cmd: DebugCmd,
     },
+    /// Run the supervisor in the foreground (the systemd unit runs this; normally `hk start`).
+    Serve,
+    /// Start the supervisor service. It never starts on its own; it stays up until `hk stop`.
+    Start,
+    /// Stop the supervisor service and every worker it started.
+    Stop,
+    /// The systemd user unit (never enabled): install, uninstall, status, logs, upgrade.
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
+    },
+    /// Check what the supervisor needs: claude version pin and login, bwrap, Kaggle, gh, Python 3.13.
+    Doctor {
+        /// Accept the installed claude version as the new pin.
+        #[arg(long)]
+        repin: bool,
+    },
+    /// (internal) alerts from the systemd units.
+    #[command(hide = true)]
+    Alert {
+        #[arg(long)]
+        supervisor_failed: bool,
+        #[arg(long)]
+        stop_post: bool,
+    },
     /// (internal) stdio MCP server for a worker.
     #[command(hide = true)]
     Mcp {
@@ -211,6 +267,25 @@ enum Cmd {
     Hook {
         #[command(subcommand)]
         cmd: HookCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum DirectionsCmd {
+    List,
+    /// Add a direction (your words, kept verbatim).
+    Add {
+        text: String,
+        /// constraint | avoid | idea | preference (default: classified by the model).
+        #[arg(long)]
+        class: Option<String>,
+    },
+    Retire { id: String },
+    Edit {
+        id: String,
+        text: String,
+        #[arg(long)]
+        class: Option<String>,
     },
 }
 
@@ -380,8 +455,29 @@ enum SlackCmd {
     PingGate { slug: String },
     /// Print the Slack app manifest for Socket Mode (paste it at api.slack.com/apps).
     Manifest,
-    /// Own Slack input in the foreground (Socket Mode or polling) until Ctrl-C.
-    Serve,
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// Install the binary (~/.local/lib/hk) and write hk.service + hk-alert.service. Never enables them.
+    Install,
+    /// Stop the service and remove the unit files (binaries stay).
+    Uninstall,
+    /// Unit state, loops, governors, Slack owner.
+    Status,
+    /// The service journal; with a slug only that competition's lines.
+    Logs {
+        slug: Option<String>,
+        #[arg(short, long)]
+        follow: bool,
+        #[arg(short, default_value_t = 200)]
+        n: usize,
+    },
+    /// Build, install the new binary, drain (10 min grace), restart the service.
+    Upgrade {
+        #[arg(long, default_value_t = 600)]
+        grace_s: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -415,6 +511,15 @@ enum LimitsCmd {
     Test,
     /// Running worker scopes and their current usage.
     Status,
+    /// The on-battery profile (AC adapter offline): set limits, --derived (half CPUs, no GPU), or --off.
+    Battery {
+        #[command(flatten)]
+        l: LimitArgs,
+        #[arg(long)]
+        off: bool,
+        #[arg(long)]
+        derived: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -697,7 +802,10 @@ async fn run(cli: Cli) -> Result<()> {
             CompCmd::Allow { slug, reference, kind, licence, note } => ops::allow_source(&Ws::open(&slug)?, AllowedSource { reference, kind, licence, note })?,
             CompCmd::Status { slug } => ops::status(&Ws::open(&slug)?)?,
             CompCmd::Pause { slug } => ops::set_paused(&Ws::open(&slug)?, true)?,
-            CompCmd::Resume { slug } => ops::set_paused(&Ws::open(&slug)?, false)?,
+            CompCmd::Resume { slug } => {
+                ops::set_paused(&Ws::open(&slug)?, false)?;
+                poke_supervisor().await;
+            }
             CompCmd::List => {
                 let dir = paths::hk_home().join("comps");
                 if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -707,6 +815,39 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         },
+        Cmd::New { target, slug, text, answers } => {
+            kickoff::cli_new(&target, slug, text, answers).await?;
+            poke_supervisor().await;
+        }
+        Cmd::Directions { slug, cmd } => {
+            let (method, params) = match cmd.unwrap_or(DirectionsCmd::List) {
+                DirectionsCmd::List => ("directions.list", serde_json::json!({"slug": slug})),
+                DirectionsCmd::Add { text, class } => ("directions.add", serde_json::json!({"slug": slug, "text": text, "class": class, "source": "cli"})),
+                DirectionsCmd::Retire { id } => ("directions.retire", serde_json::json!({"slug": slug, "id": id})),
+                DirectionsCmd::Edit { id, text, class } => ("directions.edit", serde_json::json!({"slug": slug, "id": id, "text": text, "class": class})),
+            };
+            let params = {
+                let mut p = params;
+                if p.get("class").map(|c| c.is_null()).unwrap_or(false) {
+                    p.as_object_mut().unwrap().remove("class");
+                }
+                p
+            };
+            let v = kickoff::rpc(method, params).await?;
+            poke_supervisor().await;
+            if method == "directions.list" {
+                let ds: Vec<UserDirection> = serde_json::from_value(v["directions"].clone())?;
+                println!("{}", directions::render(&ds));
+                let ws = Ws::open(&slug)?;
+                let n = directions::escalate_stale(&ws)?;
+                if n > 0 {
+                    println!("{n} stale preference(s) escalated");
+                }
+            } else {
+                let d: UserDirection = serde_json::from_value(v["direction"].clone())?;
+                println!("{}", directions::render(&[d]));
+            }
+        }
         Cmd::Split { slug } => step::split(&Ws::open(&slug)?).await?,
         Cmd::Step { slug, idea, parent, task } => {
             let ws = Ws::open(&slug)?;
@@ -759,7 +900,10 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Jobs { slug, n } => ops::jobs(&Ws::open(&slug)?, n)?,
         Cmd::Gate { cmd } => match cmd {
             GateCmd::List { slug, all } => ops::gate_list(&Ws::open(&slug)?, all)?,
-            GateCmd::Approve { slug, id } => ops::gate_decide(&Ws::open(&slug)?, &id, true).await?,
+            GateCmd::Approve { slug, id } => {
+                ops::gate_decide(&Ws::open(&slug)?, &id, true).await?;
+                poke_supervisor().await;
+            }
             GateCmd::Reject { slug, id } => ops::gate_decide(&Ws::open(&slug)?, &id, false).await?,
         },
         Cmd::Submit { slug, exp } => {
@@ -804,7 +948,6 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("handled {} input(s)", slackrt::poll_once_cli().await?);
             }
             SlackCmd::Manifest => print!("{}", notify::manifest()),
-            SlackCmd::Serve => slackrt::serve().await?,
             SlackCmd::Test => {
                 anyhow::ensure!(notify::configured(), "Slack is not set up: run `hk slack setup`");
                 let c = notify::Client::load().expect("configured");
@@ -884,6 +1027,35 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("===== TOKENS (rough) ===== ~{}", (spec.system_prompt.len() + brief.len()) / 4);
             }
         },
+        Cmd::Serve => serve::main_cli().await?,
+        Cmd::Start => service::start().await?,
+        Cmd::Stop => service::stop().await?,
+        Cmd::Service { cmd } => match cmd {
+            ServiceCmd::Install => service::install().await?,
+            ServiceCmd::Uninstall => service::uninstall().await?,
+            ServiceCmd::Status => service::status().await?,
+            ServiceCmd::Logs { slug, follow, n } => service::logs(slug, follow, n).await?,
+            ServiceCmd::Upgrade { grace_s } => service::upgrade(grace_s).await?,
+        },
+        Cmd::Doctor { repin } => {
+            let home = paths::hk_home();
+            let need_py = serve::discover(&home, chrono::Utc::now()).iter().filter(|(_, a)| **a == serve::Activity::Active).any(|(s, _)| Ws::open(s).ok().and_then(|ws| ops::load_comp(&ws).ok()).map(|c| c.scorer == ScorerType::ExactObjective).unwrap_or(false));
+            let mut env = doctor::DoctorEnv::real(home, need_py);
+            env.repin = repin;
+            let checks = doctor::run(&env).await;
+            println!("{}", doctor::render(&checks));
+            if checks.iter().any(|c| c.level == doctor::Lvl::Fail) {
+                anyhow::bail!("doctor: some checks failed");
+            }
+        }
+        Cmd::Alert { supervisor_failed, stop_post } => {
+            if supervisor_failed {
+                service::alert_failed().await?;
+            }
+            if stop_post {
+                service::alert_stop_post().await?;
+            }
+        }
         Cmd::Mcp { socket, role } => mcp::mcp_main(socket, role).await?,
         Cmd::Hook { cmd } => match cmd {
             HookCmd::Goal { socket, event } => mcp::hook_main(socket, event).await?,
@@ -1050,6 +1222,11 @@ async fn limits_cmd(cmd: LimitsCmd) -> Result<()> {
             if let Some(o) = cfg.override_.as_ref().filter(|o| o.expires_at > chrono::Utc::now()) {
                 println!("override: {} until {} (set via {})", o.profile.as_deref().unwrap_or("custom"), o.expires_at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"), o.set_via);
             }
+            if cfg.battery_off {
+                println!("battery: off");
+            } else {
+                println!("battery{}: {}{}", if cfg.battery.is_some() { "" } else { " (derived)" }, limits::describe(&limits::battery_limits(&cfg)), if limits::on_battery(&limits::power_supply_dir()) { " ← on battery now" } else { "" });
+            }
             println!("active now: {name} ({})", limits::describe(&l));
             println!("config: {} (hidden from workers)", limits::cfg_path().display());
         }
@@ -1076,6 +1253,21 @@ async fn limits_cmd(cmd: LimitsCmd) -> Result<()> {
                 println!("removed window {name}");
             }
         },
+        LimitsCmd::Battery { l, off, derived } => {
+            if off {
+                cfg.battery_off = true;
+            } else if derived {
+                cfg.battery_off = false;
+                cfg.battery = None;
+            } else {
+                cfg.battery_off = false;
+                let mut b = limits::battery_limits(&cfg);
+                l.apply(&mut b)?;
+                cfg.battery = Some(b);
+            }
+            limits::save(&cfg)?;
+            println!("battery: {}", if cfg.battery_off { "off".to_string() } else { limits::describe(&limits::battery_limits(&cfg)) });
+        }
         LimitsCmd::Test => {
             let (name, l) = limits::active_now(&cfg);
             println!("testing profile '{name}': {}", limits::describe(&l));
@@ -1099,4 +1291,12 @@ async fn limits_cmd(cmd: LimitsCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// If the supervisor is running, ask it to rescan competitions now (a CLI approval, resume or
+/// direction change takes effect at once instead of on the 60 s rescan). Silent otherwise.
+async fn poke_supervisor() {
+    if ctl::socket_path().exists() {
+        let _ = ctl::call("comp.rescan", serde_json::json!({})).await;
+    }
 }

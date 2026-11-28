@@ -302,6 +302,14 @@ pub fn stable_system_suffix(ws: &Ws, comp: &Comp, role: &str) -> String {
     if role == "experimenter" {
         s.push_str("\n\n");
         s.push_str(&env_line());
+    } else {
+        // The user's directions (kickoff, `hk directions`): strategist, fresh-eyes strategist
+        // (role "strategist" here) and auditor. Changes only when the user edits them.
+        let d = crate::directions::prompt_block(ws, role);
+        if !d.is_empty() {
+            s.push_str("\n\n");
+            s.push_str(&d);
+        }
     }
     s
 }

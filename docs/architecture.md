@@ -516,7 +516,7 @@ The reference design, with layout measurements, colour and type tokens sampled f
 
 **Customisation, without bloat:** one settings file (plus a settings view) for theme (light/dark/system, accent colour), UI and code fonts and sizes, density, a fully rebindable keymap with a command palette, pane layout and which panes open by default, notification rules (which events notify, quiet hours), and per-competition default views. No plugin system, no embedded editor, no browser, no terminal emulator.
 
-**Toolkit.** Native Rust with GPU rendering, no web view. The first M2 step is a spike that builds the same long-transcript view and the ledger table in GPUI (with gpui-component) and in iced, measures the budgets above on this laptop, and picks the winner by those numbers.
+**Toolkit: iced 0.14**, chosen by the user after a three-way spike against GPUI and Rune ([research/10-ui-spike.md](research/10-ui-spike.md)). Iced's gaps (text selection, scroll p99, streaming cost) are closed in `crates/hk-ui` before the screens are built.
 
 ## 15. Tech stack
 

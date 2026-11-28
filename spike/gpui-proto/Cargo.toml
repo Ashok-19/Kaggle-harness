@@ -1,0 +1,20 @@
+[package]
+name = "gpui-proto"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone workspace: keeps the spike out of the main hk workspace.
+[workspace]
+
+[dependencies]
+# gpui-component 0.11.0 pins the gpui snapshot gpui-pre =0.3.14 (see its Cargo deps).
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["x11"] }
+gpui-component = { version = "=0.11.0", default-features = false }
+libc = "0.2"
+env_logger = { version = "0.11", default-features = false }
+serde_json = "1"
+
+[profile.release]
+debug = 1
