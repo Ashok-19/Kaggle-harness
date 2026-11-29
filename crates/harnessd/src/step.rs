@@ -33,8 +33,7 @@ const MAX_DEBUG_ROUNDS: u32 = 3;
 /// Minimum relative gain for deterministic (exact-objective) scorers.
 const MIN_REL_EFFECT: f64 = 1e-4;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(45 * 60);
-const SMOKE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const FULL_TIMEOUT: Duration = Duration::from_secs(3 * 3600);
+const SMOKE_TIMEOUT: Duration = Duration::from_secs(kernel::SMOKE_TIMEOUT_S);
 
 const EXPERIMENTER_TOOLS: &[&str] = &["Read", "Write", "Edit", "Bash", "Glob", "Grep"];
 const EXPERIMENTER_MCP: &[&str] = &["goal_show", "plan_show", "ledger_query", "result_card", "experiment_submit"];
@@ -60,7 +59,7 @@ pub fn job_spec(ws: &Ws, comp: &Comp, slot: &str, code: String) -> Result<JobSpe
     Ok(spec)
 }
 
-fn record_job(ws: &Ws, exp: Option<&str>, kind: &str, kernel_ref: &str, status: &str, elapsed: Option<f64>, accel: Accel) -> Result<()> {
+fn record_job(ws: &Ws, exp: Option<&str>, kind: &str, kernel_ref: &str, status: &str, elapsed: Option<f64>, accel: &Accel) -> Result<()> {
     store::append_jsonl(
         &ws.jobs(),
         &JobRecord {
@@ -70,7 +69,8 @@ fn record_job(ws: &Ws, exp: Option<&str>, kind: &str, kernel_ref: &str, status: 
             kernel_ref: kernel_ref.into(),
             status: status.into(),
             elapsed_s: elapsed,
-            accel: format!("{accel:?}"),
+            // "gpu:T4x2" for GPU runs (the digest counts GPU hours by "gpu").
+            accel: if accel.is_gpu() { format!("gpu:{}", accel.label()) } else { accel.label() },
         },
     )
 }
@@ -99,15 +99,15 @@ pub async fn split(ws: &Ws) -> Result<()> {
     let out = job_dir.join("out");
     paths::ensure_dir(&build)?;
     paths::ensure_dir(&out)?;
-    let allow = ["hk_split.json", "hk_holdout_labels.csv", "hk_sample_train.csv", "hk_sample_test.csv"];
+    let allow = ["hk_split.json", "hk_holdout_labels.csv", "hk_sample_train.csv", "hk_sample_test.csv", "hk_holdout_blocks.csv"];
     println!("pushing split kernel {} ...", spec.slug);
     let o = kg.run(&spec, &build, &out, SMOKE_TIMEOUT, &allow).await?;
-    record_job(ws, None, "split", &o.kernel_ref, &format!("{:?}", o.status), Some(o.elapsed_s), Accel::Cpu)?;
+    record_job(ws, None, "split", &o.kernel_ref, &format!("{:?}", o.status), Some(o.elapsed_s), &Accel::Cpu)?;
     std::fs::write(ws.raw_dir().join("split.log"), store::tail(&o.log_text, 200_000))?;
     if o.status != KStatus::Complete {
         bail!("split kernel ended {:?}:\n{}", o.status, o.log_tail);
     }
-    for f in allow {
+    for f in &allow[..4] {
         if !out.join(f).exists() {
             bail!("split kernel did not produce {f}:\n{}", o.log_tail);
         }
@@ -117,18 +117,26 @@ pub async fn split(ws: &Ws) -> Result<()> {
     let sd = ws.split_dir();
     std::fs::write(sd.join("split.json"), &split_bytes)?;
     std::fs::copy(out.join("hk_holdout_labels.csv"), sd.join("holdout_labels.csv"))?;
+    if out.join("hk_holdout_blocks.csv").exists() {
+        std::fs::copy(out.join("hk_holdout_blocks.csv"), sd.join("holdout_blocks.csv"))?;
+    }
     if let Some(p) = kernel::parse_profile(&o.log_text) {
         store::save_json(&sd.join("profile.json"), &p)?;
     }
     install_sample(ws, &comp, &split, &out)?;
     let sha = store::sha256_hex(&split_bytes);
+    let mut ep = crate::cv::load_epoch(ws)?;
+    ep.split_sha = Some(sha.clone());
+    ep.scheme = Some(crate::cv::spec_of(&comp));
+    ep.started.get_or_insert_with(now);
+    crate::cv::save_epoch(ws, &ep)?;
     let mut st = context::load_state(ws)?;
     st.split_sha = Some(sha.clone());
     if st.phase == "onboard" {
         st.phase = "explore".into();
     }
     store::save_json(&ws.state_json(), &st)?;
-    ops::event(ws, "split_done", json!({"sha": sha, "holdout": split.holdout_ids.len(), "folds_rows": split.folds.len()}))?;
+    ops::event(ws, "split_done", json!({"sha": sha, "holdout": split.holdout_ids.len(), "folds_rows": split.folds.len(), "scheme": split.scheme().as_str(), "epoch": ep.epoch}))?;
     println!(
         "split installed: {} holdout ids, {} fold rows, sha {}",
         split.holdout_ids.len(),
@@ -192,6 +200,7 @@ pub(crate) struct KernelRun {
     pub log_text: String,
     pub kernel_ref: String,
     pub out_dir: PathBuf,
+    pub elapsed_s: f64,
 }
 
 // ---------- crash-recovery records ----------
@@ -210,6 +219,11 @@ pub fn load_meta(ws: &Ws, exp: &str) -> Result<ExpMeta> {
 
 fn save_meta(ws: &Ws, m: &ExpMeta) -> Result<()> {
     paths::ensure_dir(&ws.jobs_dir().join(&m.exp))?;
+    // exp.stage events for the objective lane (its stage lives in the meta).
+    if let Some(o) = &m.obj {
+        let old = store::load_json::<ExpMeta>(&meta_path(ws, &m.exp)).ok().and_then(|x| x.obj.map(|y| y.stage));
+        crate::stages::obj_transition(ws, &m.exp, old.as_deref(), &o.stage, None);
+    }
     store::save_json(&meta_path(ws, &m.exp), m)
 }
 
@@ -234,14 +248,14 @@ fn mode_str(mode: Mode) -> &'static str {
 
 #[allow(clippy::too_many_arguments)]
 fn append_pending_mode(ws: &Ws, exp: &str, mode: &str, kref: &str, idea_id: Option<&str>, status: PendingStatus, ok: Option<bool>, note: Option<String>) -> Result<()> {
-    store::append_jsonl(&pending_path(ws), &PendingRec { ts: now(), exp: exp.into(), mode: mode.into(), kernel_ref: kref.into(), idea_id: idea_id.map(String::from), status, ok, score: None, note })
+    store::append_jsonl(&pending_path(ws), &PendingRec { ts: now(), exp: exp.into(), mode: mode.into(), kernel_ref: kref.into(), idea_id: idea_id.map(String::from), status, ok, score: None, note, accel: None, timeout_s: None })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn append_pending(ws: &Ws, exp: &str, mode: Mode, kref: &str, idea_id: Option<&str>, status: PendingStatus, ok: Option<bool>, score: Option<f64>, note: Option<String>) -> Result<()> {
     store::append_jsonl(
         &pending_path(ws),
-        &PendingRec { ts: now(), exp: exp.into(), mode: mode_str(mode).into(), kernel_ref: kref.into(), idea_id: idea_id.map(String::from), status, ok, score, note },
+        &PendingRec { ts: now(), exp: exp.into(), mode: mode_str(mode).into(), kernel_ref: kref.into(), idea_id: idea_id.map(String::from), status, ok, score, note, accel: None, timeout_s: None },
     )
 }
 
@@ -297,64 +311,154 @@ pub fn ledger_has(ws: &Ws, exp: &str) -> Result<bool> {
 
 // ---------- kernels ----------
 
-/// Push (or re-attach to) one kernel and collect its outcome. A push appends a `pending` row;
-/// the collected outcome resolves it. A CLI error leaves the row pending for `reconcile`.
+/// Per-experiment kernel slug (docs/mechanics.md §4): `hk-<s≤28>-<exp>-s|f|p`. One slug per
+/// experiment and mode, so a pending row maps to one experiment, a trained model stays attachable
+/// through `kernel_sources`, and recovery never guesses which version is current.
+pub fn exp_slug(ws: &Ws, exp: &str, mode: &str) -> String {
+    let m = match mode {
+        "smoke" => "s",
+        "full" => "f",
+        "package" => "p",
+        other => other,
+    };
+    format!("hk-{}-{exp}-{m}", crate::package::short_slug(&ws.slug))
+}
+
+/// A holdout experiment's kernel spec: the competition plus allowlisted sources.
+pub fn exp_job_spec(ws: &Ws, comp: &Comp, exp: &str, mode: Mode, code: String, accel: Accel) -> Result<JobSpec> {
+    let slug = exp_slug(ws, exp, mode.as_str());
+    let spec = JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: vec![], accel, internet: false, docker_image: None };
+    kjobs::check_sources(&spec, &comp.competition, &comp.allowed_sources)?;
+    Ok(spec)
+}
+
+/// A pending row for any kernel (package, wheels...), with its accelerator and timeout so the
+/// session governor can be rebuilt after a restart.
+pub fn append_pending_kernel(ws: &Ws, exp: &str, mode: &str, kref: &str, idea_id: Option<&str>, accel: &Accel, timeout_s: u64) -> Result<()> {
+    store::append_jsonl(
+        &pending_path(ws),
+        &PendingRec { ts: now(), exp: exp.into(), mode: mode.into(), kernel_ref: kref.into(), idea_id: idea_id.map(String::from), status: PendingStatus::Pending, ok: None, score: None, note: None, accel: Some(accel.label()), timeout_s: Some(timeout_s) },
+    )
+}
+
+pub fn resolve_pending_kernel(ws: &Ws, exp: &str, mode: &str, kref: &str, ok: bool) -> Result<()> {
+    append_pending_mode(ws, exp, mode, kref, None, PendingStatus::Done, Some(ok), None)
+}
+
+/// A pushed experiment kernel (kept in lane.json and `jobs/<exp>/<mode>/push.json`).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Pushed {
+    pub kref: String,
+    #[serde(default)]
+    pub version: Option<u32>,
+    pub accel: String,
+    pub timeout_s: u64,
+    /// Idempotency key: sha256(exp | mode | sha256(code)).
+    pub key: String,
+    pub pushed_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default)]
+    pub reserved_h: f64,
+    #[serde(default)]
+    pub budget_s: u64,
+}
+
+pub fn push_key(exp: &str, mode: Mode, code: &str) -> String {
+    store::sha256_hex(format!("{exp}|{}|{}", mode.as_str(), store::sha256_hex(code.as_bytes())).as_bytes())
+}
+
+fn push_record_path(ws: &Ws, exp: &str, mode: Mode) -> PathBuf {
+    ws.jobs_dir().join(exp).join(mode.as_str()).join("push.json")
+}
+
+/// Push one experiment kernel, idempotently: the same experiment + mode + code is pushed once
+/// (a pending push with that key is re-used); after an unclear push error the code on Kaggle is
+/// checked before anything is pushed again. Records the pending row (with accel and timeout).
 #[allow(clippy::too_many_arguments)]
-async fn run_kernel(
-    ws: &Ws,
-    comp: &Comp,
-    kg: &Kaggle,
-    split: Option<&Split>,
-    exp: &str,
-    mode: Mode,
-    solution: &str,
-    idea_id: Option<&str>,
-    attach: Option<&str>,
-) -> Result<KernelRun> {
-    let slot = mode_str(mode);
-    let job_dir = ws.jobs_dir().join(exp).join(slot);
-    let build = job_dir.join("build");
-    let out = job_dir.join("out");
+pub(crate) async fn push_exp_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &Split, exp: &str, mode: Mode, solution: &str, idea_id: Option<&str>, accel: Accel, timeout_s: u64, opts: &kernel::RunOpts) -> Result<Pushed> {
+    let code = kernel::assemble_experiment_with(comp, split, exp, mode, solution, opts)?;
+    let key = push_key(exp, mode, &code);
+    let rec_path = push_record_path(ws, exp, mode);
+    if let Ok(p) = store::load_json::<Pushed>(&rec_path) {
+        let still_pending = pending_latest(ws)?.iter().any(|r| r.exp == exp && r.mode == mode.as_str() && r.kernel_ref == p.kref && r.status == PendingStatus::Pending);
+        if p.key == key && still_pending {
+            println!("  {exp}: {} kernel already pushed with this code ({}); not pushing again", mode.as_str(), p.kref);
+            return Ok(p);
+        }
+    }
+    let spec = exp_job_spec(ws, comp, exp, mode, code.clone(), accel.clone())?;
+    let build = ws.jobs_dir().join(exp).join(mode.as_str()).join("build");
     paths::ensure_dir(&build)?;
+    println!("  {exp}: {} kernel {} pushing ({}) ...", mode.as_str(), spec.slug, accel.label());
+    let kref_guess = format!("{}/{}", kg.username(), spec.slug);
+    let (kref, version) = match kg.push_timed_versioned(&spec, &build, Duration::from_secs(timeout_s)).await {
+        Ok(x) => x,
+        Err(e) if kjobs::is_transient_err(&e) && !kjobs::definitely_unprocessed(&format!("{e:#}")) => {
+            // Unclear: the push may have reached Kaggle. Is our code there now?
+            match kg.pushed_code_sha(&kref_guess).await {
+                Ok(Some(sha)) if sha == store::sha256_hex(code.as_bytes()) => {
+                    println!("  {exp}: push errored ({e:#}) but the kernel has our code: treating it as pushed");
+                    let s = kg.gov().try_acquire(accel.session_kind(), &comp.competition)?;
+                    if let Some(s) = s {
+                        kg.gov().hold(&kref_guess, s, Duration::from_secs(timeout_s + 3600));
+                    }
+                    (kref_guess.clone(), None)
+                }
+                _ => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    store::append_jsonl(
+        &pending_path(ws),
+        &PendingRec { ts: now(), exp: exp.into(), mode: mode.as_str().into(), kernel_ref: kref.clone(), idea_id: idea_id.map(String::from), status: PendingStatus::Pending, ok: None, score: None, note: None, accel: Some(accel.label()), timeout_s: Some(timeout_s) },
+    )?;
+    let p = Pushed { kref, version, accel: accel.label(), timeout_s, key, pushed_at: now(), reserved_h: 0.0, budget_s: opts.budget_s };
+    store::save_json(&rec_path, &p)?;
+    Ok(p)
+}
+
+/// What a kernel poll found.
+pub(crate) enum Poll {
+    Running,
+    Done(KernelRun),
+}
+
+/// Collect a pushed experiment kernel. `block` waits for it; otherwise a kernel still running
+/// (or a transient CLI problem) is `Running`. Resolves the pending row once collected.
+pub(crate) async fn poll_exp_kernel(ws: &Ws, kg: &Kaggle, exp: &str, mode: Mode, kref: &str, idea_id: Option<&str>, accel: &Accel, timeout_s: u64, block: bool) -> Result<Poll> {
+    let slot = mode.as_str();
+    let job_dir = ws.jobs_dir().join(exp).join(slot);
+    let out = job_dir.join("out");
     paths::ensure_dir(&out)?;
+    if !block {
+        match kg.status(kref).await {
+            Ok(s) if s.is_terminal() => {}
+            Ok(KStatus::Unknown(_)) | Ok(_) => return Ok(Poll::Running),
+            Err(e) if kjobs::is_transient_err(&e) => return Ok(Poll::Running),
+            Err(_) => {}
+        }
+    }
     let allow: &[&str] = match mode {
-        Mode::Full => &["hk_holdout_preds.csv", "submission.csv"],
+        Mode::Full => &["hk_holdout_preds.csv", "submission.csv", "hk_model/manifest.json"],
         _ => &["hk_holdout_preds.csv"],
     };
-    let timeout = if mode == Mode::Smoke { SMOKE_TIMEOUT } else { FULL_TIMEOUT };
-    let kref = match attach {
-        Some(k) => {
-            println!("  {exp}: {slot} kernel re-attached ({k})");
-            k.to_string()
-        }
-        None => {
-            let split = split.context("no split loaded")?;
-            let code = kernel::assemble_experiment(comp, split, exp, mode, solution)?;
-            let spec = job_spec(ws, comp, slot, code)?;
-            println!("  {exp}: {slot} kernel pushing ...");
-            let k = kg.push_timed(&spec, &build, timeout).await?;
-            append_pending(ws, exp, mode, &k, idea_id, PendingStatus::Pending, None, None, None)?;
-            k
-        }
-    };
-    let o = match kg.collect(&kref, &out, timeout, allow).await {
+    let o = match kg.collect(kref, &out, Duration::from_secs(timeout_s), allow).await {
         Ok(o) => o,
-        Err(e) if kjobs::is_transient_err(&e) => return Err(e),
+        Err(e) if kjobs::is_transient_err(&e) => {
+            if block {
+                return Err(e);
+            }
+            return Ok(Poll::Running);
+        }
         Err(e) => {
-            // Kernel not found / not readable / timed out: nothing left to collect.
-            append_pending(ws, exp, mode, &kref, idea_id, PendingStatus::Failed, Some(false), None, Some(store::tail(&format!("{e:#}"), 300)))?;
-            return Ok(KernelRun {
-                ok: false,
-                result: None,
-                error: format!("kernel could not be collected: {e:#}"),
-                log_tail: String::new(),
-                log_text: String::new(),
-                kernel_ref: kref,
-                out_dir: out,
-            });
+            // Kernel not found / not readable / timed out: nothing left to collect (and nothing
+            // left running on Kaggle under this session).
+            kg.gov().release(kref);
+            append_pending(ws, exp, mode, kref, idea_id, PendingStatus::Failed, Some(false), None, Some(store::tail(&format!("{e:#}"), 300)))?;
+            return Ok(Poll::Done(KernelRun { ok: false, result: None, error: format!("kernel could not be collected: {e:#}"), log_tail: String::new(), log_text: String::new(), kernel_ref: kref.into(), out_dir: out, elapsed_s: 0.0 }));
         }
     };
-    record_job(ws, Some(exp), slot, &o.kernel_ref, &format!("{:?}", o.status), Some(o.elapsed_s), Accel::Cpu)?;
+    record_job(ws, Some(exp), slot, &o.kernel_ref, &format!("{:?}", o.status), Some(o.elapsed_s), accel)?;
     std::fs::write(job_dir.join("log.txt"), store::tail(&o.log_text, 200_000))?;
     let result = kernel::parse_result(&o.log_text);
     let (ok, error) = match (&o.status, &result) {
@@ -364,14 +468,36 @@ async fn run_kernel(
         (s, _) => (false, format!("kernel ended with status {s:?}")),
     };
     let score = result.as_ref().and_then(|r| r.holdout_score);
-    append_pending(ws, exp, mode, &kref, idea_id, PendingStatus::Done, Some(ok), score, if ok { None } else { Some(store::tail(&error, 300)) })?;
+    append_pending(ws, exp, mode, kref, idea_id, PendingStatus::Done, Some(ok), score, if ok { None } else { Some(store::tail(&error, 300)) })?;
     println!(
         "  {exp}: {slot} {} ({:.0}s){}",
         if ok { "ok" } else { "FAILED" },
         o.elapsed_s,
         score.map(|s| format!(" holdout {s:.5}")).unwrap_or_default()
     );
-    Ok(KernelRun { ok, result, error, log_tail: o.log_tail, log_text: o.log_text, kernel_ref: o.kernel_ref, out_dir: out })
+    Ok(Poll::Done(KernelRun { ok, result, error, log_tail: o.log_tail, log_text: o.log_text, kernel_ref: o.kernel_ref, out_dir: out, elapsed_s: o.elapsed_s }))
+}
+
+/// Push (or re-attach to) one kernel and wait for its outcome (CLI `hk step`, rerun, reconcile).
+/// CPU, with the mode's default timeout.
+#[allow(clippy::too_many_arguments)]
+async fn run_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: Option<&Split>, exp: &str, mode: Mode, solution: &str, idea_id: Option<&str>, attach: Option<&str>) -> Result<KernelRun> {
+    let timeout_s = if mode == Mode::Smoke { kernel::SMOKE_TIMEOUT_S } else { kernel::FULL_TIMEOUT_S };
+    let kref = match attach {
+        Some(k) => {
+            println!("  {exp}: {} kernel re-attached ({k})", mode.as_str());
+            k.to_string()
+        }
+        None => {
+            let split = split.context("no split loaded")?;
+            let opts = kernel::RunOpts::for_timeout(comp, mode, timeout_s);
+            push_exp_kernel(ws, comp, kg, split, exp, mode, solution, idea_id, Accel::Cpu, timeout_s, &opts).await?.kref
+        }
+    };
+    match poll_exp_kernel(ws, kg, exp, mode, &kref, idea_id, &Accel::Cpu, timeout_s, true).await? {
+        Poll::Done(kr) => Ok(kr),
+        Poll::Running => bail!("{exp}: kernel {kref} still running"),
+    }
 }
 
 pub(crate) enum KernelsOutcome {
@@ -381,15 +507,7 @@ pub(crate) enum KernelsOutcome {
 
 /// The post-worker kernel stage: smoke then full, optionally resuming at an already pushed
 /// kernel (`resume`). Updates `meta.smoke_score`.
-async fn run_kernels(
-    ws: &Ws,
-    comp: &Comp,
-    kg: &Kaggle,
-    split: Option<&Split>,
-    meta: &mut ExpMeta,
-    solution: &str,
-    resume: Option<(Mode, &str)>,
-) -> Result<KernelsOutcome> {
+async fn run_kernels(ws: &Ws, comp: &Comp, kg: &Kaggle, split: Option<&Split>, meta: &mut ExpMeta, solution: &str, resume: Option<(Mode, &str)>) -> Result<KernelsOutcome> {
     let exp = meta.exp.clone();
     let modes: &[Mode] = match resume {
         Some((Mode::Full, _)) => &[Mode::Full],
@@ -471,6 +589,10 @@ pub fn commit_row(ws: &Ws, row: LedgerRow, idea_id: Option<&str>) -> Result<Comm
         return Ok(Committed { row, idea_id: idea_id.map(String::from), appended: false });
     }
     store::append_jsonl(&ws.ledger(), &row)?;
+    // The split hash / epoch the row ran under (acceptance, bank and blends stay in one epoch).
+    if let Err(e) = crate::cv::record_exp(ws, &row.exp) {
+        println!("  split epoch record: {e:#}");
+    }
     ops::event(ws, "step_done", json!({"exp": row.exp, "idea_id": idea_id, "status": row.status, "holdout": row.holdout, "champion": row.champion}))?;
     ops::fire(ws, &ops::Happening::LedgerRow { exp: row.exp.clone(), idea_id: idea_id.map(String::from), status: row.status, holdout: row.holdout, champion: row.champion });
     if row.champion {
@@ -504,7 +626,35 @@ pub async fn step_idea(ws: &Ws, idea: &str, parent: Option<&str>, idea_id: Optio
     step_idea_task(ws, idea, parent, idea_id, None).await
 }
 
+/// Checks before an experiment starts from `parent`.
+pub(crate) fn check_parent(ws: &Ws, comp: &Comp, parent: Option<&str>) -> Result<()> {
+    if let Some(p) = parent {
+        if !ws.exp_dir(p).join("solution.py").exists() {
+            bail!("parent {p} has no solution.py");
+        }
+        if provenance::ideas_only(comp) && crate::twins::is_twin(ws, p) {
+            bail!("parent {p} is a public twin and can't be a parent");
+        }
+    }
+    Ok(())
+}
+
+/// A new experiment: id, work dir, meta.json, the idea marked Running.
+pub(crate) fn new_exp(ws: &Ws, idea: &str, parent: Option<&str>, idea_id: Option<&str>) -> Result<ExpMeta> {
+    let exp = next_exp_id(ws)?;
+    paths::ensure_dir(&ws.exp_dir(&exp))?;
+    let meta = ExpMeta { exp: exp.clone(), idea: idea.into(), idea_id: idea_id.map(String::from), parent: parent.map(String::from), started: Some(now()), ..Default::default() };
+    save_meta(ws, &meta)?;
+    if let Some(id) = idea_id {
+        crate::ideas::set_status(ws, id, IdeaStatus::Running, Some(&exp), None)?;
+    }
+    ops::event(ws, "step_start", json!({"exp": exp, "idea": idea, "idea_id": idea_id, "parent": parent}))?;
+    println!("{exp}: {idea}");
+    Ok(meta)
+}
+
 /// `task` overrides an exact-objective idea's target task (ignored for other scorers).
+/// The blocking CLI path: worker, smoke, full, finish (the daemon runs experiments in lanes).
 pub async fn step_idea_task(ws: &Ws, idea: &str, parent: Option<&str>, idea_id: Option<&str>, task: Option<&str>) -> Result<Committed> {
     let comp = ops::load_comp(ws)?;
     if !comp.approved {
@@ -519,113 +669,189 @@ pub async fn step_idea_task(ws: &Ws, idea: &str, parent: Option<&str>, idea_id: 
         return crate::objstep::step_blocking(ws, &comp, idea, parent, idea_id, &t).await;
     }
     let split = load_split(ws)?;
-    if let Some(p) = parent {
-        if !ws.exp_dir(p).join("solution.py").exists() {
-            bail!("parent {p} has no solution.py");
-        }
-        if provenance::ideas_only(&comp) && crate::twins::is_twin(ws, p) {
-            bail!("parent {p} is a public twin and can't be a parent");
-        }
-    }
+    check_parent(ws, &comp, parent)?;
     let kg = Kaggle::new()?;
-    let exp = next_exp_id(ws)?;
-    paths::ensure_dir(&ws.exp_dir(&exp))?;
-    let _lock = lock_exp(ws, &exp)?;
-    let mut meta = ExpMeta {
-        exp: exp.clone(),
-        idea: idea.into(),
-        idea_id: idea_id.map(String::from),
-        parent: parent.map(String::from),
-        started: Some(now()),
-        ..Default::default()
+    let mut meta = new_exp(ws, idea, parent, idea_id)?;
+    let _lock = lock_exp(ws, &meta.exp)?;
+    let mut wc = WorkerCtx::new(ws, &comp, &meta)?;
+    let row = loop {
+        let end = worker_phase(ws, &comp, &mut meta, &mut wc).await;
+        save_rate(ws, &mut wc)?;
+        let solution = match end? {
+            WorkerEnd::Failed(row) => break row,
+            WorkerEnd::Submitted(s) => s,
+        };
+        match run_kernels(ws, &comp, &kg, Some(&split), &mut meta, &solution, None).await? {
+            KernelsOutcome::Failed { mode, kr } => {
+                if wc.debug_after_kernel(&meta.exp, mode, &kr) {
+                    continue;
+                }
+                break failed_row(&meta, mode, kr);
+            }
+            KernelsOutcome::Scored { kr, res, holdout } => break finish(ws, &comp, &meta, kr, res, holdout)?,
+        }
     };
-    save_meta(ws, &meta)?;
-    if let Some(id) = idea_id {
-        crate::ideas::set_status(ws, id, IdeaStatus::Running, Some(&exp), None)?;
-    }
-    ops::event(ws, "step_start", json!({"exp": exp, "idea": idea, "idea_id": idea_id, "parent": parent}))?;
-    println!("{exp}: {idea}");
+    commit_row(ws, row, idea_id)
+}
 
+/// The experimenter's state across worker rounds and kernel debug rounds (saved in lane.json,
+/// so a kernel failure can resume the same session after the worker phase ended).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct WorkerCtx {
+    pub round: u32,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub history: Vec<String>,
+    #[serde(default)]
+    pub kernel_errors: Vec<(String, String)>,
+    #[serde(default)]
+    pub loops: u32,
+    #[serde(default)]
+    pub escalated: bool,
+    #[serde(default)]
+    pub provenance_refusals: u32,
+    /// (ended, context tokens, transcript) of the last worker call.
+    #[serde(default)]
+    pub last: Option<(chrono::DateTime<chrono::Utc>, u64, PathBuf)>,
+    pub prompt: String,
+    /// A rate-limit report the caller saves into state.json (workers never write state).
+    #[serde(default)]
+    pub rate: Option<RateLimit>,
+}
+
+impl WorkerCtx {
+    /// The first brief of a new experiment (the parent's code is copied in first).
+    pub fn new(ws: &Ws, comp: &Comp, meta: &ExpMeta) -> Result<WorkerCtx> {
+        if let Some(p) = meta.parent.clone() {
+            context::prepare_parent_copy(ws, &meta.exp, &p)?;
+        }
+        let mut prompt = context::experimenter_brief(ws, comp, &meta.exp, &meta.idea, meta.parent.as_deref())?;
+        if let Some(i) = meta.idea_id.as_deref().and_then(|id| crate::ideas::get(ws, id).ok().flatten()) {
+            if let Some(line) = crate::lanes::gpu_brief_line(comp, &crate::gpu::need_of(&i.draft)) {
+                prompt.push_str(&format!("\n\n{line}"));
+            }
+        }
+        // Time/group CV (docs/mechanics.md §3): rows aren't independent.
+        let cv = crate::cv::spec_of(comp);
+        if cv.scheme.structured() {
+            prompt.push_str(&format!(
+                "\n\nCV: the split is `{}`{}{}. For internal CV use `hk.cv_splits(train)` (train/validation index pairs: expanding time windows with a purge, or group-disjoint folds); KFold, ShuffleSplit or a shuffled train_test_split are refused by the lint.",
+                cv.scheme.as_str(),
+                cv.time_col.as_deref().map(|c| format!(" by time on `{c}`")).unwrap_or_default(),
+                cv.group_col.as_deref().map(|c| format!(", groups `{c}`")).unwrap_or_default()
+            ));
+        }
+        if comp.code.is_some() {
+            prompt.push_str("\n\nCODE COMPETITION: `fit()` sees only the holdout's unlabeled features (the hidden test isn't there at fit time): anything that uses test rows belongs in `predict()`. The full run saves your model for the submission package: define `save(model, dir)` and `load(dir)` if joblib can't pickle it.");
+        }
+        // Model routing (docs/token-efficiency.md): a fresh pipeline (no parent = a new family's
+        // first draft) uses Opus medium; otherwise the role default.
+        let escalated = meta.parent.is_none() && context::load_state(ws)?.champion.is_some();
+        Ok(WorkerCtx { prompt, escalated, ..Default::default() })
+    }
+
+    /// After a failed kernel: resume the same session with the log tail (bounded). False when
+    /// the experiment ends here.
+    pub fn debug_after_kernel(&mut self, exp: &str, mode: Mode, kr: &KernelRun) -> bool {
+        if self.round < MAX_DEBUG_ROUNDS && self.session.is_some() {
+            self.round += 1;
+            let stage = mode_str(mode);
+            self.kernel_errors.push((stage.to_string(), store::tail(&kr.error, 1500)));
+            self.history.push(format!("{stage} kernel failed"));
+            self.prompt = context::debug_message(exp, stage, &kr.error, &kr.log_tail);
+            return true;
+        }
+        false
+    }
+}
+
+/// Save a worker's rate-limit report into state.json (feeds usage pacing).
+pub(crate) fn save_rate(ws: &Ws, wc: &mut WorkerCtx) -> Result<()> {
+    if let Some(rl) = wc.rate.take() {
+        let mut st = context::load_state(ws)?;
+        st.last_rate = Some(rl);
+        store::save_json(&ws.state_json(), &st)?;
+    }
+    Ok(())
+}
+
+pub(crate) enum WorkerEnd {
+    /// A lint- and provenance-clean submit: the solution source to ship (with the hklib preamble).
+    Submitted(String),
+    Failed(LedgerRow),
+}
+
+/// The worker phase: run (or resume) the experimenter until a clean submit, with bounded debug
+/// rounds, checkpoint restarts, loop detection and the provenance gate. Holds a claude slot only
+/// while a worker runs. Never writes state.json (see `WorkerCtx::rate`).
+pub(crate) async fn worker_phase(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, wc: &mut WorkerCtx) -> Result<WorkerEnd> {
+    let exp = meta.exp.clone();
     let rt = paths::runtime_dir();
     paths::ensure_dir(&rt)?;
     let socket = rt.join(format!("{}-{exp}.sock", ws.slug));
     let ctx = Arc::new(ServerCtx::new(ws.clone(), comp.clone(), "experimenter", &exp));
     let server_handle = server::serve(socket.clone(), ctx.clone()).await?;
-
-    let result = step_inner(ws, &comp, &kg, &split, &mut meta, &socket, &ctx).await;
+    let r = worker_loop(ws, comp, meta, wc, &socket, &ctx).await;
     server_handle.abort();
     let _ = std::fs::remove_file(&socket);
-    let row = result?;
-    commit_row(ws, row, idea_id)
+    r
 }
 
-async fn step_inner(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &Split, meta: &mut ExpMeta, socket: &Path, ctx: &Arc<ServerCtx>) -> Result<LedgerRow> {
+async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, wc: &mut WorkerCtx, socket: &Path, ctx: &Arc<ServerCtx>) -> Result<WorkerEnd> {
     let exp = meta.exp.clone();
-    let mut round: u32 = 0;
-    let mut session: Option<String> = None;
-    // The parent's code is copied in, so the worker edits instead of re-reading and rewriting.
-    if let Some(p) = meta.parent.clone() {
-        context::prepare_parent_copy(ws, &exp, &p)?;
-    }
-    let mut prompt = context::experimenter_brief(ws, comp, &exp, &meta.idea, meta.parent.as_deref())?;
-    let mut provenance_refusals: u32 = 0;
-    // Model routing (docs/token-efficiency.md): a fresh pipeline (no parent = a new family's first
-    // draft) and any escalation after a detected loop use Opus medium; otherwise the role default.
-    let mut escalated = meta.parent.is_none() && context::load_state(ws)?.champion.is_some();
-    let mut history: Vec<String> = vec![];
-    let mut kernel_errors: Vec<(String, String)> = vec![];
-    let mut last: Option<(chrono::DateTime<chrono::Utc>, u64, PathBuf)> = None;
-    let mut loops: u32 = 0;
-
     loop {
-        meta.debug_rounds = round;
+        meta.debug_rounds = wc.round;
         // Resume only while the prompt cache is warm and the context small; otherwise restart
         // fresh from a harness-written checkpoint (no LLM summary).
-        if let (Some(_), Some((ended, ctx_tokens, transcript))) = (&session, &last) {
+        if let (Some(_), Some((ended, ctx_tokens, transcript))) = (&wc.session, &wc.last) {
             let age = (chrono::Utc::now() - *ended).to_std().unwrap_or_default();
-            if round > 0 && !crate::checkpoint::should_resume(age, *ctx_tokens) {
+            if wc.round > 0 && !crate::checkpoint::should_resume(age, *ctx_tokens) {
                 let info = crate::checkpoint::OutcomeInfo {
                     reason: format!("restart instead of resume (last call {} min ago, context {ctx_tokens} tokens)", age.as_secs() / 60),
                     transcript: Some(transcript.clone()),
-                    history: history.clone(),
-                    kernel_errors: kernel_errors.clone(),
+                    history: wc.history.clone(),
+                    kernel_errors: wc.kernel_errors.clone(),
                     budgets_left: server::budgets_left(ctx),
                     context_tokens: *ctx_tokens,
                 };
-                let cp = crate::checkpoint::write(ws, &exp, round, &info)?;
-                prompt = format!("{}\n\n{prompt}", crate::checkpoint::brief(&crate::checkpoint::load(&cp)?));
-                session = None;
+                let cp = crate::checkpoint::write(ws, &exp, wc.round, &info)?;
+                wc.prompt = format!("{}\n\n{}", crate::checkpoint::brief(&crate::checkpoint::load(&cp)?), wc.prompt);
+                wc.session = None;
             }
         }
         // 1. Worker (new session, or resume of the same session to debug).
-        let mut spec = worker_spec(ws, comp, &exp, prompt.clone(), socket, round)?;
-        spec.resume = session.clone();
-        if escalated {
+        let mut spec = worker_spec(ws, comp, &exp, wc.prompt.clone(), socket, wc.round)?;
+        spec.resume = wc.session.clone();
+        if wc.escalated {
             spec.model = "opus".into();
             spec.effort = "medium".into();
         }
-        println!("  {exp}: experimenter round {round} ({} / {})", spec.model, spec.effort);
+        println!("  {exp}: experimenter round {} ({} / {})", wc.round, spec.model, spec.effort);
         let wo = {
             // Hold a global claude slot only while the worker runs, never across Kaggle kernels.
             let _slot = crate::daemon::acquire_slot().await?;
             engine::run_worker(&spec).await?
         };
         meta.usage.add(&wo.usage);
+        save_meta(ws, meta)?;
         if let Some(rl) = &wo.rate_limit {
             ops::event(ws, "rate_limit", serde_json::to_value(rl)?)?;
-            // Feed the usage governor (usage pacing reads state.last_rate).
-            let mut st = context::load_state(ws)?;
-            st.last_rate = Some(rl.clone());
-            store::save_json(&ws.state_json(), &st)?;
+            wc.rate = Some(rl.clone());
+        }
+        // Stopped by the user (worker.stop): no debug round, the experiment ends here.
+        if let Some(req) = crate::stages::stop_requested(ws, &exp) {
+            ops::event(ws, "worker_stopped", json!({"exp": exp, "requeue": req.requeue, "via": req.via}))?;
+            return Ok(WorkerEnd::Failed(base_row(meta, ExpStatus::WorkerFailed, Some(crate::stages::stopped_failure(&req)))));
         }
         if let Some(v) = &wo.init_violation {
             ops::event(ws, "init_violation", json!({"exp": exp, "violation": v}))?;
-            return Ok(base_row(meta, ExpStatus::WorkerFailed, Some(format!("fail-closed init check: {v}"))));
+            return Ok(WorkerEnd::Failed(base_row(meta, ExpStatus::WorkerFailed, Some(format!("fail-closed init check: {v}")))));
         }
         if !wo.session_id.is_empty() {
-            session = Some(wo.session_id.clone());
+            wc.session = Some(wo.session_id.clone());
         }
-        last = Some((wo.ended_at.unwrap_or_else(chrono::Utc::now), wo.last_context_tokens, wo.transcript.clone()));
+        wc.last = Some((wo.ended_at.unwrap_or_else(chrono::Utc::now), wo.last_context_tokens, wo.transcript.clone()));
         // Loop detected by the PreToolUse hook, or the context ceiling: restart from a checkpoint
         // (escalating to Opus once); a second loop ends the experiment.
         let looped = ctx.loop_detected.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -636,52 +862,53 @@ async fn step_inner(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &Split, meta: &mut
             };
             ops::event(ws, "worker_restart", json!({"exp": exp, "reason": reason, "context_tokens": wo.last_context_tokens}))?;
             if looped.is_some() {
-                loops += 1;
-                if loops >= 2 {
-                    return Ok(base_row(meta, ExpStatus::WorkerFailed, Some(reason)));
+                wc.loops += 1;
+                if wc.loops >= 2 {
+                    return Ok(WorkerEnd::Failed(base_row(meta, ExpStatus::WorkerFailed, Some(reason))));
                 }
             }
-            if round < MAX_DEBUG_ROUNDS && ctx.submitted.lock().unwrap().is_none() {
-                round += 1;
-                escalated = escalated || looped.is_some();
-                history.push(reason.clone());
+            if wc.round < MAX_DEBUG_ROUNDS && ctx.submitted.lock().unwrap().is_none() {
+                wc.round += 1;
+                wc.escalated = wc.escalated || looped.is_some();
+                wc.history.push(reason.clone());
                 let info = crate::checkpoint::OutcomeInfo {
                     reason: reason.clone(),
                     transcript: Some(wo.transcript.clone()),
-                    history: history.clone(),
-                    kernel_errors: kernel_errors.clone(),
+                    history: wc.history.clone(),
+                    kernel_errors: wc.kernel_errors.clone(),
                     budgets_left: server::budgets_left(ctx),
                     context_tokens: wo.last_context_tokens,
                 };
-                let cp = crate::checkpoint::write(ws, &exp, round, &info)?;
-                prompt = crate::checkpoint::brief(&crate::checkpoint::load(&cp)?);
-                session = None;
-                last = None;
+                let cp = crate::checkpoint::write(ws, &exp, wc.round, &info)?;
+                wc.prompt = crate::checkpoint::brief(&crate::checkpoint::load(&cp)?);
+                wc.session = None;
+                wc.last = None;
                 continue;
             }
         }
         let notes = ctx.submitted.lock().unwrap().take();
         let Some(notes) = notes else {
-            if round < MAX_DEBUG_ROUNDS && session.is_some() && wo.subtype != "timeout" {
-                round += 1;
-                prompt = format!(
+            if wc.round < MAX_DEBUG_ROUNDS && wc.session.is_some() && wo.subtype != "timeout" {
+                wc.round += 1;
+                wc.prompt = format!(
                     "You stopped without an accepted `experiment_submit` for `{exp}`. Last result: {}\n\
                      Finish `{exp}/solution.py`, check it locally, and call `experiment_submit`.",
                     store::tail(&wo.result_text, 1500)
                 );
                 continue;
             }
-            return Ok(base_row(
+            return Ok(WorkerEnd::Failed(base_row(
                 meta,
                 ExpStatus::WorkerFailed,
                 Some(format!("worker ended ({}) without an accepted submit: {}", wo.subtype, store::tail(&wo.result_text, 500))),
-            ));
+            )));
         };
         meta.notes = notes;
 
         // 2. Harness-side lint (the server already linted; re-check the file as it is now),
         //    then provenance (public-code policy).
         let sol_path = ws.exp_dir(&exp).join("solution.py");
+        crate::stages::record(ws, &exp, "lint", "started", "", "holdout");
         let lr = lint::lint_solution(&sol_path);
         let mut problems = if lr.ok { vec![] } else { lr.problems.clone() };
         // Imported component-library modules must be unchanged (sha-pinned).
@@ -691,12 +918,12 @@ async fn step_inner(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &Split, meta: &mut
             // Every shipped file against the public corpus (docs/m1-s3.md "Code provenance").
             match provenance::check_detail(ws, &sol_path) {
                 Ok(Some(r)) if provenance::ideas_only(comp) => {
-                    provenance_refusals += 1;
+                    wc.provenance_refusals += 1;
                     ops::event(ws, "provenance_refused", json!({"exp": exp, "notebook": r.notebook, "triggers": format!("{:?}", r.triggers),
-                        "shared": r.shared, "sol_rare": r.sol_rare, "nb_rare": r.nb_rare, "shared_consts": r.shared_consts, "n": provenance_refusals}))?;
-                    if let Some(failure) = provenance::refusal_outcome(provenance_refusals, &r.message) {
+                        "shared": r.shared, "sol_rare": r.sol_rare, "nb_rare": r.nb_rare, "shared_consts": r.shared_consts, "n": wc.provenance_refusals}))?;
+                    if let Some(failure) = provenance::refusal_outcome(wc.provenance_refusals, &r.message) {
                         // Dropped; the daemon marks its idea public_derived.
-                        return Ok(base_row(meta, ExpStatus::LintFailed, Some(failure)));
+                        return Ok(WorkerEnd::Failed(base_row(meta, ExpStatus::LintFailed, Some(failure))));
                     }
                     problems.push(format!("provenance: {}", r.message));
                 }
@@ -705,39 +932,59 @@ async fn step_inner(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &Split, meta: &mut
                 Err(e) => meta.provenance_note = Some(format!("provenance check unavailable: {e:#}")),
             }
         }
+        crate::stages::record(ws, &exp, "lint", if problems.is_empty() { "done" } else { "failed" }, &problems.join("; "), "holdout");
         if !problems.is_empty() {
-            if round < MAX_DEBUG_ROUNDS && session.is_some() {
-                round += 1;
-                history.push(format!("lint rejected: {}", problems.join("; ")));
-                prompt = format!("Lint failed after submit:\n- {}\nFix and resubmit.", problems.join("\n- "));
+            if wc.round < MAX_DEBUG_ROUNDS && wc.session.is_some() {
+                wc.round += 1;
+                wc.history.push(format!("lint rejected: {}", problems.join("; ")));
+                wc.prompt = format!("Lint failed after submit:\n- {}\nFix and resubmit.", problems.join("\n- "));
                 continue;
             }
-            return Ok(base_row(meta, ExpStatus::LintFailed, Some(problems.join("; "))));
+            return Ok(WorkerEnd::Failed(base_row(meta, ExpStatus::LintFailed, Some(problems.join("; ")))));
         }
         let solution = std::fs::read_to_string(&sol_path)?;
         // Ship the component-library modules it imports (kernels only receive the solution source).
         let solution = format!("{}{solution}", crate::hklib::kernel_preamble(ws, &solution)?);
         save_meta(ws, meta)?;
-
-        // 3. Smoke, then full. A failure resumes the worker with the log tail.
-        match run_kernels(ws, comp, kg, Some(split), meta, &solution, None).await? {
-            KernelsOutcome::Failed { mode, kr } => {
-                if round < MAX_DEBUG_ROUNDS && session.is_some() {
-                    round += 1;
-                    let stage = mode_str(mode);
-                    kernel_errors.push((stage.to_string(), store::tail(&kr.error, 1500)));
-                    history.push(format!("{stage} kernel failed"));
-                    prompt = context::debug_message(&exp, stage, &kr.error, &kr.log_tail);
-                    continue;
-                }
-                return Ok(failed_row(meta, mode, kr));
-            }
-            KernelsOutcome::Scored { kr, res, holdout } => return finish(ws, comp, meta, kr, res, holdout),
-        }
+        return Ok(WorkerEnd::Submitted(solution));
     }
 }
 
+/// What the apply queue knows when it applies a scored run (docs/mechanics.md §4).
+#[derive(Clone, Debug, Default)]
+pub struct ApplyCtx {
+    /// The audit ran before acceptance: Some(false) = failed (never promoted, never banked),
+    /// Some(true) = passed, None = not audited here (CLI path: the daemon audits afterwards).
+    pub audit_ok: Option<bool>,
+    pub audit_note: Option<String>,
+    pub champion_at_dispatch: Option<String>,
+    /// Runs in flight in the champion's family (the tightening threshold counts them too).
+    pub in_flight_same_family: u32,
+    /// Kernel facts for the card: accelerator, GPU hours reserved, wall-clock.
+    pub accel: Option<String>,
+    pub gpu_reserved_h: Option<f64>,
+}
+
 pub(crate) fn finish(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, res: kernel::HkResult, holdout: f64) -> Result<LedgerRow> {
+    finish_with(ws, comp, meta, kr, res, holdout, &ApplyCtx::default())
+}
+
+/// Holdout blocks for the block bootstrap (`split/holdout_blocks.csv`: id → group or time unit).
+pub fn holdout_blocks(ws: &Ws) -> Option<std::collections::HashMap<String, String>> {
+    let p = ws.split_dir().join("holdout_blocks.csv");
+    let (h, rows) = crate::rescore::read_csv(&p).ok()?;
+    let b = h.iter().position(|c| c == "block")?;
+    let mut m = std::collections::HashMap::new();
+    for r in rows {
+        if let (Some(id), Some(bl)) = (r.first(), r.get(b)) {
+            m.insert(crate::rescore::id_key(id), bl.clone());
+        }
+    }
+    (!m.is_empty()).then_some(m)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, res: kernel::HkResult, holdout: f64, ac: &ApplyCtx) -> Result<LedgerRow> {
     let exp = meta.exp.as_str();
     let mut st = context::load_state(ws)?;
     let champ = st.champion.clone();
@@ -765,15 +1012,22 @@ pub(crate) fn finish(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, res: k
         ops::event(ws, "spot_check_failed", json!({"exp": exp, "detail": spot_note}))?;
     }
     let status = if spot_ok == Some(false) { ExpStatus::ScoreMismatch } else { ExpStatus::Scored };
-    let mut banked = status == ExpStatus::Scored && gain.map(|g| g >= 0.0).unwrap_or(true);
+    let audit_failed = ac.audit_ok == Some(false);
+    let mut banked = status == ExpStatus::Scored && !audit_failed && gain.map(|g| g >= 0.0).unwrap_or(true);
 
     // Public work and local optima (docs/m1-s3.md): family, twins, mislabels, blend value.
     let pa = public_analysis(ws, comp, meta, &st, &kr.out_dir, status)?;
     if pa.twin_class() == Some("twin") {
         // Banked with a flag (twins never blend, promote, parent or probe).
-        banked = status == ExpStatus::Scored;
+        banked = status == ExpStatus::Scored && !audit_failed;
     }
-    let min_p = pa.analysis.required_p.unwrap_or(accept::MIN_P_BETTER);
+    // The tightening threshold counts same-family runs in flight too.
+    let min_p = match pa.analysis.required_p {
+        Some(_) => accept::required_p_better(pa.analysis.family_attempts.saturating_sub(1) + ac.in_flight_same_family),
+        None => accept::MIN_P_BETTER,
+    };
+    // Rows aren't independent under a time or group scheme: bootstrap by block.
+    let blocks = if crate::cv::spec_of(comp).scheme.structured() { holdout_blocks(ws) } else { None };
 
     // Acceptance rule (§8.3): paired bootstrap on holdout rows, or relative gain for
     // deterministic scorers. The first scored run becomes champion.
@@ -783,7 +1037,7 @@ pub(crate) fn finish(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, res: k
         (Some(c), _) => Some(match comp.scorer {
             ScorerType::Holdout => {
                 let champ_preds = ws.jobs_dir().join(&c.exp).join("full").join("out").join("hk_holdout_preds.csv");
-                match accept::paired_bootstrap(
+                match accept::paired_bootstrap_blocks(
                     &comp.metric,
                     &comp.id_col,
                     &comp.target_cols,
@@ -795,6 +1049,7 @@ pub(crate) fn finish(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, res: k
                     min_p,
                     accept::BOOTSTRAP_B,
                     comp.seed,
+                    blocks.as_ref(),
                 ) {
                     Ok(a) => a,
                     Err(e) => {
@@ -815,6 +1070,7 @@ pub(crate) fn finish(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, res: k
     };
     let is_champion = status == ExpStatus::Scored
         && spot_ok != Some(false)
+        && !audit_failed
         && pa.twin_class() != Some("twin")
         && match &acceptance {
             None => champ.is_none(),
@@ -866,6 +1122,19 @@ pub(crate) fn finish(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, res: k
             }})),
         "blend_value": pa.analysis.blend_p.map(|p| json!({"p_better": p, "has_blend_value": pa.analysis.blend_ok, "rule": "fixed 50/50 average with the champion, paired bootstrap vs the champion"})),
         "required_p_better": min_p,
+        "bootstrap": if blocks.is_some() { "block (by group or time unit)" } else { "rows" },
+        "champion_at_dispatch": ac.champion_at_dispatch,
+        "champion_at_apply": champ.as_ref().map(|c| &c.exp),
+        "audit": match ac.audit_ok { Some(true) => json!("passed before acceptance"), Some(false) => json!(format!("FAILED: {}", ac.audit_note.clone().unwrap_or_default())), None => json!(null) },
+        "in_flight_same_family": ac.in_flight_same_family,
+        "split_epoch": crate::cv::load_epoch(ws).map(|e| e.epoch).unwrap_or(0),
+        "split_sha": st.split_sha,
+        "cv_scheme": crate::cv::spec_of(comp).scheme.as_str(),
+        "compute": {"accel": ac.accel, "device": res.device, "gpu_reserved_h": ac.gpu_reserved_h, "kernel_s": kr.elapsed_s,
+                    "fit_s": res.fit_s, "predict_s": res.predict_s, "time_budget_s": res.time_budget_s,
+                    "peak_ram_mb": res.peak_ram_mb, "peak_vram_mb": res.peak_vram_mb},
+        "model": res.model_sha.as_ref().map(|m| json!({"sha": m, "bytes": res.model_bytes, "kernel": kr.kernel_ref})),
+        "n_dropped_gap": res.n_dropped_gap,
         "family_attempts": pa.analysis.family_attempts,
         "runtime_s": res.runtime_s,
         "n_holdout": res.n_holdout,
@@ -1013,7 +1282,7 @@ pub(crate) fn finish_external(ws: &Ws, comp: &Comp, meta: &ExpMeta, holdout: f64
         "exp": meta.exp, "mode": "full", "ok": true, "holdout_score": holdout,
         "pred_hash": store::sha256_hex(&preds),
     }))?;
-    let kr = KernelRun { ok: true, result: None, error: String::new(), log_tail: String::new(), log_text: String::new(), kernel_ref: "harness".into(), out_dir: out };
+    let kr = KernelRun { ok: true, result: None, error: String::new(), log_tail: String::new(), log_text: String::new(), kernel_ref: "harness".into(), out_dir: out, elapsed_s: 0.0 };
     let mut row = finish(ws, comp, meta, kr, res, holdout)?;
     row.kernel_ref = None;
     row.kit_sha = None;
@@ -1078,7 +1347,7 @@ pub struct Reconciled {
 /// still running → wait and score; complete → collect and score; error/missing → failed row
 /// and the idea requeued with a note. Never writes a second ledger row for one exp.
 pub async fn reconcile(ws: &Ws) -> Result<Vec<Reconciled>> {
-    let open = pending_latest(ws)?.iter().any(|p| p.status == PendingStatus::Pending);
+    let open = pending_latest(ws)?.iter().any(|p| p.status == PendingStatus::Pending && !crate::lanes::is_lane(ws, &p.exp));
     let running = crate::ideas::list(ws)?.iter().any(|i| i.status == IdeaStatus::Running);
     let in_flight = !crate::objstep::in_flight(ws)?.is_empty();
     if !open && !running && !in_flight {
@@ -1115,7 +1384,11 @@ pub(crate) async fn reconcile_with(ws: &Ws, kg: &Kaggle) -> Result<Vec<Reconcile
         }
     }
     for p in &open {
-        if matches!(p.mode.as_str(), "build" | "verify" | "ingest" | "reverify") {
+        if matches!(p.mode.as_str(), "build" | "verify" | "ingest" | "reverify" | "package" | "wheels") {
+            continue;
+        }
+        // Lane experiments (the daemon's parallel lanes) recover through their own state.
+        if crate::lanes::is_lane(ws, &p.exp) {
             continue;
         }
         if handled.contains(&p.exp) || exp_locked_by_other(ws, &p.exp) {
@@ -1145,7 +1418,7 @@ pub(crate) async fn reconcile_with(ws: &Ws, kg: &Kaggle) -> Result<Vec<Reconcile
             out.push(Reconciled { exp: String::new(), idea_id: Some(i.id.clone()), committed: None, action: "requeued (not started)".into() });
             continue;
         };
-        if handled.contains(&exp) || exp_locked_by_other(ws, &exp) {
+        if handled.contains(&exp) || exp_locked_by_other(ws, &exp) || crate::lanes::is_lane(ws, &exp) {
             continue;
         }
         let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
@@ -1395,7 +1668,7 @@ esac
             let holdout = crate::rescore::rescore("auc", "id", &comp.target_cols, &hp, &labels).unwrap();
             let bytes = std::fs::read(&hp).unwrap();
             let res: kernel::HkResult = serde_json::from_value(json!({"exp": exp, "mode": "full", "ok": true, "holdout_score": holdout, "pred_hash": store::sha256_hex(&bytes)})).unwrap();
-            let kr = KernelRun { ok: true, result: None, error: String::new(), log_tail: String::new(), log_text: String::new(), kernel_ref: format!("u/{exp}"), out_dir: out };
+            let kr = KernelRun { ok: true, result: None, error: String::new(), log_tail: String::new(), log_text: String::new(), kernel_ref: format!("u/{exp}"), out_dir: out, elapsed_s: 0.0 };
             let meta = ExpMeta { exp: exp.into(), idea: format!("idea for {exp}"), started: Some(now()), ..Default::default() };
             let row = finish(&ws, &comp, &meta, kr, res, holdout).unwrap();
             commit_row(&ws, row, None).unwrap()

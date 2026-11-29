@@ -320,6 +320,7 @@ pub fn system_prompt(ws: &Ws, comp: &Comp, role: &str) -> String {
     let base = match role {
         "experimenter" => EXPERIMENTER_SYSTEM,
         "auditor" => AUDITOR_SYSTEM,
+        "researcher" => RESEARCHER_SYSTEM,
         _ => STRATEGIST_SYSTEM,
     };
     format!("{}{}", base.trim_end(), stable_system_suffix(ws, comp, role))
@@ -598,7 +599,7 @@ pub fn experimenter_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, parent: O
     Ok(format!(
         "{plan}\n\n{goal}\n\n\
          BRIEF ({exp})\n\
-         Idea to test: {idea}\n\n\
+         Idea to test: {idea}\n\n{card}\
          Deliverable: write `{exp}/solution.py` (relative to your cwd) defining\n\
          `fit(train, unlabeled)` → model and `predict(model, features)` → predictions, using `import hk` for\n\
          columns, folds, metric and seeding (see the kit API in your instructions).\n\
@@ -617,6 +618,7 @@ pub fn experimenter_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, parent: O
         },
         plan = plan_text(ws)?,
         goal = goal_block(ws, comp)?,
+        card = crate::research::memory::card_for_idea_text(ws, idea).map(|c| format!("{c}\n\n")).unwrap_or_default(),
         parent = parent_slice(ws, exp, parent)?,
         lib = if lib.is_empty() { String::new() } else { format!("{lib}\n\n") },
         facts = crate::facts::brief_section(ws, &[FactKind::Data, FactKind::Cv, FactKind::Metric, FactKind::Env], 10),
@@ -636,6 +638,7 @@ pub fn debug_message(exp: &str, stage: &str, error: &str, log_tail: &str) -> Str
 }
 
 pub const STRATEGIST_SYSTEM: &str = include_str!("../../../prompts/strategist.md");
+pub const RESEARCHER_SYSTEM: &str = include_str!("../../../prompts/researcher.md");
 pub const AUDITOR_SYSTEM: &str = include_str!("../../../prompts/auditor.md");
 
 /// The strategist's brief. `reason` is the wake trigger.
@@ -687,7 +690,7 @@ pub fn strategist_brief_mode(ws: &Ws, comp: &Comp, reason: &str, mode: &str) -> 
          work you have not read (record what you take from each read with read_note). Then add the ideas the evidence\n\
          supports with `idea_propose` (aim for 3-6 strong ones, each with mechanism, pre-registered test, family and refs),\n\
          and propose a plan diff only if the evidence says the plan is wrong or missing. Then stop with a short summary.\n\n\
-         {rollup}\n\n{ledger}\n\n{cards}\n\n{queued}\n\n{tombs}\n\n{prereg}{facts}\n\n{reads}\n\n\
+         {rollup}\n\n{ledger}\n\n{cards}\n\n{queued}\n\n{tombs}\n\n{prereg}{facts}\n\n{reads}\n\n{research}\n\n\
          Your task now: decide what is worth testing next, and why.",
         plan = plan_text(ws)?,
         goal = goal_block(ws, comp)?,
@@ -699,6 +702,74 @@ pub fn strategist_brief_mode(ws: &Ws, comp: &Comp, reason: &str, mode: &str) -> 
         prereg = if prereg.is_empty() { String::new() } else { format!("{prereg}\n\n") },
         facts = crate::facts::brief_section(ws, &[], 15),
         reads = crate::reads::brief_section(ws, 12),
+        research = research_section(ws, &st),
+    ))
+}
+
+/// The strategist's RESEARCH section (deterministic, ~800 tokens) plus the onboarding priors card.
+fn research_section(ws: &Ws, st: &crate::model::State) -> String {
+    let fam = load_plan(ws).ok().map(|p| p.champion_family).filter(|f| !f.is_empty());
+    let mut s = crate::research::memory::brief_section(ws, fam.as_deref(), st.deadline_phase.as_deref());
+    if let Ok(v) = store::load_json::<serde_json::Value>(&crate::research::memory::dir(ws).join("priors_card.json")) {
+        if let Some(t) = v["text"].as_str() {
+            s.push_str(&format!("\nPRIORS CARD (researcher, onboarding): {}", crate::research::guards::cut(t, 900)));
+        }
+    }
+    s
+}
+
+/// The researcher's first message: the question, its trigger-specific task, what the research
+/// memory already holds, and the end-of-run contract.
+pub fn researcher_brief(ws: &Ws, comp: &Comp, q: &crate::research::memory::Question) -> Result<String> {
+    let st = load_state(ws)?;
+    let ls = crate::research::lane::load(ws);
+    let domain = crate::research::priors::domain_of(comp, ls.domain.as_deref());
+    let global = crate::research::store::global_root(ws);
+    let task = match q.trigger.as_str() {
+        "onboarding" => format!(
+            "ONBOARDING PRIORS. Search past competition write-ups of this domain (kaggle_read kind=writeups with terms from the data, metric and task; then kind=writeup for the 2-4 most relevant podium posts) and use the priors library below. \
+             Output: 3-6 ideas with sources (idea_propose; refs = kaggle:<topic id> you read, or recorded papers), plus a priors card (research_record kind=priors_card: which priors apply here and why, which do not).\n\n{}",
+            crate::research::priors::onboarding_block(&global, domain)
+        ),
+        "trap" => format!(
+            "STALL / MINOR-GAIN TRAP. The harness wrote this question from the champion family and the stalled lever. Find a method that changes the lever or the family, with released code or a podium writeup first and papers second. \
+             Check applicability on our data with analysis_run when it is cheap.\n\nCHAMPION CARD:\n{}",
+            st.champion.as_ref().map(|c| crate::cards::render_file(&ws.cards_dir().join(format!("{}.json", c.exp)), 1200)).unwrap_or_else(|| "none yet".into())
+        ),
+        "sweep" => format!(
+            "POST-CLOSE SWEEP. Read this competition's top-3 write-ups (kaggle_read kind=topics sort=top, kind=writeups with the competition's name, then kind=writeup). Compare them with our ledger below. \
+             Record each thing the podium did that we did not try (or dropped) as research_record kind=missed (text, topic), and each transferable technique as kind=prior (technique, conditions, podium_topics, our_delta): technique text only, never competition data. The user approves the priors diff.\n\n{}",
+            ledger_rollup(ws)?
+        ),
+        _ => "QUESTION FROM THE STRATEGIST. Answer it for the decision it hooks. Released code and podium writeups first, papers second.".to_string(),
+    };
+    let hook = if q.hook == "plan" {
+        format!("the plan bet: {}", plan_text(ws)?.lines().take(3).collect::<Vec<_>>().join(" "))
+    } else {
+        crate::ideas::get(ws, &q.hook)?.map(|i| format!("{} \"{}\"", i.id, crate::cards::cut_head(&i.draft.text, 200))).unwrap_or_else(|| q.hook.clone())
+    };
+    let fam = load_plan(ws).ok().map(|p| p.champion_family).filter(|f| !f.is_empty());
+    Ok(format!(
+        "{goal}\n\n\
+         RESEARCH BRIEF ({qid}, trigger {trig})\n\
+         Question: {question}\n\
+         It decides: {hook}\n\n\
+         {task}\n\n\
+         {state}{memory}\n\n{tombs}\n\n{facts}\n\n{reads}\n\n\
+         BUDGETS this run: 6 paper searches, 6 section reads (about 3 papers), 4 code searches, 6 Kaggle reads, 25 turns, 30k chars of tool output. Pass ids only.\n\
+         END-OF-RUN CONTRACT (checked by the harness): end with at least one accepted research idea with verified refs (idea_propose), or a tombstone (research_record kind=tombstone), \
+         or a no_fit record naming at least 2 candidates each with the fact that rules it out (research_record kind=no_fit). Anything else counts as an empty run; two empty runs close the question for good.\n\
+         Your task now: answer {qid}.",
+        goal = goal_block(ws, comp)?,
+        qid = q.id,
+        trig = q.trigger,
+        question = q.question,
+        // What we already did (so the answer is new): the ledger rollup and the queue.
+        state = if q.trigger == "sweep" { String::new() } else { format!("WHAT WE ALREADY HAVE (do not re-propose it):\n{}\n\n{}\n\n", ledger_rollup(ws)?, queued_ideas(ws, 10)?) },
+        memory = crate::research::memory::brief_section(ws, fam.as_deref(), st.deadline_phase.as_deref()),
+        tombs = tombstones_text(ws, 8)?,
+        facts = crate::facts::brief_section(ws, &[], 10),
+        reads = crate::reads::brief_section(ws, 8),
     ))
 }
 
@@ -789,7 +860,7 @@ pub fn auditor_brief(ws: &Ws, comp: &Comp, exp: &str, parent: Option<&str>) -> R
         goal = goal_block(ws, comp)?,
         diff = solution_diff(ws, exp, parent),
         public = public_similarity_line(ws, exp),
-        prereg = prereg_for_exp(ws, exp),
+        prereg = format!("{}{}", crate::research::memory::card_for_exp(ws, exp).map(|c| format!("{c}\nCheck that the code implements this method as a single change and that the notes' claims match it.\n\n")).unwrap_or_default(), prereg_for_exp(ws, exp)),
         facts = crate::facts::brief_section(ws, &[], 10),
     ))
 }

@@ -327,8 +327,13 @@ pub fn blend(ws: &Ws, comp: &Comp) -> Result<BlendOutcome> {
         return Ok(BlendOutcome::Skipped(format!("blend needs one numeric target and a blendable metric (have {} / {:?})", comp.metric, comp.scorer)));
     }
     let target = &comp.target_cols[0];
-    // Public twins are banked with a flag but never blended (twins.rs).
-    let cands: Vec<BankRec> = kept(ws)?.into_iter().filter(|c| !crate::twins::is_twin(ws, &c.exp)).collect();
+    // Public twins are banked with a flag but never blended (twins.rs). Blends stay within one
+    // split epoch (docs/mechanics.md §3); in code competitions every member needs a saved model.
+    let cands: Vec<BankRec> = kept(ws)?
+        .into_iter()
+        .filter(|c| !crate::twins::is_twin(ws, &c.exp) && crate::cv::in_current_epoch(ws, &c.exp))
+        .filter(|c| comp.code.is_none() || ws.jobs_dir().join(&c.exp).join("full").join("out").join("hk_model").join("manifest.json").exists())
+        .collect();
     if cands.len() < 2 {
         return Ok(BlendOutcome::Skipped(format!("{} banked candidates with predictions", cands.len())));
     }
@@ -418,6 +423,12 @@ pub fn blend(ws: &Ws, comp: &Comp) -> Result<BlendOutcome> {
         ..Default::default()
     };
     store::save_json(&ws.jobs_dir().join(&exp).join("meta.json"), &meta)?;
+    // Code competitions: the blend is a spec (members + holdout-fitted weights); the package
+    // runs every member, and its rehearsal sums their runtimes.
+    if comp.code.is_some() {
+        let members: Vec<crate::package::Member> = used.iter().map(|(e, w)| crate::package::Member { exp: e.clone(), weight: *w }).collect();
+        crate::package::write_blend_spec(ws, &exp, &members, if rank { "rank" } else { "mean" })?;
+    }
     ops::event(ws, "blend", json!({"exp": exp, "weights": used, "holdout": hold}))?;
     let c = crate::step::finish_external(ws, comp, &meta, hold)?;
     Ok(BlendOutcome::Scored(c))
@@ -452,7 +463,7 @@ pub fn default_finals(ws: &Ws, comp: &Comp) -> Result<Option<(String, Option<Str
     let mut cands = vec![];
     let ids = ids_of(&labels, &comp.id_col).map(|x| x.0).ok();
     for c in kept(ws)? {
-        if !Path::new(&c.test_preds).exists() || crate::twins::is_twin(ws, &c.exp) {
+        if !Path::new(&c.test_preds).exists() || crate::twins::is_twin(ws, &c.exp) || !crate::cv::in_current_epoch(ws, &c.exp) {
             continue;
         }
         let preds = match (&ids, comp.target_cols.first()) {

@@ -1,8 +1,12 @@
 //! A small, allocation-light code highlighter.
 //!
 //! It is a single-pass lexer with per-language keyword lists (Python, Rust, shell, JS/TS, C/C++,
-//! SQL, JSON/TOML/YAML). It has no startup cost and no data files, which is why it is used
-//! instead of syntect (whose default syntax set is several MB to deserialize at first use).
+//! SQL, JSON/TOML/YAML): no data files, no regex compilation, no C dependency. syntect was
+//! measured as an alternative on the target laptop (2026-11-29, release build, `default-syntaxes`,
+//! `default-themes`, onig): 0.7 ms to load the syntax set, 1.4 ms with themes, about 2 ms for
+//! the first highlighted block of a language (lazy regex compile) and +2.5 MB RSS. That is light
+//! enough to swap in later if grammar-accurate highlighting matters; this lexer is the default
+//! because it is allocation-light and has no build-time C code (oniguruma).
 //! Unknown languages get strings, comments and numbers only.
 
 use crate::doc::{Inline, Run, Syn};

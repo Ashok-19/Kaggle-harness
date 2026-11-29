@@ -1,0 +1,11 @@
+# Installed by the kaggle-harness package as a template (never enabled): runs when hk.service
+# fails or hits its start limit.
+[Unit]
+Description=Alert: the Kaggle harness supervisor failed
+Documentation=file:///usr/share/doc/kaggle-harness/install.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hk alert --supervisor-failed
+TimeoutStartSec=2min
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin

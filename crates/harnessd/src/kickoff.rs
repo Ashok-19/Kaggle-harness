@@ -39,12 +39,13 @@ pub const COVERAGE: &[(&str, &str)] = &[
     ("external_data", "external data and pretrained models"),
     ("public_code", "how public notebooks may be used"),
     ("cv", "validation scheme (the probe flagged time or group structure)"),
+    ("hidden_test", "hidden test row count (code competitions whose pages don't say; the package rehearsal projects runtime from it)"),
     ("hypotheses", "the user's own hypotheses to test"),
     ("no_gos", "hard no-gos"),
 ];
 
 /// Values on the approval screen the user always confirms.
-pub const ALWAYS_CONFIRM: &[&str] = &["metric", "direction", "cv", "external_data", "public_code", "auto_lb_probe", "submission_reserve", "gpu_hours_week", "target"];
+pub const ALWAYS_CONFIRM: &[&str] = &["metric", "direction", "cv", "external_data", "public_code", "auto_lb_probe", "submission_reserve", "gpu_hours_week", "target", "hidden_rows"];
 
 pub fn clip(s: &str, n: usize) -> String {
     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -96,6 +97,9 @@ pub struct Answer {
     pub label: String,
     #[serde(default)]
     pub recommended: bool,
+    /// The user's note on this question (their words, verbatim).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -198,6 +202,45 @@ pub fn draft_path(ws: &Ws) -> PathBuf {
 pub fn toml_path(ws: &Ws) -> PathBuf {
     dir(ws).join("kickoff.toml")
 }
+/// Onboarding progress lines (`kickoff.progress`), kept so they survive a restart.
+pub fn progress_path(ws: &Ws) -> PathBuf {
+    dir(ws).join("progress.jsonl")
+}
+
+fn tag_key(t: Tag) -> &'static str {
+    match t {
+        Tag::Fact => "fact",
+        Tag::Inferred => "inferred",
+        Tag::Answer => "answer",
+        Tag::Default => "default",
+        Tag::Ask => "ask",
+    }
+}
+
+/// A progress line as data: onboarding formats contract items as `key: value [tag; evidence]`.
+pub fn progress_record(key: &str, line: &str) -> hk_proto::KickoffProgress {
+    let mut r = hk_proto::KickoffProgress { ts: now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true), key: key.into(), line: line.into(), ..Default::default() };
+    if let (Some(body), true) = (line.strip_prefix(&format!("{key}: ")), line.ends_with(']')) {
+        for t in [Tag::Fact, Tag::Inferred, Tag::Answer, Tag::Default, Tag::Ask] {
+            let pat = format!(" [{}; ", t.word());
+            if let Some(i) = body.rfind(&pat) {
+                r.value = Some(body[..i].to_string());
+                r.tag = Some(tag_key(t).into());
+                r.evidence = Some(body[i + pat.len()..body.len() - 1].to_string());
+                break;
+            }
+        }
+    }
+    r
+}
+
+/// Stored progress lines, oldest first.
+pub fn progress(ws: &Ws) -> Vec<hk_proto::KickoffProgress> {
+    let rows: Vec<hk_proto::KickoffProgress> = store::read_jsonl(&progress_path(ws)).unwrap_or_default();
+    rows.into_iter()
+        .map(|r| if r.tag.is_some() { r } else { hk_proto::KickoffProgress { ts: r.ts.clone(), ..progress_record(&r.key, &r.line) } })
+        .collect()
+}
 
 pub fn load_state(ws: &Ws) -> Result<Option<KState>> {
     let p = state_path(ws);
@@ -233,6 +276,12 @@ pub fn subscribe(f: Sink) {
 }
 
 fn push(ws: &Ws, kind: &str, data: Value) {
+    let mut data = data;
+    if kind == "kickoff.progress" {
+        let r = progress_record(data["key"].as_str().unwrap_or(""), data["line"].as_str().unwrap_or(""));
+        let _ = paths::ensure_dir(&dir(ws)).and_then(|_| store::append_jsonl(&progress_path(ws), &r));
+        data = serde_json::to_value(&r).unwrap_or(data);
+    }
     for f in SINKS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         f(&ws.slug, kind, &data);
     }
@@ -401,8 +450,12 @@ pub fn init_coverage(facts: &Facts) -> BTreeMap<String, Cov> {
     COVERAGE
         .iter()
         .map(|(k, _)| {
-            let c = if *k == "cv" && facts.cv_flags.is_empty() {
+            let code = facts.get("code_competition").map(|x| x.value == json!(true)).unwrap_or(false);
+            let hidden_known = facts.get("hidden_rows").map(|x| x.tag != Tag::Ask && x.value.as_u64().unwrap_or(0) > 0).unwrap_or(false);
+            let c = if *k == "cv" && facts.cv_flags.is_empty() && facts.get("cv").map(|x| x.tag != Tag::Ask).unwrap_or(true) {
                 Cov { status: "n/a".into(), by: "the probe found no time or group ambiguity".into() }
+            } else if *k == "hidden_test" && (!code || hidden_known) {
+                Cov { status: "n/a".into(), by: if code { "the pages give the hidden test size".into() } else { "not a code competition".into() } }
             } else {
                 Cov { status: "open".into(), by: String::new() }
             };
@@ -421,7 +474,9 @@ pub fn valid_param(key: &str, val: &str) -> bool {
         "submission_reserve" => v.parse::<u32>().map(|x| x <= 10).unwrap_or(false),
         "external_data" => matches!(v, "none" | "allowlist"),
         "public_code" => matches!(v, "ideas_only" | "ensemble_allowed"),
-        "cv" => matches!(v, "stratified" | "random" | "time" | "group"),
+        "cv" => crate::cv::Scheme::parse(v).is_some(),
+        "cv_time_col" | "cv_group_col" => !v.is_empty() && v.chars().count() <= 80,
+        "hidden_rows" => v.replace(',', "").parse::<u64>().map(|x| (1..=1_000_000_000).contains(&x)).unwrap_or(false),
         "risk" => matches!(v, "conservative" | "balanced" | "bold"),
         _ => false,
     }
@@ -574,9 +629,12 @@ fn transcript_text(st: &KState) -> String {
     }
     st.answers
         .iter()
-        .map(|a| match &a.selects {
-            Some(s) => format!("- {} [{}] → \"{}\" ({s}){}", a.qid, a.coverage, a.label, if a.recommended { " (recommended)" } else { "" }),
-            None => format!("- {} [{}] → user wrote: \"{}\"", a.qid, a.coverage, a.value),
+        .map(|a| {
+            let note = a.note.as_deref().map(|n| format!("; user's note: \"{n}\"")).unwrap_or_default();
+            match &a.selects {
+                Some(s) => format!("- {} [{}] → \"{}\" ({s}){}{note}", a.qid, a.coverage, a.label, if a.recommended { " (recommended)" } else { "" }),
+                None => format!("- {} [{}] → user wrote: \"{}\"{note}", a.qid, a.coverage, a.value),
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -596,7 +654,9 @@ fn brief(st: &KState, facts: &Facts, mode: &str, extra: &str) -> String {
         st.candidates.iter().map(|c| format!("- {} [{}]: {}", c.id, c.family, c.bet)).collect::<Vec<_>>().join("\n")
     };
     format!(
-        "MODE: {mode}. Round {r} of at most {max}. Today: {today}.\n\n{card}\n\nUSER TEXT (verbatim):\n\"\"\"\n{text}\n\"\"\"\n\nCOVERAGE CHECKLIST:\n{cov}\n\nCANDIDATES SO FAR:\n{cands}\n\nTRANSCRIPT:\n{tr}\n{extra}",
+        "MODE: {mode}. Round {r} of at most {max}. Today: {today}.\n\n{card}\n\nUSER TEXT (verbatim):\n\"\"\"\n{text}\n\"\"\"\n\nCOVERAGE CHECKLIST:\n{cov}\n\
+         More params: cv=random|stratified|group|stratified_group|time|group_time (with cv_time_col=<column> / cv_group_col=<column>); \
+         hidden_rows=<integer> (coverage `hidden_test`: the hidden test row count of a code competition).\n\nCANDIDATES SO FAR:\n{cands}\n\nTRANSCRIPT:\n{tr}\n{extra}",
         r = st.round + if mode == "round" { 1 } else { 0 },
         max = st.max_rounds,
         today = now().format("%Y-%m-%d"),
@@ -640,6 +700,7 @@ async fn interview_round(ws: &Ws, st: &mut KState, facts: &Facts) -> Result<()> 
                         selects: Some(format!("param:target={quote}")),
                         label: "your text".into(),
                         recommended: false,
+                        note: None,
                     });
                 }
             }
@@ -660,20 +721,23 @@ async fn interview_round(ws: &Ws, st: &mut KState, facts: &Facts) -> Result<()> 
 
 /// Record answers for the open questions. `answers` maps a qid or 1-based position to an option
 /// key or free text; unanswered questions take the recommendation.
-pub fn record_answers(st: &mut KState, answers: &BTreeMap<String, String>) -> Vec<Answer> {
+pub fn record_answers(st: &mut KState, answers: &BTreeMap<String, String>, notes: &BTreeMap<String, String>) -> Vec<Answer> {
     let mut out = vec![];
     for (i, q) in st.questions.iter().enumerate() {
-        let given = answers.get(&q.id).or_else(|| answers.get(&(i + 1).to_string())).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let a = match given {
+        let pick = |m: &BTreeMap<String, String>| m.get(&q.id).or_else(|| m.get(&(i + 1).to_string())).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let given = pick(answers);
+        let note = pick(notes);
+        let mut a = match given {
             None => {
                 let o = q.options.iter().find(|o| o.key == q.recommended).unwrap_or(&q.options[0]);
-                Answer { qid: q.id.clone(), coverage: q.coverage.clone(), value: o.key.clone(), selects: Some(o.selects.clone()), label: o.label.clone(), recommended: true }
+                Answer { qid: q.id.clone(), coverage: q.coverage.clone(), value: o.key.clone(), selects: Some(o.selects.clone()), label: o.label.clone(), recommended: true, note: None }
             }
             Some(v) => match q.options.iter().find(|o| o.key.eq_ignore_ascii_case(&v)) {
-                Some(o) => Answer { qid: q.id.clone(), coverage: q.coverage.clone(), value: o.key.clone(), selects: Some(o.selects.clone()), label: o.label.clone(), recommended: o.key == q.recommended },
-                None => Answer { qid: q.id.clone(), coverage: q.coverage.clone(), value: v.clone(), selects: None, label: String::new(), recommended: false },
+                Some(o) => Answer { qid: q.id.clone(), coverage: q.coverage.clone(), value: o.key.clone(), selects: Some(o.selects.clone()), label: o.label.clone(), recommended: o.key == q.recommended, note: None },
+                None => Answer { qid: q.id.clone(), coverage: q.coverage.clone(), value: v.clone(), selects: None, label: String::new(), recommended: false, note: None },
             },
         };
+        a.note = note;
         if let Some(c) = st.coverage.get_mut(&q.coverage) {
             *c = Cov { status: "resolved".into(), by: format!("answer {}", q.id) };
         }
@@ -803,6 +867,7 @@ fn apply_param(contract: &mut BTreeMap<String, Field>, sel: &str, qid: &str, lab
         "gpu_hours_week" => v.parse::<f64>().map(|x| json!(x)).unwrap_or(json!(v)),
         "auto_lb_probe" => json!(v == "true"),
         "submission_reserve" => v.parse::<u64>().map(|x| json!(x)).unwrap_or(json!(v)),
+        "hidden_rows" => v.replace(',', "").parse::<u64>().map(|x| json!(x)).unwrap_or(json!(v)),
         "no_go" => json!(v),
         _ => json!(v),
     };
@@ -815,7 +880,11 @@ pub fn build_contract(facts: &Facts, st: &KState) -> BTreeMap<String, Field> {
     let mut c: BTreeMap<String, Field> = BTreeMap::new();
     let fact = |k: &str| facts.get(k).cloned();
     c.insert("competition".into(), Field::new(json!(facts.competition), Tag::Fact, "the competition you named"));
-    for k in ["metric", "direction", "task", "scorer", "id_col", "target_cols", "train_file", "test_file", "sample_submission", "daily_submission_cap", "entry_deadline", "merger_deadline", "public_code", "cv", "code_competition", "internet"] {
+    for k in [
+        "metric", "direction", "task", "scorer", "id_col", "target_cols", "train_file", "test_file", "sample_submission", "daily_submission_cap", "entry_deadline", "merger_deadline", "public_code", "cv", "code_competition", "internet",
+        // docs/mechanics.md: the CV scheme's columns and mimic score, the Code Requirements contract.
+        "cv_time_col", "cv_group_col", "cv_mimic", "cv_offered", "adversarial_auc", "code_cpu_limit_h", "code_gpu_limit_h", "code_internet", "code_output_file", "code_gateway", "hidden_rows",
+    ] {
         if let Some(f) = fact(k) {
             c.insert(k.into(), f);
         }
@@ -832,6 +901,10 @@ pub fn build_contract(facts: &Facts, st: &KState) -> BTreeMap<String, Field> {
     c.insert("target".into(), d(json!("top-3 on the private leaderboard"), "harness default"));
     let tabular = facts.s("modality") == "tabular";
     c.insert("gpu_hours_week".into(), if tabular { d(json!(0.0), "tabular data: CPU kernels only") } else { Field::new(json!(10.0), Tag::Default, "non-tabular data: a third of the weekly Kaggle GPU quota") });
+    // Code competitions: an unknown hidden test size is asked at kickoff (user decision 2026-11-29).
+    if facts.get("code_competition").map(|x| x.value == json!(true)).unwrap_or(false) && !c.get("hidden_rows").map(|f| f.value.as_u64().unwrap_or(0) > 0).unwrap_or(false) {
+        c.insert("hidden_rows".into(), Field::new(Value::Null, Tag::Ask, "the pages don't say how many rows the hidden test has: answer the kickoff question or set it in kickoff.toml"));
+    }
     let ext_default = match facts.s("external_data_rules").as_str() {
         "not_allowed" => Field::new(json!("none"), Tag::Fact, facts.get("external_data_rules").map(|f| f.evidence.clone()).unwrap_or_default()),
         _ => d(json!("none"), "no external data or models until you allow a source (`hk comp allow`)"),
@@ -856,6 +929,10 @@ pub fn direction_texts(st: &KState) -> (Vec<String>, Vec<String>) {
     for a in &st.answers {
         if a.selects.is_none() {
             texts.push(a.value.trim().to_string());
+        }
+        // A note is the user's own words too: a direction candidate, verbatim.
+        if let Some(n) = a.note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            texts.push(n.to_string());
         }
     }
     let mut warn = vec![];
@@ -937,6 +1014,9 @@ pub fn comp_from_draft(d: &Draft) -> Result<Comp> {
         out_of_scope: c.get("no_gos").map(|f| vec![f.str()]).unwrap_or_default(),
         autonomy: Autonomy { auto_lb_probe: c.get("auto_lb_probe").and_then(|f| f.value.as_bool()).unwrap_or(true), submission_reserve: num("submission_reserve", 1.0) as u32 },
         public_code_policy: Some(policy),
+        gpu_hours_week: num("gpu_hours_week", 0.0).max(0.0),
+        cv: cv_from_contract(c),
+        code: code_from_contract(c),
         ..Default::default()
     };
     if comp.metric.is_empty() {
@@ -947,6 +1027,72 @@ pub fn comp_from_draft(d: &Draft) -> Result<Comp> {
         let _ = crate::directions::compile_constraint(&dd.compiled, &mut comp);
     }
     Ok(comp)
+}
+
+/// The CV scheme of the contract (`cv`, `cv_time_col`, `cv_group_col`).
+pub fn cv_from_contract(c: &BTreeMap<String, Field>) -> Option<crate::cv::CvSpec> {
+    let scheme = crate::cv::Scheme::parse(&field_str(c, "cv"))?;
+    let col = |k: &str| c.get(k).filter(|f| !f.value.is_null()).map(|f| f.str()).filter(|s| !s.is_empty());
+    let adversarial = field_str(c, "cv_offered") == "adversarial" && c.get("cv_offered").map(|f| f.tag == Tag::Answer).unwrap_or(false);
+    Some(crate::cv::CvSpec {
+        scheme,
+        time_col: col("cv_time_col").filter(|_| scheme.is_time()),
+        group_col: col("cv_group_col").filter(|_| scheme.is_group()),
+        adversarial: adversarial && !scheme.structured(),
+        why: c.get("cv").map(|f| f.evidence.clone()).unwrap_or_default(),
+        ..Default::default()
+    })
+}
+
+/// The quote inside a field's evidence (`page: "quote"`).
+fn quote_of(f: &Field) -> Option<String> {
+    let e = &f.evidence;
+    let a = e.find('"')?;
+    let b = e.rfind('"')?;
+    (b > a + 1).then(|| e[a + 1..b].to_string())
+}
+
+/// The Code Requirements contract (`Comp.code`) of a code competition, each value with its quote.
+pub fn code_from_contract(c: &BTreeMap<String, Field>) -> Option<crate::package::CodeCfg> {
+    if c.get("code_competition").map(|f| f.value != json!(true)).unwrap_or(true) {
+        return None;
+    }
+    let mut cfg = crate::package::CodeCfg::default();
+    let mut quote = |k: &str, f: &Field| {
+        if let Some(q) = quote_of(f) {
+            cfg.quotes.insert(k.into(), q);
+        }
+    };
+    if let Some(f) = c.get("code_cpu_limit_h") {
+        cfg.cpu_limit_h = f.value.as_f64().unwrap_or(cfg.cpu_limit_h);
+        quote("cpu_limit_h", f);
+    }
+    if let Some(f) = c.get("code_gpu_limit_h") {
+        cfg.gpu_limit_h = f.value.as_f64().unwrap_or(cfg.gpu_limit_h);
+        quote("gpu_limit_h", f);
+    }
+    if let Some(f) = c.get("code_internet").or_else(|| c.get("internet")) {
+        cfg.internet = f.value.as_bool().unwrap_or(false);
+        quote("internet", f);
+    }
+    if let Some(f) = c.get("code_output_file") {
+        cfg.output_file = f.str();
+        quote("output_file", f);
+        quote("mode", f);
+    }
+    if let Some(f) = c.get("code_gateway") {
+        cfg.mode = crate::package::CodeMode::Gateway;
+        let m = f.str();
+        if m.contains('.') {
+            let last = m.rsplit('.').next().unwrap_or("");
+            cfg.gateway_class = Some(last.split('_').map(|w| { let mut ch = w.chars(); ch.next().map(|x| x.to_uppercase().collect::<String>() + ch.as_str()).unwrap_or_default() }).collect());
+            cfg.gateway_module = Some(m);
+        }
+        cfg.output_file = "submission.parquet".into();
+        quote("mode", f);
+    }
+    cfg.hidden_rows = c.get("hidden_rows").and_then(|f| f.value.as_u64()).filter(|n| *n > 0);
+    Some(cfg)
 }
 
 /// Required fields still unknown, and unsupported scorers: approval is refused while any hold.
@@ -961,6 +1107,20 @@ pub fn blockers(d: &Draft, facts: &Facts) -> Vec<String> {
         match d.contract.get(*k) {
             Some(f) if f.tag != Tag::Ask && !f.value.is_null() => {}
             _ => b.push(format!("{k} is unknown: set it in kickoff.toml (`e`)")),
+        }
+    }
+    // Code competitions: the contract must quote the pages, and the hidden test size is known.
+    if let Some(code) = code_from_contract(&d.contract) {
+        let pages: Vec<(String, String)> = d.contract.values().filter_map(quote_of).map(|q| ("contract".to_string(), q)).collect();
+        for p in code.problems(&pages) {
+            if !p.starts_with("code.gpu_limit_h") || code.uses_gpu() {
+                b.push(p);
+            }
+        }
+    }
+    if let Some(cv) = cv_from_contract(&d.contract) {
+        if let Err(e) = cv.check() {
+            b.push(format!("cv: {e} (set cv_time_col / cv_group_col in kickoff.toml)"));
         }
     }
     if holdout {
@@ -1059,11 +1219,7 @@ fn finish_draft(d: &mut Draft, facts: &Facts) -> Result<()> {
     if !d.plan_errors.is_empty() {
         d.blockers.push(format!("plan v1 fails the checks: {}", d.plan_errors.join("; ")));
     }
-    let cv = field_str(&d.contract, "cv");
-    if matches!(cv.as_str(), "time" | "group") {
-        d.warnings.retain(|w| !w.starts_with("cv "));
-        d.warnings.push(format!("cv {cv}: the M1 split kernel builds stratified/random splits only; a {cv} split is not built yet"));
-    }
+    d.warnings.retain(|w| !w.starts_with("cv "));
     Ok(())
 }
 
@@ -1093,6 +1249,24 @@ pub fn render_screen(d: &Draft, st: &KState) -> String {
         s.push_str(&format!("{conf} {k:<21} {:<28} {:<19} {}\n", clip(&f.str(), 28), f.tag.word(), clip(&f.evidence, 70)));
     }
     s.push_str(&format!("\nCV SCHEME  {} {:.0}% holdout + {} folds ({})\n", field_str(&d.contract, "cv"), d.contract.get("holdout_frac").and_then(|f| f.value.as_f64()).unwrap_or(0.2) * 100.0, field_str(&d.contract, "n_folds"), clip(&d.contract.get("cv").map(|f| f.evidence.clone()).unwrap_or_default(), 110)));
+    for k in ["cv_time_col", "cv_group_col"] {
+        if let Some(f) = d.contract.get(k) {
+            s.push_str(&format!("  {k}: {}\n", f.str()));
+        }
+    }
+    if let Some(m) = d.contract.get("cv_mimic") {
+        s.push_str(&format!("  {}\n", m.str()));
+    }
+    if let Some(o) = d.contract.get("cv_offered") {
+        s.push_str(&format!("  option (not the default): {} holdout — {}\n", o.str(), clip(&o.evidence, 90)));
+    }
+    if let Some(code) = code_from_contract(&d.contract) {
+        s.push_str(&format!(
+            "\nCODE COMPETITION  {:?} mode, output {}, CPU {} h / GPU {} h, rerun on {}, internet {}, hidden test {} rows\n",
+            code.mode, code.output_file, code.cpu_limit_h, code.gpu_limit_h, code.rerun_accel, if code.internet { "ON (refused)" } else { "off" },
+            code.hidden_rows.map(|n| n.to_string()).unwrap_or("UNKNOWN".into())
+        ));
+    }
     s.push_str(&format!(
         "\nPLAN v1  ({})\n  bet: {}\n  family: {} | phase: {} | review: {}\n  kill: {}\n",
         if d.plan_errors.is_empty() { "checks pass".to_string() } else { format!("FAILS: {}", d.plan_errors.join("; ")) },
@@ -1338,7 +1512,7 @@ pub fn apply_toml(d: &mut Draft, text: &str) -> std::result::Result<Vec<String>,
         if g("text").trim().is_empty() {
             continue;
         }
-        seeds.push(IdeaDraft { text: g("text"), mechanism: g("mechanism"), test: g("test"), family: Some(g("family")).filter(|f| !f.is_empty()), priority: x.get("priority").and_then(|p| p.as_u64()).map(|p| p as u8), refs: vec!["kickoff".into()], parent: None });
+        seeds.push(IdeaDraft { text: g("text"), mechanism: g("mechanism"), test: g("test"), family: Some(g("family")).filter(|f| !f.is_empty()), priority: x.get("priority").and_then(|p| p.as_u64()).map(|p| p as u8), refs: vec!["kickoff".into()], parent: None, research: None });
     }
     if seeds.len() > MAX_SEED_IDEAS {
         return Err(format!("at most {MAX_SEED_IDEAS} seed ideas"));
@@ -1386,7 +1560,7 @@ fn try_run(slug: &str) -> Option<RunGuard> {
     }
 }
 
-fn is_running(slug: &str) -> bool {
+pub fn is_running(slug: &str) -> bool {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.contains(slug)).unwrap_or(false)
 }
 
@@ -1516,7 +1690,7 @@ async fn drive(ws: &Ws, st: KState, wait: bool) -> Result<KState> {
 }
 
 /// Answer the open questions (`go` ends the interview after them), then advance.
-pub async fn answer(slug: &str, answers: &BTreeMap<String, String>, go: bool, wait: bool) -> Result<KState> {
+pub async fn answer(slug: &str, answers: &BTreeMap<String, String>, notes: &BTreeMap<String, String>, go: bool, wait: bool) -> Result<KState> {
     let ws = ws_for(slug)?;
     if is_running(slug) {
         bail!("the kickoff is busy (a round is running); try again when its questions arrive");
@@ -1531,7 +1705,7 @@ pub async fn answer(slug: &str, answers: &BTreeMap<String, String>, go: bool, wa
         }
         bail!("no open questions (stage {:?})", st.stage);
     }
-    let rec = record_answers(&mut st, answers);
+    let rec = record_answers(&mut st, answers, notes);
     log_transcript(&ws, json!({"kind": "answers", "round": st.round, "answers": rec, "go": go}))?;
     if go {
         st.go = true;
@@ -1560,8 +1734,90 @@ pub fn edit(slug: &str, toml_text: &str) -> Result<(Draft, Vec<String>)> {
     Ok((d, changed))
 }
 
+/// Replace the draft with an edited structured draft (`kickoff.edit {draft}`): merged into the
+/// current draft and applied through the same checks as an edited kickoff.toml.
+pub fn edit_draft(slug: &str, e: &hk_proto::KickoffDraft) -> Result<(Draft, Vec<String>)> {
+    let ws = ws_for(slug)?;
+    let d = load_draft(&ws)?;
+    let merged = merge_draft(&d, e).map_err(|x| anyhow::anyhow!(x))?;
+    edit(slug, &render_toml(&merged))
+}
+
+/// The current draft with a structured edit's values (fields not listed keep their value).
+pub fn merge_draft(d: &Draft, e: &hk_proto::KickoffDraft) -> std::result::Result<Draft, String> {
+    let mut m = d.clone();
+    for f in &e.fields {
+        let Some(cur) = m.contract.get_mut(&f.key) else { return Err(format!("unknown contract field '{}'", f.key)) };
+        cur.value = f.value.clone();
+    }
+    m.plan = Plan { bet: e.plan.bet.clone(), champion_family: e.plan.champion_family.clone(), kill_criterion: e.plan.kill_criterion.clone(), review_at: e.plan.review_at.clone().filter(|x| !x.is_empty()) };
+    if !e.plan.phase.is_empty() {
+        m.phase = e.plan.phase.clone();
+    }
+    m.directions = e
+        .directions
+        .iter()
+        .map(|x| Ok(DraftDirection { text: x.text.clone(), class: DirClass::parse(&x.class).ok_or_else(|| format!("direction \"{}\": class must be constraint, avoid, idea or preference", clip(&x.text, 40)))?, compiled: x.compiled.clone(), enforcement: String::new() }))
+        .collect::<std::result::Result<_, String>>()?;
+    m.seed_ideas = serde_json::from_value(serde_json::to_value(&e.seed_ideas).map_err(|x| x.to_string())?).map_err(|x| format!("seed_ideas: {x}"))?;
+    Ok(m)
+}
+
+/// The draft as data for the app (no kickoff.toml parsing client-side).
+pub fn draft_view(d: &Draft) -> hk_proto::KickoffDraft {
+    hk_proto::KickoffDraft {
+        fields: d.contract.iter().map(|(k, f)| hk_proto::DraftField { key: k.clone(), value: f.value.clone(), tag: tag_key(f.tag).into(), evidence: f.evidence.clone(), must_confirm: ALWAYS_CONFIRM.contains(&k.as_str()) }).collect(),
+        plan: hk_proto::DraftPlan { bet: d.plan.bet.clone(), champion_family: d.plan.champion_family.clone(), kill_criterion: d.plan.kill_criterion.clone(), review_at: d.plan.review_at.clone(), phase: d.phase.clone() },
+        plan_errors: d.plan_errors.clone(),
+        directions: d.directions.iter().map(|x| hk_proto::DraftDirection { text: x.text.clone(), class: x.class.as_str().into(), enforcement: x.enforcement.clone(), compiled: x.compiled.clone() }).collect(),
+        seed_ideas: serde_json::from_value(serde_json::to_value(&d.seed_ideas).unwrap_or_default()).unwrap_or_default(),
+        warnings: d.warnings.clone(),
+        blockers: d.blockers.clone(),
+    }
+}
+
+/// The contract keys the user ticks before approving.
+pub fn must_confirm(d: &Draft) -> Vec<String> {
+    d.contract.keys().filter(|k| ALWAYS_CONFIRM.contains(&k.as_str())).cloned().collect()
+}
+
+/// Does the kickoff wait on the user (answers, joining on Kaggle, approval, an error)?
+pub fn waiting_for(st: &KState, running: bool) -> Option<&'static str> {
+    if running {
+        return None;
+    }
+    match st.stage {
+        Stage::NeedsEntry => Some("entry"),
+        Stage::Interview if !st.questions.is_empty() => Some("answers"),
+        Stage::Draft => Some("approval"),
+        Stage::Approved | Stage::Rejected => None,
+        _ if st.error.is_some() => Some("error"),
+        _ => None,
+    }
+}
+
 fn open_kickoff_gate(ws: &Ws) -> Result<Option<Gate>> {
     Ok(crate::ops::gates(ws)?.into_values().find(|g| g.kind == "kickoff" && g.status == GateStatus::Open))
+}
+
+/// The checks before an approval: apply the edited draft, refuse unticked must-confirm keys
+/// and a blocked draft. Returns the open kickoff gate's id. The app's `kickoff.approve` then
+/// decides that gate through the held-gate path (60 s undo), like any irreversible gate.
+pub fn prepare_approve(slug: &str, params: &Value) -> Result<String> {
+    apply_edit(slug, params)?;
+    let ws = ws_for(slug)?;
+    let d = load_draft(&ws)?;
+    if let Some(c) = params.get("confirmed").filter(|c| !c.is_null()) {
+        let c: Vec<String> = serde_json::from_value(c.clone()).context("confirmed")?;
+        let missing: Vec<String> = must_confirm(&d).into_iter().filter(|k| !c.contains(k)).collect();
+        if !missing.is_empty() {
+            bail!("confirm these values first: {}", missing.join(", "));
+        }
+    }
+    if !d.blockers.is_empty() {
+        bail!("the kickoff draft is blocked: {}", d.blockers.join("; "));
+    }
+    Ok(open_kickoff_gate(&ws)?.context("no open kickoff gate")?.id)
 }
 
 /// `y`: approve through the gate (Slack's 👍 on the gate ends up in the same place).
@@ -1654,17 +1910,42 @@ fn p_str<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
     p.get(k).and_then(|v| v.as_str()).with_context(|| format!("missing string param '{k}'"))
 }
 
-fn state_view(ws: &Ws, st: &KState) -> Value {
+pub fn state_view(ws: &Ws, st: &KState) -> Value {
     let mut v = serde_json::to_value(st).unwrap_or(Value::Null);
-    v["running"] = json!(is_running(&st.slug));
+    let running = is_running(&st.slug);
+    v["running"] = json!(running);
+    v["progress"] = json!(progress(ws));
+    v["waiting_on_user"] = json!(waiting_for(st, running).is_some());
+    v["waiting_for"] = json!(waiting_for(st, running));
     if st.stage == Stage::Draft || st.stage == Stage::Approved {
         if let Ok(d) = load_draft(ws) {
             v["screen"] = json!(render_screen(&d, st));
             v["toml"] = json!(render_toml(&d));
             v["blockers"] = json!(d.blockers);
+            v["draft"] = json!(draft_view(&d));
+            v["must_confirm"] = json!(must_confirm(&d));
         }
     }
     v
+}
+
+fn str_map(v: Option<&Value>) -> BTreeMap<String, String> {
+    match v {
+        Some(Value::Object(m)) => m.iter().map(|(k, v)| (k.clone(), v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect(),
+        _ => BTreeMap::new(),
+    }
+}
+
+/// `kickoff.edit|approve` edits: a structured `draft`, else a `toml`.
+fn apply_edit(slug: &str, params: &Value) -> Result<Option<Vec<String>>> {
+    if let Some(d) = params.get("draft").filter(|d| !d.is_null()) {
+        let d: hk_proto::KickoffDraft = serde_json::from_value(d.clone()).context("draft")?;
+        return Ok(Some(edit_draft(slug, &d)?.1));
+    }
+    match params.get("toml").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+        Some(t) => Ok(Some(edit(slug, t)?.1)),
+        None => Ok(None),
+    }
 }
 
 /// `kickoff.start|answer|approve|reject|edit|state` and `directions.list|add|retire|edit`.
@@ -1680,17 +1961,15 @@ pub async fn rpc(method: &str, params: Value) -> Result<Value> {
         }
         "kickoff.answer" => {
             let slug = p_str(&params, "slug")?;
-            let answers: BTreeMap<String, String> = match params.get("answers") {
-                Some(Value::Object(m)) => m.iter().map(|(k, v)| (k.clone(), v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect(),
-                _ => BTreeMap::new(),
-            };
+            let answers = str_map(params.get("answers"));
+            let notes = str_map(params.get("notes"));
             let go = params.get("go").and_then(|v| v.as_bool()).unwrap_or(false);
-            let st = answer(slug, &answers, go, wait).await?;
+            let st = answer(slug, &answers, &notes, go, wait).await?;
             Ok(state_view(&ws_for(slug)?, &st))
         }
         "kickoff.edit" => {
             let slug = p_str(&params, "slug")?;
-            let (_, changed) = edit(slug, p_str(&params, "toml")?)?;
+            let changed = apply_edit(slug, &params)?.context("kickoff.edit needs 'draft' or 'toml'")?;
             let ws = ws_for(slug)?;
             let st = load_state(&ws)?.context("no kickoff")?;
             let mut v = state_view(&ws, &st);
@@ -1699,9 +1978,7 @@ pub async fn rpc(method: &str, params: Value) -> Result<Value> {
         }
         "kickoff.approve" => {
             let slug = p_str(&params, "slug")?;
-            if let Some(t) = params.get("toml").and_then(|v| v.as_str()) {
-                edit(slug, t)?;
-            }
+            prepare_approve(slug, &params)?;
             let st = approve(slug).await?;
             Ok(state_view(&ws_for(slug)?, &st))
         }
@@ -1875,7 +2152,7 @@ pub async fn cli_new(target: &str, slug: Option<String>, text: Option<String>, s
                     }
                 }
                 println!("\n  ... thinking");
-                st = answer(&slug, &answers, go, true).await?;
+                st = answer(&slug, &answers, &BTreeMap::new(), go, true).await?;
             }
             Stage::Draft => {
                 let d = load_draft(&ws)?;
@@ -1991,6 +2268,41 @@ mod tests {
         assert_eq!(extract_json("{bad} then {\"ok\": true}").unwrap()["ok"], true);
     }
 
+    /// docs/mechanics.md: the hidden test size is asked at kickoff; CV columns, GPU hours and the
+    /// Code Requirements contract move from the draft into `Comp`.
+    #[test]
+    fn mechanics_contract_fields() {
+        let mut f = facts();
+        assert_eq!(init_coverage(&f)["hidden_test"].status, "n/a", "not a code competition");
+        f.set("code_competition", Field::new(json!(true), Tag::Fact, "overview: \"This is a Code Competition\""));
+        for (k, v, q) in [("code_cpu_limit_h", json!(9.0), "CPU Notebook <= 9 hours run-time"), ("code_gpu_limit_h", json!(9.0), "GPU Notebook <= 9 hours run-time"), ("code_internet", json!(false), "Internet access disabled"), ("code_output_file", json!("submission.csv"), "must be named submission.csv")] {
+            f.set(k, Field::new(v, Tag::Fact, format!("code-requirements: \"{q}\"")));
+        }
+        let mut st = kstate("I want a medal");
+        st.coverage = init_coverage(&f);
+        assert_eq!(st.coverage["hidden_test"].status, "open", "unknown hidden test size: asked");
+        let c = build_contract(&f, &st);
+        assert_eq!(c["hidden_rows"].tag, Tag::Ask);
+        let d = Draft { slug: "t".into(), competition: "titanic".into(), contract: c, plan: Plan::default(), phase: "baseline".into(), directions: vec![], seed_ideas: vec![], plan_errors: vec![], warnings: vec![], blockers: vec![] };
+        assert!(blockers(&d, &f).iter().any(|b| b.contains("hidden_rows")), "{:?}", blockers(&d, &f));
+        st.answers.push(Answer { qid: "r1q1".into(), coverage: "hidden_test".into(), value: "a".into(), selects: Some("param:hidden_rows=50,000".into()), label: "about 50k".into(), recommended: true, note: None });
+        st.answers.push(Answer { qid: "r1q2".into(), coverage: "gpu_budget".into(), value: "b".into(), selects: Some("param:gpu_hours_week=12".into()), label: "12 h".into(), recommended: true, note: None });
+        assert!(valid_param("hidden_rows", "50,000") && valid_param("cv", "group_time") && !valid_param("cv", "kfold"));
+        let mut d = Draft { contract: build_contract(&f, &st), ..d };
+        assert!(!blockers(&d, &f).iter().any(|b| b.contains("code.")), "{:?}", blockers(&d, &f));
+        let comp = comp_from_draft(&d).unwrap();
+        let code = comp.code.unwrap();
+        assert_eq!((code.hidden_rows, code.output_file.as_str(), code.internet), (Some(50_000), "submission.csv", false));
+        assert_eq!(comp.gpu_hours_week, 12.0);
+        assert_eq!(comp.cv.unwrap().scheme, crate::cv::Scheme::Stratified);
+        // A time scheme needs its column.
+        d.contract.insert("cv".into(), Field::new(json!("time"), Tag::Answer, "r2q1"));
+        assert!(blockers(&d, &f).iter().any(|b| b.starts_with("cv:")));
+        d.contract.insert("cv_time_col".into(), Field::new(json!("date"), Tag::Answer, "r2q2"));
+        assert!(!blockers(&d, &f).iter().any(|b| b.starts_with("cv:")));
+        assert_eq!(comp_from_draft(&d).unwrap().cv.unwrap().time_col.as_deref(), Some("date"));
+    }
+
     #[test]
     fn coverage_and_question_filters() {
         let cov = init_coverage(&facts());
@@ -2059,7 +2371,7 @@ mod tests {
         let mut a = BTreeMap::new();
         a.insert("1".to_string(), "b".to_string());
         a.insert("r1q3".to_string(), "Families travelling together share fate".to_string());
-        let rec = record_answers(&mut st, &a);
+        let rec = record_answers(&mut st, &a, &BTreeMap::new());
         assert_eq!(rec[0].selects.as_deref(), Some("cand:B"));
         assert_eq!(st.candidates.len(), 1, "a candidate choice keeps only that candidate");
         assert!(rec[1].recommended && rec[1].selects.as_deref() == Some("param:gpu_hours_week=10"), "unanswered = recommended");
@@ -2127,7 +2439,7 @@ mod tests {
             plan: Plan { bet: "LightGBM \"baseline\"\nwith folds".into(), champion_family: "gbdt".into(), kill_criterion: "holdout accuracy below 0.8 by 2026-12-01".into(), review_at: Some("2026-12-01".into()) },
             phase: "baseline".into(),
             directions: vec![DraftDirection { text: "No neural networks.".into(), class: DirClass::Avoid, compiled: json!({"terms": ["neural network"]}), enforcement: "x".into() }],
-            seed_ideas: vec![IdeaDraft { text: "Title from Name".into(), mechanism: "titles encode age and status".into(), test: "holdout gain > 0.005".into(), family: Some("gbdt".into()), priority: Some(2), refs: vec!["kickoff".into()], parent: None }],
+            seed_ideas: vec![IdeaDraft { text: "Title from Name".into(), mechanism: "titles encode age and status".into(), test: "holdout gain > 0.005".into(), family: Some("gbdt".into()), priority: Some(2), refs: vec!["kickoff".into()], parent: None, research: None }],
             ..Default::default()
         };
         let t = render_toml(&d);
@@ -2215,7 +2527,7 @@ mod tests {
         let again = advance(&ws).await.unwrap();
         assert_eq!((again.round, calls.get()), (1, n));
         // Answer and go → draft + gate.
-        let st = answer(slug, &BTreeMap::new(), true, true).await.unwrap();
+        let st = answer(slug, &BTreeMap::new(), &BTreeMap::new(), true, true).await.unwrap();
         assert_eq!(st.stage, Stage::Draft, "{:?}", st.error);
         let gate = st.gate.clone().unwrap();
         let d = load_draft(&ws).unwrap();
@@ -2244,8 +2556,44 @@ mod tests {
         assert_eq!(crate::ops::load_comp(&ws).unwrap().target, "a gold medal");
         assert!(rpc("kickoff.nope", json!({})).await.is_err());
         assert!(rpc("kickoff.answer", json!({"slug": slug})).await.is_err(), "no open questions in the draft stage");
-        // Approve through the gate.
-        let v = rpc("kickoff.approve", json!({"slug": slug})).await.unwrap();
+        // The structured draft: the same data as kickoff.toml, editable without parsing TOML.
+        let v = rpc("kickoff.state", json!({"slug": slug})).await.unwrap();
+        let mut dr: hk_proto::KickoffDraft = serde_json::from_value(v["draft"].clone()).unwrap();
+        let metric = dr.fields.iter().find(|f| f.key == "metric").unwrap();
+        assert!(metric.must_confirm && metric.tag == "fact");
+        assert_eq!(dr.directions[0].class, "avoid");
+        assert!(!dr.directions[1].enforcement.is_empty());
+        let mc: Vec<String> = serde_json::from_value(v["must_confirm"].clone()).unwrap();
+        assert!(mc.contains(&"metric".to_string()) && !mc.contains(&"target_cols".to_string()));
+        for f in dr.fields.iter_mut().filter(|f| f.key == "target") {
+            f.value = json!("top 5%");
+        }
+        let v = rpc("kickoff.edit", json!({"slug": slug, "draft": dr})).await.unwrap();
+        assert_eq!(v["changed"], json!(["target"]));
+        assert_eq!(v["draft"]["fields"].as_array().unwrap().iter().find(|f| f["key"] == "target").unwrap()["tag"], "answer");
+        let mut bad = dr.clone();
+        bad.directions[0].class = "maybe".into();
+        assert!(rpc("kickoff.edit", json!({"slug": slug, "draft": bad})).await.is_err());
+        // Approval with ticks must cover every must-confirm field.
+        let e = rpc("kickoff.approve", json!({"slug": slug, "confirmed": ["metric"]})).await.unwrap_err();
+        assert!(format!("{e:#}").contains("confirm these values first"), "{e:#}");
+        // Approve through the app's API: held for the undo window like any irreversible gate.
+        use crate::serve::tests::{idle_runner, test_cfg, FakeClock};
+        let sup = crate::serve::Supervisor::new(test_cfg(home.path()), idle_runner(Default::default()), std::sync::Arc::new(|_: &str, _: &str| {}), FakeClock::new());
+        let window = std::time::Duration::from_millis(200);
+        let api = crate::api::Api::new(sup, crate::api::Mode::Live, crate::api::ApiCfg { undo_window: window, kaggle_dir: home.path().join("kaggle"), ring: 64, queue: 8, tail: false, tail_every: window, signal: std::sync::Arc::new(|_: &str| Err("none".to_string())) });
+        let v = api.dispatch("kickoff.approve", json!({"slug": slug, "confirmed": mc})).await.unwrap();
+        assert_eq!(v["deferred"], json!(true), "{v}");
+        assert_eq!(v["stage"], "draft", "nothing happens inside the window");
+        let tok = v["undo_token"].as_str().unwrap().to_string();
+        assert!(api.dispatch("kickoff.approve", json!({"slug": slug, "confirmed": mc})).await.is_err(), "one decision at a time");
+        api.dispatch("gate.undo", json!({"token": tok})).await.unwrap();
+        assert!(!crate::ops::load_comp(&ws).unwrap().approved, "undone: nothing applied");
+        assert_eq!(crate::ops::gates(&ws).unwrap()[&gate].status, GateStatus::Open);
+        let v = api.dispatch("kickoff.approve", json!({"slug": slug, "confirmed": mc})).await.unwrap();
+        assert_eq!(v["deferred"], json!(true));
+        tokio::time::sleep(window * 4).await;
+        let v = rpc("kickoff.state", json!({"slug": slug})).await.unwrap();
         assert_eq!(v["stage"], "approved");
         let comp = crate::ops::load_comp(&ws).unwrap();
         assert!(comp.approved);
@@ -2277,6 +2625,37 @@ mod tests {
         assert_eq!(v["directions"].as_array().unwrap().len(), 4);
         assert!(rpc("directions.add", json!({"slug": slug, "text": "x", "class": "bogus"})).await.is_err());
         MOCK.with(|m| *m.borrow_mut() = None);
+    }
+
+    #[test]
+    fn notes_reach_the_transcript_and_the_directions() {
+        let mut st = kstate("Aim high.");
+        st.questions = vec![Question { id: "q1".into(), coverage: "gpu_budget".into(), text: "GPU?".into(), options: vec![Opt { key: "a".into(), label: "none".into(), selects: "param:gpu_hours_week=0".into() }], recommended: "a".into() }];
+        let notes: BTreeMap<String, String> = [("1".to_string(), "Keep GPU for the image comp".to_string())].into_iter().collect();
+        let rec = record_answers(&mut st, &BTreeMap::new(), &notes);
+        assert_eq!(rec[0].note.as_deref(), Some("Keep GPU for the image comp"));
+        assert!(transcript_text(&st).contains("user's note: \"Keep GPU for the image comp\""));
+        let (dirs, _) = direction_texts(&st);
+        assert!(dirs.contains(&"Keep GPU for the image comp".to_string()), "a note is a direction candidate, verbatim");
+    }
+
+    #[test]
+    fn progress_lines_are_stored_with_their_evidence() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = seed_ws(home.path(), "tk-prog");
+        push(&ws, "kickoff.progress", json!({"key": "metric", "line": "metric: accuracy [fact; evaluation: \"accuracy; higher\"]"}));
+        push(&ws, "kickoff.progress", json!({"key": "direction", "line": "direction: max [default (not asked); harness]"}));
+        push(&ws, "kickoff.progress", json!({"key": "probe", "line": "probe kernel: pushing ..."}));
+        let p = progress(&ws);
+        assert_eq!(p.len(), 3);
+        assert_eq!((p[0].value.as_deref(), p[0].tag.as_deref(), p[0].evidence.as_deref()), (Some("accuracy"), Some("fact"), Some("evaluation: \"accuracy; higher\"")));
+        assert_eq!(p[1].tag.as_deref(), Some("default"));
+        assert!(p[2].tag.is_none() && p[2].line.starts_with("probe kernel"));
+        let mut st = kstate("");
+        st.slug = "tk-prog".into();
+        st.stage = Stage::Onboarding;
+        let v = state_view(&ws, &st);
+        assert_eq!(v["progress"].as_array().unwrap().len(), 3, "kickoff.get carries them after a restart");
     }
 
     #[tokio::test]

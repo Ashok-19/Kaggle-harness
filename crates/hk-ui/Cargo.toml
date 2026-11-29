@@ -8,5 +8,5 @@ description = "Reusable iced 0.14 widgets for the hk desktop app: selectable mar
 [dependencies]
 # iced is pinned exactly: hk-ui draws raw cosmic-text buffers through iced_graphics,
 # whose API is not covered by semver guarantees.
-iced = { version = "=0.14.0", default-features = false, features = ["advanced", "wgpu", "x11", "crisp"] }
+iced = { version = "=0.14.0", default-features = false, features = ["advanced", "wgpu", "x11", "crisp", "thread-pool"] }
 pulldown-cmark = { version = "0.13", default-features = false }

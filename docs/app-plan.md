@@ -6,6 +6,8 @@
 > - streaming into a small tail item, freezing each finished paragraph.
 >
 > Each is re-measured with the spike bench against the same budgets.
+>
+> **Result (2026-11-29).** `crates/hk-ui` passes 7 of 8 rows. Scroll p99 is 5.6–6.1 ms with 0 dropped frames, and selection works across messages. Streaming costs 2.4 ms per update because iced redraws the whole window. The user chose to batch streamed text to about 10 screen updates a second (`StreamBatcher`), which costs about 1 ms. Everything else keeps full 144 Hz.
 
 This plan comes from an Opus review with web research (2026-11-28). The user decided the toolkit question: a 2-day spike of GPUI vs iced, and the winner is picked by measurement. The look follows [app-design.md](app-design.md). The backend is the `hk serve` control socket ([serve-kickoff.md](serve-kickoff.md)).
 

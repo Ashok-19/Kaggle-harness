@@ -1,0 +1,527 @@
+//! Compute and usage view models (docs/serve-kickoff.md limits profiles, docs/m1-s3.md usage
+//! pacing): the week grid of time windows, a drag-to-select brush that becomes a
+//! `limits.window.upsert`, the temporary override's expiry text, live meters from two
+//! `limits.status` readings, and the usage pacing curve. Pure and tested.
+
+use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
+use hk_proto::{Limits, LimitsOverride, LimitsWindow, ScopeUsage};
+
+pub const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+pub const DAY_LABELS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+fn hm(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (h <= 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// The days a window applies to (empty or "all" = every day; "mon-fri" ranges; lists).
+pub fn days_of(w: &LimitsWindow) -> [bool; 7] {
+    let mut on = [false; 7];
+    if w.days.is_empty() {
+        return [true; 7];
+    }
+    for part in w.days.iter().flat_map(|d| d.split(',')) {
+        let p = part.trim().to_lowercase();
+        if p == "all" || p == "every" || p.is_empty() {
+            return [true; 7];
+        }
+        let idx = |s: &str| DAYS.iter().position(|d| s.starts_with(d));
+        if let Some((a, b)) = p.split_once('-') {
+            if let (Some(a), Some(b)) = (idx(a), idx(b)) {
+                let mut i = a;
+                loop {
+                    on[i] = true;
+                    if i == b {
+                        break;
+                    }
+                    i = (i + 1) % 7;
+                }
+            }
+        } else if let Some(i) = idx(&p) {
+            on[i] = true;
+        }
+    }
+    on
+}
+
+/// Does window `w` cover the hour slot [h, h+1) of `day` (0 = Monday)? Windows may cross
+/// midnight: the part after midnight belongs to the next day.
+pub fn covers(w: &LimitsWindow, day: usize, hour: u32) -> bool {
+    let (Some(s), Some(e)) = (hm(&w.start), hm(&w.end)) else {
+        return false;
+    };
+    let days = days_of(w);
+    let (a, b) = (hour * 60, hour * 60 + 60);
+    let overlaps = |x: u32, y: u32| x < b && a < y;
+    if s < e {
+        days[day] && overlaps(s, e)
+    } else if s > e {
+        // e.g. 22:00-07:00: [s, 24:00) on the day, [0, e) on the next day.
+        let prev = (day + 6) % 7;
+        (days[day] && overlaps(s, 1440)) || (days[prev] && overlaps(0, e))
+    } else {
+        false
+    }
+}
+
+/// 7 × 24: the first window (in list order, which is the service's precedence) covering each
+/// hour, if any.
+pub fn grid(ws: &[LimitsWindow]) -> [[Option<usize>; 24]; 7] {
+    let mut g = [[None; 24]; 7];
+    for (d, row) in g.iter_mut().enumerate() {
+        for (h, cell) in row.iter_mut().enumerate() {
+            *cell = ws.iter().position(|w| covers(w, d, h as u32));
+        }
+    }
+    g
+}
+
+/// A brush over the grid: from the cell pressed to the cell under the cursor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Brush {
+    pub a: (usize, u32),
+    pub b: (usize, u32),
+}
+
+impl Brush {
+    pub fn days(&self) -> (usize, usize) {
+        (self.a.0.min(self.b.0), self.a.0.max(self.b.0))
+    }
+
+    pub fn hours(&self) -> (u32, u32) {
+        (self.a.1.min(self.b.1), self.a.1.max(self.b.1))
+    }
+
+    pub fn contains(&self, d: usize, h: u32) -> bool {
+        let ((d0, d1), (h0, h1)) = (self.days(), self.hours());
+        d >= d0 && d <= d1 && h >= h0 && h <= h1
+    }
+
+    /// The window the brush describes: days as a list or a range, HH:00 to (last + 1):00.
+    pub fn to_window(&self) -> (Vec<String>, String, String) {
+        let ((d0, d1), (h0, h1)) = (self.days(), self.hours());
+        let days = if d0 == 0 && d1 == 6 {
+            vec![]
+        } else if d0 == d1 {
+            vec![DAYS[d0].to_string()]
+        } else {
+            vec![format!("{}-{}", DAYS[d0], DAYS[d1])]
+        };
+        let end = if h1 + 1 >= 24 {
+            "24:00".to_string()
+        } else {
+            format!("{:02}:00", h1 + 1)
+        };
+        (days, format!("{h0:02}:00"), end)
+    }
+}
+
+/// A default name for a new window from its brush ("weekday nights", "sat 09-17", ...).
+pub fn suggest_name(b: &Brush, taken: &[String]) -> String {
+    let ((d0, d1), (h0, h1)) = (b.days(), b.hours());
+    let days = match (d0, d1) {
+        (0, 6) => "daily".to_string(),
+        (0, 4) => "weekdays".to_string(),
+        (5, 6) => "weekend".to_string(),
+        (a, b) if a == b => DAYS[a].to_string(),
+        (a, b) => format!("{}-{}", DAYS[a], DAYS[b]),
+    };
+    let base = format!("{days}-{h0:02}-{:02}", (h1 + 1).min(24));
+    let mut name = base.clone();
+    let mut n = 2;
+    while taken.iter().any(|t| *t == name) {
+        name = format!("{base}-{n}");
+        n += 1;
+    }
+    name
+}
+
+/// One line for limits: "4 cores · 4 GB · GPU ≤ 3072 MiB · 512 tasks".
+pub fn limits_line(l: &Limits) -> String {
+    let gpu = match (l.gpu, l.gpu_mem_mb) {
+        (false, _) => "no GPU".to_string(),
+        (true, Some(m)) => format!("GPU ≤ {m} MiB"),
+        (true, None) => "GPU".to_string(),
+    };
+    format!(
+        "{} cores · {} GB · {gpu} · {} tasks",
+        trim_num(l.cpus),
+        trim_num(l.memory_gb),
+        l.tasks
+    )
+}
+
+pub fn trim_num(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{v:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+/// "until 18:00 · 1h 12m left (set via app)" or "expired 18:00".
+pub fn override_text(o: &LimitsOverride, now: DateTime<Utc>, twelve: bool) -> String {
+    let at = crate::fmt::clock(&o.expires_at, twelve);
+    let via = if o.set_via.is_empty() {
+        String::new()
+    } else {
+        format!(" (set via {})", o.set_via)
+    };
+    match crate::fmt::secs_until(&o.expires_at, now) {
+        Some(s) if s > 0 => format!("until {at} · {} left{via}", crate::fmt::span(s)),
+        Some(_) => format!("expired {at}{via}"),
+        None => format!("until {}{via}", o.expires_at),
+    }
+}
+
+/// Is the override still in force?
+pub fn override_live(o: &LimitsOverride, now: DateTime<Utc>) -> bool {
+    crate::fmt::secs_until(&o.expires_at, now).is_some_and(|s| s > 0)
+}
+
+/// The next local `HH:MM` after `now` as RFC 3339 ("until 18:00": tomorrow if 18:00 passed).
+pub fn next_local(hhmm: &str, now: DateTime<Utc>) -> Option<String> {
+    let m = hm(hhmm)?;
+    let l = now.with_timezone(&Local);
+    let mut day = l.date_naive();
+    let target = chrono::NaiveTime::from_hms_opt((m / 60).min(23), m % 60, 0)?;
+    if l.time() >= target {
+        day += chrono::Duration::days(1);
+    }
+    let at = Local
+        .from_local_datetime(&day.and_time(target))
+        .earliest()?;
+    Some(
+        at.with_timezone(&Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    )
+}
+
+/// The week-grid cell of `now` (day 0 = Monday, hour).
+pub fn now_cell(now: DateTime<Utc>) -> (usize, u32) {
+    let l = now.with_timezone(&Local);
+    (l.weekday().num_days_from_monday() as usize, l.hour())
+}
+
+/// A live meter of one worker scope from two readings `dt` seconds apart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Meter {
+    pub unit: String,
+    /// CPU use in cores (None until two readings).
+    pub cores: Option<f64>,
+    pub memory_gb: f64,
+    pub procs: u32,
+}
+
+pub fn meters(prev: Option<(&[ScopeUsage], f64)>, cur: &[ScopeUsage], t: f64) -> Vec<Meter> {
+    cur.iter()
+        .map(|s| {
+            let cores = prev.and_then(|(p, t0)| {
+                let dt = t - t0;
+                let old = p.iter().find(|x| x.unit == s.unit)?;
+                (dt > 0.05).then(|| ((s.cpu_s - old.cpu_s) / dt).max(0.0))
+            });
+            Meter {
+                unit: s.unit.clone(),
+                cores,
+                memory_gb: s.memory_gb,
+                procs: s.procs,
+            }
+        })
+        .collect()
+}
+
+/// A worker's display name from its systemd unit ("hk-w-titanic-e0007.scope" → "titanic e0007").
+pub fn unit_label(unit: &str) -> String {
+    let u = unit.trim_end_matches(".scope").trim_end_matches(".service");
+    let u = u
+        .strip_prefix("hk-w-")
+        .or_else(|| u.strip_prefix("hk-"))
+        .unwrap_or(u);
+    u.replacen('-', " ", 1)
+}
+
+/// The pacing curve (m1-s3 "Usage pacing"): the share of the seven-day window the harness may
+/// have used by `now`, spread evenly up to `share` at the reset.
+pub fn pace_allowed(
+    share: f64,
+    seven_day_resets_at: Option<i64>,
+    now: DateTime<Utc>,
+) -> Option<f64> {
+    let reset = seven_day_resets_at?;
+    let left = (reset - now.timestamp()) as f64;
+    let week = 7.0 * 86400.0;
+    let elapsed = (1.0 - left / week).clamp(0.0, 1.0);
+    Some(share * elapsed)
+}
+
+/// The fraction of the seven-day window elapsed at `now`.
+pub fn week_elapsed(seven_day_resets_at: Option<i64>, now: DateTime<Utc>) -> Option<f64> {
+    let reset = seven_day_resets_at?;
+    Some((1.0 - (reset - now.timestamp()) as f64 / (7.0 * 86400.0)).clamp(0.0, 1.0))
+}
+
+/// "ahead of pace by 16%" / "under pace" for the usage screen.
+pub fn pace_text(used: Option<f64>, allowed: Option<f64>) -> String {
+    match (used, allowed) {
+        (Some(u), Some(a)) if u > a + 0.005 => format!(
+            "{:.0}% over the curve ({:.0}% used, curve allows {:.0}%): new work waits",
+            (u - a) * 100.0,
+            u * 100.0,
+            a * 100.0
+        ),
+        (Some(u), Some(a)) => format!("{:.0}% used, curve allows {:.0}%", u * 100.0, a * 100.0),
+        (Some(u), None) => format!("{:.0}% used", u * 100.0),
+        _ => "no reading yet".into(),
+    }
+}
+
+/// A limits field edited as text, parsed and validated.
+pub fn parse_field(key: &str, v: &str) -> Result<serde_json::Value, String> {
+    let v = v.trim();
+    let num = |lo: f64, hi: f64| -> Result<f64, String> {
+        let x: f64 = v.parse().map_err(|_| format!("{key}: not a number"))?;
+        if !(lo..=hi).contains(&x) {
+            return Err(format!("{key}: must be between {lo} and {hi}"));
+        }
+        Ok(x)
+    };
+    Ok(match key {
+        "cpus" => serde_json::json!(num(0.1, 512.0)?),
+        "memory_gb" => serde_json::json!(num(0.25, 4096.0)?),
+        "work_disk_gb" => serde_json::json!(num(0.1, 100000.0)?),
+        "tasks" => serde_json::json!(num(16.0, 1_000_000.0)? as u64),
+        "tmp_mb" => serde_json::json!(num(16.0, 1_000_000.0)? as u64),
+        "gpu_mem_mb" if v.is_empty() || v == "none" || v == "-" => serde_json::Value::Null,
+        "gpu_mem_mb" => serde_json::json!(num(0.0, 1_000_000.0)? as u64),
+        "gpu" => serde_json::json!(matches!(v, "true" | "on" | "yes" | "1")),
+        _ => return Err(format!("unknown limit {key}")),
+    })
+}
+
+pub const LIMIT_FIELDS: &[(&str, &str, &str)] = &[
+    ("cpus", "CPU", "cores"),
+    ("memory_gb", "Memory", "GB"),
+    ("gpu", "GPU", ""),
+    ("gpu_mem_mb", "VRAM cap", "MiB"),
+    ("tasks", "Tasks (processes)", ""),
+    ("work_disk_gb", "work/ disk", "GB"),
+    ("tmp_mb", "/tmp", "MiB"),
+];
+
+pub fn field_text(l: &Limits, key: &str) -> String {
+    match key {
+        "cpus" => trim_num(l.cpus),
+        "memory_gb" => trim_num(l.memory_gb),
+        "gpu" => l.gpu.to_string(),
+        "gpu_mem_mb" => l.gpu_mem_mb.map(|m| m.to_string()).unwrap_or_default(),
+        "tasks" => l.tasks.to_string(),
+        "work_disk_gb" => trim_num(l.work_disk_gb),
+        "tmp_mb" => l.tmp_mb.to_string(),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(name: &str, days: &[&str], s: &str, e: &str) -> LimitsWindow {
+        LimitsWindow {
+            name: name.into(),
+            days: days.iter().map(|d| d.to_string()).collect(),
+            start: s.into(),
+            end: e.into(),
+            limits: Limits::default(),
+        }
+    }
+
+    #[test]
+    fn day_parsing() {
+        assert_eq!(days_of(&w("a", &[], "0:00", "1:00")), [true; 7]);
+        assert_eq!(
+            days_of(&w("a", &["mon-fri"], "0:00", "1:00")),
+            [true, true, true, true, true, false, false]
+        );
+        assert_eq!(
+            days_of(&w("a", &["sat,sun"], "0:00", "1:00")),
+            [false, false, false, false, false, true, true]
+        );
+        assert_eq!(
+            days_of(&w("a", &["fri-mon"], "0:00", "1:00")),
+            [true, false, false, false, true, true, true]
+        );
+        assert_eq!(
+            days_of(&w("a", &["tue", "thu"], "0:00", "1:00")),
+            [false, true, false, true, false, false, false]
+        );
+    }
+
+    #[test]
+    fn grid_covers_windows_and_midnight() {
+        let ws = vec![
+            w("work", &["mon-fri"], "09:00", "17:30"),
+            w("night", &["sun"], "22:00", "07:00"),
+        ];
+        let g = grid(&ws);
+        assert_eq!(g[0][9], Some(0));
+        assert_eq!(
+            g[0][17],
+            Some(0),
+            "17:00-18:00 overlaps a window ending 17:30"
+        );
+        assert_eq!(g[0][18], None);
+        assert_eq!(g[5][10], None, "not on Saturday");
+        assert_eq!(g[6][23], Some(1));
+        assert_eq!(
+            g[0][3],
+            Some(1),
+            "Sunday night continues into Monday morning"
+        );
+        assert_eq!(g[0][7], None);
+        assert_eq!(g[6][3], None, "Saturday night is not covered");
+    }
+
+    #[test]
+    fn brush_becomes_a_window() {
+        let b = Brush {
+            a: (4, 20),
+            b: (0, 9),
+        };
+        assert_eq!(b.days(), (0, 4));
+        assert_eq!(b.hours(), (9, 20));
+        assert!(b.contains(2, 15) && !b.contains(5, 15) && !b.contains(2, 21));
+        assert_eq!(
+            b.to_window(),
+            (
+                vec!["mon-fri".to_string()],
+                "09:00".to_string(),
+                "21:00".to_string()
+            )
+        );
+        assert_eq!(
+            Brush {
+                a: (0, 0),
+                b: (6, 23)
+            }
+            .to_window(),
+            (vec![], "00:00".to_string(), "24:00".to_string())
+        );
+        assert_eq!(
+            Brush {
+                a: (5, 8),
+                b: (5, 8)
+            }
+            .to_window()
+            .0,
+            vec!["sat"]
+        );
+        assert_eq!(suggest_name(&b, &[]), "weekdays-09-21");
+        assert_eq!(
+            suggest_name(&b, &["weekdays-09-21".into()]),
+            "weekdays-09-21-2"
+        );
+        // The window the brush makes covers exactly the brushed cells.
+        let (days, s, e) = b.to_window();
+        let g = grid(&[LimitsWindow {
+            name: "x".into(),
+            days,
+            start: s,
+            end: e,
+            limits: Limits::default(),
+        }]);
+        for d in 0..7 {
+            for h in 0..24 {
+                assert_eq!(g[d][h as usize].is_some(), b.contains(d, h), "{d} {h}");
+            }
+        }
+    }
+
+    #[test]
+    fn override_expiry_display() {
+        let now = crate::fmt::parse_ts("2026-11-29T10:00:00Z").unwrap();
+        let o = LimitsOverride {
+            profile: None,
+            limits: Limits::default(),
+            expires_at: "2026-11-29T11:12:00Z".into(),
+            set_via: "app".into(),
+        };
+        let t = override_text(&o, now, false);
+        assert!(
+            t.starts_with("until ") && t.contains("1h 12m left") && t.ends_with("(set via app)"),
+            "{t}"
+        );
+        assert!(override_live(&o, now));
+        let later = crate::fmt::parse_ts("2026-11-29T12:00:00Z").unwrap();
+        assert!(override_text(&o, later, false).starts_with("expired "));
+        assert!(!override_live(&o, later));
+        let n = next_local("18:00", now).unwrap();
+        let s = crate::fmt::secs_until(&n, now).unwrap();
+        assert!(s > 0 && s <= 86400);
+        assert!(next_local("25:00", now).is_none());
+    }
+
+    #[test]
+    fn meters_from_two_readings() {
+        let a = vec![ScopeUsage {
+            unit: "hk-w-titanic-e0007.scope".into(),
+            cpu_s: 10.0,
+            memory_gb: 1.0,
+            procs: 3,
+        }];
+        let b = vec![ScopeUsage {
+            unit: "hk-w-titanic-e0007.scope".into(),
+            cpu_s: 16.0,
+            memory_gb: 1.5,
+            procs: 4,
+        }];
+        let m = meters(Some((&a, 100.0)), &b, 102.0);
+        assert_eq!(m[0].cores, Some(3.0));
+        assert_eq!(meters(None, &b, 1.0)[0].cores, None);
+        assert_eq!(unit_label("hk-w-titanic-e0007.scope"), "titanic e0007");
+    }
+
+    #[test]
+    fn pacing_curve() {
+        let now = crate::fmt::parse_ts("2026-11-29T00:00:00Z").unwrap();
+        // Resets in 3.5 days: half the week gone, share 0.8 → 0.4 allowed.
+        let reset = now.timestamp() + (3.5 * 86400.0) as i64;
+        assert!((pace_allowed(0.8, Some(reset), now).unwrap() - 0.4).abs() < 1e-9);
+        assert_eq!(pace_allowed(0.8, None, now), None);
+        assert!(pace_text(Some(0.61), Some(0.45)).starts_with("16% over the curve"));
+        assert_eq!(
+            pace_text(Some(0.30), Some(0.45)),
+            "30% used, curve allows 45%"
+        );
+    }
+
+    #[test]
+    fn limit_fields_validate() {
+        assert_eq!(parse_field("cpus", "4").unwrap(), serde_json::json!(4.0));
+        assert!(parse_field("cpus", "0").is_err());
+        assert!(parse_field("memory_gb", "x").is_err());
+        assert_eq!(
+            parse_field("gpu_mem_mb", "").unwrap(),
+            serde_json::Value::Null
+        );
+        assert_eq!(parse_field("tasks", "512").unwrap(), serde_json::json!(512));
+        let l = Limits {
+            cpus: 2.5,
+            memory_gb: 4.0,
+            gpu: true,
+            gpu_mem_mb: Some(3072),
+            tasks: 512,
+            work_disk_gb: 2.0,
+            tmp_mb: 1024,
+        };
+        assert_eq!(field_text(&l, "cpus"), "2.5");
+        assert_eq!(
+            limits_line(&l),
+            "2.5 cores · 4 GB · GPU ≤ 3072 MiB · 512 tasks"
+        );
+    }
+}

@@ -1,0 +1,29 @@
+{
+  "acceptance": {
+    "accept": true,
+    "ci": [
+      0.011173184357541888,
+      0.08938547486033521
+    ],
+    "detail": "accuracy: gain +0.050279 (90% CI +0.011173..+0.089385), P(better) 0.979 over 2000 resamples of 179 rows; need P>=0.8 and gain>0: accept",
+    "p_better": 0.97875
+  },
+  "banked": true,
+  "champion": true,
+  "debug_rounds": 0,
+  "exp": "e0004",
+  "gain_vs_champion": 0.05027932960893855,
+  "holdout": 0.8435754189944135,
+  "idea": "Replace the GBM with the WCG + gender rule model. Predict females live and males die, then apply two group overrides. Groups are Surname + Ticket_id (Pclass, Ticket minus its last char, Fare, Embarked), counting women and boys (Title 'Master') only, size ≥ 2. Women in groups where every labeled woman and boy died are predicted to die. Boys in groups where every labeled woman and boy survived are predicted to live. Build groups on train+test features; group survival uses only fold-training labels.\nMechanism (why it should work): About 80% of the signal is sex plus title. The main remaining structure is that women and children in a family share one fate, and adult males die regardless. A rule with almost no free parameters cannot overfit 712 rows. The champion's CV of 0.834 against LB 0.758, below the gender-only 0.766, shows that GBM variance is the problem. e0002's generic surname encoding gave no gain, likely because it was mixed into all rows, men included. WCG applies it only where it is causal.\nPre-registered test: Confirm if holdout ≥ 0.80 (above 0.7933) and the LB probe ≥ 0.80. Public reference is about 0.816 LB. Refute if LB < 0.78. Also report the plain gender model's holdout in the same run as a control. WCG should beat it on holdout by ≥ 1 row-equivalent and on LB.\nRefs: kaggle notebook cdeotte/titanic-using-name-only-0-81818; kaggle notebook mviola/titanic-wcg-knns-ensemble-0-82775-top-1 (WCG_gender 'scored 81.6%'); e0001 CV 0.834 vs e0003 LB 0.758; e0002 no gain from surname encoding",
+  "log_tail": "\nHK_RESULT {\"exp\": \"e0004\", \"mode\": \"full\", \"ok\": true, \"error\": null, \"holdout_score\": 0.8435754189944135, \"pred_hash\": \"81655d92d8f5dd8a7c94731a254c3fd16ec19b65dae18761bef9693d5cecf76a\", \"n_holdout\": 179, \"n_test\": 418, \"runtime_s\": 0.15, \"kit_sha\": \"5244c99febb1112a5e1c5d1d105078f0fe6e4646a0e241ccb7c4c8c28dc7063c\"}\n/usr/local/lib/python3.13/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\\|'\n  cells[i][c] = re.sub('\\\\\\\\\\|', '|', cell)\n/usr/local/lib/python3.13/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\\_'\n  text = re.sub(r'_', '\\_', text) # Escape underscores in display text\n[NbConvertApp] Converting notebook __script__.ipynb to html\n[NbConvertApp] Writing 335446 bytes to __results__.html\n",
+  "n_holdout": 179,
+  "n_test": 418,
+  "parent": null,
+  "previous_champion": "e0001",
+  "reports": [],
+  "runtime_s": 0.15,
+  "smoke_holdout": 0.8435754189944135,
+  "spot_check": "local 0.843575 vs kernel 0.843575, hash ok",
+  "status": "scored",
+  "worker_notes": "WCG rule model: female=live, male=die; groups by surname+Pclass+Ticket[:-1]+Fare+Embarked (women+Master boys, size>=2 over train+unlabeled). Women die if all other labeled group members died; boys live if all survived (self excluded; labels from fit train only). Local sample check accuracy 0.832 (143 rows, noisy). The gender-only control and internal CV were not computed or reported."
+}

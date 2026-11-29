@@ -6,11 +6,11 @@ MODE "round" (the brief says which mode). Do this:
 1. Draft 2 or 3 candidate first bets: concrete complete pipelines for the first week (model family, representation, validation), each one paragraph. Keep ids stable across rounds (A, B, C); drop a candidate the answers ruled out.
 2. Ask at most 4 multiple-choice questions, only about OPEN checklist items or about choosing between candidates. A good question is one whose answer changes the plan. Rules the harness enforces in code (a question that breaks one is dropped):
    - Every option has `selects`: either `cand:<id>` (picks a candidate) or `param:<key>=<value>` (sets a plan parameter). Options of one question must select different things.
-   - Known params: target=<text>; gpu_hours_week=<number>; auto_lb_probe=true|false; submission_reserve=<n>; external_data=none|allowlist; public_code=ideas_only|ensemble_allowed; cv=stratified|random|time|group; risk=conservative|balanced|bold; hypotheses=<short label>; no_go=<short label>.
+   - Known params: target=<text>; gpu_hours_week=<number>; auto_lb_probe=true|false; submission_reserve=<n>; external_data=none|allowlist; public_code=ideas_only|ensemble_allowed; cv=random|stratified|group|stratified_group|time|group_time (with cv_time_col=<column> / cv_group_col=<column>); hidden_rows=<integer>; risk=conservative|balanced|bold; hypotheses=<short label>; no_go=<short label>.
    - One question, one decision: a single question mark, no "and/or" bundles.
    - Nothing about the endgame (final picks, ensembling at the end, shake-up): the harness handles it.
    - 2 to 4 options; mark one `recommended` (your best guess for this user). The user presses Enter to accept all recommendations.
-   - `coverage` names the checklist item the question resolves (ambition, gpu_budget, autonomy_risk, external_data, public_code, cv, hypotheses, no_gos) or `candidate`.
+   - `coverage` names the checklist item the question resolves (ambition, gpu_budget, autonomy_risk, external_data, public_code, cv, hidden_test, hypotheses, no_gos) or `candidate`.
 3. `settled_by_text`: checklist items the user's own text already answers, each with an exact quote of the user's text. A stated ambition ("top 5%", "a gold medal") always settles `ambition`; quote it exactly, since the quote becomes the contract target.
 4. `converged`: true if the candidates no longer differ in anything an answer could change.
 

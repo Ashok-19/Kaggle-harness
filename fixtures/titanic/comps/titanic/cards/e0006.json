@@ -1,0 +1,67 @@
+{
+  "acceptance": {
+    "accept": false,
+    "ci": [
+      -0.022346368715083775,
+      0.022346368715083775
+    ],
+    "detail": "accuracy: gain +0.000000 (90% CI -0.022346..+0.022346), P(better) 0.498 over 2000 resamples of 179 rows; need P>=0.8 and gain>0: reject",
+    "gain": 0.0,
+    "p_better": 0.498
+  },
+  "banked": true,
+  "blend_value": null,
+  "champion": false,
+  "debug_rounds": 0,
+  "exp": "e0006",
+  "family": "gbdt/7454fdc0",
+  "family_attempts": 0,
+  "family_detail": {
+    "bucket": "gbdt",
+    "champion_corr": 0.9664804469273743,
+    "claimed": null,
+    "claimed_different": false,
+    "columns": [
+      "boy",
+      "g",
+      "sur",
+      "tree",
+      "wc",
+      "wom",
+      "y"
+    ],
+    "in_champion_family": false,
+    "relabelled": false,
+    "transforms": []
+  },
+  "gain_vs_champion": 0.0,
+  "holdout": 0.8435754189944135,
+  "idea": "Keep WCG+gender as is, and add a depth-2 to 3 decision tree fit only on 3rd-class females that WCG leaves at the default 'live' (no group override). Features: FamilySize, Embarked, Fare per person (Fare / ticket-group size), Age bucket. Flip to 'die' only the leaves whose fold-train death rate is ≥ 0.6 and have n ≥ 8.\nMechanism (why it should work): Under gender+WCG, most remaining errors among women are 3rd-class women, who survive at only about 50%. Their deaths cluster in large families, Embarked=S and low fare per person; the classic 'Pclass3 female, FamilySize≥5 dies' pattern. A tiny tree restricted to that subgroup can only change about 70 rows across train and test, so its variance stays bounded. Overall it is low-capacity, unlike the e0001 GBM that over-fit.\nPre-registered test: Same run reports 5-fold CV on the 712 rows for WCG versus WCG+tree, paired. Confirm if the tree adds ≥ +3 net correct rows in CV (≈+0.004), P(better) ≥ 0.8, and holdout ≥ 0.84358. Refute if net CV gain ≤ 0 or holdout drops. Then tombstone 'P3-female residual rules'.",
+  "idea_id": null,
+  "log_tail": "HK_REPORT {\"cv_tree\": 0.8132022471910112, \"cv_wcg\": 0.8174157303370787, \"cv_net_rows\": -3}\n\nHK_RESULT {\"exp\": \"e0006\", \"mode\": \"full\", \"ok\": true, \"error\": null, \"holdout_score\": 0.8435754189944135, \"pred_hash\": \"c7400719265c5e8e0821fab20d5eebc635829a13fb5ce03f99f7bbb70f3347d0\", \"n_holdout\": 179, \"n_test\": 418, \"runtime_s\": 3.24, \"kit_sha\": \"d3f39dbf43d74d5e058d6bfe179813a0e9d7efeea05927fccde81bb65253fbd9\"}\n/usr/local/lib/python3.13/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\\|'\n  cells[i][c] = re.sub('\\\\\\\\\\|', '|', cell)\n/usr/local/lib/python3.13/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\\_'\n  text = re.sub(r'_', '\\_', text) # Escape underscores in display text\n[NbConvertApp] Converting notebook __script__.ipynb to html\n[NbConvertApp] Writing 346526 bytes to __results__.html\n",
+  "n_holdout": 179,
+  "n_test": 418,
+  "parent": "e0004",
+  "previous_champion": "e0004",
+  "provenance_note": null,
+  "public_twin": {
+    "class": "clear",
+    "measure": "agreement",
+    "ref": "tarunpaparaju/titanic-competition-how-top-lb-got-their-score",
+    "rule": "clear",
+    "similarity": 0.7918660287081339
+  },
+  "reports": [
+    {
+      "cv_net_rows": -3,
+      "cv_tree": 0.8132022471910112,
+      "cv_wcg": 0.8174157303370787
+    }
+  ],
+  "required_p_better": 0.8,
+  "runtime_s": 3.24,
+  "smoke_holdout": 0.8435754189944135,
+  "spot_check": "local 0.843575 vs kernel 0.843575, hash ok",
+  "status": "scored",
+  "worker_notes": "Built WCG+gender (e0004 unchanged) plus a depth-2 tree (min_samples_leaf=8) fit on 3rd-class females left at 'live'. It uses FamilySize, Embarked==S, fare per ticket-group person and an age bucket. A leaf flips to 'die' if n>=8 and its death rate is >=0.6. fit() reports a paired 5-fold CV on the rows it receives. Local sample run: cv_tree 0.8067 vs cv_wcg 0.8155, net -5 rows, so the tree looks harmful. That is a local check on the small sample, not the full 712 rows. If the full run shows the same, the pre-registered refute applies: tombstone 'P3-female residual rules'."
+}

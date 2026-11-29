@@ -1,0 +1,1 @@
+{"ts":"2026-11-28T21:48:23.319873616Z","question":"q0001","trigger":"onboarding","model":"sonnet","outcome":"idea","ideas":["i0009","i0010"],"records":["priors_card:card"],"usage":{"input_tokens":10,"output_tokens":1914,"cache_read_tokens":44725,"cache_creation_tokens":13598,"cost_usd":0.0780245,"turns":7},"five_hour":0.04,"estimated":true,"subtype":"success"}

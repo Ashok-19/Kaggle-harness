@@ -28,11 +28,11 @@ pub struct Field {
     pub tone: Tone,
 }
 
-/// A bordered result card (experiment result, gate summary...).
+/// A result card: one muted line (segments joined by " · ", each with its own tone) that
+/// expands to an indented label/value grid when it has `fields`. No box.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Card {
-    pub title: String,
-    pub badge: Option<(String, Tone)>,
+    pub line: Vec<(String, Tone)>,
     pub fields: Vec<Field>,
 }
 
@@ -94,6 +94,8 @@ pub struct Inline {
     /// Index into [`Block::links`].
     pub link: Option<u16>,
     pub syn: Option<Syn>,
+    /// A semantic colour (result-card line segments).
+    pub tone: Option<Tone>,
 }
 
 /// A styled byte range of [`Block::text`]. The runs of a block are contiguous and cover it.
@@ -125,8 +127,8 @@ pub enum BlockKind {
     UserText,
     ToolSummary { expanded: bool },
     ToolDetail,
-    CardTitle,
-    CardBadge(Tone),
+    /// The one-line summary of a result card.
+    CardTitle { expandable: bool, expanded: bool },
     CardLabel,
     CardValue(Tone),
     Divider,
@@ -196,7 +198,7 @@ impl Default for ParseOptions {
     }
 }
 
-/// Parse an item into blocks. `expanded` only matters for [`ItemContent::Tool`].
+/// Parse an item into blocks. `expanded` only matters for tool lines and result cards.
 pub fn parse_item(content: &ItemContent, expanded: bool, opts: &ParseOptions) -> Vec<Block> {
     match content {
         ItemContent::Markdown(src) => parse_markdown(src, opts),
@@ -209,13 +211,19 @@ pub fn parse_item(content: &ItemContent, expanded: bool, opts: &ParseOptions) ->
             v
         }
         ItemContent::Card(c) => {
-            let mut v = vec![Block::plain(BlockKind::CardTitle, c.title.as_str())];
-            if let Some((b, tone)) = &c.badge {
-                v.push(Block::plain(BlockKind::CardBadge(*tone), b.as_str()));
+            let mut line = Block { kind: BlockKind::CardTitle { expandable: !c.fields.is_empty(), expanded }, text: String::new(), runs: Vec::new(), links: Vec::new() };
+            for (i, (seg, tone)) in c.line.iter().enumerate() {
+                if i > 0 {
+                    line.push(" · ", Inline::default());
+                }
+                line.push(seg, Inline { tone: Some(*tone), ..Default::default() });
             }
-            for f in &c.fields {
-                v.push(Block::plain(BlockKind::CardLabel, f.label.as_str()));
-                v.push(Block::plain(BlockKind::CardValue(f.tone), f.value.as_str()));
+            let mut v = vec![line];
+            if expanded {
+                for f in &c.fields {
+                    v.push(Block::plain(BlockKind::CardLabel, f.label.as_str()));
+                    v.push(Block::plain(BlockKind::CardValue(f.tone), f.value.as_str()));
+                }
             }
             v
         }
@@ -463,8 +471,7 @@ pub fn block_separator(a: &BlockKind, b: &BlockKind) -> &'static str {
         (BlockKind::ListItem { .. }, BlockKind::ListItem { .. }) => "\n",
         (BlockKind::CardLabel, BlockKind::CardValue(_)) => ": ",
         (BlockKind::CardValue(_), BlockKind::CardLabel) => "\n",
-        (BlockKind::CardTitle, BlockKind::CardBadge(_)) => " · ",
-        (BlockKind::CardTitle | BlockKind::CardBadge(_), BlockKind::CardLabel) => "\n",
+        (BlockKind::CardTitle { .. }, BlockKind::CardLabel) => "\n",
         (BlockKind::ToolSummary { .. }, BlockKind::ToolDetail) => "\n",
         _ => "\n\n",
     }
@@ -639,12 +646,14 @@ mod tests {
     #[test]
     fn items_parse() {
         let c = ItemContent::Card(Card {
-            title: "exp-1 result".into(),
-            badge: Some(("pass".into(), Tone::Good)),
-            fields: vec![Field { label: "gain".into(), value: "+0.001".into(), tone: Tone::Good }],
+            line: vec![("exp-1".into(), Tone::Muted), ("New champion".into(), Tone::Good)],
+            fields: vec![Field { label: "Gain".into(), value: "+0.001".into(), tone: Tone::Good }],
         });
         let b = parse_item(&c, false, &ParseOptions::default());
-        assert_eq!(b.len(), 4);
+        assert_eq!(b.len(), 1, "collapsed: the one line");
+        assert_eq!(b[0].text, "exp-1 · New champion");
+        assert_eq!(b[0].runs.last().unwrap().style.tone, Some(Tone::Good));
+        assert_eq!(parse_item(&c, true, &ParseOptions::default()).len(), 3);
         let t = ItemContent::Tool { summary: "Ran 2".into(), detail: "ls\n".into() };
         assert_eq!(parse_item(&t, false, &ParseOptions::default()).len(), 1);
         let e = parse_item(&t, true, &ParseOptions::default());

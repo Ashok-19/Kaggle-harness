@@ -178,6 +178,56 @@ pub fn paired_bootstrap(
     b: usize,
     seed: u64,
 ) -> Result<Acceptance> {
+    paired_bootstrap_blocks(metric, id_col, targets, cand_preds, champ_preds, labels, direction, min_effect, min_p, b, seed, None)
+}
+
+/// Resample index vectors: rows, or whole blocks (docs/mechanics.md §3: a block bootstrap by
+/// group or time unit, because a row bootstrap overstates confidence when rows aren't independent).
+fn resample(rng: &mut Rng, n: usize, blocks: Option<&[Vec<usize>]>, idx: &mut Vec<usize>) {
+    idx.clear();
+    match blocks {
+        None => {
+            for _ in 0..n {
+                idx.push(rng.below(n));
+            }
+        }
+        Some(bl) => {
+            for _ in 0..bl.len() {
+                idx.extend_from_slice(&bl[rng.below(bl.len())]);
+            }
+        }
+    }
+}
+
+/// Group row indices by block key (rows without a key are their own block). Pure.
+pub fn block_index(ids: &[String], blocks: &HashMap<String, String>) -> Vec<Vec<usize>> {
+    let mut order: Vec<String> = vec![];
+    let mut m: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, id) in ids.iter().enumerate() {
+        let k = blocks.get(id).cloned().unwrap_or_else(|| format!("\u{1}row{i}"));
+        if !m.contains_key(&k) {
+            order.push(k.clone());
+        }
+        m.entry(k).or_default().push(i);
+    }
+    order.into_iter().filter_map(|k| m.remove(&k)).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paired_bootstrap_blocks(
+    metric: &str,
+    id_col: &str,
+    targets: &[String],
+    cand_preds: &Path,
+    champ_preds: &Path,
+    labels: &Path,
+    direction: Direction,
+    min_effect: f64,
+    min_p: f64,
+    b: usize,
+    seed: u64,
+    blocks: Option<&HashMap<String, String>>,
+) -> Result<Acceptance> {
     if targets.is_empty() {
         bail!("no target columns");
     }
@@ -210,13 +260,12 @@ pub fn paired_bootstrap(
     let gain = direction.gain(mean_score(metric, &ccols, &full)?, mean_score(metric, &hcols, &full)?);
 
     let mut rng = Rng(seed);
-    let mut idx = vec![0usize; n];
+    let bl = blocks.map(|m| block_index(&ids, m)).filter(|b| b.len() >= 2);
+    let mut idx = Vec::with_capacity(n);
     let mut gains = Vec::with_capacity(b);
     let mut wins = 0.0;
     for _ in 0..b {
-        for slot in idx.iter_mut() {
-            *slot = rng.below(n);
-        }
+        resample(&mut rng, n, bl.as_deref(), &mut idx);
         // A degenerate resample (e.g. a single class for AUC) is skipped.
         let (Ok(sc), Ok(sh)) = (mean_score(metric, &ccols, &idx), mean_score(metric, &hcols, &idx)) else { continue };
         let g = direction.gain(sc, sh);
@@ -236,8 +285,12 @@ pub fn paired_bootstrap(
     let q = |f: f64| gains[((f * (m - 1) as f64).round() as usize).min(m - 1)];
     let (ci_low, ci_high) = (q(0.05), q(0.95));
     let accept = p_better >= min_p && gain > min_effect;
+    let unit = match &bl {
+        Some(b) => format!("{} blocks ({n} rows)", b.len()),
+        None => format!("{n} rows"),
+    };
     let detail = format!(
-        "{metric}: gain {gain:+.6} (90% CI {ci_low:+.6}..{ci_high:+.6}), P(better) {p_better:.3} over {m} resamples of {n} rows; need P>={min_p} and gain>{min_effect}: {}",
+        "{metric}: gain {gain:+.6} (90% CI {ci_low:+.6}..{ci_high:+.6}), P(better) {p_better:.3} over {m} resamples of {unit}; need P>={min_p} and gain>{min_effect}: {}",
         if accept { "accept" } else { "reject" }
     );
     Ok(Acceptance { accept, gain, p_better, ci_low, ci_high, detail })
@@ -399,6 +452,43 @@ mod tests {
         let t0 = std::time::Instant::now();
         paired_bootstrap("accuracy", "id", &t(), &a, &b, &fx.labels, Direction::Max, 0.0, 0.8, BOOTSTRAP_B, 1).unwrap();
         eprintln!("accuracy bootstrap 2000x4000: {:?}", t0.elapsed());
+    }
+
+    /// Rows within a group move together: the row bootstrap is overconfident, the block
+    /// bootstrap isn't (docs/mechanics.md §3).
+    #[test]
+    fn block_bootstrap_is_less_confident_on_correlated_rows() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut lab, mut cand, mut champ) = (String::from("id,t\n"), String::from("id,t\n"), String::from("id,t\n"));
+        let mut blocks = HashMap::new();
+        for g in 0..40 {
+            let plus = g < 22;
+            for r in 0..50 {
+                let i = g * 50 + r;
+                let y = (r % 2) as u8;
+                let champ_right = r % 4 < 2;
+                // 10 rows per group differ, all in the same direction within the group.
+                let cand_right = if r < 10 { plus } else { champ_right };
+                let champ_right = if r < 10 { !plus } else { champ_right };
+                lab.push_str(&format!("{i},{y}\n"));
+                cand.push_str(&format!("{i},{}\n", if cand_right { y } else { 1 - y }));
+                champ.push_str(&format!("{i},{}\n", if champ_right { y } else { 1 - y }));
+                blocks.insert(format!("{i}"), format!("g{g}"));
+            }
+        }
+        let (l, c, h) = (d.path().join("l.csv"), d.path().join("c.csv"), d.path().join("h.csv"));
+        std::fs::write(&l, lab).unwrap();
+        std::fs::write(&c, cand).unwrap();
+        std::fs::write(&h, champ).unwrap();
+        let rows = paired_bootstrap("accuracy", "id", &t(), &c, &h, &l, Direction::Max, 0.0, 0.8, 2000, 7).unwrap();
+        let blk = paired_bootstrap_blocks("accuracy", "id", &t(), &c, &h, &l, Direction::Max, 0.0, 0.8, 2000, 7, Some(&blocks)).unwrap();
+        assert!((rows.gain - blk.gain).abs() < 1e-12 && rows.gain > 0.0);
+        assert!(rows.p_better > 0.95 && rows.accept, "{}", rows.detail);
+        assert!(blk.p_better < 0.9 && !blk.accept, "{}", blk.detail);
+        assert!(blk.ci_high - blk.ci_low > 2.0 * (rows.ci_high - rows.ci_low), "wider CI by block");
+        assert!(blk.detail.contains("40 blocks"));
+        let ix = block_index(&["a".to_string(), "b".into(), "c".into()], &[("a".to_string(), "x".to_string()), ("c".to_string(), "x".to_string())].into_iter().collect());
+        assert_eq!(ix, vec![vec![0, 2], vec![1]]);
     }
 
     #[test]

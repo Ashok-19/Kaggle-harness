@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Kaggle Harness
+GenericName=Kaggle competition harness
+Comment=Watch and steer the Kaggle harness: competitions, gates, ideas, results and compute
+Exec=hk-app
+TryExec=hk-app
+Icon=kaggle-harness
+Terminal=false
+Categories=Development;Science;
+Keywords=kaggle;machine learning;harness;hk;
+StartupNotify=true
+StartupWMClass=kaggle-harness
+SingleMainWindow=true

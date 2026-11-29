@@ -345,6 +345,7 @@ pub fn ablation_idea(exp: &str, family: &str) -> IdeaDraft {
         parent: Some(exp.to_string()),
         priority: Some(1),
         refs: vec![exp.to_string()],
+        research: None,
     }
 }
 

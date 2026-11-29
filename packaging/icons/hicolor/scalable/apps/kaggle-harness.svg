@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Kaggle Harness app icon (original): a best-so-far step line climbing over a podium. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a2a2a"/>
+      <stop offset="1" stop-color="#171717"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#bg)"/>
+  <rect x="12.75" y="12.75" width="230.5" height="230.5" rx="51.25" fill="none" stroke="#3a3a3a" stroke-width="1.5"/>
+  <!-- podium -->
+  <rect x="58" y="150" width="40" height="56" rx="6" fill="#4a4a4a"/>
+  <rect x="108" y="122" width="40" height="84" rx="6" fill="#6a6a6a"/>
+  <rect x="158" y="166" width="40" height="40" rx="6" fill="#4a4a4a"/>
+  <!-- best-so-far step line -->
+  <path d="M50 118 H86 V96 H122 V78 H160 V56 H186" fill="none" stroke="#e17051" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="194" cy="56" r="16" fill="#e17051"/>
+  <circle cx="194" cy="56" r="6.5" fill="#191919"/>
+</svg>

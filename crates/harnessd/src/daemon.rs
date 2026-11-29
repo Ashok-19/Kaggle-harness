@@ -26,16 +26,17 @@ macro_rules! println {
     ($($t:tt)*) => { ::std::println!("{}{}", crate::serve::tag(), format_args!($($t)*)) };
 }
 
-const STRATEGIST_TOOLS: &[&str] = &["WebSearch", "WebFetch"];
-const STRATEGIST_MCP: &[&str] = &[
-    "goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list",
-    "profile_show", "idea_propose", "plan_diff_propose", "kaggle_read", "read_note",
-];
+/// WebFetch moved to the researcher (docs/research-lane.md): all fetched text sits in that role.
+const STRATEGIST_TOOLS: &[&str] = &["WebSearch"];
+/// MCP tool lists come from the server's single source of truth (`server::listed_tools`), so the
+/// worker spec and what the MCP server lists can never disagree (the fail-closed init check).
+fn mcp_for(role: &str) -> &'static [&'static str] {
+    crate::server::listed_tools(role)
+}
+const STRATEGIST_MCP_ROLE: &str = "strategist";
 /// Fresh eyes: no web (it must not see public notebooks), no plan/ledger/cards/ideas/kaggle_read.
 const FRESH_TOOLS: &[&str] = &[];
-const FRESH_MCP: &[&str] = &["goal_show", "profile_show", "tombstones_list", "idea_propose"];
 const AUDITOR_TOOLS: &[&str] = &["Read", "Glob", "Grep"];
-const AUDITOR_MCP: &[&str] = &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "verdict_submit"];
 
 const STALL_TRIGGER: u32 = 3;
 const DIVERGE_EVERY: u32 = 5;
@@ -138,16 +139,16 @@ async fn run_role(ws: &Ws, comp: &Comp, role: &str, exp: &str, prompt: String) -
             comp.roles.strategist.clone(),
             context::STRATEGIST_SYSTEM,
             STRATEGIST_TOOLS,
-            STRATEGIST_MCP,
+            mcp_for(STRATEGIST_MCP_ROLE),
             paths::home_ro_allowlist(),
             None,
         ),
-        "strategist_fresh" => (comp.roles.strategist.clone(), context::STRATEGIST_SYSTEM, FRESH_TOOLS, FRESH_MCP, paths::home_ro_allowlist(), None),
+        "strategist_fresh" => (comp.roles.strategist.clone(), context::STRATEGIST_SYSTEM, FRESH_TOOLS, mcp_for("strategist_fresh"), paths::home_ro_allowlist(), None),
         "auditor" => (
             comp.roles.auditor.clone(),
             context::AUDITOR_SYSTEM,
             AUDITOR_TOOLS,
-            AUDITOR_MCP,
+            mcp_for("auditor"),
             [vec![ws.work_dir()], paths::home_ro_allowlist()].concat(),
             Some(ws.work_dir()),
         ),
@@ -209,6 +210,10 @@ pub async fn run_strategist(ws: &Ws, reason: &str, diverge: bool) -> Result<u32>
 /// Strategist by mode: "normal", "diverge" or "gap".
 pub async fn run_strategist_mode(ws: &Ws, reason: &str, mode: &str) -> Result<u32> {
     let comp = ops::load_comp(ws)?;
+    // Research lane: the third diverge run in a row becomes a researcher run.
+    if let Some(n) = crate::research::lane::on_strategist(ws, &comp, reason, mode).await? {
+        return Ok(n);
+    }
     let diverge = mode == "diverge";
     let brief = context::strategist_brief_mode(ws, &comp, reason, mode)?;
     println!("strategist: {reason}{}", if mode != "normal" { format!(" ({mode})") } else { String::new() });
@@ -408,7 +413,7 @@ fn strategist_trigger(ws: &Ws, st: &State) -> Result<Option<(String, bool)>> {
     Ok(None)
 }
 
-fn idea_prompt_text(i: &Idea) -> String {
+pub(crate) fn idea_prompt_text(i: &Idea) -> String {
     let mut t = i.draft.text.clone();
     if !i.draft.mechanism.is_empty() {
         t.push_str(&format!("\nMechanism (why it should work): {}", i.draft.mechanism));
@@ -552,6 +557,15 @@ async fn final_pick(ws: &Ws, comp: &Comp, fd: chrono::DateTime<chrono::Utc>) -> 
         }
     };
     let g = ops::gates(ws)?.get(&gate_id).cloned();
+    // Code competitions: final picks must be submissions that scored; package unscored picks now.
+    if let (Some(g), true) = (&g, comp.code.is_some()) {
+        let picks: Vec<String> = g.data.get("picks").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or_default();
+        match package_finals(ws, comp, &picks) {
+            Ok(v) if !v.is_empty() => println!("final pick: packaging unscored picks {}", v.join(", ")),
+            Ok(_) => {}
+            Err(e) => println!("final pick packaging: {e:#}"),
+        }
+    }
     if let Some(g) = g {
         if g.status == GateStatus::Open && now() >= due {
             match ops::submit_finals(ws, &g, "final_default").await {
@@ -600,6 +614,16 @@ async fn after_row(ws: &Ws, comp: &Comp, idea: Option<&Idea>, c: &step::Committe
         if let Err(e) = new_family_champion(ws, &row.exp) {
             println!("ablation-first: {e:#}");
         }
+    }
+    // Code competitions: an LB probe is a package submission (rehearsed first).
+    if row.champion && still_champion && audited_ok && comp.code.is_some() && !crate::twins::is_twin(ws, &row.exp) {
+        if comp.autonomy.auto_lb_probe {
+            match crate::package::start(ws, comp, &row.exp, "auto") {
+                Ok(_) => println!("package job started for new champion {}", row.exp),
+                Err(e) => println!("no package job for {}: {e:#}", row.exp),
+            }
+        }
+        return Ok(());
     }
     if row.champion && still_champion && audited_ok && comp.scorer != ScorerType::LbOnly && !crate::twins::is_twin(ws, &row.exp) {
         match ops::auto_probe(ws, &row.exp).await {
@@ -690,6 +714,9 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
             }
         }
     }
+    if research_step(ws, comp, phase).await {
+        return Ok(0);
+    }
     let st = context::load_state(ws)?;
     if let Some((reason, diverge)) = strategist_trigger(ws, &st)? {
         run_strategist(ws, &format!("{reason}{}", phase_guidance(phase)), diverge && phase == "explore").await?;
@@ -728,7 +755,9 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
     let text = idea_prompt_text(&idea);
     match crate::objstep::dispatch(ws, comp, &kg, &text, idea.draft.parent.as_deref(), Some(&idea.id), &task).await {
         Ok((_, Some(c))) => {
-            ideas::set_status(ws, &idea.id, IdeaStatus::Done, Some(&c.row.exp), Some(&step::outcome_text(&c.row)))?;
+            if !crate::stages::settle_stopped(ws, Some(&idea.id), &c.row.exp)? {
+                ideas::set_status(ws, &idea.id, IdeaStatus::Done, Some(&c.row.exp), Some(&step::outcome_text(&c.row)))?;
+            }
             after_row(ws, comp, Some(&idea), &c, true).await?;
         }
         Ok((exp, None)) => println!("{exp}: build pushed ({} of {lanes} lanes busy)", flying + 1),
@@ -798,6 +827,10 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
             ops::event(ws, "competition_closed", json!({}))?;
             ops::notify(&format!("hk {}: competition over", ws.slug), "Past the final deadline: no new experiments are dispatched.");
         }
+        // Research lane: the post-close sweep, once.
+        if crate::research::lane::post_close(ws, &comp).await.unwrap_or_else(|e| { println!("research sweep failed: {e:#}"); false }) {
+            return Ok(0);
+        }
         println!("past the final deadline: not dispatching");
         return Ok(6 * 3600);
     }
@@ -832,6 +865,9 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     if objective {
         return tick_objective(ws, &comp, &phase).await;
     }
+    // Lanes first: every experiment in flight moves, finished runs are applied in order.
+    lanes_progress(ws, &comp).await?;
+    package_step(ws, &comp).await;
     // Ensemble: at most one blend attempt a day from T-5d.
     if matches!(phase.as_str(), "ensemble" | "endgame") && st.last_blend.map(|t| now() - t > CDuration::hours(24)).unwrap_or(true) {
         let mut s2 = context::load_state(ws)?;
@@ -874,13 +910,22 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         run_strategist_mode(ws, &why, "gap").await?;
         return Ok(0);
     }
+    if research_step(ws, &comp, &phase).await {
+        return Ok(0);
+    }
     let st = context::load_state(ws)?;
     if let Some((reason, diverge)) = strategist_trigger(ws, &st)? {
         // Diverge mode is off once exploitation starts.
         run_strategist(ws, &format!("{reason}{}", phase_guidance(&phase)), diverge && !late).await?;
         return Ok(0);
     }
-    let idea = match select_idea(ws, &comp, &st, &phase)? {
+    // Parallel lanes (docs/mechanics.md §4): dispatch into a free lane; the experiment's worker
+    // runs as a task and its kernels are advanced by `lanes_progress` every tick.
+    if let Err((secs, why)) = crate::lanes::room(ws, &comp)? {
+        println!("{why}");
+        return Ok(secs);
+    }
+    let idea = match crate::lanes::select(ws, &comp, &st, &phase)? {
         Selection::Run(i) => Some(i),
         Selection::Strategist(why) => {
             let mut s2 = context::load_state(ws)?;
@@ -890,9 +935,10 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
             return Ok(0);
         }
         Selection::Idle(why) => {
-            println!("{why}; sleeping 30 min");
+            let busy = !crate::lanes::in_flight(ws)?.is_empty();
+            println!("{why}; sleeping {}", if busy { "1 min" } else { "30 min" });
             ops::event(ws, "idle", json!({"why": why}))?;
-            return Ok(1800);
+            return Ok(if busy { 60 } else { 1800 });
         }
         Selection::Empty => None,
     };
@@ -905,6 +951,9 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         }
     }
     let Some(idea) = idea else {
+        if !crate::lanes::in_flight(ws)?.is_empty() {
+            return Ok(60);
+        }
         println!("queue empty and the strategist proposed nothing recently; sleeping 10 min");
         ops::event(ws, "idle", json!({"why": "queue empty"}))?;
         if should_notify_idle(st.last_idle_notify, now()) {
@@ -915,36 +964,97 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         }
         return Ok(600);
     };
-    ideas::set_status(ws, &idea.id, IdeaStatus::Running, None, None)?;
-    let text = idea_prompt_text(&idea);
-    // step() takes a claude slot only while its worker runs.
-    let c = match step::step_idea(ws, &text, idea.draft.parent.as_deref(), Some(&idea.id)).await {
-        Ok(c) => c,
+    match crate::lanes::dispatch(ws, &comp, &idea).await {
+        Ok(exp) => {
+            println!("{exp}: dispatched to a lane ({})", idea.id);
+            Ok(0)
+        }
         Err(e) => {
-            // A kernel still pending is finished by reconcile on the next tick; otherwise requeue.
             let exp = ideas::get(ws, &idea.id)?.and_then(|i| i.exp);
-            let pending = match &exp {
-                Some(x) => step::pending_latest(ws)?.iter().any(|p| &p.exp == x && p.status == PendingStatus::Pending),
-                None => false,
-            };
-            if !pending {
+            if exp.as_deref().map(|x| !crate::lanes::is_lane(ws, x)).unwrap_or(true) {
                 ideas::set_status(ws, &idea.id, IdeaStatus::Queued, None, Some(&format!("harness error, requeued: {e:#}")))?;
             }
-            ops::event(ws, "step_error", json!({"idea": idea.id, "exp": exp, "kernel_pending": pending, "error": format!("{e:#}")}))?;
-            return Ok(300);
+            ops::event(ws, "step_error", json!({"idea": idea.id, "exp": exp, "error": format!("{e:#}")}))?;
+            Ok(300)
+        }
+    }
+}
+
+// ---------- lanes and the package job (docs/mechanics.md §2, §4) ----------
+
+/// Advance every lane and apply what finished (in order); run the usual follow-up on new rows.
+/// Errors are logged, never fatal to the tick.
+async fn lanes_progress(ws: &Ws, comp: &Comp) -> Result<()> {
+    let done = match crate::lanes::progress(ws, comp).await {
+        Ok(d) => d,
+        Err(e) => {
+            println!("lanes: {e:#}");
+            ops::event(ws, "lanes_error", json!({"error": format!("{e:#}")}))?;
+            vec![]
         }
     };
-    let row = &c.row;
-    let outcome = step::outcome_text(row);
-    match row.failure.as_deref().filter(|f| crate::provenance::is_public_derived(Some(f))) {
-        Some(f) => {
-            ideas::set_status(ws, &idea.id, IdeaStatus::Rejected, Some(&row.exp), Some(&store::tail(f, 600)))?;
-            ops::event(ws, "idea_public_derived", json!({"idea": idea.id, "exp": row.exp}))?;
-        }
-        None => ideas::set_status(ws, &idea.id, IdeaStatus::Done, Some(&row.exp), Some(&outcome))?,
+    for c in &done {
+        let idea = match &c.idea_id {
+            Some(id) => ideas::get(ws, id)?,
+            None => None,
+        };
+        // Lanes audit before acceptance: a promoted row already passed its audit.
+        after_row(ws, comp, idea.as_ref(), c, false).await?;
     }
-    after_row(ws, &comp, Some(&idea), &c, true).await?;
-    Ok(0)
+    Ok(())
+}
+
+/// Code competitions: one step of the package job on the harness lane.
+async fn package_step(ws: &Ws, comp: &Comp) {
+    if comp.code.is_none() {
+        return;
+    }
+    let r = async {
+        let kg = crate::kjobs::Kaggle::new()?;
+        crate::package::advance(ws, comp, &kg).await
+    }
+    .await;
+    match r {
+        Ok(Some(line)) => println!("{line}"),
+        Ok(None) => {}
+        Err(e) => {
+            println!("package job: {e:#}");
+            let _ = ops::event(ws, "package_error", json!({"error": format!("{e:#}")}));
+        }
+    }
+}
+
+/// Code competitions at T-72h: final picks must be submissions that scored, so unscored default
+/// picks are packaged and submitted (one package job at a time on the harness lane).
+fn package_finals(ws: &Ws, comp: &Comp, picks: &[String]) -> Result<Vec<String>> {
+    let scored = crate::package::scored_exps(ws);
+    let mut started = vec![];
+    for p in picks.iter().filter(|p| !scored.contains(p)) {
+        let active = crate::package::active(ws)?;
+        if active.iter().any(|j| &j.exp == p) || !active.is_empty() {
+            break;
+        }
+        let failed = crate::package::load_job(ws, p).map(|j| j.stage == "failed").unwrap_or(false);
+        if failed {
+            continue;
+        }
+        crate::package::start(ws, comp, p, "final_default")?;
+        started.push(p.clone());
+    }
+    Ok(started)
+}
+
+/// Research lane step (docs/research-lane.md): onboarding priors, open questions, housekeeping.
+/// True when a researcher ran (the tick ends). Errors are logged, never fatal to the loop.
+async fn research_step(ws: &Ws, comp: &Comp, phase: &str) -> bool {
+    match crate::research::lane::tick(ws, comp, phase).await {
+        Ok(ran) => ran,
+        Err(e) => {
+            println!("research step failed: {e:#}");
+            let _ = ops::event(ws, "research_error", json!({"error": format!("{e:#}")}));
+            false
+        }
+    }
 }
 
 // ---------- public work and local optima (docs/m1-s3.md) ----------
@@ -1293,14 +1403,23 @@ pub fn select_idea(ws: &Ws, comp: &Comp, st: &State, phase: &str) -> Result<Sele
     let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
     let an: std::collections::HashMap<String, ExpAnalysis> = crate::family::analyses(ws)?.into_iter().map(|a| (a.exp.clone(), a)).collect();
     let share = quota_share(phase, final_deadline(comp), now());
-    let (off, total) = quota_counts(&rows, &an, &champ, QUOTA_WINDOW);
+    let plan_label = context::load_plan(ws)?.champion_family;
+    let champ_label = champ_an.claimed_family.clone().or((!plan_label.is_empty()).then_some(plan_label));
+    let (mut off, mut total) = quota_counts(&rows, &an, &champ, QUOTA_WINDOW);
+    // Exploration quotas count runs in flight too (docs/mechanics.md §4).
+    for l in crate::lanes::in_flight(ws)?.iter().filter(|l| l.stage != crate::lanes::Stage::Failed) {
+        let Some(i) = l.idea_id.as_deref().and_then(|id| ideas::get(ws, id).ok().flatten()) else { continue };
+        let parent = i.draft.parent.as_deref().and_then(|p| an.get(p)).and_then(crate::family::info_of);
+        total += 1;
+        if idea_off_family(&i.draft, &champ, champ_label.as_deref(), st.ignore_family_labels, parent.as_ref()) {
+            off += 1;
+        }
+    }
     let behind = quota_behind(off, total, share);
     let trap = st.minor_gain_trap && matches!(phase, "explore" | "exploit");
     if !behind && !trap {
         return Ok(Selection::Run(base));
     }
-    let plan_label = context::load_plan(ws)?.champion_family;
-    let champ_label = champ_an.claimed_family.clone().or((!plan_label.is_empty()).then_some(plan_label));
     let mut queued: Vec<Idea> = ideas::list(ws)?.into_iter().filter(|i| i.status == IdeaStatus::Queued).collect();
     queued.sort_by(|a, b| a.draft.priority.unwrap_or(3).cmp(&b.draft.priority.unwrap_or(3)).then(a.ts.cmp(&b.ts)));
     let off_family = |i: &Idea| {
@@ -1394,6 +1513,8 @@ impl LoopCtl {
             _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
             _ = async { match &mut stop { Some(s) => { let _ = s.changed().await; } None => std::future::pending().await } } => {}
             _ = async { match &wake { Some(w) => w.notified().await, None => std::future::pending().await } } => {}
+            // A lane's worker task ended: advance that lane now.
+            _ = crate::lanes::wake().notified() => {}
         }
     }
 }
@@ -1401,6 +1522,12 @@ impl LoopCtl {
 pub async fn run_with(ws: &Ws, once: bool, ctl: LoopCtl) -> Result<()> {
     let _lock = daemon_lock(ws)?;
     ops::event(ws, "daemon_start", json!({"pid": std::process::id(), "once": once, "supervised": ctl.stop.is_some()}))?;
+    // Kernels still running on Kaggle stay counted by the session governor after a restart.
+    match crate::sessions::rebuild_from_pending(ws) {
+        Ok(n) if n > 0 => println!("session governor: {n} running kernel(s) re-registered from pending rows"),
+        Ok(_) => {}
+        Err(e) => println!("session governor rebuild: {e:#}"),
+    }
     // Loop errors go to the daily thread; repeated ones (3 in a row) ping.
     let mut errors_in_a_row = 0u32;
     loop {
@@ -1435,6 +1562,8 @@ pub async fn run_with(ws: &Ws, once: bool, ctl: LoopCtl) -> Result<()> {
             }
         };
         if once {
+            // A worker dispatched into a lane keeps running until its phase ends.
+            crate::lanes::join_tasks(ws).await;
             return Ok(());
         }
         ctl.beat_at(crate::serve::mono_secs() + sleep as i64);
@@ -1735,10 +1864,11 @@ mod tests {
     #[test]
     fn fresh_eyes_tool_set_and_schedule() {
         for t in ["result_card", "plan_show", "kaggle_read", "ideas_list", "ledger_query", "plan_diff_propose"] {
-            assert!(!FRESH_MCP.contains(&t), "{t}");
+            assert!(!mcp_for("strategist_fresh").contains(&t), "{t}");
         }
         assert!(FRESH_TOOLS.is_empty(), "no web: it must not reach public notebooks");
-        assert!(FRESH_MCP.contains(&"idea_propose") && FRESH_MCP.contains(&"profile_show") && FRESH_MCP.contains(&"tombstones_list"));
+        let f = mcp_for("strategist_fresh");
+        assert!(f.contains(&"idea_propose") && f.contains(&"profile_show") && f.contains(&"tombstones_list"));
         let (_d, ws, comp) = trap_ws();
         let champ = Some(Champion { exp: "e0001".into(), holdout: 0.8, lb: Some(0.79) });
         save_state(&ws, &State { champion: champ.clone(), ..Default::default() }).unwrap();

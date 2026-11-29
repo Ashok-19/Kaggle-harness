@@ -237,6 +237,7 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
     }
     if !approve {
         decide(ws, &g, GateStatus::Rejected, g.data.clone())?;
+        crate::research::lane::on_gate_rejected(ws, &g)?;
         println!("rejected {id}");
         return Ok(());
     }
@@ -280,8 +281,17 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
             decide(ws, &g, GateStatus::Approved, data)?;
             println!("kickoff approved{}", if applied.is_empty() { String::new() } else { format!(":\n{applied}") });
         }
+        // docs/mechanics.md §3: approving starts a new split epoch once the lanes drain.
+        "cv_change" => {
+            crate::cv::approve_change(ws, &g)?;
+            println!("CV change approved: a new split epoch starts once the experiments in flight finish");
+        }
         // A user direction the auditor says was violated: acknowledged by the user.
         "direction_drift" => decide(ws, &g, GateStatus::Approved, g.data.clone())?,
+        // Research lane: L3 priors diff after the post-close sweep; licence user gate.
+        "priors_diff" | "research_licence" => {
+            crate::research::lane::apply_gate(ws, &g)?;
+        }
         other => bail!("unknown gate kind {other}"),
     }
     Ok(())
@@ -472,6 +482,19 @@ async fn do_submit(ws: &Ws, g: &Gate, via: &str) -> Result<Value> {
     Ok(json!({"exp": exp, "submitted": true, "lb": lb, "via": via}))
 }
 
+/// Submissions used today (the harness's own log and Kaggle's list), for the package job.
+pub async fn submissions_used_today(ws: &Ws, comp: &Comp, kg: Option<&Kaggle>) -> Result<usize> {
+    used_today(ws, comp, kg).await
+}
+
+/// Log a submission made outside `submit_file` (code-competition packages).
+pub fn log_submission(ws: &Ws, exp: &str, gate: &str, via: &str, msg: &str) -> Result<()> {
+    store::append_jsonl(&submissions_log(ws), &json!({"ts": now(), "exp": exp, "gate": gate, "via": via, "message": msg}))?;
+    event(ws, "submitted", json!({"exp": exp, "message": msg, "via": via, "gate": gate}))?;
+    fire(ws, &Happening::Submitted { exp: exp.into(), gate: gate.into(), via: via.into(), message: msg.into() });
+    Ok(())
+}
+
 /// Daily submissions the harness keeps for the user: exact-objective competitions keep 2.
 pub fn reserve_for(comp: &Comp) -> u32 {
     if comp.objective.is_some() {
@@ -517,6 +540,18 @@ pub async fn auto_probe_objective(ws: &Ws) -> Result<Probe> {
 pub async fn submit_finals(ws: &Ws, g: &Gate, via: &str) -> Result<Value> {
     let comp = load_comp(ws)?;
     let picks: Vec<String> = g.data.get("picks").and_then(|p| serde_json::from_value(p.clone()).ok()).context("final_pick gate without picks")?;
+    // Code competitions: the finals are code submissions that already scored; nothing to upload.
+    if comp.code.is_some() {
+        let scored = crate::package::scored_exps(ws);
+        let missing: Vec<&String> = picks.iter().filter(|p| !scored.contains(p)).collect();
+        if !missing.is_empty() {
+            bail!("final picks must be scored code submissions; not scored yet: {}", missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
+        }
+        let body = format!("ACTION NEEDED: open https://www.kaggle.com/competitions/{}/submissions and tick the code submissions of {} as your 2 finals (their messages start with \"hk <exp>\").", comp.competition, picks.join(" and "));
+        event(ws, "finals_ready", json!({"picks": picks, "submitted": [], "via": via, "code": true}))?;
+        notify_level(crate::slackfmt::Level::Ping, &format!("hk {}: select your final submissions on Kaggle", ws.slug), &body);
+        return Ok(json!({"picks": picks, "submitted": [], "via": via, "user_must_select": true}));
+    }
     let kg = Kaggle::new()?;
     let tag = |e: &str| format!("hk {} {e} final-pick", ws.slug);
     let subs = kg.submissions(&comp.competition).await.unwrap_or_default();
@@ -709,8 +744,15 @@ pub fn notify(title: &str, body: &str) {
 pub fn notify_level(level: crate::slackfmt::Level, title: &str, body: &str) {
     eprintln!("[notify] {title}: {body}");
     crate::wire::slack_msg(crate::slackfmt::from_notify(level, title, body));
+    // The app has focus, the competition is muted or snoozed there, or the desktop level
+    // (`notify.settings`) or quiet hours say no: no desktop popup. Slack has its own levels.
+    let Some(sound) = crate::api::notifyset::desktop_plan(level, title) else {
+        return;
+    };
+    let hint = if sound == hk_proto::NotifySound::Off { "--hint=boolean:suppress-sound:true" } else { "--hint=string:sound-name:message-new-instant" };
     let _ = std::process::Command::new("notify-send")
         .arg("--app-name=hk")
+        .arg(hint)
         .arg(title)
         .arg(body)
         .stdout(std::process::Stdio::null())

@@ -1,0 +1,41 @@
+{
+  "acceptance": {
+    "accept": false,
+    "ci": [
+      0.0,
+      0.0
+    ],
+    "detail": "accuracy: gain +0.000000 (90% CI +0.000000..+0.000000), P(better) 0.500 over 2000 resamples of 179 rows; need P>=0.8 and gain>0: reject",
+    "p_better": 0.5
+  },
+  "banked": true,
+  "champion": false,
+  "debug_rounds": 0,
+  "exp": "e0005",
+  "gain_vs_champion": 0.0,
+  "holdout": 0.8435754189944135,
+  "idea": "Run gender-only control and 5-fold CV on the 712 non-holdout rows for the WCG rule, in the same run as WCG, and report both.\nMechanism (why it should work): The pre-registered test needs WCG to beat plain gender by at least 1 row-equivalent. The 179-row holdout is too noisy to show this alone. Fold CV over 712 rows gives a tighter estimate.\nPre-registered test: Confirm if WCG CV minus gender CV is greater than 0.01 with a paired bootstrap P(better) of at least 0.8. Refute otherwise.",
+  "log_tail": "HK_REPORT {\"cv_wcg\": 0.8174157303370787, \"cv_gender\": 0.7893258426966292, \"cv_diff\": 0.028089887640449437, \"p_better\": 0.998, \"p_pos\": 1.0}\nHK_REPORT {\"cv_mean\": 0.8174157303370787, \"cv_std\": 0.01447815354125989}\n\nHK_RESULT {\"exp\": \"e0005\", \"mode\": \"full\", \"ok\": true, \"error\": null, \"holdout_score\": 0.8435754189944135, \"pred_hash\": \"81655d92d8f5dd8a7c94731a254c3fd16ec19b65dae18761bef9693d5cecf76a\", \"n_holdout\": 179, \"n_test\": 418, \"runtime_s\": 0.36, \"kit_sha\": \"d3f39dbf43d74d5e058d6bfe179813a0e9d7efeea05927fccde81bb65253fbd9\"}\n/usr/local/lib/python3.13/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\\|'\n  cells[i][c] = re.sub('\\\\\\\\\\|', '|', cell)\n/usr/local/lib/python3.13/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\\_'\n  text = re.sub(r'_', '\\_', text) # Escape underscores in display text\n[NbConvertApp] Converting notebook __script__.ipynb to html\n[NbConvertApp] Writing 340553 bytes to __results__.html\n",
+  "n_holdout": 179,
+  "n_test": 418,
+  "parent": "e0004",
+  "previous_champion": "e0004",
+  "reports": [
+    {
+      "cv_diff": 0.028089887640449437,
+      "cv_gender": 0.7893258426966292,
+      "cv_wcg": 0.8174157303370787,
+      "p_better": 0.998,
+      "p_pos": 1.0
+    },
+    {
+      "cv_mean": 0.8174157303370787,
+      "cv_std": 0.01447815354125989
+    }
+  ],
+  "runtime_s": 0.36,
+  "smoke_holdout": 0.8435754189944135,
+  "spot_check": "local 0.843575 vs kernel 0.843575, hash ok",
+  "status": "scored",
+  "worker_notes": "e0005 = e0004 WCG rule plus in-fit 5-fold CV (hk.folds on train) comparing WCG with a gender-only control, using a paired bootstrap (2000 draws) for P(diff>0.01). Predictions are unchanged from e0004. On the local sample only (~143 rows of labelled data in CV, noisy): WCG 0.815 vs gender 0.791, diff +0.025, P(diff>0.01)=0.994. These local numbers are not the full-data result; the full run's HK_REPORT carries the real test. Fold models use the same unlabeled pool, so group sizes match the final model."
+}

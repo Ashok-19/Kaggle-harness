@@ -1,0 +1,70 @@
+{
+  "phase": "explore",
+  "champion": {
+    "exp": "e0004",
+    "holdout": 0.8435754189944135,
+    "lb": 0.80143
+  },
+  "frontier": {
+    "top3_lb": 1.0,
+    "best_public": null,
+    "updated": "2026-11-28T06:08:12.620664066Z"
+  },
+  "next_exp_seq": 6,
+  "split_sha": "40fe4d34cf63b43ff0bc4bc29ab4c999d75110e0dedb966556483c5e8666b5ee",
+  "transfer": [
+    {
+      "exp": "e0003",
+      "holdout": 0.7932960893854749,
+      "lb": 0.75837,
+      "ts": "2026-11-28T05:54:14.453927036Z"
+    },
+    {
+      "exp": "e0004",
+      "holdout": 0.8435754189944135,
+      "lb": 0.80143,
+      "ts": "2026-11-28T06:13:21.521417544Z"
+    }
+  ],
+  "paused": false,
+  "prev_champion": {
+    "exp": "e0001",
+    "holdout": 0.7932960893854749,
+    "lb": null
+  },
+  "strategist_runs": 2,
+  "last_strategist": "2026-11-28T09:22:25.237816380Z",
+  "last_proposals": 1,
+  "exps_since_strategist": 0,
+  "stall": 2,
+  "champion_changed": false,
+  "since_user": 1,
+  "escalated": [],
+  "last_rate": {
+    "status": "allowed",
+    "five_hour": 0.76,
+    "seven_day": 0.61,
+    "resets_at": 1795860600,
+    "seven_day_resets_at": 1796176800
+  },
+  "deadline_phase": "explore",
+  "last_blend": null,
+  "final_gate": null,
+  "entry_ok": "2026-11-28T09:19:25.118035025Z",
+  "last_idle_notify": null,
+  "reminded": [],
+  "same_family_run": 0,
+  "minor_gain_trap": false,
+  "trap_checked": null,
+  "last_reserve_strategist": null,
+  "trap_fired_at": null,
+  "trap_fires": 0,
+  "trap_fires_since_fresh": 0,
+  "last_fresh_eyes": "2026-11-28T09:21:35.365211007Z",
+  "mislabels": 0,
+  "ignore_family_labels": false,
+  "gap_since": null,
+  "last_gap_strategist": null,
+  "gap_dormant_logged": "2026-11-28",
+  "ablated": []
+}

@@ -18,6 +18,11 @@ mod ideas;
 mod limits;
 mod kernel;
 mod kjobs;
+mod sessions;
+mod cv;
+mod gpu;
+mod package;
+mod lanes;
 mod lint;
 mod mcp;
 mod model;
@@ -32,6 +37,7 @@ mod family;
 mod twins;
 mod rescore;
 mod server;
+mod stages;
 mod step;
 mod store;
 mod wire;
@@ -40,8 +46,10 @@ mod checkpoint;
 mod facts;
 mod hklib;
 mod reads;
+mod research;
 mod tokens;
 // hk serve (docs/serve-kickoff.md part A)
+mod api;
 mod ctl;
 mod doctor;
 mod sdnotify;
@@ -212,6 +220,21 @@ enum Cmd {
     },
     /// Show Kaggle GPU/TPU quota.
     Quota,
+    /// docs/mechanics.md: GPU ledger and pacing, Kaggle sessions, lanes, CV changes, packages.
+    Mech {
+        #[command(subcommand)]
+        cmd: MechCmd,
+    },
+    /// Research lane: `hk research <slug>` reports runs, tokens, ideas, experiments, hit rate and
+    /// accepted Δ for research versus other sources (and lane on vs off).
+    #[command(args_conflicts_with_subcommands = true)]
+    Research {
+        #[command(subcommand)]
+        cmd: Option<ResearchCmd>,
+        slug: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Token telemetry per role: cost per scored experiment/promotion, cache share, wasted calls.
     Tokens {
         slug: String,
@@ -230,7 +253,37 @@ enum Cmd {
         cmd: DebugCmd,
     },
     /// Run the supervisor in the foreground (the systemd unit runs this; normally `hk start`).
-    Serve,
+    Serve {
+        /// Start paused: the control socket and reads only, nothing dispatched until released.
+        #[arg(long)]
+        hold: bool,
+    },
+    /// Serve the control-socket protocol from a recorded fixture (app development; read-only).
+    MockServe {
+        /// A fixture directory (from `hk mock-record`).
+        #[arg(long)]
+        fixture: PathBuf,
+        /// Socket path (default $XDG_RUNTIME_DIR/hk/mock.sock).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Replay speed (2 = twice as fast).
+        #[arg(long, default_value_t = 1.0)]
+        speed: f64,
+        /// Restart the replay when it ends.
+        #[arg(long = "loop")]
+        looped: bool,
+    },
+    /// (dev) Record a mock-serve fixture from a workspace.
+    #[command(hide = true)]
+    MockRecord {
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        out: PathBuf,
+        /// The harness home to read (default $HK_HOME).
+        #[arg(long)]
+        from: Option<PathBuf>,
+    },
     /// Start the supervisor service. It never starts on its own; it stays up until `hk stop`.
     Start,
     /// Stop the supervisor service and every worker it started.
@@ -598,6 +651,28 @@ enum ObjectiveCmd {
 }
 
 #[derive(Subcommand)]
+enum ResearchCmd {
+    /// Questions and their status (open, answered, closed, expired) with the attribution chain.
+    Questions { slug: String },
+    /// Turn the research lane on for a competition (A/B: the report splits by lane on/off).
+    On { slug: String },
+    /// Turn the research lane off for a competition.
+    Off { slug: String },
+    /// Set the competition's domain for the priors library (tabular, llm, vision, timeseries, science, optimization, rl).
+    Domain { slug: String, domain: String },
+    /// The optional Semantic Scholar API key: `set` reads it from stdin; `clear`; `status`.
+    Key { action: String },
+    /// Run the researcher once now (dev): --trigger onboarding, or ask with --question.
+    Run {
+        slug: String,
+        #[arg(long, default_value = "onboarding")]
+        trigger: String,
+        #[arg(long)]
+        question: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum PyCmd {
     /// Show the resolved interpreter and what the jail binds.
     Show,
@@ -680,6 +755,76 @@ fn parse_task(s: &str) -> Result<Task, String> {
         "regression" => Ok(Task::Regression),
         _ => Err("use binary, multiclass or regression".into()),
     }
+}
+
+/// `hk mech ...` (docs/mechanics.md).
+#[derive(Subcommand)]
+enum MechCmd {
+    /// Kaggle GPU quota, the weekly ledger, billing multipliers.
+    Gpu,
+    /// Kaggle sessions held across every hk process (the cross-process governor).
+    Sessions,
+    /// Experiment lanes of a competition and its apply queue.
+    Lanes { slug: String },
+    /// Propose a CV change (opens a `cv_change` gate; it never auto-applies).
+    Cv {
+        slug: String,
+        scheme: String,
+        #[arg(long)]
+        time_col: Option<String>,
+        #[arg(long)]
+        group_col: Option<String>,
+        #[arg(long, default_value = "")]
+        why: String,
+    },
+    /// Start the package job (code competitions) for an experiment or blend; the loop advances it.
+    Package {
+        slug: String,
+        exp: String,
+        /// Advance the job one step now (instead of waiting for the loop).
+        #[arg(long)]
+        step: bool,
+    },
+}
+
+async fn mech_cmd(cmd: MechCmd) -> Result<()> {
+    match cmd {
+        MechCmd::Gpu => println!("{}", gpu::status_text(&kjobs::Kaggle::new()?).await?),
+        MechCmd::Sessions => {
+            let g = sessions::governor();
+            let (gp, cp) = g.in_use();
+            println!("sessions: GPU {gp}/{} (effective {}), CPU {cp}/{} (effective {})", g.gpu_cap, g.effective_cap(sessions::Kind::Gpu, chrono::Utc::now()), g.cpu_cap, g.effective_cap(sessions::Kind::Cpu, chrono::Utc::now()));
+            for r in g.records() {
+                println!("- {} {} {} (pid {}, until {})", r.kind.as_str(), r.comp, r.kref.as_deref().unwrap_or("(reservation)"), r.pid, r.expires.format("%m-%d %H:%M"));
+            }
+        }
+        MechCmd::Lanes { slug } => {
+            let ws = Ws::open(&slug)?;
+            for l in lanes::all(&ws)?.into_iter().filter(|l| l.in_flight()) {
+                println!("{} {:?} {} smoke={} full={} {}", l.exp, l.stage, l.kind, l.smoke.as_ref().map(|p| p.kref.as_str()).unwrap_or("-"), l.full.as_ref().map(|p| format!("{} ({})", p.kref, p.accel)).unwrap_or("-".into()), l.wait.as_deref().unwrap_or(""));
+            }
+            println!("apply queue: {}", lanes::queue(&ws)?.join(" "));
+        }
+        MechCmd::Cv { slug, scheme, time_col, group_col, why } => {
+            let ws = Ws::open(&slug)?;
+            let s = cv::Scheme::parse(&scheme).ok_or_else(|| anyhow::anyhow!("unknown scheme {scheme}"))?;
+            let id = cv::propose_change(&ws, cv::CvSpec { scheme: s, time_col, group_col, why: why.clone(), ..Default::default() }, &why, "user")?;
+            println!("opened gate {id}; approve with `hk gate approve {slug} {id}`");
+        }
+        MechCmd::Package { slug, exp, step } => {
+            let ws = Ws::open(&slug)?;
+            let comp = ops::load_comp(&ws)?;
+            if package::active(&ws)?.iter().all(|j| j.exp != exp) {
+                let j = package::start(&ws, &comp, &exp, "user")?;
+                println!("package job for {} ({} member(s))", j.exp, j.members.len());
+            }
+            if step {
+                let kg = kjobs::Kaggle::new()?;
+                println!("{}", package::advance(&ws, &comp, &kg).await?.unwrap_or_else(|| "nothing to do yet".into()));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -779,6 +924,7 @@ async fn run(cli: Cli) -> Result<()> {
                     allowed_sources: vec![],
                     public_code_policy: public_code,
                     objective: None,
+                    ..Comp::default()
                 };
                 let ws = ops::comp_new(comp)?;
                 if objective_scorer {
@@ -901,10 +1047,16 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Gate { cmd } => match cmd {
             GateCmd::List { slug, all } => ops::gate_list(&Ws::open(&slug)?, all)?,
             GateCmd::Approve { slug, id } => {
-                ops::gate_decide(&Ws::open(&slug)?, &id, true).await?;
+                let ws = Ws::open(&slug)?;
+                ops::gate_decide(&ws, &id, true).await?;
+                api::gates::record_via(&ws, &id, "via cli", "approved");
                 poke_supervisor().await;
             }
-            GateCmd::Reject { slug, id } => ops::gate_decide(&Ws::open(&slug)?, &id, false).await?,
+            GateCmd::Reject { slug, id } => {
+                let ws = Ws::open(&slug)?;
+                ops::gate_decide(&ws, &id, false).await?;
+                api::gates::record_via(&ws, &id, "via cli", "rejected");
+            }
         },
         Cmd::Submit { slug, exp } => {
             let ws = Ws::open(&slug)?;
@@ -1013,6 +1165,7 @@ async fn run(cli: Cli) -> Result<()> {
             let q = kjobs::Kaggle::new()?.quota().await?;
             println!("{}", serde_json::to_string_pretty(&q)?);
         }
+        Cmd::Mech { cmd } => mech_cmd(cmd).await?,
         Cmd::Debug { cmd } => match cmd {
             DebugCmd::Context { slug, role, idea, parent } => {
                 anyhow::ensure!(role == "experimenter", "S1 has only the experimenter role");
@@ -1027,7 +1180,10 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("===== TOKENS (rough) ===== ~{}", (spec.system_prompt.len() + brief.len()) / 4);
             }
         },
-        Cmd::Serve => serve::main_cli().await?,
+        // HK_SERVE_HOLD=1 (`systemctl --user set-environment`) starts the unit paused.
+        Cmd::Serve { hold } => serve::main_cli(hold || std::env::var("HK_SERVE_HOLD").map(|v| v == "1").unwrap_or(false)).await?,
+        Cmd::MockServe { fixture, socket, speed, looped } => api::mock::main_cli(fixture, socket, speed, looped).await?,
+        Cmd::MockRecord { slug, out, from } => println!("{}", api::mock::record(&from.unwrap_or_else(paths::hk_home), &slug, &out)?),
         Cmd::Start => service::start().await?,
         Cmd::Stop => service::stop().await?,
         Cmd::Service { cmd } => match cmd {
@@ -1061,6 +1217,7 @@ async fn run(cli: Cli) -> Result<()> {
             HookCmd::Goal { socket, event } => mcp::hook_main(socket, event).await?,
             HookCmd::Pretool { socket } => mcp::pretool_main(socket).await?,
         },
+        Cmd::Research { cmd, slug, json } => research_cmd(cmd, slug, json).await?,
         Cmd::Tokens { slug, json, save_baseline, check } => {
             let ws = Ws::open(&slug)?;
             let rep = tokens::collect(&ws)?;
@@ -1086,6 +1243,109 @@ async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+
+async fn research_cmd(cmd: Option<ResearchCmd>, slug: Option<String>, json: bool) -> Result<()> {
+    match cmd {
+        None => {
+            let slug = slug.ok_or_else(|| anyhow::anyhow!("usage: hk research <slug> (or a subcommand)"))?;
+            let ws = Ws::open(&slug)?;
+            let r = research::report(&ws);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                println!("{}", research::render_report(&slug, &r));
+            }
+        }
+        Some(ResearchCmd::Questions { slug }) => {
+            let ws = Ws::open(&slug)?;
+            let qs = research::memory::questions(&ws);
+            if qs.is_empty() {
+                println!("no research questions");
+            }
+            for q in qs {
+                println!("{} [{} {}] hook {} empties {} runs {}{}\n  {}", q.id, q.trigger, q.status, q.hook, q.empties, q.runs, q.kill_by.map(|k| format!(" kill by {}", k.format("%Y-%m-%d %H:%M"))).unwrap_or_default(), q.question);
+                if !q.outcome.is_empty() {
+                    println!("  outcome: {}", q.outcome.join(", "));
+                }
+            }
+        }
+        Some(ResearchCmd::On { slug }) => {
+            research::lane::set_enabled(&Ws::open(&slug)?, true)?;
+            println!("research lane on for {slug}");
+        }
+        Some(ResearchCmd::Off { slug }) => {
+            research::lane::set_enabled(&Ws::open(&slug)?, false)?;
+            println!("research lane off for {slug}");
+        }
+        Some(ResearchCmd::Domain { slug, domain }) => {
+            if !research::priors::DOMAINS.contains(&domain.as_str()) {
+                anyhow::bail!("domain must be one of {}", research::priors::DOMAINS.join(", "));
+            }
+            let ws = Ws::open(&slug)?;
+            let mut ls = research::lane::load(&ws);
+            ls.domain = Some(domain.clone());
+            research::lane::save(&ws, &ls)?;
+            println!("{slug}: research domain {domain}");
+        }
+        Some(ResearchCmd::Key { action }) => {
+            let p = research::net::s2_key_path();
+            match action.as_str() {
+                "set" => {
+                    let mut k = String::new();
+                    std::io::stdin().read_line(&mut k)?;
+                    let k = k.trim();
+                    if k.len() < 20 || k.contains(char::is_whitespace) {
+                        anyhow::bail!("that does not look like a Semantic Scholar API key");
+                    }
+                    paths::ensure_dir(p.parent().unwrap())?;
+                    use std::io::Write;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let tmp = p.with_extension("tmp");
+                    let _ = std::fs::remove_file(&tmp);
+                    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+                    f.write_all(k.as_bytes())?;
+                    drop(f);
+                    std::fs::rename(&tmp, &p)?;
+                    println!("Semantic Scholar key saved (fingerprint {})", &store::sha256_hex(k.as_bytes())[..8]);
+                }
+                "clear" => {
+                    let _ = std::fs::remove_file(&p);
+                    println!("Semantic Scholar key removed: searches use the shared unauthenticated pool");
+                }
+                "status" => match research::net::s2_key() {
+                    Some(k) => println!("Semantic Scholar key set (fingerprint {})", &store::sha256_hex(k.as_bytes())[..8]),
+                    None => println!("no Semantic Scholar key: the shared unauthenticated pool (1 request per 4 s, often busy)"),
+                },
+                other => anyhow::bail!("unknown action '{other}': set | clear | status"),
+            }
+        }
+        Some(ResearchCmd::Run { slug, trigger, question }) => {
+            let ws = Ws::open(&slug)?;
+            let comp = ops::load_comp(&ws)?;
+            let phase = context::load_state(&ws)?.deadline_phase.unwrap_or_else(|| "explore".into());
+            if let Err(why) = research::lane::can_run(&ws, &phase, &trigger) {
+                anyhow::bail!("research budget: {why}");
+            }
+            let q = match trigger.as_str() {
+                "onboarding" => {
+                    let mut ls = research::lane::load(&ws);
+                    let domain = research::priors::domain_of(&comp, ls.domain.as_deref());
+                    ls.onboarded = true;
+                    research::lane::save(&ws, &ls)?;
+                    research::memory::new_question(&ws, &format!("Onboarding priors for this {domain} competition: which recurring winning techniques and past podium writeups apply to our data, metric and compute?"), "plan", None, "onboarding")?
+                }
+                "ask" => {
+                    let text = question.ok_or_else(|| anyhow::anyhow!("--question is required for --trigger ask"))?;
+                    research::memory::new_question(&ws, &text, "plan", Some(chrono::Utc::now() + chrono::Duration::days(3)), "ask")?
+                }
+                other => anyhow::bail!("--trigger must be onboarding or ask (got {other})"),
+            };
+            let rec = research::lane::run_researcher(&ws, &comp, &q).await?;
+            println!("{}", serde_json::to_string_pretty(&rec)?);
+        }
+    }
+    Ok(())
+}
 
 async fn objective_cmd(cmd: ObjectiveCmd) -> Result<()> {
     let open = |slug: &str| -> Result<(Ws, Comp)> {

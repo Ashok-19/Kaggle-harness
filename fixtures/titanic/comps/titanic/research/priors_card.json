@@ -1,0 +1,8 @@
+{
+  "question": "q0001",
+  "refs": [
+    "kaggle:231460"
+  ],
+  "text": "Apply: group-fate (WCG) features, nested-fold target encoding, repeated-seed CV (only 712 rows, so holdout noise is about 1 point). Not applicable: external or original dataset appending, GPU feature search, GBDT+NN stacking, pseudo-labeling, and metric-quirk tricks (plain accuracy). The data is tiny, so keep models simple and avoid public-LB tuning. Writeup evidence is thin (kaggle:231460 is only a pointer to the WCG idea).",
+  "ts": "2026-11-28T21:48:19.456631574Z"
+}

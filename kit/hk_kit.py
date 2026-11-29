@@ -67,9 +67,131 @@ def comp_path(*parts):
 
 
 def folds(df):
-    """Fold index per row of `df` (numpy int array), looked up by id; -1 if the id has no fold."""
+    """Fold index per row of `df` (numpy int array), looked up by id; -1 if the id has no fold
+    (-2: a gap row the time split dropped). For random and stratified schemes; under a time or
+    group scheme use `cv_splits`."""
     ids = df[ID_COL].astype(str).to_numpy()
     return np.array([_FOLDS.get(i, -1) for i in ids], dtype=int)
+
+
+# The CV scheme the split was built with (docs/mechanics.md §3).
+SCHEME = _SPLIT.get("scheme") or ("stratified" if TASK in ("binary", "multiclass") else "random")
+TIME_COL = _SPLIT.get("time_col")
+GROUP_COL = _SPLIT.get("group_col")
+
+
+def cv_splits(df):
+    """Train/validation positional index pairs for `df` under the competition's CV scheme.
+
+    random / stratified / group: the split's folds (validation = fold k, train = the other folds).
+    time / group_time: expanding windows over time blocks; train rows within the purge
+    (max(gap, label horizon)) before each validation block are dropped. Rows without a fold
+    (unknown ids, gap rows) are never used."""
+    f = folds(df)
+    ks = sorted(set(int(x) for x in f if x >= 0))
+    out = []
+    if SCHEME in ("time", "group_time"):
+        keys = _SPLIT.get("keys") or {}
+        t = np.array([keys.get(i) if keys.get(i) is not None else np.nan for i in df[ID_COL].astype(str)], dtype=float)
+        purge = float(_SPLIT.get("purge") or 0.0)
+        for k in ks:
+            va = np.where(f == k)[0]
+            if len(va) == 0:
+                continue
+            start = np.nanmin(t[va])
+            tr = np.where((f >= 0) & (f != k) & (t < start - purge))[0]
+            if len(tr) == 0:
+                continue  # the first block only trains
+            out.append((tr, va))
+    else:
+        for k in ks:
+            va = np.where(f == k)[0]
+            tr = np.where((f >= 0) & (f != k))[0]
+            if len(va) and len(tr):
+                out.append((tr, va))
+    return out
+
+
+# ---------------------------------------------------------------- devices (docs/mechanics.md §1)
+
+def _nvidia_count():
+    try:
+        import subprocess
+        out = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=10).stdout
+        return sum(1 for line in out.splitlines() if line.startswith("GPU "))
+    except Exception:
+        return 0
+
+
+def _device():
+    # Local checks: HK_DEVICE=cuda (run_local, inside the jail; never training). Kernels: the config.
+    want = (_os.environ.get("HK_DEVICE") if MODE == "local" else None) or _CFG.get("device") or "cpu"
+    if want != "cuda":
+        return "cpu", 0
+    try:
+        import importlib.util
+        if importlib.util.find_spec("torch") is not None:
+            import torch
+            if torch.cuda.is_available():
+                return "cuda", int(torch.cuda.device_count())
+    except Exception:
+        pass
+    n = _nvidia_count()
+    return ("cuda", n) if n else ("cpu", 0)
+
+
+DEVICE, N_GPU = _device()
+
+
+class _Amp:
+    """fp16 autocast plus a gradient scaler; a no-op on CPU.
+
+        amp = hk.amp()
+        with amp.autocast():
+            loss = model(x)
+        amp.step(loss, optimizer)   # backward, unscale, step, update
+    """
+
+    def __init__(self, enabled=True):
+        import torch
+        self._torch = torch
+        self.enabled = bool(enabled) and DEVICE == "cuda"
+        try:
+            self.scaler = torch.amp.GradScaler("cuda", enabled=self.enabled)
+        except Exception:
+            self.scaler = torch.cuda.amp.GradScaler(enabled=self.enabled)
+
+    def autocast(self):
+        return self._torch.autocast(device_type="cuda" if self.enabled else "cpu", dtype=self._torch.float16, enabled=self.enabled)
+
+    def step(self, loss, optimizer):
+        self.scaler.scale(loss).backward()
+        self.scaler.step(optimizer)
+        self.scaler.update()
+        optimizer.zero_grad(set_to_none=True)
+
+
+def amp(enabled=True):
+    return _Amp(enabled)
+
+
+def device_for(k):
+    """Device of fold/worker k: GPU k % N_GPU on a multi-GPU kernel, else DEVICE."""
+    if DEVICE == "cuda" and N_GPU > 1:
+        return "cuda:%d" % (k % N_GPU)
+    return DEVICE
+
+
+def parallel_folds(fn, splits):
+    """Run fn(k, train_idx, val_idx, device) for every split; fold k runs on GPU k % 2 on a T4x2
+    kernel (two folds at a time, in threads), sequentially otherwise. Results in fold order."""
+    splits = list(splits)
+    if DEVICE == "cuda" and N_GPU > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=N_GPU) as ex:
+            futs = [ex.submit(fn, k, tr, va, device_for(k)) for k, (tr, va) in enumerate(splits)]
+            return [f.result() for f in futs]
+    return [fn(k, tr, va, device_for(k)) for k, (tr, va) in enumerate(splits)]
 
 
 def seed_everything(seed=SEED):
@@ -93,7 +215,8 @@ def report(**kv):
 
 
 def time_left():
-    """Approximate seconds left in the run budget."""
+    """Seconds left in the run budget: 0.85 x the kernel timeout minus the predict time, so
+    training that stops on this still has time to predict."""
     return _BUDGET_S - (_time.time() - _T0)
 
 

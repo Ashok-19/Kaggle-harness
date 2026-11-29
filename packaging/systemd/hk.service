@@ -1,0 +1,31 @@
+# Installed by the kaggle-harness package as a template. It has no [Install] section and is
+# never enabled: nothing starts at login or boot. Start it with `hk start`, stop it with
+# `hk stop`. `hk service install` writes a per-user copy to ~/.config/systemd/user, which
+# takes precedence over this one.
+[Unit]
+Description=Kaggle harness supervisor (hk serve)
+Documentation=file:///usr/share/doc/kaggle-harness/install.md
+OnFailure=hk-alert.service
+StartLimitIntervalSec=1h
+StartLimitBurst=8
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/hk serve
+WatchdogSec=120s
+TimeoutStartSec=5min
+Restart=on-failure
+RestartSec=10s
+RestartSteps=5
+RestartMaxDelaySec=15min
+# 78 = configuration error: alert, no restart loop.
+RestartPreventExitStatus=78
+SuccessExitStatus=0
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=90s
+ExecStopPost=-/usr/bin/systemctl --user stop 'hk-*.scope'
+ExecStopPost=-/usr/bin/hk alert --stop-post
+# claude, kaggle and gh usually live in ~/.local/bin.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin

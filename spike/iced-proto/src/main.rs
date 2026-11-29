@@ -1,4 +1,6 @@
-//! iced 0.14 spike prototype: app-design.md layout + bench instrumentation.
+//! iced 0.14 spike prototype rebuilt on hk-ui: app-design.md layout + bench instrumentation.
+//! The transcript is `hk_ui::TranscriptView` (virtual list, selectable markdown, streaming tail);
+//! the chrome is unchanged from the original spike (kept in src/baseline/main.rs).
 #[path = "../../shared/bench.rs"]
 mod bench;
 #[path = "../../shared/fixture.rs"]
@@ -6,9 +8,9 @@ mod fixture;
 mod probe;
 
 use fixture::{Item, Kind, Status};
+use hk_ui::{Card, Field, ItemContent, Tone, Transcript};
 use iced::widget::{
-    button, column, container, keyed_column, markdown, operation, rich_text, row, scrollable,
-    sensor, text, text_input, Space,
+    button, column, container, keyed_column, operation, row, scrollable, text, text_input, Space,
 };
 use iced::{border, color, Background, Border, Color, Element, Font, Length, Padding, Size, Subscription, Task, Theme};
 
@@ -16,10 +18,8 @@ use iced::{border, color, Background, Border, Color, Element, Font, Length, Padd
 const BG: Color = color!(0x191919);
 const SIDEBAR: Color = color!(0x1f1f1f);
 const SEL: Color = color!(0x404040);
-const BUBBLE: Color = color!(0x252525);
 const COMPOSER: Color = color!(0x303030);
 const HAIR: Color = color!(0x302f30);
-const CARD_BORDER: Color = color!(0x222222);
 const TEXT: Color = color!(0xefefef);
 const MUTED: Color = color!(0x9c9c9c);
 const LINK: Color = color!(0x6f9ef5);
@@ -28,10 +28,8 @@ const ADD: Color = color!(0x00ec3f);
 const SANS: Font = Font::with_name("Noto Sans");
 const MONO: Font = Font::with_name("DejaVu Sans Mono");
 const BODY: f32 = 17.0;
-const LINE: f32 = 28.0;
 const COL_W: f32 = 890.0;
 const ROW_H: f32 = 28.0;
-const OVERSCAN: f32 = 600.0;
 
 /// Keep the app on the AMD iGPU: wgpu's default (and iced's) is HighPerformance,
 /// which picks the RTX 3050 and wakes it. HK_ANY_GPU=1 disables the pinning.
@@ -77,26 +75,19 @@ fn main() -> iced::Result {
 
 #[derive(Debug, Clone)]
 enum Msg {
-    Scrolled(f32, f32),
     LedgerScrolled(f32, f32),
-    Measured(usize, f32),
     Composer(String),
     Send,
     Select(usize),
-    Link(markdown::Uri),
+    Link(hk_ui::Link),
     Tick,
     Frame,
-    Noop,
 }
 
 struct App {
     mode: bench::Mode,
-    items: Vec<Item>,
-    md: Vec<Option<markdown::Content>>,
-    heights: Vec<f32>,
-    prefix: Vec<f32>,
-    offset: f32,
-    viewport: f32,
+    t: Transcript,
+    last: usize,
     ledger: Vec<fixture::LedgerRow>,
     ledger_offset: f32,
     ledger_viewport: f32,
@@ -106,46 +97,45 @@ struct App {
     streamed: usize,
 }
 
-fn estimate(item: &Item) -> f32 {
-    let chars_per_line = 95.0;
-    match item.kind {
-        Kind::Tool => 40.0,
-        Kind::Result => 130.0,
-        Kind::User => 28.0 * (item.text.len() as f32 / 70.0).ceil() + 52.0,
-        Kind::Assistant => {
-            let mut h = 24.0;
-            let mut in_code = false;
-            for l in item.text.lines() {
-                if l.starts_with("```") {
-                    in_code = !in_code;
-                    h += 16.0;
-                } else if in_code {
-                    h += 20.0;
-                } else if l.starts_with("## ") {
-                    h += 48.0;
-                } else if l.is_empty() {
-                    h += 14.0;
-                } else {
-                    h += LINE * (l.len() as f32 / chars_per_line).ceil();
-                }
-            }
-            h
+fn to_content(it: Item) -> ItemContent {
+    match it.kind {
+        Kind::Assistant => ItemContent::Markdown(it.text),
+        Kind::User => ItemContent::User(it.text),
+        Kind::Tool => ItemContent::Tool {
+            summary: it.text,
+            detail: "$ python train.py --folds 5\nfold 0: 0.81234\nfold 1: 0.80977\nwrote oof.npy".into(),
+        },
+        Kind::Result => {
+            let r = it.result.unwrap();
+            let gt = if r.gain >= 0.0 { Tone::Good } else { Tone::Bad };
+            let f = |l: &str, v: String, tone| Field { label: l.into(), value: v, tone };
+            ItemContent::Card(Card {
+                title: format!("exp-{:04} result", r.exp),
+                badge: Some((r.verdict.to_string(), if r.verdict == "pass" { Tone::Good } else { Tone::Accent })),
+                fields: vec![
+                    f("holdout", format!("{:.5}", r.holdout), Tone::Normal),
+                    f("gain", format!("{:+.5}", r.gain), gt),
+                    f("95% CI", format!("[{:+.4}, {:+.4}]", r.ci_lo, r.ci_hi), Tone::Normal),
+                    f("P(better)", format!("{:.2}", r.p_better), Tone::Normal),
+                ],
+            })
         }
     }
 }
 
 impl App {
     fn new(mode: bench::Mode) -> (Self, Task<Msg>) {
-        let items = fixture::transcript();
-        let heights: Vec<f32> = items.iter().map(estimate).collect();
+        let mut style = hk_ui::Style::dark();
+        style.body_font = SANS;
+        style.mono_font = MONO;
+        let cache = std::env::var("HK_DIAG_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or(hk_ui::DEFAULT_CACHE_ITEMS);
+        let mut t = Transcript::with_cache(style, cache);
+        t.extend(fixture::transcript().into_iter().map(to_content));
+        let last = t.len() - 1;
         let mut app = App {
             mode,
-            md: (0..items.len()).map(|_| None).collect(),
-            items,
-            prefix: Vec::new(),
-            heights,
-            offset: 0.0,
-            viewport: 1000.0,
+            t,
+            last,
             ledger: fixture::ledger(),
             ledger_offset: 0.0,
             ledger_viewport: 900.0,
@@ -154,85 +144,40 @@ impl App {
             composer: String::new(),
             streamed: 0,
         };
-        app.rebuild_prefix();
         let mut task = Task::none();
         if mode == bench::Mode::Stream {
-            // start at the bottom, where streaming happens
-            app.offset = (app.total() - app.viewport).max(0.0);
-            task = operation::snap_to_end("transcript");
+            // the view starts at the bottom (following the tail), where streaming happens
+            app.t.stream_begin(last);
         }
         if mode == bench::Mode::Type {
             task = operation::focus("composer");
         }
-        app.ensure_parsed();
         (app, task)
-    }
-
-    fn total(&self) -> f32 {
-        *self.prefix.last().unwrap()
-    }
-
-    fn rebuild_prefix(&mut self) {
-        self.prefix.clear();
-        self.prefix.reserve(self.heights.len() + 1);
-        let mut acc = 0.0;
-        self.prefix.push(0.0);
-        for h in &self.heights {
-            acc += h;
-            self.prefix.push(acc);
-        }
-    }
-
-    fn visible(&self) -> (usize, usize) {
-        let top = (self.offset - OVERSCAN).max(0.0);
-        let bot = self.offset + self.viewport + OVERSCAN;
-        let first = self.prefix.partition_point(|p| *p <= top).saturating_sub(1);
-        let last = self.prefix.partition_point(|p| *p < bot).min(self.items.len());
-        (first, last.max(first + 1))
-    }
-
-    fn ensure_parsed(&mut self) {
-        let (a, b) = self.visible();
-        for i in a..b {
-            if self.md[i].is_none() && self.items[i].kind == Kind::Assistant {
-                self.md[i] = Some(markdown::Content::parse(&self.items[i].text));
-            }
-        }
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
-            Msg::Scrolled(off, vh) => {
-                self.offset = off;
-                self.viewport = vh;
-                self.ensure_parsed();
-            }
             Msg::LedgerScrolled(off, vh) => {
                 self.ledger_offset = off;
                 self.ledger_viewport = vh;
             }
-            Msg::Measured(i, h) => {
-                if (self.heights[i] - h).abs() > 0.5 {
-                    self.heights[i] = h;
-                    self.rebuild_prefix();
-                }
-            }
             Msg::Composer(s) => self.composer = s,
             Msg::Send => self.composer.clear(),
             Msg::Select(i) => self.selected = i,
-            Msg::Link(_) | Msg::Noop | Msg::Frame => {}
+            Msg::Link(_) | Msg::Frame => {}
             Msg::Tick => {
-                let t = bench::mono_ns();
-                let line = fixture::stream_line(self.streamed);
-                self.streamed += 1;
-                let last = self.items.len() - 1;
-                self.items[last].text.push_str(&line);
-                match &mut self.md[last] {
-                    Some(c) => c.push_str(&line),
-                    None => self.md[last] = Some(markdown::Content::parse(&self.items[last].text)),
+                // HK_STREAM_BATCH=n: lines still arrive every 33 ms, but the source (the socket
+                // reader in the app) delivers them n at a time, i.e. one message and one frame
+                // per n lines.
+                for _ in 0..stream_batch() {
+                    let t = bench::mono_ns();
+                    let line = fixture::stream_line(self.streamed);
+                    self.streamed += 1;
+                    if !diag("HK_DIAG_NOOP_TICK") {
+                        self.t.stream_append(self.last, &line);
+                    }
+                    bench::on_append(bench::mono_ns() - t);
                 }
-                bench::on_append(bench::mono_ns() - t);
-                return operation::snap_to_end("transcript");
             }
         }
         Task::none()
@@ -240,7 +185,9 @@ impl App {
 
     fn subscription(&self) -> Subscription<Msg> {
         match self.mode {
-            bench::Mode::Stream => iced::time::every(std::time::Duration::from_millis(33)).map(|_| Msg::Tick),
+            bench::Mode::Stream => {
+                iced::time::every(std::time::Duration::from_millis(33 * stream_batch() as u64)).map(|_| Msg::Tick)
+            }
             // startup: a second frame bounds "first present" from above
             bench::Mode::Startup => iced::window::frames().map(|_| Msg::Frame),
             _ => Subscription::none(),
@@ -255,6 +202,13 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Msg> {
+        if diag("HK_DIAG_EMPTY") {
+            return probe::Probe::new(container(Space::new()).style(|_| bg(BG)).width(Length::Fill).height(Length::Fill)).into();
+        }
+        if diag("HK_DIAG_ONLY_TRANSCRIPT") {
+            let t = container(hk_ui::transcript_view(&self.t)).style(|_| bg(BG)).width(Length::Fill).height(Length::Fill);
+            return probe::Probe::new(t).into();
+        }
         let body = row![self.sidebar(), self.main(), self.ledger_pane()].height(Length::Fill);
         let root = column![self.title_bar(), body];
         probe::Probe::new(container(root).style(|_| bg(BG)).width(Length::Fill).height(Length::Fill)).into()
@@ -356,59 +310,12 @@ impl App {
             .into()
     }
 
-    fn item_view<'a>(&'a self, i: usize) -> Element<'a, Msg> {
-        let it = &self.items[i];
-        let el: Element<'a, Msg> = match it.kind {
-            Kind::Assistant => match &self.md[i] {
-                Some(c) => markdown::view_with(c.items(), md_settings(), &Viewer),
-                None => text(&it.text).size(BODY).into(),
-            },
-            Kind::User => row![
-                Space::new().width(Length::Fill),
-                container(text(&it.text).size(BODY).line_height(iced::widget::text::LineHeight::Absolute(LINE.into())).color(TEXT))
-                    .max_width(620)
-                    .padding([12, 18])
-                    .style(|_| rounded(BUBBLE, 12.0))
-            ]
-            .into(),
-            Kind::Tool => text(format!("{} ›", it.text)).size(15).color(MUTED).into(),
-            Kind::Result => {
-                let r = it.result.as_ref().unwrap();
-                let gc = if r.gain >= 0.0 { ADD } else { ACCENT };
-                container(column![
-                    row![text(format!("exp-{:04} result", r.exp)).size(15).color(TEXT), Space::new().width(Length::Fill), text(r.verdict).size(14).color(if r.verdict == "pass" { ADD } else { ACCENT })],
-                    row![
-                        kv("holdout", format!("{:.5}", r.holdout), TEXT),
-                        kv("gain", format!("{:+.5}", r.gain), gc),
-                        kv("95% CI", format!("[{:+.4}, {:+.4}]", r.ci_lo, r.ci_hi), TEXT),
-                        kv("P(better)", format!("{:.2}", r.p_better), TEXT),
-                    ]
-                    .spacing(36)
-                ]
-                .spacing(10))
-                .padding([14, 18])
-                .width(Length::Fill)
-                .style(|_| container::Style { background: None, border: Border { color: CARD_BORDER, width: 1.0, radius: 12.0.into() }, ..Default::default() })
-                .into()
-            }
-        };
-        let padded = container(el).padding(Padding { bottom: 20.0, ..Padding::ZERO }).width(Length::Fill);
-        sensor(padded).key(i).on_show(move |s| Msg::Measured(i, s.height)).on_resize(move |s| Msg::Measured(i, s.height)).into()
-    }
-
     fn main(&self) -> Element<'_, Msg> {
-        let (a, b) = self.visible();
-        let top = self.prefix[a];
-        let bottom = self.total() - self.prefix[b];
-        // Spacers stay outside the keyed column: mixing them in under their own keys
-        // panicked in iced 0.14's keyed diff ("Downcast on stateless state").
-        let items = keyed_column((a..b).map(|i| (i, self.item_view(i))));
-        let list = column![Space::new().height(top), items, Space::new().height(bottom)].width(COL_W);
-        let transcript = scrollable(container(list).center_x(Length::Fill).padding([24, 0]))
-            .id("transcript")
-            .height(Length::Fill)
-            .on_scroll(|v| Msg::Scrolled(v.absolute_offset().y, v.bounds().height))
-            .style(thin_scroll);
+        let transcript: Element<'_, Msg> = if diag("HK_DIAG_NO_TRANSCRIPT") {
+            Space::new().width(Length::Fill).height(Length::Fill).into()
+        } else {
+            hk_ui::transcript_view(&self.t).on_link(Msg::Link).into()
+        };
         let activity = row![
             text("⁘").size(18).color(ACCENT),
             text("smoke kernel on Kaggle").size(15).color(MUTED),
@@ -500,8 +407,17 @@ impl App {
     }
 }
 
-fn kv<'a>(k: &'a str, v: String, c: Color) -> Element<'a, Msg> {
-    column![text(k).size(12).color(MUTED), text(v).size(15).font(MONO).color(c)].spacing(2).into()
+fn stream_batch() -> usize {
+    std::env::var("HK_STREAM_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1)
+}
+
+/// Diagnostic switches (HK_DIAG_*), read once.
+fn diag(name: &str) -> bool {
+    use std::sync::OnceLock;
+    static SET: OnceLock<Vec<String>> = OnceLock::new();
+    SET.get_or_init(|| std::env::vars().filter(|(k, v)| k.starts_with("HK_DIAG_") && v != "0").map(|(k, _)| k).collect())
+        .iter()
+        .any(|k| k == name)
 }
 
 fn dot<'a>(c: Color, d: f32) -> Element<'a, Msg> {
@@ -528,47 +444,5 @@ fn thin_scroll(_t: &Theme, _s: scrollable::Status) -> scrollable::Style {
         horizontal_rail: rail,
         gap: None,
         auto_scroll: scrollable::AutoScroll { background: Background::Color(COMPOSER), border: Border::default(), shadow: Default::default(), icon: TEXT },
-    }
-}
-
-fn md_settings() -> markdown::Settings {
-    let style = markdown::Style {
-        // Font::DEFAULT (= the app default font): an explicit family here is copied into
-        // every span and overrides the code-block font, so code blocks render proportional
-        font: Font::DEFAULT,
-        inline_code_highlight: iced::advanced::text::Highlight { background: color!(0x2a2a2a).into(), border: border::rounded(4) },
-        inline_code_padding: Padding::from([0, 3]),
-        inline_code_color: color!(0xe6c07b),
-        inline_code_font: MONO,
-        code_block_font: MONO,
-        link_color: LINK,
-    };
-    let mut s = markdown::Settings::with_text_size(BODY, style);
-    s.h2_size = 22.0.into();
-    s.code_size = 14.0.into();
-    s.spacing = 14.0.into();
-    s
-}
-
-struct Viewer;
-impl<'a> markdown::Viewer<'a, Msg> for Viewer {
-    fn on_link_click(url: markdown::Uri) -> Msg {
-        Msg::Link(url)
-    }
-    fn paragraph(&self, settings: markdown::Settings, t: &markdown::Text) -> Element<'a, Msg> {
-        rich_text(t.spans(settings.style))
-            .size(settings.text_size)
-            .line_height(iced::widget::text::LineHeight::Absolute(LINE.into()))
-            .on_link_click(Msg::Link)
-            .into()
-    }
-    // The stock code_block draws spans whose font overrides the monospace font
-    // (iced 0.14 quirk), so draw the raw code as one monospace text.
-    fn code_block(&self, settings: markdown::Settings, _lang: Option<&'a str>, code: &'a str, _lines: &'a [markdown::Text]) -> Element<'a, Msg> {
-        container(text(code.trim_end()).font(MONO).size(settings.code_size).line_height(iced::widget::text::LineHeight::Absolute(21.0.into())).color(TEXT))
-            .width(Length::Fill)
-            .padding([12, 16])
-            .style(|_| rounded(color!(0x222222), 12.0))
-            .into()
     }
 }

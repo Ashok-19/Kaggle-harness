@@ -23,6 +23,8 @@ pub struct SyntaxColors {
 pub struct Style {
     pub body_font: Font,
     pub mono_font: Font,
+    /// Aligned numbers in result cards (a tabular-figures face; `tnum` is also requested).
+    pub num_font: Font,
     /// Body text size and line pitch (17 px on a 28 px line by default).
     pub body_size: f32,
     pub body_line: f32,
@@ -50,6 +52,8 @@ pub struct Style {
     pub find_current: Color,
     pub pill_bg: Color,
     pub scrollbar: Color,
+    /// The scrollbar thumb while hovered or dragged.
+    pub scrollbar_hover: Color,
     pub syntax: SyntaxColors,
 
     /// Maximum text column width (890 px in the design).
@@ -70,6 +74,7 @@ impl Style {
         Style {
             body_font: Font::with_name("Noto Sans"),
             mono_font: Font::with_name("DejaVu Sans Mono"),
+            num_font: Font::with_name("Noto Sans"),
             body_size: 17.0,
             body_line: 28.0,
             code_size: 14.0,
@@ -95,6 +100,7 @@ impl Style {
             find_current: Color { a: 0.75, ..color!(0xe17051) },
             pill_bg: color!(0x303030),
             scrollbar: color!(0x3a3a3a),
+            scrollbar_hover: color!(0x9c9c9c),
             syntax: SyntaxColors {
                 plain: color!(0xd4d4d4),
                 keyword: color!(0xc586c0),

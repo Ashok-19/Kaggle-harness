@@ -1,0 +1,13 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: kaggle-harness
+Source: local build
+
+Files: *
+Copyright: 2026 the kaggle-harness author
+License: proprietary
+ All rights reserved. Built locally for personal use; not for redistribution.
+
+Files: fonts embedded in usr/bin/hk-app (Inter, Inter Tab, JetBrains Mono, Lucide)
+Copyright: 2016 The Inter Project Authors; 2020 The JetBrains Mono Project Authors; Lucide Contributors
+License: OFL-1.1 (Inter, Inter Tab, JetBrains Mono) and ISC (Lucide)
+ The full texts and the sources are in /usr/share/doc/kaggle-harness/fonts/.

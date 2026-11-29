@@ -116,9 +116,30 @@ fn workspace_is_objective(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Lint for holdout solutions: `fit`/`predict`, no reading competition files directly.
+/// Lint for holdout solutions: `fit`/`predict`, no reading competition files directly; no
+/// hard-coded CUDA devices; under a time or group CV scheme no KFold / ShuffleSplit / shuffled
+/// train_test_split (docs/mechanics.md §1, §3).
 pub fn lint_holdout(path: &Path) -> LintReport {
-    run_lint(path, "holdout")
+    let mut r = run_lint(path, "holdout");
+    if let Ok(src) = std::fs::read_to_string(path) {
+        let mut extra = crate::cv::lint_device(&src);
+        extra.extend(crate::cv::lint_cv(&src, workspace_scheme(path)));
+        if !extra.is_empty() {
+            r.problems.extend(extra);
+            r.ok = false;
+        }
+    }
+    r
+}
+
+/// The CV scheme of the workspace that holds `<ws>/work/<exp>/solution.py` (comp.json `cv`).
+fn workspace_scheme(path: &Path) -> crate::cv::Scheme {
+    let Some(ws) = path.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) else { return crate::cv::Scheme::Random };
+    std::fs::read_to_string(ws.join("comp.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<crate::model::Comp>(&s).ok())
+        .map(|c| crate::cv::spec_of(&c).scheme)
+        .unwrap_or(crate::cv::Scheme::Random)
 }
 
 /// Lint for exact_objective solutions: `build(out_dir, tasks=None)`. Reading competition input
@@ -257,6 +278,21 @@ def build(out_dir, tasks=None):\n    \"\"\"copies the reference; the evaluator s
         }
         let r = lint_obj("def build(out_dir, tasks=None):\n    x = (\n");
         assert!(!r.ok && r.problems[0].contains("syntax error"), "{:?}", r.problems);
+    }
+
+    #[test]
+    fn device_and_cv_rules_in_the_workspace_lint() {
+        let d = tempfile::tempdir().unwrap();
+        let exp = d.path().join("work/e0001");
+        std::fs::create_dir_all(&exp).unwrap();
+        let src = "import hk\nfrom sklearn.model_selection import KFold\ndef fit(train, unlabeled):\n    m = Net().cuda()\n    kf = KFold(5)\n    return m\ndef predict(model, features):\n    return [0] * len(features)\n";
+        std::fs::write(exp.join("solution.py"), src).unwrap();
+        let r = lint_solution(&exp.join("solution.py"));
+        assert!(!r.ok && r.problems.iter().any(|p| p.contains("hk.DEVICE")) && !r.problems.iter().any(|p| p.contains("cv_splits")), "{:?}", r.problems);
+        let comp = crate::model::Comp { cv: Some(crate::cv::CvSpec { scheme: crate::cv::Scheme::Time, time_col: Some("d".into()), ..Default::default() }), ..Default::default() };
+        std::fs::write(d.path().join("comp.json"), serde_json::to_string(&comp).unwrap()).unwrap();
+        let r = lint_solution(&exp.join("solution.py"));
+        assert!(r.problems.iter().any(|p| p.contains("cv_splits")), "{:?}", r.problems);
     }
 
     #[test]

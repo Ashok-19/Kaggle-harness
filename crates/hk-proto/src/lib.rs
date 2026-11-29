@@ -200,9 +200,14 @@ pub mod topics {
     pub const LIMITS: &str = "limits";
     pub const USAGE: &str = "usage";
     pub const SECRETS: &str = "secrets";
+    /// exp.stage: an experiment moved through worker → lint → smoke → full → score → audit →
+    /// applied (both lanes); worker.stopped.
+    pub const EXP: &str = "exp";
+    /// research.changed: a question asked, the lane toggled.
+    pub const RESEARCH: &str = "research";
     /// Control: `resync_required` (the client's queue overflowed or `since_seq` is too old).
     pub const STREAM: &str = "stream";
-    pub const ALL: &[&str] = &[SERVICE, COMP, GATE, LEDGER, PLAN, IDEA, DIRECTION, KICKOFF, TRANSCRIPT, LOG, OP, LIMITS, USAGE, SECRETS, STREAM];
+    pub const ALL: &[&str] = &[SERVICE, COMP, GATE, LEDGER, PLAN, IDEA, DIRECTION, KICKOFF, TRANSCRIPT, LOG, OP, LIMITS, USAGE, SECRETS, EXP, RESEARCH, STREAM];
 }
 
 /// Event kinds the service emits (besides the raw `log` kinds and supervisor kinds).
@@ -236,6 +241,13 @@ pub mod kinds {
     pub const USAGE_CHANGED: &str = "usage.changed";
     pub const SECRETS_CHANGED: &str = "secrets.changed";
     pub const HOLD: &str = "hold";
+    /// `data`: [`super::ExpStage`].
+    pub const EXP_STAGE: &str = "exp.stage";
+    /// `data`: [`super::WorkerStopped`].
+    pub const WORKER_STOPPED: &str = "worker.stopped";
+    pub const RESEARCH_CHANGED: &str = "research.changed";
+    /// `data`: [`super::KickoffProgress`] (topic `kickoff`).
+    pub const KICKOFF_PROGRESS: &str = "kickoff.progress";
     pub const RELEASE: &str = "release";
 }
 
@@ -574,6 +586,9 @@ pub struct CompList {
     pub activity: BTreeMap<String, Value>,
     #[serde(default)]
     pub running: Vec<String>,
+    /// Revision of the whole order (`comp.order.set` `expect_rev`), over every competition.
+    #[serde(default)]
+    pub order_rev: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -721,6 +736,22 @@ pub struct MetaParams {
     pub seq: Option<u64>,
     #[serde(flatten)]
     pub m: Mutation,
+}
+
+/// `comp.order.set`: the whole order at once (first = top). Competitions not listed follow, in
+/// their current order. `expect_rev` is `CompList.order_rev` / `CompOrder.rev`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CompOrderSetParams {
+    pub slugs: Vec<String>,
+    #[serde(flatten)]
+    pub m: Mutation,
+}
+
+/// The order after `comp.order.set`: every competition, first = top.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CompOrder {
+    pub slugs: Vec<String>,
+    pub rev: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -907,6 +938,50 @@ pub struct PlanDecideParams {
     pub m: Mutation,
 }
 
+/// `plan.history`: one applied plan version.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanVersion {
+    /// 1 = the first plan.
+    pub version: u32,
+    pub ts: String,
+    /// kickoff | strategist (first plan) | plan_diff | undo | outside the loop
+    pub how: String,
+    /// Who decided: "you (app)", "you (Slack)", "you (terminal)", "auto (veto window passed)",
+    /// "harness (first plan)", ...
+    pub who: String,
+    /// The proposal's rationale (or what happened).
+    #[serde(default)]
+    pub why: String,
+    #[serde(default)]
+    pub gate: Option<String>,
+    #[serde(default)]
+    pub expected_gain: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    pub plan: Plan,
+    /// Field changes against the previous version (every set field for version 1).
+    #[serde(default)]
+    pub changes: Vec<PlanChange>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanChange {
+    pub field: String,
+    #[serde(default)]
+    pub before: Value,
+    #[serde(default)]
+    pub after: Value,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanHistory {
+    pub slug: String,
+    /// Oldest first; the last one is the current plan.
+    pub versions: Vec<PlanVersion>,
+    /// plan.json's revision (as `plan.get`).
+    pub rev: String,
+}
+
 // =============================================================================================
 // Kickoff (routed to the kickoff flow; its state is passed through)
 // =============================================================================================
@@ -932,6 +1007,11 @@ pub struct KickoffAnswerParams {
     /// question number → option key or the user's own words.
     #[serde(default)]
     pub answers: BTreeMap<String, String>,
+    /// question id (or 1-based number) → the user's note on it. Stored in the interview
+    /// transcript as the user's words (the interviewer sees it) and, like a free-text answer,
+    /// kept verbatim as a direction candidate.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub notes: BTreeMap<String, String>,
     /// "Enough, go".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub go: bool,
@@ -941,10 +1021,16 @@ pub struct KickoffAnswerParams {
     pub m: Mutation,
 }
 
+/// `kickoff.edit`: either the whole kickoff.toml (`toml`) or the structured draft (`draft`, the
+/// shape `kickoff.get` returns; `tag`, `evidence`, `must_confirm`, `enforcement`, `plan_errors`,
+/// `warnings` and `blockers` are ignored). A changed contract value becomes "your answer".
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct KickoffEditParams {
     pub slug: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub toml: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<KickoffDraft>,
     #[serde(flatten)]
     pub m: Mutation,
 }
@@ -955,8 +1041,141 @@ pub struct KickoffApproveParams {
     /// Edits to apply first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toml: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<KickoffDraft>,
+    /// The must-confirm fields the user ticked. When given, approval is refused unless it covers
+    /// every key of `KickoffView.must_confirm` (the CLI and Slack omit it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<Vec<String>>,
     #[serde(flatten)]
     pub m: Mutation,
+}
+
+/// `kickoff.list`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KickoffListParams {
+    /// Approved and rejected kickoffs too (default: only those in progress).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KickoffSummary {
+    pub slug: String,
+    #[serde(default)]
+    pub competition: String,
+    /// onboarding | needs_entry | interview | drafting | draft | approved | rejected
+    pub stage: String,
+    #[serde(default)]
+    pub round: u32,
+    #[serde(default)]
+    pub max_rounds: u32,
+    /// The flow is working (onboarding, a round, the draft) right now.
+    #[serde(default)]
+    pub running: bool,
+    /// Nothing moves until the user acts.
+    #[serde(default)]
+    pub waiting_on_user: bool,
+    /// answers | entry (join the competition on Kaggle) | approval | error, when waiting.
+    #[serde(default)]
+    pub waiting_for: Option<String>,
+    #[serde(default)]
+    pub open_questions: u32,
+    /// comp.json exists (written with the draft; unapproved until the kickoff gate is).
+    #[serde(default)]
+    pub has_contract: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub updated: String,
+    #[serde(default)]
+    pub rev: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KickoffList {
+    pub kickoffs: Vec<KickoffSummary>,
+}
+
+/// One onboarding progress line, as pushed (`kickoff.progress`) and as stored
+/// (`kickoff/progress.jsonl`). `value`/`tag`/`evidence` are set for contract items.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KickoffProgress {
+    pub ts: String,
+    pub key: String,
+    pub line: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// fact | inferred | answer | default | ask
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+}
+
+/// One contract value of the draft.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DraftField {
+    pub key: String,
+    #[serde(default)]
+    pub value: Value,
+    /// fact | inferred | answer | default | ask
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub evidence: String,
+    /// The user confirms this value on the approval form.
+    #[serde(default)]
+    pub must_confirm: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DraftPlan {
+    #[serde(default)]
+    pub bet: String,
+    #[serde(default)]
+    pub champion_family: String,
+    #[serde(default)]
+    pub kill_criterion: String,
+    #[serde(default)]
+    pub review_at: Option<String>,
+    /// baseline | explore
+    #[serde(default)]
+    pub phase: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DraftDirection {
+    /// The user's words, verbatim.
+    pub text: String,
+    /// constraint | avoid | idea | preference
+    pub class: String,
+    /// How approval enforces it (computed by the service).
+    #[serde(default)]
+    pub enforcement: String,
+    /// constraint: the settings it compiles to; avoid: `{terms}`.
+    #[serde(default)]
+    pub compiled: Value,
+}
+
+/// The kickoff draft as data (the approval form), so a client never parses kickoff.toml.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KickoffDraft {
+    /// Contract values, in key order.
+    #[serde(default)]
+    pub fields: Vec<DraftField>,
+    #[serde(default)]
+    pub plan: DraftPlan,
+    #[serde(default)]
+    pub plan_errors: Vec<String>,
+    #[serde(default)]
+    pub directions: Vec<DraftDirection>,
+    #[serde(default)]
+    pub seed_ideas: Vec<IdeaDraft>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub blockers: Vec<String>,
 }
 
 /// The kickoff state as the flow keeps it (stage, round, questions, coverage, ...) plus
@@ -978,6 +1197,17 @@ pub struct KickoffView {
     pub toml: Option<String>,
     #[serde(default)]
     pub blockers: Vec<String>,
+    /// Onboarding progress lines, oldest first (stored, so they survive a restart).
+    #[serde(default)]
+    pub progress: Vec<KickoffProgress>,
+    /// The draft as data (stages draft and approved).
+    #[serde(default)]
+    pub draft: Option<KickoffDraft>,
+    /// Contract keys the user must tick before approving (decided by the service).
+    #[serde(default)]
+    pub must_confirm: Vec<String>,
+    #[serde(default)]
+    pub waiting_on_user: bool,
     #[serde(default)]
     pub rev: String,
     #[serde(flatten)]
@@ -1139,6 +1369,9 @@ pub struct Direction {
     pub source: String,
     #[serde(default)]
     pub escalated: bool,
+    /// This direction's revision: `expect_rev` for `directions.edit|retire`.
+    #[serde(default)]
+    pub rev: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1185,6 +1418,10 @@ pub struct DirectionRetireParams {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DirectionResult {
     pub direction: Direction,
+    /// The directions file's revision after the change: `expect_rev` for the next
+    /// `directions.add` (the direction's own revision is `direction.rev`).
+    #[serde(default)]
+    pub rev: String,
 }
 
 // =============================================================================================
@@ -1492,6 +1729,548 @@ pub struct Digest {
 }
 
 // =============================================================================================
+// Experiment stages, stopping a worker
+// =============================================================================================
+
+/// Stage names of [`ExpStage`] (both lanes; the objective lane's build kernel is `full`, its
+/// verification `score`).
+pub mod stages {
+    pub const WORKER: &str = "worker";
+    pub const LINT: &str = "lint";
+    pub const SMOKE: &str = "smoke";
+    pub const FULL: &str = "full";
+    pub const SCORE: &str = "score";
+    pub const AUDIT: &str = "audit";
+    pub const APPLIED: &str = "applied";
+    pub const ALL: &[&str] = &[WORKER, LINT, SMOKE, FULL, SCORE, AUDIT, APPLIED];
+    pub const STARTED: &str = "started";
+    pub const DONE: &str = "done";
+    pub const FAILED: &str = "failed";
+}
+
+/// One stage transition (`exp.stage` event data, one row of `exp.stages`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExpStage {
+    #[serde(default)]
+    pub slug: String,
+    pub exp: String,
+    /// worker | lint | smoke | full | score | audit | applied
+    pub stage: String,
+    /// started | done | failed
+    pub status: String,
+    pub ts: String,
+    /// A short note: the holdout, the failure, "debug round 2", "stopped by you", ...
+    #[serde(default)]
+    pub detail: String,
+    /// holdout | objective
+    #[serde(default)]
+    pub lane: String,
+    /// Reconstructed from the event log (experiments from before stage events were kept).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derived: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExpStages {
+    pub slug: String,
+    pub exp: String,
+    /// Oldest first.
+    pub stages: Vec<ExpStage>,
+    /// The stage started and not yet done or failed, if any.
+    #[serde(default)]
+    pub current: Option<String>,
+}
+
+/// `worker.stop`: SIGINT a running loop worker. `exp` stops an experiment's worker (the
+/// experiment is recorded as stopped by the user; its idea is requeued when `requeue`, else
+/// dropped); `role` stops the newest live run of a role (strategist, auditor, researcher).
+/// Needs `confirm: true` (answers needs_confirmation first).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkerStopParams {
+    pub slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requeue: bool,
+    #[serde(flatten)]
+    pub m: Mutation,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkerStopped {
+    pub ok: bool,
+    pub slug: String,
+    /// The run that was signalled (`e0007/r1`, `strategist-…`).
+    pub run: String,
+    /// The worker's systemd scope.
+    pub unit: String,
+    pub role: String,
+    #[serde(default)]
+    pub exp: Option<String>,
+    #[serde(default)]
+    pub idea: Option<String>,
+    #[serde(default)]
+    pub requeue: bool,
+}
+
+// =============================================================================================
+// Research lane
+// =============================================================================================
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResearchParams {
+    pub slug: String,
+    /// questions: closed and expired ones too. papers/claims: ignored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResearchQuestion {
+    pub id: String,
+    pub ts: String,
+    pub question: String,
+    /// The queued idea id or "plan" it informs.
+    pub hook: String,
+    #[serde(default)]
+    pub kill_by: Option<String>,
+    /// onboarding | ask | trap | sweep
+    pub trigger: String,
+    /// open | answered | closed | expired
+    pub status: String,
+    /// user | strategist | harness
+    #[serde(default)]
+    pub asked_by: String,
+    #[serde(default)]
+    pub empties: u32,
+    #[serde(default)]
+    pub runs: u32,
+    /// Ideas it produced and `outcome:<contract result>` lines.
+    #[serde(default)]
+    pub outcome: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResearchQuestions {
+    pub questions: Vec<ResearchQuestion>,
+    pub open: u32,
+    /// Open questions allowed at once.
+    pub max_open: u32,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResearchPaper {
+    /// Canonical id (`arXiv:2106.01342`, ...); existence verified when recorded.
+    pub id: String,
+    #[serde(default)]
+    pub version: Option<u32>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub method: String,
+    /// `{gain, metric, setting, quote, section}` (the quote is a substring of the cached section).
+    #[serde(default)]
+    pub claim: Value,
+    /// A | B | C | D
+    #[serde(default)]
+    pub strength: String,
+    /// `{compute, rules, data, metric, family, phase}`.
+    #[serde(default)]
+    pub applicability: Value,
+    /// candidate | adopted | rejected | tombstoned (as recorded).
+    pub status: String,
+    /// As briefs see it now (stale applicability, superseded versions).
+    #[serde(default)]
+    pub effective_status: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub question: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    /// Our measured Δ for this paper (supersedes the claimed gain): `e0012 Δ +0.004`.
+    #[serde(default)]
+    pub measured: Option<String>,
+    pub ts: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResearchPapers {
+    pub papers: Vec<ResearchPaper>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResearchClaim {
+    pub id: String,
+    /// observation | inference
+    pub kind: String,
+    pub text: String,
+    #[serde(default)]
+    pub paper: Option<String>,
+    #[serde(default)]
+    pub section: Option<String>,
+    #[serde(default)]
+    pub quote: Option<String>,
+    #[serde(default)]
+    pub topic: Option<u64>,
+    #[serde(default)]
+    pub exp: Option<String>,
+    #[serde(default)]
+    pub derives_from: Vec<String>,
+    #[serde(default)]
+    pub question: Option<String>,
+    pub ts: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResearchClaims {
+    pub claims: Vec<ResearchClaim>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResearchSourceStats {
+    pub source: String,
+    pub ideas: u32,
+    pub experiments: u32,
+    pub scored: u32,
+    pub promoted: u32,
+    /// promoted / scored (None when nothing scored).
+    #[serde(default)]
+    pub hit_rate: Option<f64>,
+    pub accepted_delta: f64,
+}
+
+/// `research.report`: the payoff report (`hk research <slug>`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResearchReport {
+    pub slug: String,
+    pub enabled: bool,
+    pub runs: u32,
+    #[serde(default)]
+    pub runs_by_outcome: BTreeMap<String, u32>,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cost_usd: f64,
+    /// Fraction of the five-hour window research runs used.
+    pub five_hour_used: f64,
+    pub questions_open: u32,
+    pub questions_closed: u32,
+    pub papers: u32,
+    pub claims: u32,
+    /// research, strategist, auditor, user, harness.
+    pub by_source: Vec<ResearchSourceStats>,
+    /// "lane on" / "lane off": experiments dispatched while the lane was on or off.
+    pub ab: Vec<ResearchSourceStats>,
+    /// question → ideas → experiments → Δ, one line per question.
+    pub attribution: Vec<String>,
+    /// When the lane was switched on or off: (ts, on).
+    #[serde(default)]
+    pub toggles: Vec<(String, bool)>,
+    /// The report as text (copyable).
+    pub text: String,
+}
+
+/// `research.ask`: the user's own research question. Same caps as the strategist's
+/// `research_ask`: a decision hook (a queued idea id or "plan"), at most 3 open questions, no
+/// near-duplicates, `kill_by` within 14 days (default 3 days).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResearchAskParams {
+    pub slug: String,
+    pub question: String,
+    pub decision_hook: String,
+    /// RFC 3339 or YYYY-MM-DD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_by: Option<String>,
+    #[serde(flatten)]
+    pub m: Mutation,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResearchAsked {
+    pub question: ResearchQuestion,
+}
+
+/// `research.toggle`: the lane on or off for one competition (kept for the A/B report).
+/// Turning it on raises spend: needs `confirm: true`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResearchToggleParams {
+    pub slug: String,
+    pub on: bool,
+    #[serde(flatten)]
+    pub m: Mutation,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResearchToggled {
+    pub slug: String,
+    pub enabled: bool,
+    /// The lane state's revision.
+    pub rev: String,
+}
+
+// =============================================================================================
+// GPU ledger, code-competition packages, CV scheme
+// =============================================================================================
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuQuotaView {
+    pub total_h: f64,
+    pub used_h: f64,
+    pub remaining_h: f64,
+    pub refresh_at: String,
+}
+
+/// One competition's GPU week.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuCompUse {
+    pub slug: String,
+    /// The kickoff number (`gpu_hours_week`).
+    pub cap_h: f64,
+    /// After scaling every cap to the pool (ensemble/endgame competitions count double).
+    pub effective_cap_h: f64,
+    /// Settled (billed) hours this week.
+    pub used_h: f64,
+    /// Open reservations (pushed, not yet settled).
+    pub open_h: f64,
+    /// Of `used_h`, package rehearsals (code competitions).
+    #[serde(default)]
+    pub package_h: f64,
+    /// Code competitions: the weekly package reserve.
+    #[serde(default)]
+    pub package_reserve_h: Option<f64>,
+    /// What the pacing line allows by now: cap × min(1, 1.5 × share of the week gone).
+    #[serde(default)]
+    pub pace_allowed_h: Option<f64>,
+    /// effective cap − used − open.
+    pub remaining_h: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuMultiplier {
+    pub accel: String,
+    /// Billed hours per wall-clock hour (learned from `kaggle quota`; 1.0 until learned).
+    pub multiplier: f64,
+    pub samples: u32,
+}
+
+/// One row of `gpu_ledger.jsonl` (reserve | settle | cancel).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuLedgerRow {
+    pub ts: String,
+    pub kind: String,
+    pub comp: String,
+    pub exp: String,
+    #[serde(default)]
+    pub kref: Option<String>,
+    pub accel: String,
+    #[serde(default)]
+    pub reserved_h: f64,
+    #[serde(default)]
+    pub used_h: Option<f64>,
+    #[serde(default)]
+    pub elapsed_h: Option<f64>,
+    /// train | package
+    #[serde(default)]
+    pub purpose: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuLedgerParams {
+    /// One competition (default: every one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+}
+
+/// `gpu.ledger`: the weekly GPU ledger shared by every competition. Quota numbers are the last
+/// `kaggle quota` the service read (never fetched by this call).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuLedger {
+    #[serde(default)]
+    pub quota: Option<GpuQuotaView>,
+    /// When `quota` was read.
+    #[serde(default)]
+    pub quota_at: Option<String>,
+    /// The week resets at the quota's refresh time.
+    #[serde(default)]
+    pub week_start: Option<String>,
+    #[serde(default)]
+    pub resets_at: Option<String>,
+    /// Share of the week gone (0..1).
+    #[serde(default)]
+    pub share_elapsed: Option<f64>,
+    /// Weekly hours left to the user (`gpu.json`).
+    pub user_reserve_h: f64,
+    /// Kaggle's weekly total − the user's reserve.
+    #[serde(default)]
+    pub pool_h: Option<f64>,
+    /// Kaggle's remaining hours − every open reservation.
+    #[serde(default)]
+    pub pool_remaining_h: Option<f64>,
+    pub comps: Vec<GpuCompUse>,
+    pub multipliers: Vec<GpuMultiplier>,
+    /// This week's rows (of `slug` when given), oldest first.
+    pub rows: Vec<GpuLedgerRow>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PackageMember {
+    pub exp: String,
+    pub weight: f64,
+}
+
+/// One package job (`jobs/<exp>/package.json`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PackageJob {
+    pub exp: String,
+    /// wheels | push | rehearse | submit | poll | done | failed
+    pub stage: String,
+    /// The training experiments it ships (a blend: several, with weights).
+    #[serde(default)]
+    pub members: Vec<PackageMember>,
+    #[serde(default)]
+    pub blend: String,
+    #[serde(default)]
+    pub via: String,
+    #[serde(default)]
+    pub package_sha: Option<String>,
+    #[serde(default)]
+    pub kref: Option<String>,
+    #[serde(default)]
+    pub version: Option<u32>,
+    #[serde(default)]
+    pub wheels: Vec<String>,
+    /// The rehearsal report (`HK_PACKAGE`: projected_s, peak_ram_mb, output_valid, messy, errors).
+    #[serde(default)]
+    pub rehearsal: Option<Value>,
+    /// Why the rehearsal gate refused it (empty = passed or not rehearsed yet).
+    #[serde(default)]
+    pub gate: Vec<String>,
+    /// Projected runtime (s, scaled) and the rerun hardware's limit (s).
+    #[serde(default)]
+    pub projected_s: Option<f64>,
+    #[serde(default)]
+    pub limit_s: Option<f64>,
+    #[serde(default)]
+    pub peak_ram_mb: Option<f64>,
+    #[serde(default)]
+    pub ram_limit_mb: Option<f64>,
+    /// Messy-input checks: name → "ok" or the problem.
+    #[serde(default)]
+    pub messy: BTreeMap<String, String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub submitted_at: Option<String>,
+    #[serde(default)]
+    pub lb: Option<f64>,
+    #[serde(default)]
+    pub failure: Option<String>,
+    /// timeout | exceeded_compute | threw_exception | scoring_error | other
+    #[serde(default)]
+    pub failure_class: Option<String>,
+    #[serde(default)]
+    pub started: Option<String>,
+}
+
+/// The governor's record of one package hash.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PackageSubmission {
+    pub sha: String,
+    pub exp: String,
+    pub submitted: u32,
+    pub failures: u32,
+    pub classes: Vec<String>,
+    #[serde(default)]
+    pub scored: Option<f64>,
+    #[serde(default)]
+    pub projected_s: Option<f64>,
+    #[serde(default)]
+    pub blocked_projected_s: Option<f64>,
+    #[serde(default)]
+    pub tombstoned: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PackageGovernor {
+    /// Runtime projections are scaled by this (×1.25 per timeout).
+    pub runtime_scale: f64,
+    /// The one pending code submission (package hash).
+    #[serde(default)]
+    pub pending: Option<String>,
+    pub submitted: u32,
+    pub failed: u32,
+    pub scored: u32,
+    /// Messy-input harshness per experiment (raised after an exception).
+    #[serde(default)]
+    pub harsh: BTreeMap<String, u32>,
+}
+
+/// `package.status`: a code competition's package state (`code: None` for other competitions).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PackageStatus {
+    pub slug: String,
+    /// The Code Requirements contract (`Comp.code`, with `quotes`).
+    #[serde(default)]
+    pub code: Option<Value>,
+    /// Contract problems (missing quotes, internet on, unknown hidden rows, ...).
+    #[serde(default)]
+    pub problems: Vec<String>,
+    /// Newest first.
+    pub jobs: Vec<PackageJob>,
+    pub submissions: Vec<PackageSubmission>,
+    pub governor: PackageGovernor,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CvEpoch {
+    pub epoch: u32,
+    #[serde(default)]
+    pub split_sha: Option<String>,
+    #[serde(default)]
+    pub scheme: Option<String>,
+    /// When its split was made.
+    #[serde(default)]
+    pub ts: Option<String>,
+    #[serde(default)]
+    pub holdout_rows: Option<u64>,
+    #[serde(default)]
+    pub experiments: u32,
+    #[serde(default)]
+    pub current: bool,
+}
+
+/// `cv.status`: the CV scheme in force, its split epochs and any pending change.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CvStatus {
+    pub slug: String,
+    /// The scheme spec (`Comp.cv`, else the default): scheme, time_col, group_col, gap, ...
+    pub scheme: Value,
+    /// Whether `scheme` was set explicitly (else the default for the task).
+    pub explicit: bool,
+    pub epoch: u32,
+    pub epochs: Vec<CvEpoch>,
+    /// Probe's adversarial validation AUC (train vs test) and the mimic scores per candidate.
+    #[serde(default)]
+    pub adversarial_auc: Option<f64>,
+    #[serde(default)]
+    pub mimic: BTreeMap<String, f64>,
+    /// An approved change waiting for the lanes to drain.
+    #[serde(default)]
+    pub pending: Option<Value>,
+    #[serde(default)]
+    pub pending_gate: Option<String>,
+    /// An open `cv_change` gate (never auto-applies): `{id, summary, from, to, why, by}`.
+    #[serde(default)]
+    pub proposed: Option<Value>,
+    pub draining: bool,
+}
+
+// =============================================================================================
 // Transcripts, runs, events log
 // =============================================================================================
 
@@ -1507,6 +2286,13 @@ pub struct RunInfo {
     pub modified: String,
     /// Written to within the last minute.
     pub live: bool,
+    /// The first timestamp in the transcript (else the run directory's time).
+    #[serde(default)]
+    pub started: Option<String>,
+    /// When the run ended (its `result` line was written); None while it runs or if it died
+    /// without one (then `modified` is the last sign of life).
+    #[serde(default)]
+    pub ended: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1517,7 +2303,16 @@ pub struct RunsList {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptParams {
     pub slug: String,
+    /// The run (`e0004/r1`, `strategist-…`). Empty or `latest`: the newest run matching `exp`
+    /// and/or `role`.
+    #[serde(default)]
     pub run: String,
+    /// Run selector: the newest run of this experiment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<String>,
+    /// Run selector: the newest run of this role (experimenter | strategist | auditor | ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     /// Read forward from this byte offset (default 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
@@ -1535,6 +2330,8 @@ pub struct TranscriptItem {
     pub id: String,
     /// Byte offset of the line it came from.
     pub offset: u64,
+    /// When it was written: the stream-json line's `timestamp`; lines without one (init,
+    /// result, ...) take the nearest earlier one (else the next one, else the run's start).
     #[serde(default)]
     pub ts: Option<String>,
     #[serde(flatten)]
@@ -2043,6 +2840,9 @@ pub struct SecretsStatus {
     /// kaggle.json; `detail` holds the username.
     pub kaggle: SecretInfo,
     pub slack: SlackSettings,
+    /// Optional Semantic Scholar API key (research lane); unset = the shared unauthenticated pool.
+    #[serde(default)]
+    pub semantic_scholar: SecretInfo,
 }
 
 /// Names `secrets.set` takes.
@@ -2053,6 +2853,8 @@ pub mod secret_names {
     pub const SLACK_APP: &str = "slack_app";
     /// The contents of kaggle.json (`{"username": ..., "key": ...}`).
     pub const KAGGLE_JSON: &str = "kaggle_json";
+    /// A Semantic Scholar API key (optional; empty clears it).
+    pub const SEMANTIC_SCHOLAR: &str = "semantic_scholar";
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2077,6 +2879,54 @@ pub struct SlackConfigParams {
     pub quiet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest_time: Option<String>,
+}
+
+/// Desktop notification level (`notify.settings.*`). Slack keeps its own levels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DesktopNotify {
+    /// Only what needs you.
+    #[serde(rename = "pings")]
+    Pings,
+    /// Pings and posts (champion, leaderboard score, plan applied, phase change).
+    #[default]
+    #[serde(rename = "pings+posts")]
+    PingsPosts,
+    #[serde(rename = "off")]
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotifySound {
+    #[serde(rename = "off")]
+    Off,
+    #[default]
+    #[serde(rename = "soft")]
+    Soft,
+}
+
+/// `notify.settings.get|set`. Quiet hours are shared with Slack: posts are held (Slack) or
+/// dropped (desktop) inside them; pings always get through.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NotifySettings {
+    pub desktop: DesktopNotify,
+    pub sound: NotifySound,
+    /// "22:00-07:00"; None = no quiet hours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet: Option<String>,
+    pub rev: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NotifySettingsSetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<DesktopNotify>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<NotifySound>,
+    /// "22:00-07:00", or "none" / "" to clear.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet: Option<String>,
+    #[serde(flatten)]
+    pub m: Mutation,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

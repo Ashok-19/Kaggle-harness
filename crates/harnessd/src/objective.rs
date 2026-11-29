@@ -1076,7 +1076,7 @@ pub async fn push_reverify_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, task: &str,
     let k = kg.push_timed(&spec, &job.join("push"), VERIFY_KERNEL_TIMEOUT).await?;
     let _ = std::fs::remove_file(job.join("push").join("main.py"));
     store::save_json(&job.join("reverify.json"), &json!({"kernel_ref": k, "shas": recs.iter().map(|r| r.sha256.clone()).collect::<Vec<_>>()}))?;
-    store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_reverify/{task}"), mode: "reverify".into(), kernel_ref: k.clone(), idea_id: None, status: PendingStatus::Pending, ok: None, score: None, note: None })?;
+    store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_reverify/{task}"), mode: "reverify".into(), kernel_ref: k.clone(), idea_id: None, status: PendingStatus::Pending, ok: None, score: None, note: None, accel: None, timeout_s: None })?;
     ops::event(ws, "reverify_kernel", json!({"task": task, "kernel_ref": k, "artifacts": recs.len()}))?;
     Ok(k)
 }
@@ -1094,7 +1094,7 @@ pub async fn collect_reverify(ws: &Ws, comp: &Comp, kg: &Kaggle, task: &str, blo
     let _ = std::fs::remove_dir_all(&out);
     let jo = kg.collect(&kref, &out, VERIFY_KERNEL_TIMEOUT, &["hk_verify.json"]).await?;
     let res = crate::kernel::parse_result(&jo.log_text).context("re-verify kernel printed no HK_RESULT")?;
-    let mark = |ok: bool| store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_reverify/{task}"), mode: "reverify".into(), kernel_ref: kref.clone(), idea_id: None, status: PendingStatus::Done, ok: Some(ok), score: None, note: None });
+    let mark = |ok: bool| store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_reverify/{task}"), mode: "reverify".into(), kernel_ref: kref.clone(), idea_id: None, status: PendingStatus::Done, ok: Some(ok), score: None, note: None, accel: None, timeout_s: None });
     if !res.ok {
         mark(false)?;
         bail!("re-verify kernel {kref} failed: {}", store::tail(&res.error.unwrap_or_default(), 1500));
@@ -1658,7 +1658,7 @@ pub async fn push_ingest_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, snaps: &[Publ
     let job = ws.jobs_dir().join("_ingest").join(&what);
     let k = kg.push_timed(&spec, &job.join("build"), VERIFY_KERNEL_TIMEOUT).await?;
     store::save_json(&job.join("sources.json"), &json!({"kernel_ref": k, "sources": snaps, "tasks": tasks, "verify_tasks": verify_tasks}))?;
-    store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_ingest/{what}"), mode: "ingest".into(), kernel_ref: k.clone(), idea_id: None, status: PendingStatus::Pending, ok: None, score: None, note: None })?;
+    store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_ingest/{what}"), mode: "ingest".into(), kernel_ref: k.clone(), idea_id: None, status: PendingStatus::Pending, ok: None, score: None, note: None, accel: None, timeout_s: None })?;
     ops::event(ws, "ingest_kernel", json!({"kernel_ref": k, "sources": refs}))?;
     Ok(k)
 }
@@ -1688,7 +1688,7 @@ pub async fn collect_ingest(ws: &Ws, comp: &Comp, kg: &Kaggle, job_name: &str, b
     let o2 = kg.collect(&kref, &out, VERIFY_KERNEL_TIMEOUT, &[]).await?;
     let (_, _files) = kg.output_matching(&kref, &out, &pat).await?;
     let res = crate::kernel::parse_result(&o2.log_text).context("ingest kernel printed no HK_RESULT")?;
-    let mark = |status: PendingStatus, ok: bool| store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_ingest/{job_name}"), mode: "ingest".into(), kernel_ref: kref.clone(), idea_id: None, status, ok: Some(ok), score: None, note: None });
+    let mark = |status: PendingStatus, ok: bool| store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_ingest/{job_name}"), mode: "ingest".into(), kernel_ref: kref.clone(), idea_id: None, status, ok: Some(ok), score: None, note: None, accel: None, timeout_s: None });
     if !res.ok || o2.status != KStatus::Complete {
         mark(PendingStatus::Done, false)?;
         bail!("ingest kernel {kref} failed: {}", store::tail(&res.error.unwrap_or_default(), 1500));

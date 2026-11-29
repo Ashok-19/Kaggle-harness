@@ -1,0 +1,12 @@
+{
+  "default": {
+    "cpus": 4.0,
+    "memory_gb": 4.0,
+    "gpu": true,
+    "gpu_mem_mb": 3072,
+    "tasks": 512,
+    "work_disk_gb": 2.0,
+    "tmp_mb": 1024
+  },
+  "windows": []
+}

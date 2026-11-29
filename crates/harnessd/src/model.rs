@@ -139,6 +139,23 @@ pub struct Comp {
     /// exact_objective competitions: the pinned evaluator, tasks and verification settings.
     #[serde(default)]
     pub objective: Option<ObjectiveCfg>,
+    // ---- docs/mechanics.md (GPU runs, code competitions, time/group CV, lanes) ----
+    /// The CV scheme, confirmed at kickoff; changed only through a `cv_change` gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cv: Option<crate::cv::CvSpec>,
+    /// Kaggle GPU hours a week this competition may use (0 = CPU only).
+    #[serde(default)]
+    pub gpu_hours_week: f64,
+    /// Code competitions: the Code Requirements contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<crate::package::CodeCfg>,
+    /// Experiment lanes (at most 1 of them on GPU).
+    #[serde(default = "default_lanes")]
+    pub lanes: u32,
+}
+
+fn default_lanes() -> u32 {
+    2
 }
 
 /// Pinned at onboarding (`hk comp new --scorer exact_objective --evaluator <name>`).
@@ -260,6 +277,10 @@ impl Default for Comp {
             allowed_sources: vec![],
             public_code_policy: None,
             objective: None,
+            cv: None,
+            gpu_hours_week: 0.0,
+            code: None,
+            lanes: default_lanes(),
         }
     }
 }
@@ -618,6 +639,9 @@ pub struct IdeaDraft {
     /// Source references (paper, writeup, exp id).
     #[serde(default)]
     pub refs: Vec<String>,
+    /// Research-lane fields of a `Research` idea (lever, GPU hours, ablation plan, paper...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub research: Option<crate::research::IdeaMeta>,
 }
 
 /// Append-only; the latest row per id wins.
@@ -646,6 +670,9 @@ pub struct Tombstone {
     /// Retired (a user `avoid` direction that was retired or edited). Ignored by the gate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retired: bool,
+    /// Research lane: the failed method's paper, measured Δ with CI, and its scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<crate::research::TombScope>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -727,6 +754,12 @@ pub struct PendingRec {
     pub score: Option<f64>,
     #[serde(default)]
     pub note: Option<String>,
+    /// docs/mechanics.md: the accelerator ("Cpu", "T4x2", "pool:<flag>") and kernel timeout, so a
+    /// restarted harness can rebuild the session governor's held sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<u64>,
 }
 
 /// Harness-side facts about an experiment in progress (`jobs/<exp>/meta.json`), so a restarted

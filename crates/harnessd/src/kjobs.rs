@@ -23,11 +23,39 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Kernel accelerators. P100 was retired by Kaggle on 15 Sep 2026 (it silently runs on T4×2), so
+/// it is not offered. `Pool` is a competition-only accelerator (its `--accelerator` flag, quoted
+/// from the Code Requirements page); `gpu::choose_accel` gives it only to that competition's
+/// package kernels.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Accel {
     Cpu,
     T4x2,
-    P100,
+    Pool(String),
+}
+
+impl Accel {
+    pub fn is_gpu(&self) -> bool {
+        *self != Accel::Cpu
+    }
+    /// Stored in pending rows and job records ("Cpu", "T4x2", "pool:<flag>").
+    pub fn label(&self) -> String {
+        match self {
+            Accel::Cpu => "Cpu".into(),
+            Accel::T4x2 => "T4x2".into(),
+            Accel::Pool(f) => format!("pool:{f}"),
+        }
+    }
+    pub fn from_label(s: &str) -> Option<Accel> {
+        match s {
+            "Cpu" | "cpu" => Some(Accel::Cpu),
+            "T4x2" | "t4x2" | "gpu" | "GPU" => Some(Accel::T4x2),
+            _ => s.strip_prefix("pool:").filter(|f| !f.is_empty()).map(|f| Accel::Pool(f.into())),
+        }
+    }
+    pub fn session_kind(&self) -> crate::sessions::Kind {
+        if self.is_gpu() { crate::sessions::Kind::Gpu } else { crate::sessions::Kind::Cpu }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -93,6 +121,9 @@ pub enum FailClass {
 pub enum KError {
     Transient(String),
     Permanent(String),
+    /// Kaggle refused the push for capacity (too many sessions, GPU quota used up): requeue,
+    /// never count it as a failure of the experiment.
+    Capacity(String),
 }
 
 impl std::fmt::Display for KError {
@@ -100,6 +131,7 @@ impl std::fmt::Display for KError {
         match self {
             KError::Transient(m) => write!(f, "transient kaggle CLI error: {m}"),
             KError::Permanent(m) => write!(f, "kaggle CLI error: {m}"),
+            KError::Capacity(m) => write!(f, "kaggle capacity refusal: {m}"),
         }
     }
 }
@@ -108,6 +140,32 @@ impl std::error::Error for KError {}
 /// Is this error a transient CLI problem (never a statement about the kernel itself)?
 pub fn is_transient_err(e: &anyhow::Error) -> bool {
     matches!(e.downcast_ref::<KError>(), Some(KError::Transient(_)))
+}
+
+/// A capacity refusal (requeue, never a failure): too many sessions, or GPU quota used up.
+pub fn is_capacity_err(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<KError>(), Some(KError::Capacity(_)))
+}
+
+/// Does push output say Kaggle refused for capacity? `Some(true)` = too many concurrent
+/// sessions (the governor lowers its cap), `Some(false)` = quota exhausted. Pure.
+pub fn capacity_refusal(text: &str) -> Option<bool> {
+    let l = text.to_lowercase();
+    let sessions = ["too many sessions", "concurrent session", "maximum number of sessions", "session count", "maximum batch", "too many running", "maximum number of running"];
+    if sessions.iter().any(|m| l.contains(m)) {
+        return Some(true);
+    }
+    let quota = ["quota exceeded", "exceeded your weekly", "out of gpu quota", "no gpu quota", "gpu quota", "accelerator quota", "insufficient quota"];
+    if quota.iter().any(|m| l.contains(m)) {
+        return Some(false);
+    }
+    None
+}
+
+/// "Kernel version 3 successfully pushed" → 3. Pure.
+pub fn parse_push_version(text: &str) -> Option<u32> {
+    let re = Regex::new(r"(?i)\bversion\s+(\d+)\b").unwrap();
+    re.captures(text).and_then(|c| c.get(1)).and_then(|m| m.as_str().parse().ok())
 }
 
 /// Classify CLI failure output (stdout+stderr combined). Pure.
@@ -207,6 +265,8 @@ pub fn check_allowed(args: &[&str]) -> Result<()> {
         },
         "search" => true,
         "quota" => true,
+        // Research lane, read-only: `forums topics list --category competition_write_ups` only.
+        "forums" => a1 == "topics" && args.get(2).copied() == Some("list") && args.windows(2).any(|w| w[0] == "--category" && w[1] == "competition_write_ups"),
         _ => false,
     };
     if !ok {
@@ -340,7 +400,7 @@ pub fn tail(s: &str, max: usize) -> String {
 
 /// Generate `kernel-metadata.json` content. Always private.
 pub fn build_metadata(user: &str, spec: &JobSpec) -> Value {
-    let gpu = spec.accel != Accel::Cpu;
+    let gpu = spec.accel.is_gpu();
     let mut m = json!({
         "id": format!("{user}/{}", spec.slug),
         "title": spec.slug,
@@ -361,11 +421,11 @@ pub fn build_metadata(user: &str, spec: &JobSpec) -> Value {
     m
 }
 
-fn accel_flag(a: Accel) -> Option<&'static str> {
+pub fn accel_flag(a: &Accel) -> Option<String> {
     match a {
         Accel::Cpu => None,
-        Accel::T4x2 => Some("NvidiaTeslaT4"),
-        Accel::P100 => Some("NvidiaTeslaP100"),
+        Accel::T4x2 => Some("NvidiaTeslaT4".into()),
+        Accel::Pool(f) => Some(f.clone()),
     }
 }
 
@@ -482,97 +542,14 @@ enum Retry {
     SafeOnly,
 }
 
-// ---------- the shared session governor ----------
+// ---------- the shared session governor (sessions.rs: lock files across processes) ----------
 
-/// Caps concurrent Kaggle kernel sessions per process (GPU <= 2, CPU <= N), across every
-/// competition. A session is taken (FIFO) before a push and held under the kernel ref until the
-/// kernel is seen terminal, collected, or its timeout passes.
-pub struct Governor {
-    gpu: Arc<Semaphore>,
-    cpu: Arc<Semaphore>,
-    pub gpu_cap: usize,
-    pub cpu_cap: usize,
-    held: Mutex<HashMap<String, (tokio::sync::OwnedSemaphorePermit, Accel, Instant)>>,
-}
-
-/// A session taken but not yet registered under a kernel ref (dropping it gives it back).
-pub struct Session {
-    permit: tokio::sync::OwnedSemaphorePermit,
-    accel: Accel,
-}
-
-impl Governor {
-    pub fn new(gpu_cap: usize, cpu_cap: usize) -> Governor {
-        Governor {
-            gpu: Arc::new(Semaphore::new(gpu_cap)),
-            cpu: Arc::new(Semaphore::new(cpu_cap)),
-            gpu_cap,
-            cpu_cap,
-            held: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn sem(&self, a: Accel) -> &Arc<Semaphore> {
-        if a == Accel::Cpu { &self.cpu } else { &self.gpu }
-    }
-
-    /// Wait (FIFO) for a session of this kind.
-    pub async fn acquire(&self, accel: Accel) -> Session {
-        self.expire();
-        let permit = self.sem(accel).clone().acquire_owned().await.expect("governor semaphore closed");
-        Session { permit, accel }
-    }
-
-    /// Hold the session under `kref` until `release(kref)` or `ttl`.
-    pub fn hold(&self, kref: &str, s: Session, ttl: Duration) {
-        self.held.lock().unwrap().insert(kref.to_string(), (s.permit, s.accel, Instant::now() + ttl));
-    }
-
-    pub fn release(&self, kref: &str) -> bool {
-        self.held.lock().unwrap().remove(kref).is_some()
-    }
-
-    /// Drop sessions past their ttl (a kernel nobody collected).
-    pub fn expire(&self) {
-        let now = Instant::now();
-        self.held.lock().unwrap().retain(|_, v| v.2 > now);
-    }
-
-    /// (gpu in use, cpu in use).
-    pub fn in_use(&self) -> (usize, usize) {
-        (self.gpu_cap - self.gpu.available_permits(), self.cpu_cap - self.cpu.available_permits())
-    }
-
-    pub fn held_refs(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.held.lock().unwrap().keys().cloned().collect();
-        v.sort();
-        v
-    }
-}
-
-fn env_usize(k: &str, d: usize) -> usize {
-    std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).filter(|n: &usize| *n > 0).unwrap_or(d)
-}
-
-/// The process-wide governor.
-pub fn governor() -> &'static Governor {
-    static G: std::sync::OnceLock<Governor> = std::sync::OnceLock::new();
-    G.get_or_init(|| Governor::new(env_usize("HK_KAGGLE_GPU_SESSIONS", 2), env_usize("HK_KAGGLE_CPU_SESSIONS", 4)))
-}
+pub use crate::sessions::{governor, Governor};
 
 /// The process-wide CLI-call semaphore.
 fn call_sem() -> Arc<Semaphore> {
     static S: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
     S.get_or_init(|| Arc::new(Semaphore::new(4))).clone()
-}
-
-/// Releases a kernel's session when a collect ends, however it ends.
-struct ReleaseOnDrop<'a>(&'a str);
-
-impl Drop for ReleaseOnDrop<'_> {
-    fn drop(&mut self) {
-        governor().release(self.0);
-    }
 }
 
 struct ExecOut {
@@ -587,6 +564,10 @@ pub struct Kaggle {
     call_timeout: Duration,
     backoff: Vec<Duration>,
     images: Mutex<HashMap<String, String>>,
+    /// Kernel version of the latest push per kernel ref (for `competitions submit -k -v`).
+    versions: Mutex<HashMap<String, u32>>,
+    /// Tests: a private session governor instead of the process-wide one.
+    gov: Option<&'static Governor>,
 }
 
 impl Kaggle {
@@ -611,7 +592,25 @@ impl Kaggle {
             call_timeout: Duration::from_secs(180),
             backoff: parse_schedule("HK_RETRY_SCHEDULE", &[5, 15, 45, 120, 120]),
             images: Mutex::new(HashMap::new()),
+            versions: Mutex::new(HashMap::new()),
+            gov: None,
         }
+    }
+
+    /// Tests: use this governor (e.g. one over a temp dir) instead of the shared one.
+    #[allow(dead_code)]
+    pub(crate) fn with_governor(mut self, g: &'static Governor) -> Self {
+        self.gov = Some(g);
+        self
+    }
+
+    pub fn gov(&self) -> &'static Governor {
+        self.gov.unwrap_or_else(governor)
+    }
+
+    /// Kernel version recorded at the latest push of `kref` in this process.
+    pub fn pushed_version(&self, kref: &str) -> Option<u32> {
+        self.versions.lock().unwrap().get(kref).copied()
     }
 
     pub fn username(&self) -> &str {
@@ -639,7 +638,11 @@ impl Kaggle {
             };
             let (class, text) = match &err {
                 KError::Transient(t) => (FailClass::Transient, t.clone()),
-                KError::Permanent(t) => (FailClass::Permanent, t.clone()),
+                KError::Permanent(t) | KError::Capacity(t) => (FailClass::Permanent, t.clone()),
+            };
+            let class = match &err {
+                KError::Capacity(_) => FailClass::Permanent,
+                _ => class,
             };
             let retriable = class == FailClass::Transient
                 && (retry == Retry::Always || definitely_unprocessed(&text));
@@ -683,36 +686,58 @@ impl Kaggle {
 
     /// Like `push`, also returning the docker image digest seen in the read-back.
     pub async fn push_with_image(&self, spec: &JobSpec, build_dir: &Path) -> Result<(String, Option<String>)> {
-        self.push_inner(spec, build_dir, None).await
+        self.push_inner(spec, build_dir, None).await.map(|(k, i, _)| (k, i))
     }
 
-    async fn push_inner(&self, spec: &JobSpec, build_dir: &Path, kernel_timeout: Option<u64>) -> Result<(String, Option<String>)> {
+    async fn push_inner(&self, spec: &JobSpec, build_dir: &Path, kernel_timeout: Option<u64>) -> Result<(String, Option<String>, Option<u32>)> {
         validate_slug(&spec.slug)?;
         std::fs::create_dir_all(build_dir)?;
         std::fs::write(build_dir.join("main.py"), &spec.code)?;
         let meta = build_metadata(&self.username, spec);
         std::fs::write(build_dir.join("kernel-metadata.json"), serde_json::to_string_pretty(&meta)?)?;
         let kref = format!("{}/{}", self.username, spec.slug);
-        // A session of the shared governor, before anything reaches Kaggle.
-        let session = governor().acquire(spec.accel).await;
+        // A session of the shared (cross-process) governor, before anything reaches Kaggle.
+        let comp = spec.competition_sources.first().cloned().unwrap_or_else(|| spec.slug.clone());
+        let kind = spec.accel.session_kind();
+        let session = self.gov().acquire(kind, &comp).await;
 
         let dir = build_dir.to_string_lossy().to_string();
         let mut args: Vec<String> = vec!["kernels".into(), "push".into(), "-p".into(), dir];
-        if let Some(a) = accel_flag(spec.accel) {
+        if let Some(a) = accel_flag(&spec.accel) {
             args.push("--accelerator".into());
-            args.push(a.into());
+            args.push(a);
         }
         if let Some(t) = kernel_timeout {
             args.push("-t".into());
             args.push(t.max(60).to_string());
         }
         let argv: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        let out = self.exec_with(&argv, Duration::from_secs(600), Retry::SafeOnly).await?;
+        let out = match self.exec_with(&argv, Duration::from_secs(600), Retry::SafeOnly).await {
+            Ok(o) => o,
+            Err(e) => {
+                let text = format!("{e:#}");
+                if let Some(sessions) = capacity_refusal(&text) {
+                    if sessions {
+                        let cap = self.gov().note_too_many(kind).unwrap_or(0);
+                        eprintln!("kaggle: too many sessions; {} cap lowered to {cap} for an hour", kind.as_str());
+                    }
+                    return Err(KError::Capacity(tail(&text, 400)).into());
+                }
+                return Err(e);
+            }
+        };
         let text = format!("{}\n{}", out.stdout, out.stderr);
         let lt = text.to_lowercase();
+        if let Some(sessions) = capacity_refusal(&text) {
+            if sessions {
+                let _ = self.gov().note_too_many(kind);
+            }
+            return Err(KError::Capacity(tail(text.trim(), 400)).into());
+        }
         if lt.contains("push error") || lt.contains("invalid") && lt.contains("error") {
             bail!("kaggle push rejected: {}", tail(text.trim(), 500));
         }
+        let version = parse_push_version(&text);
 
         // Read back and verify privacy. The kernel can take a moment to become visible.
         let tmp = std::env::temp_dir().join(format!("hk-kjobs-pull-{}", uuid::Uuid::new_v4()));
@@ -739,6 +764,9 @@ impl Kaggle {
             }
         }
         let _ = std::fs::remove_dir_all(&tmp);
+        // The kernel exists on Kaggle from here on: hold its session whatever the read-back says.
+        let ttl = Duration::from_secs(kernel_timeout.unwrap_or(12 * 3600) + 3600);
+        self.gov().hold(&kref, session, ttl);
         let mb = meta_back.ok_or_else(|| anyhow!("could not read back pushed kernel {kref}: {}", last.map(|e| e.to_string()).unwrap_or_default()))?;
         if mb.get("is_private").and_then(|p| p.as_bool()) != Some(true) {
             bail!("SAFETY: kernel {kref} is NOT private after push (is_private={:?}); refusing to continue. Fix visibility manually on kaggle.com.", mb.get("is_private"));
@@ -747,10 +775,36 @@ impl Kaggle {
         if let Some(i) = &image {
             self.images.lock().unwrap().insert(kref.clone(), i.clone());
         }
-        // Kaggle's hard limit is 12 h; a kernel nobody collects frees its session after that.
-        let ttl = Duration::from_secs(kernel_timeout.unwrap_or(12 * 3600) + 3600);
-        governor().hold(&kref, session, ttl);
-        Ok((kref, image))
+        if let Some(v) = version {
+            self.versions.lock().unwrap().insert(kref.clone(), v);
+        }
+        Ok((kref, image, version))
+    }
+
+    /// SHA-256 of the code currently saved on Kaggle for `kref` (None if the kernel doesn't
+    /// exist or has no script). Used after an unclear push error: was our code pushed after all?
+    pub async fn pushed_code_sha(&self, kref: &str) -> Result<Option<String>> {
+        let tmp = std::env::temp_dir().join(format!("hk-kjobs-chk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp)?;
+        let tmps = tmp.to_string_lossy().to_string();
+        let r = self.exec(&["kernels", "pull", kref, "-p", &tmps]).await;
+        let out = match r {
+            Ok(_) => {
+                let mut sha = None;
+                for e in std::fs::read_dir(&tmp)?.flatten() {
+                    let p = e.path();
+                    if p.extension().and_then(|x| x.to_str()) == Some("py") {
+                        sha = Some(crate::store::sha256_hex(&std::fs::read(&p)?));
+                        break;
+                    }
+                }
+                Ok(sha)
+            }
+            Err(e) if is_transient_err(&e) => Err(e),
+            Err(_) => Ok(None),
+        };
+        let _ = std::fs::remove_dir_all(&tmp);
+        out
     }
 
     /// Single status query. A transient CLI problem is an `Err` (see `is_transient_err`), never `Error`.
@@ -760,7 +814,7 @@ impl Kaggle {
         match parse_status(&text) {
             Some(s) => {
                 if s.is_terminal() {
-                    governor().release(kernel_ref);
+                    self.gov().release(kernel_ref);
                 }
                 Ok(s)
             }
@@ -783,6 +837,8 @@ impl Kaggle {
             i += 1;
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
+                // Pushed with `-t` of at most this timeout: Kaggle has stopped it by now.
+                self.gov().release(kernel_ref);
                 bail!("timed out after {timeout:?} waiting for {kernel_ref}");
             }
             tokio::time::sleep(step.min(remaining)).await;
@@ -891,9 +947,16 @@ impl Kaggle {
         Ok(self.push_inner(spec, build_dir, Some(timeout.as_secs())).await?.0)
     }
 
+    /// `push_timed` that also returns the kernel version (None when the CLI didn't print it).
+    pub async fn push_timed_versioned(&self, spec: &JobSpec, build_dir: &Path, timeout: Duration) -> Result<(String, Option<u32>)> {
+        let (k, _, v) = self.push_inner(spec, build_dir, Some(timeout.as_secs())).await?;
+        Ok((k, v))
+    }
+
     /// wait + output for an already pushed kernel (also used to re-attach after a restart).
+    /// The session is released when the kernel is seen terminal (in `status`), never on a CLI
+    /// error while it may still run.
     pub async fn collect(&self, kref: &str, out_dir: &Path, timeout: Duration, allow: &[&str]) -> Result<JobOutcome> {
-        let _release = ReleaseOnDrop(kref);
         let t0 = Instant::now();
         // Already finished (e.g. it completed while the harness was down): no initial sleep.
         let status = match self.status(kref).await {
@@ -917,9 +980,7 @@ impl Kaggle {
     /// push + wait + output.
     pub async fn run(&self, spec: &JobSpec, build_dir: &Path, out_dir: &Path, timeout: Duration, allow: &[&str]) -> Result<JobOutcome> {
         let t0 = Instant::now();
-        let (kref, _img) = self.push_inner(spec, build_dir, Some(timeout.as_secs())).await?;
-        let held = kref.clone();
-        let _release = ReleaseOnDrop(&held);
+        let (kref, _img, _v) = self.push_inner(spec, build_dir, Some(timeout.as_secs())).await?;
         let status = self.wait(&kref, timeout.saturating_sub(t0.elapsed())).await?;
         let (log_text, files) = self.output(&kref, out_dir, allow).await?;
         Ok(JobOutcome {
@@ -958,6 +1019,19 @@ impl Kaggle {
         let out = self
             .exec_with(&["competitions", "submit", competition, "-f", &f, "-m", message], Duration::from_secs(300), Retry::SafeOnly)
             .await?;
+        let text = format!("{}\n{}", out.stdout, out.stderr).to_lowercase();
+        if text.contains("could not submit") || text.contains("submission failed") {
+            bail!("submit rejected: {}", tail(text.trim(), 300));
+        }
+        Ok(())
+    }
+
+    /// Code competitions: submit a kernel version's output file (`-k user/slug -v N -f file`).
+    /// Never `--wait`: the harness polls `competitions submissions` itself.
+    pub async fn submit_code(&self, competition: &str, kref: &str, version: u32, file: &str, message: &str) -> Result<()> {
+        let args = crate::package::submit_args(competition, kref, version, file, message);
+        let argv: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let out = self.exec_with(&argv, Duration::from_secs(300), Retry::SafeOnly).await?;
         let text = format!("{}\n{}", out.stdout, out.stderr).to_lowercase();
         if text.contains("could not submit") || text.contains("submission failed") {
             bail!("submit rejected: {}", tail(text.trim(), 300));
@@ -1327,6 +1401,32 @@ impl Kaggle {
         }
         Ok(s.trim_end().to_string())
     }
+
+    // ---- research lane (read-only) ----
+
+    /// Kaggle-wide search of competition write-ups: id | title | votes | comments | date.
+    pub async fn writeups_search(&self, terms: &str) -> Result<String> {
+        let out = self
+            .exec(&["forums", "topics", "list", "--category", "competition_write_ups", "-s", terms, "--sort-by", "relevance", "--page-size", "15", "--format", "json"])
+            .await?;
+        let arr = json_array(&out, "writeups")?;
+        let mut s = format!("write-ups matching '{}': id | title | votes | comments | date (read one with kind=writeup)\n", clip(terms, 80));
+        for t in arr.iter().take(15) {
+            s.push_str(&format!("{} | {} | {} | {} | {}\n", jstr(t, "id"), clip(&jstr(t, "title"), 100), jnum(t, "votes"), jnum(t, "commentCount"), day(&jstr(t, "postDate"))));
+        }
+        if arr.is_empty() {
+            s.push_str("(no write-ups)\n");
+        }
+        Ok(s.trim_end().to_string())
+    }
+
+    /// One write-up topic by id (any competition), bounded like `topic_show`.
+    pub async fn writeup_show(&self, id: u64) -> Result<String> {
+        let ids = id.to_string();
+        let out = self.exec(&["competitions", "topics", "show", &ids, "--format", "json"]).await?;
+        let v = parse_json_output(&out.stdout)?.ok_or_else(|| anyhow!("writeup: no JSON in CLI output"))?;
+        Ok(format_topic(&v))
+    }
 }
 
 fn read_pulled_source(dir: &Path) -> Result<String> {
@@ -1640,6 +1740,10 @@ mod tests {
         assert!(check_allowed(&["competitions", "topics", "list", "titanic", "-s", "hot"]).is_ok());
         assert!(check_allowed(&["competitions", "topics", "show", "titanic", "1"]).is_ok());
         assert!(check_allowed(&["competitions", "topics", "create", "titanic"]).is_err());
+        assert!(check_allowed(&["forums", "topics", "list", "--category", "competition_write_ups", "-s", "1st place"]).is_ok());
+        assert!(check_allowed(&["forums", "topics", "list", "-s", "x"]).is_err(), "write-ups category only");
+        assert!(check_allowed(&["forums", "topics", "list", "--category", "forums"]).is_err());
+        assert!(check_allowed(&["forums", "list"]).is_err());
         assert!(check_allowed(&["competitions", "pages", "titanic", "list", "titanic", "--content"]).is_ok());
         assert!(check_allowed(&["competitions", "pages", "titanic", "create", "titanic"]).is_err());
         assert!(check_allowed(&["competitions", "pages", "titanic", "delete"]).is_err());
@@ -1697,38 +1801,64 @@ mod tests {
         assert!(valid_kernel_ref("a-b/c_d.e") && !valid_kernel_ref("a/b/c") && !valid_kernel_ref("a") && !valid_kernel_ref("/b") && !valid_kernel_ref("-a/b"));
     }
 
+    #[test]
+    fn accelerators_no_p100() {
+        assert_eq!(accel_flag(&Accel::T4x2).as_deref(), Some("NvidiaTeslaT4"));
+        assert_eq!(accel_flag(&Accel::Cpu), None);
+        assert_eq!(accel_flag(&Accel::Pool("NvidiaH100".into())).as_deref(), Some("NvidiaH100"));
+        for a in [Accel::Cpu, Accel::T4x2, Accel::Pool("NvidiaL4".into())] {
+            assert_eq!(Accel::from_label(&a.label()), Some(a.clone()));
+        }
+        assert_eq!(Accel::from_label("P100"), None, "retired 15 Sep 2026");
+        assert!(!Accel::Cpu.is_gpu() && Accel::T4x2.is_gpu());
+        assert_eq!(Accel::T4x2.session_kind(), crate::sessions::Kind::Gpu);
+    }
+
+    #[test]
+    fn capacity_and_version_parsing() {
+        assert_eq!(capacity_refusal("Maximum batch GPU session count of 2 reached."), Some(true));
+        assert_eq!(capacity_refusal("400 Client Error: too many sessions running"), Some(true));
+        assert_eq!(capacity_refusal("You have exceeded your weekly GPU quota"), Some(false));
+        assert_eq!(capacity_refusal("404 Not Found"), None);
+        assert_eq!(parse_push_version("Kernel version 7 successfully pushed.  Please check progress at https://x"), Some(7));
+        assert_eq!(parse_push_version("pushed"), None);
+    }
+
     #[tokio::test]
-    async fn governor_caps_sessions_across_competitions() {
-        let g = Arc::new(Governor::new(2, 1));
-        // Two competitions push GPU kernels: the first two get sessions, the third waits.
-        let a = g.acquire(Accel::T4x2).await;
-        g.hold("u/hk-comp-a-e0001-full", a, Duration::from_secs(3600));
-        let b = g.acquire(Accel::P100).await;
-        g.hold("u/hk-comp-b-e0001-full", b, Duration::from_secs(3600));
-        assert_eq!(g.in_use(), (2, 0));
-        let g2 = g.clone();
-        let third = tokio::spawn(async move {
-            let s = g2.acquire(Accel::T4x2).await;
-            g2.hold("u/hk-comp-c-e0001-full", s, Duration::from_secs(3600));
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!third.is_finished(), "a third GPU session must wait");
-        // CPU sessions are capped separately.
-        let c = g.acquire(Accel::Cpu).await;
-        assert_eq!(g.in_use(), (2, 1));
-        assert!(tokio::time::timeout(Duration::from_millis(100), g.acquire(Accel::Cpu)).await.is_err());
-        drop(c);
-        assert!(tokio::time::timeout(Duration::from_millis(500), g.acquire(Accel::Cpu)).await.is_ok());
-        // Competition a's kernel finishes: c gets the session.
-        assert!(g.release("u/hk-comp-a-e0001-full"));
-        tokio::time::timeout(Duration::from_secs(2), third).await.unwrap().unwrap();
-        assert_eq!(g.held_refs(), vec!["u/hk-comp-b-e0001-full".to_string(), "u/hk-comp-c-e0001-full".to_string()]);
-        // An uncollected kernel frees its session after its ttl.
-        let d = Governor::new(1, 1);
-        let s = d.acquire(Accel::T4x2).await;
-        d.hold("u/k", s, Duration::from_millis(10));
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(tokio::time::timeout(Duration::from_millis(500), d.acquire(Accel::T4x2)).await.is_ok());
+    async fn push_holds_a_session_and_capacity_errors_requeue() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let gov: &'static Governor = Box::leak(Box::new(Governor::new_in(d.path().join("sessions"), 2, 4)));
+        let script = d.path().join("fake-kaggle");
+        let mode = d.path().join("mode");
+        std::fs::write(&mode, "ok").unwrap();
+        std::fs::write(&script, format!(r#"#!/bin/sh
+M=$(cat {m})
+case "$1 $2" in
+"kernels push")
+  if [ "$M" = "busy" ]; then echo "Maximum batch GPU session count of 2 reached." >&2; exit 1; fi
+  echo "Kernel version 4 successfully pushed.  Please check progress at https://www.kaggle.com/code/u/x" ;;
+"kernels pull") echo '{{"id": "u/hk-t-e0001-f", "is_private": true}}' > "$6/kernel-metadata.json" ;;
+"kernels status") echo "$3 has status \"KernelWorkerStatus.COMPLETE\"" ;;
+*) echo "unexpected $*" >&2; exit 1 ;;
+esac
+"#, m = mode.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let k = Kaggle::with_bin("u", script.to_str().unwrap()).with_governor(gov);
+        let mut sp = spec();
+        sp.slug = "hk-t-e0001-f".into();
+        sp.dataset_sources.clear();
+        let (kref, v) = k.push_timed_versioned(&sp, &d.path().join("b"), Duration::from_secs(600)).await.unwrap();
+        assert_eq!((kref.as_str(), v), ("u/hk-t-e0001-f", Some(4)));
+        assert_eq!(k.pushed_version(&kref), Some(4));
+        assert_eq!(gov.in_use(), (1, 0), "a T4x2 kernel holds a GPU session");
+        assert_eq!(k.status(&kref).await.unwrap(), KStatus::Complete);
+        assert_eq!(gov.in_use(), (0, 0), "terminal status releases it");
+        std::fs::write(&mode, "busy").unwrap();
+        let e = k.push_timed(&sp, &d.path().join("b"), Duration::from_secs(600)).await.unwrap_err();
+        assert!(is_capacity_err(&e), "{e:#}");
+        assert_eq!(gov.effective_cap(crate::sessions::Kind::Gpu, chrono::Utc::now()), 1);
+        assert_eq!(gov.in_use(), (0, 0), "a refused push holds nothing");
     }
 
     #[test]

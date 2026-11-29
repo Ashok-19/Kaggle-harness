@@ -1,0 +1,25 @@
+{
+  "banked": true,
+  "champion": false,
+  "debug_rounds": 0,
+  "exp": "e0002",
+  "gain_vs_champion": 0.0,
+  "holdout": 0.7932960893854749,
+  "idea": "add ticket-group size and surname/family-group survival features (computed leak-free inside CV folds), keep e0001's model",
+  "log_tail": "HK_REPORT {\"cv_mean\": 0.8342657342657341, \"cv_std\": 0.017028694616460057}\n\nHK_RESULT {\"exp\": \"e0002\", \"mode\": \"full\", \"ok\": true, \"error\": null, \"holdout_score\": 0.7932960893854749, \"pred_hash\": \"d66669b8dc5f88f4d304da772ecc98d56e9c692d8b54502c187f556d6199c20d\", \"n_holdout\": 179, \"n_test\": 418, \"runtime_s\": 11.02, \"kit_sha\": \"151922ac82d220a1a7de75e983387d87c6d67b8871603708545a0ee413f8fee6\"}\n/usr/local/lib/python3.13/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\\|'\n  cells[i][c] = re.sub('\\\\\\\\\\|', '|', cell)\n/usr/local/lib/python3.13/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\\_'\n  text = re.sub(r'_', '\\_', text) # Escape underscores in display text\n[NbConvertApp] Converting notebook __script__.ipynb to html\n[NbConvertApp] Writing 335792 bytes to __results__.html\n",
+  "n_holdout": 179,
+  "n_test": 418,
+  "parent": "e0001",
+  "previous_champion": "e0001",
+  "reports": [
+    {
+      "cv_mean": 0.8342657342657341,
+      "cv_std": 0.017028694616460057
+    }
+  ],
+  "runtime_s": 11.02,
+  "smoke_holdout": 0.7877094972067039,
+  "spot_check": "local 0.793296 vs kernel 0.793296, hash ok",
+  "status": "scored",
+  "worker_notes": "e0001 plus ticket-group size (counted over train+unlabeled features, no labels), max(ticket size, family size), and surname+pclass survival encoding. The encoding is shrunk toward the prior (k=2) and computed out-of-fold on train, with full-train stats at predict time. The model is unchanged. Local-sample internal CV was 0.8471 ± 0.0133, against 0.8365 for e0001 on the same sample. Local check accuracy was 0.818, the same as e0001. The CV gain is small and noisy. I did not tune anything."
+}

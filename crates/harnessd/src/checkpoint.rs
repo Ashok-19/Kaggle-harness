@@ -23,6 +23,8 @@ use std::time::Duration;
 pub const EXPERIMENTER_CEILING: u64 = 80_000;
 pub const STRATEGIST_CEILING: u64 = 120_000;
 pub const AUDITOR_CEILING: u64 = 80_000;
+/// Researcher: peak context at most 60k (docs/research-lane.md "Budgets per run").
+pub const RESEARCHER_CEILING: u64 = 60_000;
 /// Resume only below both limits; otherwise restart fresh from a checkpoint.
 pub const RESUME_MAX_AGE: Duration = Duration::from_secs(50 * 60);
 pub const RESUME_MAX_CONTEXT: u64 = 40_000;
@@ -31,6 +33,7 @@ pub fn ceiling(role: &str) -> u64 {
     match role {
         "strategist" | "strategist_fresh" => STRATEGIST_CEILING,
         "auditor" => AUDITOR_CEILING,
+        "researcher" => RESEARCHER_CEILING,
         _ => EXPERIMENTER_CEILING,
     }
 }

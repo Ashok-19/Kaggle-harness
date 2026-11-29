@@ -1,0 +1,176 @@
+# GPU runs, code competitions, time/group CV, concurrent experiments
+
+This design comes from an Opus review with web research (2026-11-29). It has equal priority with the [research lane](research-lane.md).
+
+**User decisions (2026-11-29):** build P0 and P1; **0 h of GPU reserved for the user**, so the harness may use the whole weekly quota; **2 lanes** per competition; an unknown hidden-test size is **asked at kickoff**.
+
+## Bugs to fix first
+
+- **Time budget.** `time_budget_s` is 30,000 s for holdout kernels, but full runs are pushed with a 3 h timeout and smoke runs with 30 min. `hk.time_left()` over-reports, so code that saves progress by time is killed before it predicts.
+- **Session governor.** It lives in one process only. After a restart, `collect()` releases sessions it never took, and kernels still running on Kaggle are not counted.
+- **P100.** `Accel::P100` is still offered, but Kaggle retired P100 on 15 Sep 2026 and silently swaps in T4×2.
+- **Kernel slugs.** Holdout experiments share the two slugs `hk-<slug>-smoke|full`. Each push replaces the previous output, so trained models can't be chained to later kernels and recovery has to guess which version is current.
+- **Missing contract fields.** `gpu_hours_week` exists only in the kickoff draft. There are no CV or code-competition fields in `Comp`.
+- **Split.** It is stratified or random only and reads only CSV. There is no adversarial validation.
+- **Score cell.** It assumes the test rows are available at fit time, which isn't true in code competitions.
+
+## 1. GPU experiments
+
+**Who decides.** A model says whether an idea needs a GPU and estimates the hours (0.25–9 h). The harness (`gpu.rs`) chooses the accelerator and the timeout and admits the run. A GPU is used only when all of these hold:
+1. The competition's `gpu_hours_week` is above 0. This moves from the kickoff draft into `Comp`.
+2. A code scan finds GPU-capable training: torch, TensorFlow or JAX, or gradient-boosted trees with GPU parameters at rows × columns ≥ 1e7.
+3. The reservation fits.
+
+**Quota ledger** (`gpu_ledger.jsonl`).
+- **Pool:** the `kaggle quota` total minus the user's own reserve.
+- **Per-competition cap:** the kickoff number. If the caps add up to more than the pool, they are scaled down, and competitions in ensemble or endgame count double.
+- **Admission:** reserve min(estimate × 1.3, 9 h). The run starts only if that fits the competition's remainder and leaves at least max(1 h, 10%) of Kaggle's remaining quota free.
+- **Pacing:** a competition's use so far may be at most cap × min(1, 1.5 × the share of the week elapsed), plus one run.
+- **Reconcile:** after each run, against `kaggle quota`, learning the billing multiplier per accelerator.
+
+**Run flow.**
+1. Local check.
+2. CPU smoke on a subsample.
+3. GPU full run, with the timeout set to the reservation. The kit's budget is 0.85 × timeout minus the predict time, so training stops in time to still predict.
+
+The local RTX 3050 (capped at 3 GB) is used only for `run_local.py` with `HK_DEVICE=cuda` inside the jail. It never trains.
+
+**Kit.**
+- `hk.DEVICE`, `hk.N_GPU`
+- `hk.amp()`: fp16 with a gradient scaler
+- `hk.parallel_folds()`: fold k runs on GPU k % 2
+- peak VRAM and RAM recorded on the result card
+- a lint rule refusing hard-coded `.cuda()` and `device="cuda"`
+
+**Edge cases.**
+- GPU reruns compare scores within a tolerance, not prediction hashes.
+- When quota runs out, GPU ideas wait for the reset and CPU ideas continue.
+- A GPU training idea is never moved to CPU unless it is marked `cpu_ok`.
+- Push errors about capacity are requeued, not counted as failures.
+
+**Not built.** Batch-size autotuning, TPU, a distributed-training launcher, kernel cancel (the CLI has none; the timeout is the cap).
+
+## 2. Code competitions: the package job
+
+**Contract** (`Comp.code`, user-approved). CPU and GPU runtime limits, rerun hardware, internet off, output file name, mode (file or the `kaggle_evaluation` gateway), the hidden test row count, and runtime noise. Each value must quote the Code Requirements page.
+
+**Training side.**
+- The full run also saves the model: the solution may define `save` and `load`, with joblib as the default. The output is `hk_model/` plus a manifest of hashes, `pip freeze` and the kit hash. A per-experiment slug keeps it attachable through `kernel_sources`.
+- In code competitions, `fit()` sees only the holdout's unlabeled features. Anything that uses test rows moves into `predict`.
+
+**Package assembly.**
+- `kernel::assemble_package` is deterministic, with no Claude.
+- It combines the kit's inference part, the solution's `load` and `predict`, and a package cell.
+- It runs offline, takes the training kernel (and a wheels kernel if needed) as inputs, and uses the rerun hardware.
+- In gateway mode, `predict` is wrapped in the competition's inference server, branching on `KAGGLE_IS_COMPETITION_RERUN`.
+
+**Wheels.** Only for imports the pinned image lacks. An internet-on CPU kernel `hk-<s>-wheels-<hash>` runs `pip download`, and its output is installed with `pip install --no-index --find-links`.
+
+**Rehearsal.** Kaggle requires a completed run before submitting, and that run doubles as the rehearsal.
+- It times `predict` on holdout features resampled to 5% and 20% of the hidden row count, and projects the runtime.
+- It feeds messy input: shuffled rows, unseen categories, NaNs, changed dtypes.
+- **Gate:** projected runtime × 1.1 + noise ≤ 70% of the limit, peak RAM ≤ 80%, and a valid output file.
+- If the hidden row count is unknown, it is asked at kickoff.
+
+**Submit and poll.**
+- `kaggle competitions submit <comp> -k user/slug -v <version> -f <file> -m "hk <exp> <sha>"`.
+- The harness polls `competitions submissions` itself, without `--wait`.
+- At most one pending code submission per competition.
+
+**Failure classes.**
+
+| Error | Action |
+|---|---|
+| Timeout | Scale future runtime projections by 1.25× and block that package until it's faster |
+| Exceeded allowed compute | Fix RAM, disk or data-source use before resubmitting |
+| Threw exception | Rehearse again with harsher messy input; tombstone after 2 |
+| Scoring error | Fix the output format |
+
+Every failure uses a daily submission. The governor counts them, deduplicates packages by hash, and refuses a package hash after 2 failures.
+
+**How it fits the rest.**
+- An LB probe is a package submission.
+- Final picks must be submissions that scored. At T-72h, any unscored default finals are packaged and submitted, and 2 slots stay free on the last two days.
+- The bank's blend becomes a spec (members plus holdout-fitted weights). The package runs every member, and rehearsal sums their runtimes.
+- If the visible test has fewer than 1,000 rows, the probe's test-derived statistics are ignored and the CV scheme must be confirmed from the data page.
+
+**Not built.** Uploading models as datasets, retrying a failed submission unchanged, custom Docker images.
+
+## 3. Time-series and grouped CV
+
+**Split record.** `split.json` gains a `scheme`: random, stratified, group, stratified_group, time or group_time, with its columns, gap, horizon, purge and embargo, plus a time or group key per row.
+
+**Holdout.**
+- **Time:** the last stretch of train, as long as the test span. Train rows inside the measured train→test gap before the cutoff are dropped, as fold −2. The holdout covers at least max(test span, 10% of rows).
+- **Group:** whole groups are held out, in the share that matches the unseen-group share of test. Classification uses StratifiedGroupKFold.
+- **Group_time:** one calendar cutoff for all series. Series that appear only in test are held out entirely.
+
+**Folds.**
+- Expanding time windows with the same gap.
+- Purge plus embargo, at max(gap, label horizon).
+- The kit gains `hk.cv_splits(df)` for train/validation index pairs; `hk.folds` stays for random and stratified schemes.
+- A lint rule refuses KFold, ShuffleSplit or a shuffled `train_test_split` under a time or group scheme.
+- In gateway mode, the holdout is predicted in time order, in batches the size of the gateway's.
+
+**Acceptance.** It uses a block bootstrap by group or time unit, because a row bootstrap overstates confidence when rows aren't independent.
+
+**Choosing the scheme.** The probe runs adversarial validation: a gradient-boosted classifier separating train from test, 5 folds, at most 200k rows, ID excluded.
+
+| Signal | Scheme |
+|---|---|
+| AUC below 0.6 and no time or group flags | Stratified |
+| Time or group flags, or a time or group column is the top distinguishing feature | That scheme |
+| AUC ≥ 0.7 with no structure | A holdout of the train rows that look most like test, offered as an option only |
+
+The split reports a mimic score: how well the classifier separates the holdout from test, compared with a random holdout. It is shown at kickoff.
+
+**User gates and split epochs.**
+- CV is confirmed at kickoff.
+- A later change comes only through `cv_change_propose`, from the auditor on a transfer break or from the strategist. It opens a gate that never auto-applies.
+- Approval starts a new split epoch. Ledger rows carry the split hash, and acceptance, champion, bank and blends stay within one epoch.
+- The champion and the top 5 banked runs are rerun on CPU under the new split. Lanes drain first.
+
+**Not built.** Combinatorial purged CV, automatic scheme switching, adversarial weighting by default, nested CV.
+
+## 4. Concurrent experiments per competition
+
+- **Slugs:** `hk-<s≤28>-<exp>-s|f|p` for smoke, full and package. One pending row maps to one experiment.
+- **State machine:** the holdout step becomes a saved state per experiment, as in `objstep`: worker, lint, smoke, full, scored, audited, applied. The daemon advances every experiment without waiting on any one of them.
+- **Lanes:** 2 per competition by default; at most 1 of them on GPU. One extra CPU lane is kept for harness jobs: split, probe, verify, package rehearsal.
+- **Claude slots:** held only while a worker writes or debugs code.
+- **Apply queue:** one per competition, processed in order under a file lock.
+  - Results are applied in the order they finish.
+  - The audit runs before acceptance, and acceptance is checked against the current audited champion.
+  - A run is promoted only after its audit passes.
+  - Acceptance is recomputed when applied, from banked predictions.
+  - The card records the champion at dispatch and at apply.
+- **Dispatch rules:**
+  - At most 1 run in flight per family and parent.
+  - The idea gate also checks running ideas.
+  - Exploration quotas count runs in flight; the trap and stall counters count finished runs only.
+  - The tightening acceptance threshold counts runs in flight too.
+- **Kaggle sessions:** lock files that work across processes and are rebuilt at start from pending rows.
+  - Caps: 2 GPU and 4 CPU sessions. A "too many sessions" error lowers the cap by 1 for an hour.
+  - A competition holds at most 1 GPU session while another competition has GPU work waiting.
+- **Idempotent pushes:** the key is experiment + mode + code hash. After an unclear push error, `kernels status` is checked before pushing again.
+
+**Not built.** More than 2 lanes by default, SQLite, speculative runs, reliance on cancelling kernels.
+
+## Order
+
+1. **Foundation:** per-experiment slugs, a restart-safe cross-process session governor, the time-budget fix, the accelerator list.
+2. **CV:** schemes, epochs and the block bootstrap.
+3. **GPU:** ledger, admission and kit helpers.
+4. **Package job:** needs 1 to chain models and 3 to reserve GPU hours.
+5. **Parallel lanes and the apply queue.**
+
+GPU hours are reserved at push, not at dispatch. Code competitions keep a weekly `package_reserve_h` (default 1.5 h) for rehearsals.
+
+## Still unverified
+
+- T4×2 billing at 1× (measured once in M0).
+- Kaggle's concurrent-session caps.
+- Whether hidden reruns use the weekly quota.
+- Whether script kernels can be submitted to code competitions.
+
+The first live code competition should measure each of these.

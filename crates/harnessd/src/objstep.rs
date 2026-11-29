@@ -187,6 +187,11 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: Strin
             ops::event(ws, "init_violation", json!({"exp": exp, "violation": v}))?;
             return Ok(WorkerEnd::Failed(step::base_row_pub(meta, ExpStatus::WorkerFailed, Some(format!("fail-closed init check: {v}")))));
         }
+        // Stopped by the user (worker.stop): no debug round.
+        if let Some(req) = crate::stages::stop_requested(ws, &exp) {
+            ops::event(ws, "worker_stopped", json!({"exp": exp, "requeue": req.requeue, "via": req.via}))?;
+            return Ok(WorkerEnd::Failed(step::base_row_pub(meta, ExpStatus::WorkerFailed, Some(crate::stages::stopped_failure(&req)))));
+        }
         if !wo.session_id.is_empty() {
             if let Some(o) = meta.obj.as_mut() {
                 o.session = Some(wo.session_id.clone());
@@ -204,7 +209,9 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: Strin
             return Ok(WorkerEnd::Failed(step::base_row_pub(meta, ExpStatus::WorkerFailed, Some(format!("worker ended ({}) without an accepted submit: {}", wo.subtype, store::tail(&wo.result_text, 500))))));
         };
         meta.notes = notes;
+        crate::stages::record(ws, &exp, "lint", "started", "", "objective");
         let lr = lint::lint_objective(&ws.exp_dir(&exp).join("solution.py"));
+        crate::stages::record(ws, &exp, "lint", if lr.ok { "done" } else { "failed" }, &lr.problems.join("; "), "objective");
         if !lr.ok {
             if round < MAX_DEBUG_ROUNDS && can_resume {
                 meta.debug_rounds += 1;
@@ -221,7 +228,7 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: Strin
 // ---------------------------------------------------------------- kernels
 
 fn append_pending(ws: &Ws, exp: &str, mode: &str, kref: &str, idea_id: Option<&str>, status: PendingStatus, ok: Option<bool>, note: Option<String>) -> Result<()> {
-    store::append_jsonl(&step::pending_path(ws), &PendingRec { ts: now(), exp: exp.into(), mode: mode.into(), kernel_ref: kref.into(), idea_id: idea_id.map(String::from), status, ok, score: None, note })
+    store::append_jsonl(&step::pending_path(ws), &PendingRec { ts: now(), exp: exp.into(), mode: mode.into(), kernel_ref: kref.into(), idea_id: idea_id.map(String::from), status, ok, score: None, note, accel: None, timeout_s: None })
 }
 
 /// Push the build kernel for the experiment's current solution.
@@ -586,7 +593,9 @@ async fn debug_or_fail(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, st
             }
             WorkerEnd::Failed(row) => {
                 mark_stage(ws, meta, "failed")?;
-                return Ok(Some(commit(ws, comp, row, meta, None)?));
+                let c = commit(ws, comp, row, meta, None)?;
+                crate::stages::settle_stopped(ws, meta.idea_id.as_deref(), &meta.exp)?;
+                return Ok(Some(c));
             }
         }
     }

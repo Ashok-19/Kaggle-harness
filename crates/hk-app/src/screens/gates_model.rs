@@ -1,0 +1,258 @@
+//! Gate cards for the inbox, the gates pane and the competition view: a recap and evidence per
+//! gate kind, the button words, the veto or decision countdown, and the held-decision state.
+
+use hk_proto as p;
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GateVm {
+    pub slug: String,
+    pub id: String,
+    pub kind: String,
+    /// A short headline ("LB probe", "Plan change", "Final picks").
+    pub head: String,
+    /// The one question the buttons answer ("Apply this plan change now?").
+    pub question: String,
+    pub recap: Vec<String>,
+    pub evidence: Vec<String>,
+    pub approve: &'static str,
+    pub reject: &'static str,
+    /// Approving cannot be taken back once applied (held 60 s by the service).
+    pub irreversible: bool,
+    /// When it auto-applies (plan diffs, final picks).
+    pub due: Option<String>,
+    /// A decision is waiting out its undo window: (decision, until, deferred).
+    pub pending: Option<(String, String, bool)>,
+    pub decided_via: Option<String>,
+    /// Final picks: the experiment ids, side by side.
+    pub picks: Vec<Pick>,
+    /// The experiments the gate is about (for links and detail).
+    pub exps: Vec<String>,
+    pub ts: String,
+    pub rev: String,
+    /// Never applies by itself (cv_change).
+    pub never_auto: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pick {
+    pub exp: String,
+    pub holdout: Option<f64>,
+    pub lb: Option<f64>,
+}
+
+fn s(v: &Value, k: &str) -> String {
+    match v.get(k) {
+        Some(Value::String(x)) => x.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(o) => o.to_string(),
+    }
+}
+
+fn strs(v: &Value) -> Vec<String> {
+    v.as_array().map(|a| a.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect()).unwrap_or_default()
+}
+
+pub fn gate_vm(g: &p::GateView) -> GateVm {
+    let d = &g.data;
+    let mut recap = vec![];
+    let mut evidence = vec![];
+    let mut picks = vec![];
+    let mut exps = vec![];
+    let mut never_auto = false;
+    let (head, approve, reject) = match g.kind.as_str() {
+        "submit" => {
+            let e = s(d, "exp");
+            if let Some(h) = d.get("holdout").and_then(|h| h.as_f64()) {
+                recap.push(format!("Submits {e} (holdout {h:.5}) to Kaggle: one of today's submissions."));
+            }
+            if !s(d, "sha256").is_empty() {
+                evidence.push(format!("submission.csv sha256 {}", &s(d, "sha256")[..12.min(s(d, "sha256").len())]));
+            }
+            exps.push(e);
+            ("LB probe", "Approve", "Reject")
+        }
+        "plan_diff" => {
+            let diff = d.get("diff").cloned().unwrap_or(Value::Null);
+            let bet = diff.pointer("/proposed/bet").and_then(|b| b.as_str()).unwrap_or_default();
+            if !bet.is_empty() {
+                recap.push(format!("Proposed bet: {bet}"));
+            }
+            let gain = s(&diff, "expected_gain");
+            if !gain.is_empty() {
+                recap.push(format!("Expected gain: {gain}"));
+            }
+            let why = s(&diff, "rationale");
+            if !why.is_empty() {
+                recap.push(format!("Why: {why}"));
+            }
+            evidence = strs(&diff["evidence"]);
+            ("Plan change", "Apply now", "Veto")
+        }
+        "final_pick" => {
+            let info = d.get("info").and_then(|i| i.as_array()).cloned().unwrap_or_default();
+            for e in strs(&d["picks"]) {
+                let row = info.iter().find(|r| r["exp"].as_str() == Some(e.as_str()));
+                picks.push(Pick { exp: e.clone(), holdout: row.and_then(|r| r["holdout"].as_f64()), lb: row.and_then(|r| r["lb_sanity"].as_f64()) });
+                exps.push(e);
+            }
+            let rule = s(d, "rule");
+            if !rule.is_empty() {
+                recap.push(format!("Rule: {rule}"));
+            }
+            recap.push("After the harness submits them, tick both on the Kaggle website.".into());
+            ("Final picks", "Approve", "Reject")
+        }
+        "mission" => ("Objective contract", "Approve", "Reject"),
+        "kickoff" => {
+            recap.push("Approving writes your directions and seed ideas and starts the loop.".into());
+            ("Kickoff draft", "Approve", "Reject")
+        }
+        "direction_drift" => {
+            let e = s(d, "exp");
+            recap.push(format!("The auditor says {e} violates {}: \"{}\".", s(d, "direction"), s(d, "text")));
+            recap.push("Approve keeps the experiment (you accept the drift); Reject treats it as a violation.".into());
+            let ev = s(d, "evidence");
+            if !ev.is_empty() {
+                evidence.push(ev);
+            }
+            exps.push(e);
+            ("Direction violated", "Approve", "Reject")
+        }
+        "research_licence" => {
+            recap.push(format!("{} is under {}: allow the research idea {} to use it?", s(d, "repo"), s(d, "licence"), s(d, "idea")));
+            ("Licence", "Approve", "Reject")
+        }
+        "priors_diff" => {
+            let rows = d.get("rows").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+            recap.push(format!("{} technique row(s) for the {} priors library (text about techniques only).", rows.len(), s(d, "domain")));
+            for r in rows.iter().take(6) {
+                evidence.push(format!("{} · Δ {}", s(r, "technique"), s(r, "delta")));
+            }
+            ("Priors update", "Approve", "Reject")
+        }
+        "cv_change" => {
+            never_auto = true;
+            let from = d.pointer("/from/scheme").and_then(|x| x.as_str()).unwrap_or("?");
+            let to = d.pointer("/to/scheme").and_then(|x| x.as_str()).unwrap_or("?");
+            recap.push(format!("CV {from} → {to}, proposed by {}: {}", s(d, "by"), s(d, "why")));
+            recap.push("Approving starts a new split epoch once the lanes drain: the champion and the top banked runs are rerun under it.".into());
+            ("CV change", "Approve", "Reject")
+        }
+        "audit_review" => {
+            recap.push(format!("Claim: {}", s(d, "claim")));
+            recap.push(format!("Reason: {}", s(d, "reason")));
+            ("Audit review", "Approve", "Reject")
+        }
+        _ => ("Gate", "Approve", "Reject"),
+    };
+    if recap.is_empty() {
+        recap.push(g.summary.clone());
+    }
+    let e0 = exps.first().cloned().unwrap_or_default();
+    let question = match g.kind.as_str() {
+        "submit" => format!("Submit {} to Kaggle?", if e0.is_empty() { "it" } else { e0.as_str() }),
+        "plan_diff" => "Apply this plan change now, or veto it?".to_string(),
+        "final_pick" => "Submit these as your final picks?".into(),
+        "mission" => "Approve this objective contract?".into(),
+        "kickoff" => "Approve the kickoff draft and start the loop?".into(),
+        "direction_drift" => format!("Keep {} despite the drift?", if e0.is_empty() { "the experiment" } else { e0.as_str() }),
+        "research_licence" => "Allow the idea to use it?".into(),
+        "priors_diff" => "Write these rows to the priors library?".into(),
+        "cv_change" => "Change the CV scheme?".into(),
+        "audit_review" => "Acknowledge the audit finding?".into(),
+        _ => "Approve?".into(),
+    };
+    GateVm {
+        question,
+        slug: g.slug.clone(),
+        id: g.id.clone(),
+        kind: g.kind.clone(),
+        head: head.into(),
+        recap,
+        evidence,
+        approve,
+        reject,
+        irreversible: g.irreversible,
+        due: g.due.clone(),
+        pending: g.pending.as_ref().map(|pu| (pu.decision.clone(), pu.until.clone(), pu.deferred)),
+        decided_via: g.decided_via.clone(),
+        picks,
+        exps: exps.into_iter().filter(|e| !e.is_empty()).collect(),
+        ts: g.ts.clone(),
+        rev: g.rev.clone(),
+        never_auto,
+    }
+}
+
+/// Fraction of a veto window left (1 → 0), for the countdown ring. The window starts when the
+/// gate opened.
+pub fn window_left(opened: &str, due: &str, now: chrono::DateTime<chrono::Utc>) -> Option<f32> {
+    let a = crate::fmt::parse_ts(opened)?;
+    let b = crate::fmt::parse_ts(due)?;
+    let total = (b - a).num_seconds().max(1) as f32;
+    let left = (b - now).num_seconds() as f32;
+    Some((left / total).clamp(0.0, 1.0))
+}
+
+/// The inbox order: held decisions first (they are about to happen), then by due time, then
+/// newest. Mirrors what J/K walk through.
+pub fn inbox_order(gates: &[p::GateView]) -> Vec<&p::GateView> {
+    let mut v: Vec<&p::GateView> = gates.iter().filter(|g| g.status == "open").collect();
+    v.sort_by(|a, b| b.pending.is_some().cmp(&a.pending.is_some()).then(a.due.is_none().cmp(&b.due.is_none())).then(a.due.cmp(&b.due)).then(b.ts.cmp(&a.ts)));
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn g(kind: &str, data: Value) -> p::GateView {
+        p::GateView { slug: "t".into(), id: "g9".into(), kind: kind.into(), status: "open".into(), ts: "2026-11-29T00:00:00Z".into(), summary: "sum".into(), data, irreversible: kind == "submit" || kind == "final_pick", due: None, decided_via: None, pending: None, rev: "r".into() }
+    }
+
+    #[test]
+    fn kinds() {
+        let v = gate_vm(&g("final_pick", json!({"picks": ["e0004", "e0009"], "info": [{"exp": "e0004", "holdout": 0.84, "lb_sanity": 0.79}], "rule": "best holdout"})));
+        assert_eq!((v.approve, v.picks.len()), ("Approve", 2));
+        assert_eq!(v.question, "Submit these as your final picks?");
+        assert_eq!(v.picks[0].lb, Some(0.79));
+        assert_eq!(v.picks[1].holdout, None);
+        assert!(v.irreversible);
+        let v = gate_vm(&g("plan_diff", json!({"diff": {"proposed": {"bet": "WCG"}, "rationale": "gap", "expected_gain": "+0.05", "evidence": ["e0001 cv", "e0003 lb"]}})));
+        assert_eq!((v.approve, v.reject), ("Apply now", "Veto"));
+        assert_eq!(v.evidence.len(), 2);
+        assert!(v.recap[0].contains("WCG"));
+        let v = gate_vm(&g("cv_change", json!({"from": {"scheme": "stratified"}, "to": {"scheme": "time"}, "by": "auditor", "why": "transfer break"})));
+        assert!(v.never_auto && v.recap[0].contains("stratified → time"));
+        for k in ["kickoff", "direction_drift", "research_licence", "priors_diff", "submit", "mission", "audit_review", "whatever"] {
+            let v = gate_vm(&g(k, json!({})));
+            assert!(!v.recap.is_empty(), "{k}");
+        }
+    }
+
+    #[test]
+    fn order_ring_history() {
+        let mut a = g("submit", json!({}));
+        a.id = "a".into();
+        a.ts = "2026-11-29T01:00:00Z".into();
+        let mut b = g("plan_diff", json!({}));
+        b.id = "b".into();
+        b.due = Some("2026-11-29T05:00:00Z".into());
+        let mut c = g("final_pick", json!({}));
+        c.id = "c".into();
+        c.pending = Some(p::PendingUndo { token: "u".into(), until: "x".into(), decision: "approve".into(), deferred: true });
+        let mut d = g("plan_diff", json!({"diff": {"proposed": {"bet": "old bet"}}}));
+        d.id = "d".into();
+        d.status = "approved".into();
+        d.decided_via = Some("via app".into());
+        let all = vec![a, b, c, d];
+        let ids: Vec<&str> = inbox_order(&all).iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, vec!["c", "b", "a"]);
+        let now = crate::fmt::parse_ts("2026-11-29T03:00:00Z").unwrap();
+        let f = window_left("2026-11-29T01:00:00Z", "2026-11-29T05:00:00Z", now).unwrap();
+        assert!((f - 0.5).abs() < 1e-3);
+        assert_eq!(window_left("2026-11-29T01:00:00Z", "2026-11-29T02:00:00Z", now), Some(0.0));
+    }
+}

@@ -1,0 +1,253 @@
+//! Formatting: relative times, countdowns, deadline chips, scores.
+
+use chrono::{DateTime, Utc};
+
+pub fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s).ok().map(|t| t.with_timezone(&Utc))
+}
+
+/// "12s", "4m", "3h", "2d" ago.
+pub fn ago(ts: &str, now: DateTime<Utc>) -> String {
+    match parse_ts(ts) {
+        None => String::new(),
+        Some(t) => {
+            let s = (now - t).num_seconds().max(0);
+            format!("{} ago", span(s))
+        }
+    }
+}
+
+/// A duration in seconds, at most two units: "45s", "12m", "3h 11m", "2d 4h".
+pub fn span(s: i64) -> String {
+    let s = s.max(0);
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m", s / 60)
+    } else if s < 86400 {
+        let m = (s % 3600) / 60;
+        if m == 0 { format!("{}h", s / 3600) } else { format!("{}h {m}m", s / 3600) }
+    } else {
+        let h = (s % 86400) / 3600;
+        if h == 0 { format!("{}d", s / 86400) } else { format!("{}d {h}h", s / 86400) }
+    }
+}
+
+/// A live timer: "45s", "1m 1s", "12m 4s", then two units as `span`.
+pub fn timer(s: i64) -> String {
+    let s = s.max(0);
+    if (60..3600).contains(&s) {
+        format!("{}m {}s", s / 60, s % 60)
+    } else {
+        span(s)
+    }
+}
+
+/// A date for lists: relative under 24 h ("3h ago"), "Sat 14:57" within 7 days, "28 Nov 15:22"
+/// after that. Local time (UTC goes in tooltips: [`utc`]).
+pub fn when(ts: &str, now: DateTime<Utc>, twelve: bool) -> String {
+    let Some(t) = parse_ts(ts) else { return String::new() };
+    let age = (now - t).num_seconds();
+    if (0..86400).contains(&age) {
+        return format!("{} ago", span(age));
+    }
+    let l = t.with_timezone(&chrono::Local);
+    let hm = if twelve { "%-I:%M %P" } else { "%H:%M" };
+    if (0..7 * 86400).contains(&age) {
+        l.format(&format!("%a {hm}")).to_string()
+    } else {
+        l.format(&format!("%-d %b {hm}")).to_string()
+    }
+}
+
+/// The UTC time for a tooltip: "2026-11-28 15:22 UTC".
+pub fn utc(ts: &str) -> String {
+    parse_ts(ts).map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default()
+}
+
+/// Sentence case for an internal word: "plan_diff" → "Plan diff", "explore" → "Explore".
+pub fn cap(s: &str) -> String {
+    let s = s.replace('_', " ");
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+/// A signed number with a real minus (U+2212) and an explicit "+"; "±0" for zero.
+pub fn signed(v: f64, p: usize) -> String {
+    let s = format!("{:.p$}", v.abs());
+    if s.trim_start_matches(['0', '.']).is_empty() {
+        "±0".into()
+    } else if v < 0.0 {
+        format!("\u{2212}{s}")
+    } else {
+        format!("+{s}")
+    }
+}
+
+/// A countdown to `due`: "4:12" under an hour (ticks each second), "2h 05m" after.
+pub fn countdown(due: &str, now: DateTime<Utc>) -> Option<String> {
+    let t = parse_ts(due)?;
+    let s = (t - now).num_seconds();
+    if s <= 0 {
+        return Some("due".into());
+    }
+    Some(if s < 3600 { format!("{}:{:02}", s / 60, s % 60) } else { span(s) })
+}
+
+/// Seconds until `due` (negative: past).
+pub fn secs_until(due: &str, now: DateTime<Utc>) -> Option<i64> {
+    parse_ts(due).map(|t| (t - now).num_seconds())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipTone {
+    Normal,
+    Amber,
+    Red,
+    Past,
+}
+
+/// The deadline chip: amber at 7 days, red at 48 h (app-polish.md "Competitions").
+pub fn deadline_chip(deadline: &str, now: DateTime<Utc>) -> Option<(String, ChipTone)> {
+    let s = secs_until(deadline, now)?;
+    if s <= 0 {
+        return Some(("ended".into(), ChipTone::Past));
+    }
+    let tone = if s <= 48 * 3600 {
+        ChipTone::Red
+    } else if s <= 7 * 86400 {
+        ChipTone::Amber
+    } else {
+        ChipTone::Normal
+    };
+    let label = if s < 86400 { format!("{}h", (s + 3599) / 3600) } else { format!("{}d", s / 86400) };
+    Some((label, tone))
+}
+
+/// A score at `precision` digits ("auto" → 4, or 5 for values under 0.1).
+pub fn score(v: f64, precision: &str) -> String {
+    let p: usize = precision.parse().unwrap_or(if v.abs() < 0.1 && v != 0.0 { 5 } else { 4 });
+    format!("{v:.p$}")
+}
+
+/// The change against the champion, signed ("+0.0041", "−0.0012", "±0"), at the champion's
+/// precision so it lines up with the scores.
+pub fn delta(v: f64, champion: f64, precision: &str) -> String {
+    let p = if precision == "auto" { if champion.abs() < 0.1 && champion != 0.0 { 5 } else { 4 } } else { precision.parse().unwrap_or(4) };
+    signed(v - champion, p)
+}
+
+/// Whether `v` beats `champion` in the metric's direction (None: equal).
+pub fn better(v: f64, champion: f64, direction: &str) -> Option<bool> {
+    let d = v - champion;
+    if d == 0.0 {
+        None
+    } else {
+        Some(if direction == "min" { d < 0.0 } else { d > 0.0 })
+    }
+}
+
+/// Local clock time "14:02" (or "2:02 pm").
+/// 58333 → "58.3k", 1_200_000 → "1.2M".
+pub fn kilo(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1000..=999_999 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+pub fn clock(ts: &str, twelve: bool) -> String {
+    let Some(t) = parse_ts(ts) else { return String::new() };
+    let l = t.with_timezone(&chrono::Local);
+    if twelve {
+        l.format("%-I:%M %P").to_string()
+    } else {
+        l.format("%H:%M").to_string()
+    }
+}
+
+/// The next local 08:00 as RFC 3339 ("snooze until morning").
+pub fn next_morning(now: DateTime<Utc>) -> String {
+    use chrono::{Duration, Local, TimeZone};
+    let l = now.with_timezone(&Local);
+    let mut day = l.date_naive();
+    if l.time() >= chrono::NaiveTime::from_hms_opt(8, 0, 0).unwrap() {
+        day += Duration::days(1);
+    }
+    let at = day.and_hms_opt(8, 0, 0).unwrap();
+    let t = Local.from_local_datetime(&at).earliest().map(|t| t.with_timezone(&Utc)).unwrap_or(now + Duration::hours(12));
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(s: &str) -> DateTime<Utc> {
+        parse_ts(s).unwrap()
+    }
+
+    #[test]
+    fn spans_and_countdowns() {
+        assert_eq!(span(5), "5s");
+        assert_eq!(span(125), "2m");
+        assert_eq!(span(3 * 3600 + 300), "3h 5m");
+        assert_eq!(span(3 * 3600), "3h");
+        assert_eq!(timer(61), "1m 1s");
+        assert_eq!(timer(3 * 3600 + 660), "3h 11m");
+        assert_eq!(span(2 * 86400 + 4 * 3600), "2d 4h");
+        let now = t("2026-11-29T10:00:00Z");
+        assert_eq!(countdown("2026-11-29T10:04:12Z", now).as_deref(), Some("4:12"));
+        assert_eq!(countdown("2026-11-29T12:05:00Z", now).as_deref(), Some("2h 5m"));
+        assert_eq!(countdown("2026-11-29T09:00:00Z", now).as_deref(), Some("due"));
+        assert_eq!(ago("2026-11-29T09:57:00Z", now), "3m ago");
+    }
+
+    #[test]
+    fn chips() {
+        let now = t("2026-11-29T10:00:00Z");
+        assert_eq!(deadline_chip("2026-12-20T10:00:00Z", now), Some(("21d".into(), ChipTone::Normal)));
+        assert_eq!(deadline_chip("2026-12-04T10:00:00Z", now), Some(("5d".into(), ChipTone::Amber)));
+        assert_eq!(deadline_chip("2026-11-30T20:00:00Z", now).unwrap().1, ChipTone::Red);
+        assert_eq!(deadline_chip("2026-11-29T15:30:00Z", now), Some(("6h".into(), ChipTone::Red)));
+        assert_eq!(deadline_chip("2026-11-01T00:00:00Z", now).unwrap().1, ChipTone::Past);
+        assert_eq!(deadline_chip("garbage", now), None);
+    }
+
+    #[test]
+    fn scores() {
+        assert_eq!(score(0.812345, "auto"), "0.8123");
+        assert_eq!(score(0.012345, "auto"), "0.01235");
+        assert_eq!(score(0.812345, "3"), "0.812");
+        assert_eq!(delta(0.8141, 0.8100, "auto"), "+0.0041");
+        assert_eq!(delta(0.8059, 0.8100, "auto"), "\u{2212}0.0041");
+        assert_eq!(delta(0.8100, 0.8100, "auto"), "±0");
+        assert_eq!(better(0.8141, 0.8100, "max"), Some(true));
+        assert_eq!(better(0.8141, 0.8100, "min"), Some(false));
+        assert_eq!(better(0.81, 0.81, "min"), None);
+        assert_eq!(signed(-0.5, 2), "\u{2212}0.50");
+        assert_eq!(cap("plan_diff"), "Plan diff");
+    }
+
+    #[test]
+    fn dates() {
+        let now = t("2026-11-29T10:00:00Z");
+        assert_eq!(when("2026-11-29T07:00:00Z", now, false), "3h ago");
+        let w = when("2026-11-27T10:00:00Z", now, false);
+        assert!(w.len() <= 9 && w.contains(':'), "{w}");
+        let d = when("2026-11-01T10:00:00Z", now, false);
+        assert!(d.contains("Nov") || d.contains("Oct"), "{d}");
+        assert_eq!(utc("2026-11-28T15:22:00Z"), "2026-11-28 15:22 UTC");
+    }
+
+    #[test]
+    fn morning_is_future() {
+        let now = Utc::now();
+        let m = parse_ts(&next_morning(now)).unwrap();
+        assert!(m > now && m - now <= chrono::Duration::hours(25));
+    }
+}

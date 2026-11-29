@@ -1,0 +1,96 @@
+<html><body><article class="ltx_document"><h1 class="ltx_title ltx_title_document">Revisiting Self-Training 
+<br class="ltx_break">with Regularized Pseudo-Labeling for Tabular Data</h1><div id="abstract1" class="ltx_abstract"><h6 class="ltx_title ltx_title_abstract">Abstract</h6>
+    
+<p id="abstract1.1" class="ltx_p">Recent progress in semi- and self-supervised learning has caused a rift in the long-held belief about the need for an enormous amount of labeled data for machine learning and the irrelevancy of unlabeled data.
+Although it has been successful in various data, there is no dominant semi- and self-supervised learning method that can be generalized for tabular data (i.e. most of the existing methods require appropriate tabular datasets and architectures).
+In this paper, we revisit self-training which can be applied to any kind of algorithm including the most widely used architecture, gradient boosting decision tree, and introduce curriculum pseudo-labeling (a state-of-the-art pseudo-labeling technique in image) for a tabular domain.
+Furthermore, existing pseudo-labeling techniques do not assure the cluster assumption when computing confidence scores of pseudo-labels generated from unlabeled data.
+To overcome this issue, we propose a novel pseudo-labeling approach that regularizes the confidence scores based on the likelihoods of the pseudo-labels so that more reliable pseudo-labels which lie in high density regions can be obtained.
+We exhaustively validate the superiority of our approaches using various models and tabular datasets.</p>
+  
+</div><section id="S1" class="ltx_section"><h2 class="ltx_title ltx_title_section"><span class="ltx_tag ltx_tag_section">1 </span>Introduction</h2><div id="S1.p1" class="ltx_para">
+<p id="S1.p1.1" class="ltx_p">Supervised learning has had great success that outperforms human beings or heuristic algorithms in various tasks <cite class="ltx_cite ltx_citemacro_cite">[<a href="#bib.bib18" title="" class="ltx_ref">18</a>, <a href="#bib.bib23" title="" class="ltx_ref">23</a>]</cite>.
+These achievements, however, essentially rely on large labeled data.
+Since it requires significant financial costs and human resources to label a collection of data <cite class="ltx_cite ltx_citemacro_cite">[<a href="#bib.bib6" title="" class="ltx_ref">6</a>, <a href="#bib.bib36" title="" class="ltx_ref">36</a>, <a href="#bib.bib26" title="" class="ltx_ref">26</a>]</cite>, a large amount of data still remain unlabeled.
+This limits to training a model with supervised learning because we are not able to annotate all the unlabeled data.
+In the fields where data can be easily obtained but be difficult to be labeled (e.g. computer vision or natural language processing), semi- and self-supervised learning are one of the promising learning paradigms to boost the performance of its model by leveraging unlabeled data.
+However, unlike computer vision and natural language processing, semi- and self-supervised learning have not been quite successful for tabular data yet.</p>
+</div><div id="S1.p2" class="ltx_para">
+<p id="S1.p2.1" class="ltx_p">Tabular data is composed of rows to represent instances, and columns features and labels.
+Hence, obtaining features of each instance is similar to its label.
+Since the process of collecting features usually include labeling, there are not many cases where data remain unlabeled.
+Moreover, in contrast to computer vision or natural language processing fields where people can use other datasets via transfer learning for different tasks with the pretrained model, transfer learning for domains where tabular data is used is quite tricky <cite class="ltx_cite ltx_citemacro_cite">[<a href="#bib.bib32" title="" class="ltx_ref">32</a>, <a href="#bib.bib4" title="" class="ltx_ref">4</a>, <a href="#bib.bib25" title="" class="ltx_ref">25</a>]</cite>.
+Most images or text are homogeneous; they have common structures.
+However, most tabular datasets are heterogeneous.
+While all images, for example, consist of 3-color channels or gray-scale, and text data share common grammar and words, most tabular datasets have a different feature set for their purpose.
+This causes difficulty in applying transfer learning to tabular datasets for other tasks than its original purpose.
+This heterogeneous nature among tabular datasets is why semi- and self-supervised learning has not been much attractive to the tabular data field yet.</p>
+</div></section><section id="S4" class="ltx_section"><h2 class="ltx_title ltx_title_section"><span class="ltx_tag ltx_tag_section">4 </span>Results and Discussion</h2><div class="ltx_para"><p class="ltx_p">Results follow.</p></div><figure id="S4.T3" class="ltx_table">
+
+<figcaption class="ltx_caption"><span class="ltx_tag ltx_tag_table"><span id="S4.T3.3" class="ltx_text" style="font-size:90%;">Table 3</span>: </span><span id="S4.T3.4" class="ltx_text" style="font-size:90%;">Performance comparison of one supervised learning without self-training method (NONE) and four pseudo-labeling methods: FPL, R-FPL, CPL, and R-CPL using seven binary classification datasets and five multiclass classification datasets with XGBoost.
+(a) Performance comparison of the methods for seven binary classification datasets: Christine, Jasmine, Madeline, Philippine, and Sylvine in OpenML, and Coupon, and Bank Marketing (Bank) in UCI Machine Learning Repository. The performance metric used for the first six datasets is accuracy score and for Bank dataset F1-score. (b) Performance comparison of the methods for five multiclass classification datasets: Dilbert, Fabert, Splice, MNIST, and Steel Plates Fault (Steel) in OpenML. The performance metric used for the first four datasets is balanced accuracy score and for Steel dataset F1-score. (c) The average of the ranks for each method.
+</span></figcaption><div class="ltx_flex_figure">
+<div class="ltx_flex_cell ltx_flex_size_1">
+<figure id="S4.T3.st1" class="ltx_table ltx_figure_panel ltx_align_center">
+<figcaption class="ltx_caption ltx_centering ltx_font_smallcaps" style="font-size:90%;"><span class="ltx_tag ltx_tag_table"><span id="S4.T3.st1.4" class="ltx_text ltx_font_upright">(a)</span> </span></figcaption>
+<table id="S4.T3.st1.5" class="ltx_tabular ltx_centering ltx_guessed_headers ltx_align_middle">
+<thead class="ltx_thead">
+<tr id="S4.T3.st1.5.1" class="ltx_tr">
+<th id="S4.T3.st1.5.1.1" class="ltx_td ltx_align_left ltx_th ltx_th_column ltx_th_row ltx_border_tt"><span id="S4.T3.st1.5.1.1.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">Method</span></th>
+<th id="S4.T3.st1.5.1.2" class="ltx_td ltx_align_center ltx_th ltx_th_column ltx_border_tt"><span id="S4.T3.st1.5.1.2.1" class="ltx_text ltx_font_smallcaps ltx_align_center" style="font-size:90%;">Christine</span></th>
+<th id="S4.T3.st1.5.1.3" class="ltx_td ltx_align_center ltx_th ltx_th_column ltx_border_tt"><span id="S4.T3.st1.5.1.3.1" class="ltx_text ltx_font_smallcaps ltx_align_center" style="font-size:90%;">Jasmine</span></th>
+<th id="S4.T3.st1.5.1.4" class="ltx_td ltx_align_center ltx_th ltx_th_column ltx_border_tt"><span id="S4.T3.st1.5.1.4.1" class="ltx_text ltx_font_smallcaps ltx_align_center" style="font-size:90%;">Madeline</span></th>
+<th id="S4.T3.st1.5.1.5" class="ltx_td ltx_align_center ltx_th ltx_th_column ltx_border_tt"><span id="S4.T3.st1.5.1.5.1" class="ltx_text ltx_font_smallcaps ltx_align_center" style="font-size:90%;">Philippine</span></th>
+<th id="S4.T3.st1.5.1.6" class="ltx_td ltx_align_center ltx_th ltx_th_column ltx_border_tt"><span id="S4.T3.st1.5.1.6.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">Sylvine</span></th>
+<th id="S4.T3.st1.5.1.7" class="ltx_td ltx_align_center ltx_th ltx_th_column ltx_border_tt"><span id="S4.T3.st1.5.1.7.1" class="ltx_text ltx_font_smallcaps ltx_align_center" style="font-size:90%;">Coupon</span></th>
+<th id="S4.T3.st1.5.1.8" class="ltx_td ltx_align_center ltx_th ltx_th_column ltx_border_tt"><span id="S4.T3.st1.5.1.8.1" class="ltx_text ltx_font_smallcaps ltx_align_center" style="font-size:90%;">Bank</span></th></tr>
+<tr id="S4.T3.st1.5.2" class="ltx_tr">
+<th id="S4.T3.st1.5.2.1" class="ltx_td ltx_align_left ltx_th ltx_th_column ltx_th_row ltx_border_t"><span id="S4.T3.st1.5.2.1.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">None</span></th>
+<th id="S4.T3.st1.5.2.2" class="ltx_td ltx_align_center ltx_th ltx_th_column ltx_border_t"><span id="S4.T3.st1.5.2.2.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7071</span></th>
+<th id="S4.T3.st1.5.2.3" class="ltx_td ltx_align_center ltx_th ltx_th_column ltx_border_t"><span id="S4.T3.st1.5.2.3.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7922</span></th>
+<th id="S4.T3.st1.5.2.4" class="ltx_td ltx_align_center ltx_th ltx_th_column ltx_border_t"><span id="S4.T3.st1.5.2.4.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.6930</span></th>
+<th id="S4.T3.st1.5.2.5" class="ltx_td ltx_align_center ltx_th ltx_th_column ltx_border_t"><span id="S4.T3.st1.5.2.5.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7219</span></th>
+<th id="S4.T3.st1.5.2.6" class="ltx_td ltx_align_center ltx_th ltx_th_column ltx_border_t"><span id="S4.T3.st1.5.2.6.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.9290</span></th>
+<th id="S4.T3.st1.5.2.7" class="ltx_td ltx_align_center ltx_th ltx_th_column ltx_border_t"><span id="S4.T3.st1.5.2.7.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7142</span></th>
+<th id="S4.T3.st1.5.2.8" class="ltx_td ltx_align_center ltx_th ltx_th_column ltx_border_t"><span id="S4.T3.st1.5.2.8.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.5635</span></th></tr>
+</thead>
+<tbody class="ltx_tbody">
+<tr id="S4.T3.st1.5.3" class="ltx_tr">
+<th id="S4.T3.st1.5.3.1" class="ltx_td ltx_align_left ltx_th ltx_th_row ltx_border_t"><span id="S4.T3.st1.5.3.1.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">FPL</span></th>
+<td id="S4.T3.st1.5.3.2" class="ltx_td ltx_align_center ltx_border_t"><span id="S4.T3.st1.5.3.2.1" class="ltx_text ltx_font_bold" style="font-size:90%;">0.7148<span id="S4.T3.st1.5.3.2.1.1" class="ltx_text ltx_font_medium ltx_font_smallcaps">*</span></span></td>
+<td id="S4.T3.st1.5.3.3" class="ltx_td ltx_align_center ltx_border_t"><span id="S4.T3.st1.5.3.3.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7932</span></td>
+<td id="S4.T3.st1.5.3.4" class="ltx_td ltx_align_center ltx_border_t"><span id="S4.T3.st1.5.3.4.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7080</span></td>
+<td id="S4.T3.st1.5.3.5" class="ltx_td ltx_align_center ltx_border_t"><span id="S4.T3.st1.5.3.5.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7305*</span></td>
+<td id="S4.T3.st1.5.3.6" class="ltx_td ltx_align_center ltx_border_t"><span id="S4.T3.st1.5.3.6.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.9295*</span></td>
+<td id="S4.T3.st1.5.3.7" class="ltx_td ltx_align_center ltx_border_t"><span id="S4.T3.st1.5.3.7.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7143</span></td>
+<td id="S4.T3.st1.5.3.8" class="ltx_td ltx_align_center ltx_border_t"><span id="S4.T3.st1.5.3.8.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.5676</span></td></tr>
+<tr id="S4.T3.st1.5.4" class="ltx_tr">
+<th id="S4.T3.st1.5.4.1" class="ltx_td ltx_align_left ltx_th ltx_th_row"><span id="S4.T3.st1.5.4.1.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">R-FPL</span></th>
+<td id="S4.T3.st1.5.4.2" class="ltx_td ltx_align_center"><span id="S4.T3.st1.5.4.2.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7086</span></td>
+<td id="S4.T3.st1.5.4.3" class="ltx_td ltx_align_center"><span id="S4.T3.st1.5.4.3.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7989*</span></td>
+<td id="S4.T3.st1.5.4.4" class="ltx_td ltx_align_center"><span id="S4.T3.st1.5.4.4.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7236*</span></td>
+<td id="S4.T3.st1.5.4.5" class="ltx_td ltx_align_center"><span id="S4.T3.st1.5.4.5.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7274</span></td>
+<td id="S4.T3.st1.5.4.6" class="ltx_td ltx_align_center"><span id="S4.T3.st1.5.4.6.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.9290</span></td>
+<td id="S4.T3.st1.5.4.7" class="ltx_td ltx_align_center"><span id="S4.T3.st1.5.4.7.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7215*</span></td>
+<td id="S4.T3.st1.5.4.8" class="ltx_td ltx_align_center"><span id="S4.T3.st1.5.4.8.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.5711*</span></td></tr>
+<tr id="S4.T3.st1.5.5" class="ltx_tr">
+<th id="S4.T3.st1.5.5.1" class="ltx_td ltx_align_left ltx_th ltx_th_row ltx_border_t"><span id="S4.T3.st1.5.5.1.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">CPL</span></th>
+<td id="S4.T3.st1.5.5.2" class="ltx_td ltx_align_center ltx_border_t"><span id="S4.T3.st1.5.5.2.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7111*</span></td>
+<td id="S4.T3.st1.5.5.3" class="ltx_td ltx_align_center ltx_border_t"><span id="S4.T3.st1.5.5.3.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7969</span></td>
+<td id="S4.T3.st1.5.5.4" class="ltx_td ltx_align_center ltx_border_t"><span id="S4.T3.st1.5.5.4.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7080</span></td>
+<td id="S4.T3.st1.5.5.5" class="ltx_td ltx_align_center ltx_border_t"><span id="S4.T3.st1.5.5.5.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7250</span></td>
+<td id="S4.T3.st1.5.5.6" class="ltx_td ltx_align_center ltx_border_t"><span id="S4.T3.st1.5.5.6.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.9297</span></td>
+<td id="S4.T3.st1.5.5.7" class="ltx_td ltx_align_center ltx_border_t"><span id="S4.T3.st1.5.5.7.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7095</span></td>
+<td id="S4.T3.st1.5.5.8" class="ltx_td ltx_align_center ltx_border_t"><span id="S4.T3.st1.5.5.8.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.5707</span></td></tr>
+<tr id="S4.T3.st1.5.6" class="ltx_tr">
+<th id="S4.T3.st1.5.6.1" class="ltx_td ltx_align_left ltx_th ltx_th_row ltx_border_bb"><span id="S4.T3.st1.5.6.1.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">R-CPL</span></th>
+<td id="S4.T3.st1.5.6.2" class="ltx_td ltx_align_center ltx_border_bb"><span id="S4.T3.st1.5.6.2.1" class="ltx_text ltx_font_smallcaps" style="font-size:90%;">0.7082</span></td>
+<td id="S4.T3.st1.5.6.3" class="ltx_td ltx_align_center ltx_border_bb"><span id="S4.T3.st1.5.6.3.1" class="ltx_text ltx_font_bold" style="font-size:90%;">0.7993<span id="S4.T3.st1.5.6.3.1.1" class="ltx_text ltx_font_medium ltx_font_smallcaps">*</span></span></td>
+<td id="S4.T3.st1.5.6.4" class="ltx_td ltx_align_center ltx_border_bb"><span id="S4.T3.st1.5.6.4.1" class="ltx_text ltx_font_bold" style="font-size:90%;">0.7261<span id="S4.T3.st1.5.6.4.1.1" class="ltx_text ltx_font_medium ltx_font_smallcaps">*</span></span></td>
+<td id="S4.T3.st1.5.6.5" class="ltx_td ltx_align_center ltx_border_bb"><span id="S4.T3.st1.5.6.5.1" class="ltx_text ltx_font_bold" style="font-size:90%;">0.7311<span id="S4.T3.st1.5.6.5.1.1" class="ltx_text ltx_font_medium ltx_font_smallcaps">*</span></span></td>
+<td id="S4.T3.st1.5.6.6" class="ltx_td ltx_align_center ltx_border_bb"><span id="S4.T3.st1.5.6.6.1" class="ltx_text ltx_font_bold" style="font-size:90%;">0.9301<span id="S4.T3.st1.5.6.6.1.1" class="ltx_text ltx_font_medium ltx_font_smallcaps">*</span></span></td>
+<td id="S4.T3.st1.5.6.7" class="ltx_td ltx_align_center ltx_border_bb"><span id="S4.T3.st1.5.6.7.1" class="ltx_text ltx_font_bold" style="font-size:90%;">0.7250<span id="S4.T3.st1.5.6.7.1.1" class="ltx_text ltx_font_medium ltx_font_smallcaps">*</span></span></td>
+<td id="S4.T3.st1.5.6.8" class="ltx_td ltx_align_center ltx_border_bb"><span id="S4.T3.st1.5.6.8.1" class="ltx_text ltx_font_bold" style="font-size:90%;">0.5730<span id="S4.T3.st1.5.6.8.1.1" class="ltx_text ltx_font_medium ltx_font_smallcaps">*</span></span></td></tr>
+</tbody>
+</table>
+</figure></section><section id="bib" class="ltx_bibliography"><h2 class="ltx_title ltx_title_bibliography">References</h2></section></article></body></html>

@@ -1,0 +1,31 @@
+{
+  "slug": "titanic",
+  "competition": "titanic",
+  "metric": "accuracy",
+  "direction": "max",
+  "scorer": "holdout",
+  "task": "binary",
+  "id_col": "PassengerId",
+  "target_cols": [
+    "Survived"
+  ],
+  "train_file": "train.csv",
+  "test_file": "test.csv",
+  "sample_submission": "gender_submission.csv",
+  "holdout_frac": 0.2,
+  "n_folds": 5,
+  "seed": 42,
+  "smoke_rows": 2000,
+  "daily_submission_cap": 10,
+  "target": "dev run: prove the S1 loop end to end",
+  "deadline": null,
+  "out_of_scope": [],
+  "roles": {
+    "experimenter": {
+      "model": "sonnet",
+      "effort": "medium",
+      "max_turns": 40
+    }
+  },
+  "approved": true
+}

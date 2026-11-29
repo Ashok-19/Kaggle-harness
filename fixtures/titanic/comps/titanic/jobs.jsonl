@@ -1,0 +1,13 @@
+{"ts":"2026-11-28T05:41:34.163914522Z","exp":null,"kind":"split","kernel_ref":"user/hk-titanic-split","status":"Complete","elapsed_s":50.085601961,"accel":"Cpu"}
+{"ts":"2026-11-28T05:45:54.139197941Z","exp":"e0001","kind":"smoke","kernel_ref":"user/hk-titanic-smoke","status":"Complete","elapsed_s":46.456130243,"accel":"Cpu"}
+{"ts":"2026-11-28T05:46:41.858211683Z","exp":"e0001","kind":"full","kernel_ref":"user/hk-titanic-full","status":"Complete","elapsed_s":47.713506405,"accel":"Cpu"}
+{"ts":"2026-11-28T05:48:18.477817064Z","exp":"e0002","kind":"smoke","kernel_ref":"user/hk-titanic-smoke","status":"Complete","elapsed_s":48.868873315,"accel":"Cpu"}
+{"ts":"2026-11-28T05:49:05.677438760Z","exp":"e0002","kind":"full","kernel_ref":"user/hk-titanic-full","status":"Complete","elapsed_s":47.195089131,"accel":"Cpu"}
+{"ts":"2026-11-28T05:53:02.492017020Z","exp":"e0003","kind":"smoke","kernel_ref":"user/hk-titanic-smoke","status":"Complete","elapsed_s":46.191079839,"accel":"Cpu"}
+{"ts":"2026-11-28T05:53:48.879980752Z","exp":"e0003","kind":"full","kernel_ref":"user/hk-titanic-full","status":"Complete","elapsed_s":46.381065737,"accel":"Cpu"}
+{"ts":"2026-11-28T06:10:06.954710345Z","exp":"e0004","kind":"smoke","kernel_ref":"user/hk-titanic-smoke","status":"Complete","elapsed_s":24.040601783,"accel":"Cpu"}
+{"ts":"2026-11-28T06:10:52.900757038Z","exp":"e0004","kind":"full","kernel_ref":"user/hk-titanic-full","status":"Complete","elapsed_s":45.941383734,"accel":"Cpu"}
+{"ts":"2026-11-28T06:54:36.183800149Z","exp":"e0005","kind":"smoke","kernel_ref":"user/hk-titanic-smoke","status":"Complete","elapsed_s":46.92348129,"accel":"Cpu"}
+{"ts":"2026-11-28T06:55:25.518172480Z","exp":"e0005","kind":"full","kernel_ref":"user/hk-titanic-full","status":"Complete","elapsed_s":49.329341814,"accel":"Cpu"}
+{"ts":"2026-11-28T09:26:29.204928140Z","exp":"e0006","kind":"smoke","kernel_ref":"user/hk-titanic-smoke","status":"Complete","elapsed_s":42.764389434,"accel":"Cpu"}
+{"ts":"2026-11-28T09:27:16.866408305Z","exp":"e0006","kind":"full","kernel_ref":"user/hk-titanic-full","status":"Complete","elapsed_s":43.240678514,"accel":"Cpu"}

@@ -1,0 +1,25 @@
+{
+  "banked": true,
+  "champion": true,
+  "debug_rounds": 0,
+  "exp": "e0001",
+  "gain_vs_champion": null,
+  "holdout": 0.7932960893854749,
+  "idea": "baseline: gradient boosting on engineered features (title from name, family size, cabin deck, fare/age imputation by group)",
+  "log_tail": "HK_REPORT {\"cv_mean\": 0.8342952821826062, \"cv_std\": 0.011013769945889793}\n\nHK_RESULT {\"exp\": \"e0001\", \"mode\": \"full\", \"ok\": true, \"error\": null, \"holdout_score\": 0.7932960893854749, \"pred_hash\": \"a32cc97aee019022304d032d9be80321f2ca5be40f676c346651d40805185d7c\", \"n_holdout\": 179, \"n_test\": 418, \"runtime_s\": 9.78, \"kit_sha\": \"151922ac82d220a1a7de75e983387d87c6d67b8871603708545a0ee413f8fee6\"}\n/usr/local/lib/python3.13/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\\|'\n  cells[i][c] = re.sub('\\\\\\\\\\|', '|', cell)\n/usr/local/lib/python3.13/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\\_'\n  text = re.sub(r'_', '\\_', text) # Escape underscores in display text\n[NbConvertApp] Converting notebook __script__.ipynb to html\n[NbConvertApp] Writing 332010 bytes to __results__.html\n",
+  "n_holdout": 179,
+  "n_test": 418,
+  "parent": null,
+  "previous_champion": null,
+  "reports": [
+    {
+      "cv_mean": 0.8342952821826062,
+      "cv_std": 0.011013769945889791
+    }
+  ],
+  "runtime_s": 9.78,
+  "smoke_holdout": 0.8044692737430168,
+  "spot_check": "local 0.793296 vs kernel 0.793296, hash ok",
+  "status": "scored",
+  "worker_notes": "sklearn GradientBoosting (150 trees, depth 3, lr .05) on title, family size, alone, deck, hascabin, embarked, age imputed by pclass×title median, fare by pclass, fare per person. Internal 5-fold CV on the local sample: 0.8365 ± 0.0138. Local check accuracy 0.818 on 143 validation rows. Not tuned. Next ideas: ticket-group size, surname survival features, and ensembling several models and seeds."
+}

@@ -487,6 +487,82 @@ if tr is not None and te is not None:
             overlap = float(te[c].isin(set(tr[c].dropna().unique())).mean())
             groups.append({"col": str(c), "nunique": int(nu), "rows_per_group": round(len(tr) / max(nu, 1), 2), "test_overlap": round(overlap, 3)})
     out["group_candidates"] = groups[:10]
+    # Adversarial validation (docs/mechanics.md §3): a GBDT separating train from test, 5 folds,
+    # at most 200k rows, ID excluded; then the mimic AUC of candidate holdouts vs test.
+    try:
+        import numpy as np
+        from sklearn.ensemble import HistGradientBoostingClassifier
+        from sklearn.metrics import roc_auc_score
+        from sklearn.model_selection import StratifiedKFold
+        rng = np.random.RandomState(0)
+        targets = (out.get("sample_header") or [None])[1:]
+        drop = set([idc] + list(targets))
+        cols = [c for c in tr.columns if c in te.columns and c not in drop][:200]
+        def enc(df, use=None):
+            o = {}
+            for c in (use or cols):
+                s = df[c]
+                if s.dtype.kind in "iufb":
+                    o[c] = s.astype(float).to_numpy()
+                else:
+                    t = pd.to_datetime(s, errors="coerce") if any(k in str(c).lower() for k in ["date", "time"]) else None
+                    if t is not None and t.notna().mean() > 0.9:
+                        o[c] = (t - pd.Timestamp("1970-01-01")).dt.total_seconds().to_numpy()
+                    else:
+                        o[c] = s.astype(str).map(pd.concat([tr[c], te[c]]).astype(str).value_counts()).to_numpy().astype(float)
+            return pd.DataFrame(o)
+        def auc_of(a, b, k=5, imp=False, excl=()):
+            use = [c for c in cols if c not in excl] or cols
+            n = min(len(a) + len(b), 200000)
+            fa = max(int(n * len(a) / (len(a) + len(b))), 1)
+            a = a.iloc[rng.choice(len(a), min(fa, len(a)), replace=False)]
+            b = b.iloc[rng.choice(len(b), min(n - fa, len(b)), replace=False)]
+            X = pd.concat([enc(a, use), enc(b, use)], ignore_index=True)
+            y = np.r_[np.zeros(len(a)), np.ones(len(b))]
+            oof = np.zeros(len(y))
+            for tri, vai in StratifiedKFold(k, shuffle=True, random_state=0).split(X, y):
+                m = HistGradientBoostingClassifier(max_iter=100, random_state=0).fit(X.iloc[tri], y[tri])
+                oof[vai] = m.predict_proba(X.iloc[vai])[:, 1]
+            top = []
+            if imp:
+                m = HistGradientBoostingClassifier(max_iter=100, random_state=0).fit(X, y)
+                ix = rng.choice(len(y), min(20000, len(y)), replace=False)
+                Xs, ys = X.iloc[ix].copy(), y[ix]
+                p0 = roc_auc_score(ys, m.predict_proba(Xs)[:, 1])
+                vals = []
+                for c in X.columns[:60]:
+                    keep = Xs[c].to_numpy().copy()
+                    Xs[c] = rng.permutation(keep)
+                    vals.append((str(c), max(p0 - roc_auc_score(ys, m.predict_proba(Xs)[:, 1]), 0.0)))
+                    Xs[c] = keep
+                tot = sum(v for _, v in vals) or 1.0
+                top = sorted([(c, v / tot) for c, v in vals if v > 0], key=lambda x: -x[1])[:8]
+            return float(roc_auc_score(y, oof)), oof, top
+        if cols and len(tr) >= 20 and len(te) >= 20:
+            auc, oof, top = auc_of(tr, te, 5, True)
+            adv = {"auc": auc, "top": top, "n_train": int(len(tr)), "n_test": int(len(te)), "mimic": {}}
+            h = max(int(0.2 * len(tr)), 1)
+            cand = {"random": tr.sample(n=h, random_state=0)}
+            for c in (out.get("train") or {}).get("time_cols", [])[:2]:
+                t = pd.to_datetime(tr[c["col"]], errors="coerce")
+                cand["time:" + c["col"]] = tr.loc[t.sort_values().index[-h:]]
+            for g in groups[:2]:
+                gs = tr[g["col"]].dropna().unique()
+                pick = set(rng.choice(gs, max(int(0.2 * len(gs)), 1), replace=False))
+                cand["group:" + g["col"]] = tr[tr[g["col"]].isin(pick)]
+            if auc >= 0.7:
+                m = HistGradientBoostingClassifier(max_iter=100, random_state=0).fit(pd.concat([enc(tr), enc(te)], ignore_index=True), np.r_[np.zeros(len(tr)), np.ones(len(te))])
+                p = m.predict_proba(enc(tr))[:, 1]
+                cand["adversarial"] = tr.iloc[np.argsort(-p)[:h]]
+            # Mimic: separate each candidate holdout from test without the time and group columns
+            # (they would separate any time-based holdout trivially).
+            excl = [c["col"] for c in (out.get("train") or {}).get("time_cols", [])] + [g["col"] for g in groups]
+            for k, hold in cand.items():
+                if len(hold) >= 10:
+                    adv["mimic"][k] = auc_of(hold, te, 3, False, excl)[0]
+            out["adversarial"] = adv
+    except Exception as e:
+        out["adversarial_error"] = str(e)[:300]
 with open("/kaggle/working/hk_probe.json", "w") as f:
     json.dump(out, f)
 print("HK_PROBE " + json.dumps(out), flush=True)
@@ -545,14 +621,69 @@ pub fn apply_probe(facts: &mut Facts, p: &Value) {
         }
     }
     let strat = matches!(facts.get("task").and_then(|f| serde_json::from_value::<Task>(f.value.clone()).ok()), Some(Task::Binary | Task::Multiclass));
-    let cv = if strat { "stratified" } else { "random" };
-    let why = if facts.cv_flags.is_empty() {
-        format!("no time order or group structure found by the probe; {cv} 20% holdout + 5 folds")
-    } else {
-        format!("probe flags: {}; the M1 split kernel builds {cv} splits only, so this needs your decision", facts.cv_flags.join("; "))
-    };
-    facts.set("cv", Field::new(json!(cv), if facts.cv_flags.is_empty() { Tag::Inferred } else { Tag::Ask }, why));
+    // The choice table (docs/mechanics.md §3): adversarial validation plus the time/group flags.
+    let adv: Option<crate::cv::Adversarial> = p.get("adversarial").and_then(|a| serde_json::from_value(a.clone()).ok());
+    let time_cols: Vec<String> = p.pointer("/train/time_cols").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|c| c["col"].as_str().map(String::from)).collect()).unwrap_or_default();
+    let group_cols: Vec<String> = p.get("group_candidates").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|c| c["col"].as_str().map(String::from)).collect()).unwrap_or_default();
+    let choice = crate::cv::choose_scheme(adv.as_ref(), &crate::cv::parse_flags(&facts.cv_flags), strat, &time_cols, &group_cols);
+    let cv = choice.spec.scheme.as_str();
+    let tag = if choice.ask { Tag::Ask } else { Tag::Inferred };
+    facts.set("cv", Field::new(json!(cv), tag, format!("{}; {}% holdout + 5 folds", choice.why, 20)));
+    for (k, v) in [("cv_time_col", choice.spec.time_col.clone()), ("cv_group_col", choice.spec.group_col.clone())] {
+        match v {
+            Some(c) => facts.set(k, Field::new(json!(c), Tag::Inferred, "the CV scheme's column (probe)")),
+            None => {
+                facts.fields.remove(k);
+            }
+        }
+    }
+    if let Some(a) = &adv {
+        facts.set("adversarial_auc", Field::new(json!((a.auc * 1000.0).round() / 1000.0), Tag::Fact, format!("probe: GBDT train-vs-test AUC over 5 folds; top features {}", a.top.iter().take(3).map(|t| format!("{} {:.0}%", t.0, t.1 * 100.0)).collect::<Vec<_>>().join(", "))));
+        if let Some(m) = crate::cv::mimic_line(a, &choice.spec) {
+            facts.set("cv_mimic", Field::new(json!(m), Tag::Fact, "probe: candidate holdouts separated from test"));
+        }
+    }
+    match &choice.offered {
+        Some(o) => facts.set("cv_offered", Field::new(json!(if o.adversarial { "adversarial" } else { o.scheme.as_str() }), Tag::Inferred, "AUC ≥ 0.7 with no structure: a holdout of the most test-like train rows is offered (option only)")),
+        None => {
+            facts.fields.remove("cv_offered");
+        }
+    }
     facts.probe = Some(p.clone());
+}
+
+/// The Code Requirements contract read off the pages (docs/mechanics.md §2): each value with the
+/// quote it came from. Deterministic (regex), so every value quotes a page by construction.
+pub fn code_facts(pages: &[(String, String)]) -> Vec<(String, Field)> {
+    let mut out: Vec<(String, Field)> = vec![];
+    let res: Vec<(&str, regex::Regex)> = vec![
+        ("code_cpu_limit_h", regex::Regex::new(r"(?i)CPU Notebook\s*(?:<=|≤|less than or equal to)\s*(\d+(?:\.\d+)?)\s*hours?(?:\s*run-?time)?").unwrap()),
+        ("code_gpu_limit_h", regex::Regex::new(r"(?i)GPU Notebook\s*(?:<=|≤|less than or equal to)\s*(\d+(?:\.\d+)?)\s*hours?(?:\s*run-?time)?").unwrap()),
+        ("code_internet", regex::Regex::new(r"(?i)internet access\s+(?:is\s+)?(disabled|not allowed|enabled|allowed)").unwrap()),
+        ("code_output_file", regex::Regex::new(r#"(?i)(?:must be named|be named|named)\s+[`'"]?(submission\.(?:csv|parquet|zip|json))"#).unwrap()),
+        ("code_gateway", regex::Regex::new(r"(?i)kaggle_evaluation(?:\.([a-z0-9_]+))?").unwrap()),
+        ("hidden_rows", regex::Regex::new(r"(?i)(?:approximately|about|roughly|around|~)\s*([\d,]{3,})\s*(?:rows|samples|images|records|examples|instances)\b[^.\n]{0,40}?\b(?:hidden\s+)?test").unwrap()),
+    ];
+    for (name, text) in pages {
+        for (key, re) in &res {
+            if out.iter().any(|(k, _)| k == key) {
+                continue;
+            }
+            if let Some(c) = re.captures(text) {
+                let quote = c.get(0).unwrap().as_str().to_string();
+                let value = match *key {
+                    "code_cpu_limit_h" | "code_gpu_limit_h" => json!(c[1].parse::<f64>().unwrap_or(9.0)),
+                    "code_internet" => json!(matches!(c[1].to_lowercase().as_str(), "enabled" | "allowed")),
+                    "code_output_file" => json!(c[1].to_string()),
+                    "code_gateway" => json!(c.get(1).map(|m| format!("kaggle_evaluation.{}", m.as_str())).unwrap_or_else(|| "kaggle_evaluation".into())),
+                    "hidden_rows" => json!(c[1].replace(',', "").parse::<u64>().unwrap_or(0)),
+                    _ => Value::Null,
+                };
+                out.push((key.to_string(), Field::new(value, Tag::Fact, format!("{name}: \"{quote}\""))));
+            }
+        }
+    }
+    out
 }
 
 /// Known exact-objective competitions (built-in evaluators) → (evaluator, metric kernel).
@@ -654,6 +785,12 @@ pub async fn run(ws: &Ws, comp: &str, progress: &(dyn Fn(&str, &str) + Send + Sy
         store::save_json(&kickoff_dir(ws).join("pages.json"), &pages)?;
         for (k, v) in regex_facts(&pages) {
             f.set(&k, v);
+        }
+        // Code competitions: the Code Requirements contract, each value quoted.
+        if f.get("code_competition").map(|x| x.value == json!(true)).unwrap_or(false) || pages.iter().any(|(n, _)| n.to_lowercase().contains("code")) {
+            for (k, v) in code_facts(&pages) {
+                f.set(&k, v);
+            }
         }
         f.done.push("pages".into());
         save_facts(ws, &f)?;
@@ -951,10 +1088,52 @@ mod tests {
         let mut g = Facts::default();
         apply_probe(&mut g, &probe2);
         assert_eq!(g.cv_flags.len(), 2);
-        assert_eq!(g.get("cv").unwrap().tag, Tag::Ask);
-        assert_eq!(g.s("cv"), "random");
+        // Flags pick the scheme (docs/mechanics.md §3); the interview still confirms it (coverage open).
+        assert_eq!(g.s("cv"), "group_time");
+        assert_eq!((g.s("cv_time_col").as_str(), g.s("cv_group_col").as_str()), ("date", "user_id"));
+        assert_eq!(crate::kickoff::init_coverage(&g)["cv"].status, "open");
         assert!(card_text(&g).contains("CV flags"));
+        // Adversarial validation: AUC ≥ 0.7, no structure → stratified, the most-test-like holdout offered.
+        let mut h = Facts::default();
+        h.set("metric", Field::new(json!("accuracy"), Tag::Fact, "q"));
+        let probe3 = json!({"sample_header": ["id", "y"], "targets": {"y": {"dtype": "int64", "nunique": 2}}, "time_order": [], "group_candidates": [],
+            "adversarial": {"auc": 0.81, "top": [["x3", 0.6]], "n_train": 5000, "n_test": 4000, "mimic": {"random": 0.8, "adversarial": 0.62}}});
+        apply_probe(&mut h, &probe3);
+        assert_eq!(h.s("cv"), "stratified");
+        assert_eq!(h.s("cv_offered"), "adversarial");
+        assert!(h.s("adversarial_auc").starts_with("0.81"));
+        assert!(h.s("cv_mimic").contains("0.800"), "{}", h.s("cv_mimic"));
+        // A tiny visible test: its statistics are ignored and the scheme is a question.
+        let probe4 = json!({"sample_header": ["id", "y"], "targets": {"y": {"dtype": "int64", "nunique": 2}}, "time_order": [], "group_candidates": [],
+            "adversarial": {"auc": 0.95, "top": [["x3", 0.6]], "n_train": 5000, "n_test": 300, "mimic": {}}});
+        let mut k = Facts::default();
+        apply_probe(&mut k, &probe4);
+        assert_eq!(k.get("cv").unwrap().tag, Tag::Ask);
+        assert_eq!(crate::kickoff::init_coverage(&k)["cv"].status, "open");
         assert!(probe_code(Some("train.csv"), None, Some("s.csv")).contains("HK_PROBE"));
+    }
+
+    #[test]
+    fn code_requirements_are_quoted() {
+        let pages = vec![("code-requirements".to_string(), "This is a Code Competition. Submissions must be made through Notebooks.\n- CPU Notebook <= 9 hours run-time\n- GPU Notebook <= 4 hours run-time\n- Internet access disabled\n- Submission file must be named submission.parquet\nYour notebook uses the kaggle_evaluation.foo_bar_inference_server API.\nThe hidden test set has approximately 1,250,000 rows in the test.".to_string())];
+        let f: std::collections::BTreeMap<String, Field> = code_facts(&pages).into_iter().collect();
+        assert_eq!(f["code_cpu_limit_h"].value, json!(9.0));
+        assert_eq!(f["code_gpu_limit_h"].value, json!(4.0));
+        assert_eq!(f["code_internet"].value, json!(false));
+        assert_eq!(f["code_output_file"].value, json!("submission.parquet"));
+        assert_eq!(f["code_gateway"].value, json!("kaggle_evaluation.foo_bar_inference_server"));
+        assert_eq!(f["hidden_rows"].value, json!(1_250_000));
+        assert!(f.values().all(|x| x.tag == Tag::Fact && x.evidence.contains('"')));
+        let mut c = f.clone();
+        c.insert("code_competition".into(), Field::new(json!(true), Tag::Fact, "p: \"This is a Code Competition\""));
+        let cfg = crate::kickoff::code_from_contract(&c).unwrap();
+        assert_eq!(cfg.mode, crate::package::CodeMode::Gateway);
+        assert_eq!(cfg.gateway_class.as_deref(), Some("FooBarInferenceServer"));
+        assert_eq!(cfg.hidden_rows, Some(1_250_000));
+        assert!(cfg.problems(&pages).is_empty(), "{:?}", cfg.problems(&pages));
+        // No hidden size on the page: asked at kickoff.
+        c.remove("hidden_rows");
+        assert!(crate::kickoff::code_from_contract(&c).unwrap().problems(&pages).iter().any(|p| p.contains("hidden_rows")));
     }
 
     #[test]

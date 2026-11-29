@@ -51,6 +51,7 @@ methods! {
     COMP_RENAME = "comp.rename": Write,
     COMP_PIN = "comp.pin": Write,
     COMP_ORDER = "comp.order": Write,
+    COMP_ORDER_SET = "comp.order.set": Write,
     COMP_ARCHIVE = "comp.archive": Write,
     COMP_MUTE = "comp.mute": Write,
     COMP_SNOOZE = "comp.snooze": Write,
@@ -61,6 +62,7 @@ methods! {
     // Kickoff.
     KICKOFF_START = "kickoff.start": Dispatch,
     KICKOFF_GET = "kickoff.get": Read,
+    KICKOFF_LIST = "kickoff.list": Read,
     KICKOFF_ANSWER = "kickoff.answer": Dispatch,
     KICKOFF_EDIT = "kickoff.edit": Write,
     KICKOFF_APPROVE = "kickoff.approve": Write,
@@ -73,6 +75,7 @@ methods! {
     PLAN_GET = "plan.get": Read,
     PLAN_VETO = "plan.veto": Write,
     PLAN_APPLY = "plan.apply": Write,
+    PLAN_HISTORY = "plan.history": Read,
     // Ideas and directions.
     IDEA_ADD = "idea.add": Write,
     IDEA_EDIT = "idea.edit": Write,
@@ -89,6 +92,7 @@ methods! {
     LEDGER_EXPORT = "ledger.export": Read,
     EXP_GET = "exp.get": Read,
     EXP_DIFF = "exp.diff": Read,
+    EXP_STAGES = "exp.stages": Read,
     FACTS_LIST = "facts.list": Read,
     AUDITS_LIST = "audits.list": Read,
     DIGEST_GET = "digest.get": Read,
@@ -103,9 +107,21 @@ methods! {
     ACT_SUBMIT = "act.submit": Write,
     ACT_LB = "act.lb": Dispatch,
     ACT_FRONTIER = "act.frontier": Dispatch,
+    // Workers.
+    WORKER_STOP = "worker.stop": Write,
+    // Research lane.
+    RESEARCH_QUESTIONS = "research.questions": Read,
+    RESEARCH_PAPERS = "research.papers": Read,
+    RESEARCH_CLAIMS = "research.claims": Read,
+    RESEARCH_REPORT = "research.report": Read,
+    RESEARCH_ASK = "research.ask": Write,
+    RESEARCH_TOGGLE = "research.toggle": Write,
     // Kaggle.
     JOBS_LIST = "jobs.list": Read,
-    QUOTA_GET = "quota.get": Dispatch,
+    QUOTA_GET = "quota.get": Read,
+    GPU_LEDGER = "gpu.ledger": Read,
+    PACKAGE_STATUS = "package.status": Read,
+    CV_STATUS = "cv.status": Read,
     OBJECTIVE_STATUS = "objective.status": Read,
     OBJECTIVE_BANK = "objective.bank": Read,
     OBJECTIVE_RUN = "objective.run": Dispatch,
@@ -139,6 +155,8 @@ methods! {
     SLACK_MANIFEST = "slack.manifest": Read,
     SLACK_PING_GATE = "slack.ping_gate": Write,
     SLACK_CONFIG_SET = "slack.config.set": Write,
+    NOTIFY_SETTINGS_GET = "notify.settings.get": Read,
+    NOTIFY_SETTINGS_SET = "notify.settings.set": Write,
     SECRETS_SET = "secrets.set": Write,
     SECRETS_STATUS = "secrets.status": Read,
     // Transcripts and events.

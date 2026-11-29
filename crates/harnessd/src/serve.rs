@@ -386,6 +386,8 @@ pub struct Supervisor {
     pub rescan: Notify,
     draining: AtomicBool,
     stopping: AtomicBool,
+    /// `hk serve --hold`: the socket answers, nothing is dispatched (no loops, no timers).
+    hold: AtomicBool,
     pub events: broadcast::Sender<Value>,
     pub started: DateTime<Utc>,
     suspended_secs: AtomicI64,
@@ -416,6 +418,7 @@ impl Supervisor {
             rescan: Notify::new(),
             draining: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            hold: AtomicBool::new(false),
             events,
             started: Utc::now(),
             suspended_secs: AtomicI64::new(0),
@@ -459,6 +462,19 @@ impl Supervisor {
 
     pub fn stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
+    }
+
+    pub fn held(&self) -> bool {
+        self.hold.load(Ordering::SeqCst)
+    }
+
+    /// Hold (no loops, no timers) or release. Takes effect at once.
+    pub fn set_hold(self: &Arc<Self>, on: bool) {
+        if self.hold.swap(on, Ordering::SeqCst) != on {
+            self.emit(if on { "hold" } else { "release" }, None, Value::Null);
+            self.reconcile(None);
+            self.poke();
+        }
     }
 
     /// Wake every loop (resume from suspend, network back): its next tick reconciles Kaggle and
@@ -544,7 +560,7 @@ impl Supervisor {
             }
         }
         // 2. Stop the unwanted (and everything while draining or stopping).
-        let halt = self.draining() || self.stopping();
+        let halt = self.draining() || self.stopping() || self.held();
         for (slug, e) in loops.iter_mut() {
             if e.running() && (halt || !want.contains(slug)) && !*e.stop.borrow() {
                 let _ = e.stop.send(true);
@@ -718,6 +734,7 @@ impl Supervisor {
             "hook_exe": self.hook_exe.lock().unwrap().clone(),
             "draining": self.draining(),
             "stopping": self.stopping(),
+            "held": self.held(),
             "loops": loops,
             "comps": comps,
             "claude_slots": {"in_use": slots, "cap": cap},
@@ -908,7 +925,7 @@ fn config_error(msg: String) -> ! {
 }
 
 /// The supervisor in the foreground (the systemd unit runs this).
-pub async fn main_cli() -> Result<()> {
+pub async fn main_cli(hold: bool) -> Result<()> {
     crate::sdnotify::take_env();
     let _ = mono_secs();
     let home = paths::hk_home();
@@ -938,12 +955,12 @@ pub async fn main_cli() -> Result<()> {
 
     let sup = Supervisor::new(SupCfg::real(home.clone()), real_runner(), real_pinger(), Arc::new(SysClock));
     *sup.hook_exe.lock().unwrap() = Some(exe);
-    {
-        let tx = sup.events.clone();
-        ops::add_hook(Box::new(move |ws: &Ws, h: &ops::Happening| {
-            let _ = tx.send(json!({"source": "loop", "slug": ws.slug, "happening": h, "ts": Utc::now()}));
-        }));
+    if hold {
+        // Start paused: the socket and reads only until `service.release`.
+        sup.set_hold(true);
+        log("INFO", None, "held (--hold): nothing is dispatched until the app (or `service.release`) starts it");
     }
+    // Loop happenings and kickoff pushes reach socket clients through crate::api::bus.
     let scan = discover(&home, Utc::now());
     sup.reconcile(Some(scan.clone()));
 
@@ -972,7 +989,7 @@ pub async fn main_cli() -> Result<()> {
         tokio::spawn(auth_task(sup.clone(), stop_rx.clone())),
         tokio::spawn({
             let s = sup.clone();
-            crate::wire::timers_all(move || s.active_slugs(), stop_rx.clone())
+            crate::wire::timers_all(move || if s.held() { vec![] } else { s.active_slugs() }, stop_rx.clone())
         }),
     ];
     let main = tokio::spawn({

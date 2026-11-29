@@ -7,8 +7,18 @@ publish = false
 # Standalone workspace: keeps the spike out of the main hk workspace.
 [workspace]
 
+[[bin]]
+name = "iced-proto"
+path = "src/main.rs"
+
+# The original spike build (stock iced markdown, hand-rolled virtualisation), for comparison.
+[[bin]]
+name = "iced-proto-baseline"
+path = "src/baseline/main.rs"
+
 [dependencies]
 iced = { version = "=0.14.0", default-features = false, features = ["wgpu", "crisp", "thread-pool", "x11", "markdown", "advanced", "tokio"] }
+hk-ui = { path = "../../crates/hk-ui" }
 libc = "0.2"
 env_logger = { version = "0.11", default-features = false }
 serde_json = "1"

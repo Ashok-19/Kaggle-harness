@@ -1,0 +1,12 @@
+{"ts": "2026-11-29T08:10:00.000Z", "key": "entered", "line": "entered: true [fact; kaggle competitions list: userHasEntered=true]"}
+{"ts": "2026-11-29T08:10:09.000Z", "key": "deadline", "line": "deadline: 2030-01-01T23:59:00Z [fact; kaggle competitions list: deadline]"}
+{"ts": "2026-11-29T08:10:18.000Z", "key": "pages", "line": "pages: overview, data, evaluation, rules (41 KB of text)"}
+{"ts": "2026-11-29T08:10:27.000Z", "key": "metric", "line": "metric: accuracy [fact; evaluation: \"Submissions are evaluated based on their classification accuracy\"]"}
+{"ts": "2026-11-29T08:10:36.000Z", "key": "direction", "line": "direction: max [inferred; accuracy: higher is better]"}
+{"ts": "2026-11-29T08:10:45.000Z", "key": "id_col", "line": "id_col: PassengerId [fact; sample_submission.csv header]"}
+{"ts": "2026-11-29T08:11:54.000Z", "key": "target_cols", "line": "target_cols: [\"Transported\"] [fact; sample_submission.csv header]"}
+{"ts": "2026-11-29T08:11:03.000Z", "key": "probe", "line": "probe kernel: pushing a private CPU kernel (rows, dtypes, time span, sample-submission header) ..."}
+{"ts": "2026-11-29T08:11:12.000Z", "key": "task", "line": "task: binary [inferred; target dtype bool, 2 values]"}
+{"ts": "2026-11-29T08:11:21.000Z", "key": "cv", "line": "cv: stratified [inferred; no time or group structure; adversarial AUC 0.52]"}
+{"ts": "2026-11-29T08:11:30.000Z", "key": "daily_submission_cap", "line": "daily_submission_cap: 10 [fact; rules: \"You may submit a maximum of 10 entries per day\"]"}
+{"ts": "2026-11-29T08:11:39.000Z", "key": "feasibility", "line": "feasibility: 8693 train rows \u00d7 14 columns: CPU kernels are enough"}

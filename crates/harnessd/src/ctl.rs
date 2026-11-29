@@ -1,15 +1,17 @@
 //! The supervisor's control socket: `$XDG_RUNTIME_DIR/hk/ctl.sock` (mode 0600), one JSON-RPC
-//! 2.0 request per line, one response per line. The CLI and the M2 app are clients.
+//! 2.0 request per line, one response per line. The CLI and the desktop app are clients; the
+//! wire types are `hk_proto`, the methods are answered by `crate::api`.
 //!
 //! Peers are checked with SO_PEERCRED: same uid only, and a caller whose cgroup is an
 //! `hk-*.scope` (an agent worker) is refused, even though the socket lives next to the worker
 //! sockets in the runtime dir.
 //!
-//! Methods: `hello` (version handshake), `status`, `comp.list|pause|resume|rescan`,
-//! `gate.list|approve|reject`, `idea.add`, `drain`, `events.subscribe` (a stream of
-//! `{"method":"event"}` notifications), and `kickoff.*` / `directions.*` (routed to
-//! `crate::kickoff::rpc`).
+//! `events.subscribe {topics, slugs, since_seq}` turns the connection into a stream of
+//! `{"method":"event","params":{seq, ts, topic, kind, slug, data}}` lines. Each client has a
+//! bounded queue; when it overflows (or `since_seq` is older than the replay buffer) the
+//! stream ends with a `resync_required` event and the client re-reads and resubscribes.
 
+use crate::api::{Api, ApiCfg, ApiErr, Mode};
 use crate::serve::Supervisor;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -19,8 +21,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
-/// Bumped when the wire format changes incompatibly.
-pub const PROTO: u32 = 1;
+/// Bumped when the wire format changes incompatibly (see `hk_proto::PROTO`).
+pub const PROTO: u32 = hk_proto::PROTO;
 
 pub fn socket_path() -> PathBuf {
     crate::paths::runtime_dir().join("ctl.sock")
@@ -64,8 +66,23 @@ fn rpc_err(id: &Value, code: i64, msg: &str) -> String {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}}).to_string()
 }
 
-/// Bind the socket (0600 in a 0700 dir) and serve until aborted.
+fn rpc_api_err(id: &Value, e: &ApiErr) -> String {
+    let mut err = json!({"code": e.code, "message": e.msg});
+    if let Some(d) = &e.data {
+        err["data"] = d.clone();
+    }
+    json!({"jsonrpc": "2.0", "id": id, "error": err}).to_string()
+}
+
+/// Bind the socket (0600 in a 0700 dir) for a live supervisor and serve until aborted.
 pub async fn serve(path: &Path, sup: Arc<Supervisor>, reader: CgroupReader) -> Result<tokio::task::JoinHandle<()>> {
+    let api = Api::new(sup, Mode::Live, ApiCfg::real());
+    api.start();
+    serve_api(path, api, reader).await
+}
+
+/// Bind the socket and answer with `api` (live supervisor or mock).
+pub async fn serve_api(path: &Path, api: Arc<Api>, reader: CgroupReader) -> Result<tokio::task::JoinHandle<()>> {
     use std::os::unix::fs::PermissionsExt;
     let dir = path.parent().context("socket path without a directory")?;
     crate::paths::ensure_dir(dir)?;
@@ -78,24 +95,96 @@ pub async fn serve(path: &Path, sup: Arc<Supervisor>, reader: CgroupReader) -> R
     Ok(tokio::spawn(async move {
         loop {
             let Ok((s, _)) = l.accept().await else { continue };
-            let sup = sup.clone();
+            let api = api.clone();
             let reader = reader.clone();
             tokio::spawn(async move {
-                let _ = conn(s, sup, reader, me).await;
+                let _ = conn(s, api, reader, me).await;
             });
         }
     }))
 }
 
-async fn conn(s: UnixStream, sup: Arc<Supervisor>, reader: CgroupReader, me: u32) -> Result<()> {
+async fn write_line(w: &mut tokio::net::unix::OwnedWriteHalf, s: &str) -> std::io::Result<()> {
+    w.write_all(s.as_bytes()).await?;
+    w.write_all(b"\n").await
+}
+
+fn event_line(e: &hk_proto::Event) -> String {
+    json!({"jsonrpc": "2.0", "method": "event", "params": e}).to_string()
+}
+
+/// The stream half of `events.subscribe`. Returns when the client goes away or must resync.
+async fn stream(api: &Arc<Api>, id: &Value, params: Value, w: &mut tokio::net::unix::OwnedWriteHalf, lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>) -> Result<()> {
+    let sp: hk_proto::SubscribeParams = match crate::api::parse(params) {
+        Ok(p) => p,
+        Err(e) => {
+            write_line(w, &rpc_api_err(id, &e)).await?;
+            return Ok(());
+        }
+    };
+    let mut sub = api.bus.subscribe(&sp);
+    write_line(w, &rpc_ok(id, serde_json::to_value(&sub.info)?)).await?;
+    let mut last = sp.since_seq.unwrap_or(sub.info.seq);
+    if sub.too_old {
+        api.bus.unsubscribe(sub.id);
+        write_line(w, &event_line(&api.bus.resync_event("since_seq is older than the replay buffer", last))).await?;
+        return Ok(());
+    }
+    for e in std::mem::take(&mut sub.replay) {
+        last = e.seq;
+        if write_line(w, &event_line(&e)).await.is_err() {
+            api.bus.unsubscribe(sub.id);
+            return Ok(());
+        }
+    }
+    loop {
+        tokio::select! {
+            ev = sub.rx.recv() => match ev {
+                Some(e) => {
+                    if e.seq <= last && sp.since_seq.is_some() {
+                        continue; // already replayed
+                    }
+                    last = e.seq;
+                    if write_line(w, &event_line(&e)).await.is_err() {
+                        api.bus.unsubscribe(sub.id);
+                        return Ok(());
+                    }
+                }
+                None => {
+                    if sub.overflow.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = write_line(w, &event_line(&api.bus.resync_event("queue overflow", last))).await;
+                    }
+                    return Ok(());
+                }
+            },
+            l = lines.next_line() => if !matches!(l, Ok(Some(_))) {
+                api.bus.unsubscribe(sub.id);
+                return Ok(());
+            },
+        }
+    }
+}
+
+async fn conn(s: UnixStream, api: Arc<Api>, reader: CgroupReader, me: u32) -> Result<()> {
     let cred = s.peer_cred()?;
     let (r, mut w) = s.into_split();
     if let Err(why) = authorize(cred.uid(), cred.pid(), me, &reader) {
         crate::serve::log("WARN", None, &format!("control socket: refused pid {:?}: {why}", cred.pid()));
-        w.write_all(format!("{}\n", rpc_err(&Value::Null, -32001, &format!("refused: {why}"))).as_bytes()).await?;
+        write_line(&mut w, &rpc_err(&Value::Null, hk_proto::codes::REFUSED, &format!("refused: {why}"))).await?;
         return Ok(());
     }
     let mut lines = BufReader::new(r).lines();
+    // `app.focus` holds only while the connection that reported it is open (an app that
+    // crashes never silences desktop notifications for good).
+    struct Focus(bool);
+    impl Drop for Focus {
+        fn drop(&mut self) {
+            if self.0 {
+                crate::api::APP_FOCUSED.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+    let mut focus = Focus(false);
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
@@ -103,126 +192,32 @@ async fn conn(s: UnixStream, sup: Arc<Supervisor>, reader: CgroupReader, me: u32
         let req: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(e) => {
-                w.write_all(format!("{}\n", rpc_err(&Value::Null, -32700, &format!("parse error: {e}"))).as_bytes()).await?;
+                write_line(&mut w, &rpc_err(&Value::Null, hk_proto::codes::PARSE_ERROR, &format!("parse error: {e}"))).await?;
                 continue;
             }
         };
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("").to_string();
         let params = req.get("params").cloned().unwrap_or(json!({}));
-        if method == "events.subscribe" {
-            let mut rx = sup.events.subscribe();
-            w.write_all(format!("{}\n", rpc_ok(&id, json!({"subscribed": true}))).as_bytes()).await?;
-            loop {
-                tokio::select! {
-                    ev = rx.recv() => match ev {
-                        Ok(ev) => {
-                            let n = json!({"jsonrpc": "2.0", "method": "event", "params": ev}).to_string();
-                            if w.write_all(format!("{n}\n").as_bytes()).await.is_err() {
-                                return Ok(());
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(k)) => {
-                            let n = json!({"jsonrpc": "2.0", "method": "event", "params": {"source": "supervisor", "kind": "lagged", "missed": k}}).to_string();
-                            let _ = w.write_all(format!("{n}\n").as_bytes()).await;
-                        }
-                        Err(_) => return Ok(()),
-                    },
-                    l = lines.next_line() => if !matches!(l, Ok(Some(_))) { return Ok(()) },
-                }
-            }
+        if method == hk_proto::methods::EVENTS_SUBSCRIBE {
+            return stream(&api, &id, params, &mut w, &mut lines).await;
         }
-        let out = match route(&sup, &method, params).await {
+        if method == hk_proto::methods::APP_FOCUS {
+            focus.0 = params.get("focused").and_then(|f| f.as_bool()).unwrap_or(false);
+        }
+        let out = match api.dispatch(&method, params).await {
             Ok(v) => rpc_ok(&id, v),
-            Err(e) => {
-                let msg = format!("{e:#}");
-                rpc_err(&id, if msg.starts_with("method not found") { -32601 } else { -32000 }, &msg)
-            }
+            Err(e) => rpc_api_err(&id, &e),
         };
-        w.write_all(format!("{out}\n").as_bytes()).await?;
+        write_line(&mut w, &out).await?;
     }
     Ok(())
 }
 
-fn str_param<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
-    p.get(k).and_then(|v| v.as_str()).ok_or_else(|| anyhow!("missing string param '{k}'"))
-}
-
 /// One request. Public so tests (and in-process callers) can route without a socket.
-pub async fn route(sup: &Arc<Supervisor>, method: &str, p: Value) -> Result<Value> {
-    match method {
-        "hello" => {
-            let proto = p.get("proto").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            if proto != PROTO {
-                bail!("protocol mismatch: client {proto}, supervisor {PROTO}; run `hk service upgrade`");
-            }
-            let exe = sup.hook_exe.lock().unwrap().clone();
-            let client_ver = p.get("version").and_then(|v| v.as_str()).unwrap_or("");
-            let client_exe = p.get("exe").and_then(|v| v.as_str()).map(PathBuf::from);
-            let same = client_ver == env!("CARGO_PKG_VERSION") && match (&client_exe, &exe) {
-                (Some(c), Some(e)) => c == e,
-                _ => true,
-            };
-            Ok(json!({"proto": PROTO, "version": env!("CARGO_PKG_VERSION"), "exe": exe, "pid": std::process::id(), "same_build": same}))
-        }
-        "status" => Ok(sup.status()),
-        "comp.list" => Ok(json!({"comps": crate::serve::discover(&sup.cfg.home, chrono::Utc::now()), "running": sup.running_slugs()})),
-        "comp.rescan" => {
-            sup.poke();
-            Ok(json!({"ok": true}))
-        }
-        "comp.pause" | "comp.resume" => {
-            let ws = sup.ws(str_param(&p, "slug")?)?;
-            crate::ops::set_paused(&ws, method == "comp.pause")?;
-            sup.poke();
-            Ok(json!({"ok": true, "slug": ws.slug, "paused": method == "comp.pause"}))
-        }
-        "gate.list" => {
-            let ws = sup.ws(str_param(&p, "slug")?)?;
-            let all = p.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
-            let gates: Vec<Value> = crate::ops::gates(&ws)?.into_values().filter(|g| all || g.status == crate::model::GateStatus::Open).map(|g| serde_json::to_value(g).unwrap_or(Value::Null)).collect();
-            Ok(json!({"gates": gates}))
-        }
-        "gate.approve" | "gate.reject" => {
-            let ws = sup.ws(str_param(&p, "slug")?)?;
-            let id = str_param(&p, "id")?;
-            crate::ops::gate_decide(&ws, id, method == "gate.approve").await?;
-            sup.wake(&ws.slug);
-            sup.poke();
-            Ok(json!({"ok": true}))
-        }
-        "idea.add" => {
-            let ws = sup.ws(str_param(&p, "slug")?)?;
-            let draft = crate::model::IdeaDraft {
-                text: str_param(&p, "text")?.to_string(),
-                parent: p.get("parent").and_then(|v| v.as_str()).map(String::from),
-                priority: Some(p.get("priority").and_then(|v| v.as_u64()).unwrap_or(2) as u8),
-                ..Default::default()
-            };
-            match crate::ideas::add(&ws, draft, crate::model::IdeaSource::User)? {
-                Ok(i) => {
-                    sup.wake(&ws.slug);
-                    Ok(json!({"added": serde_json::to_value(&i)?}))
-                }
-                Err(r) => Ok(json!({"refused": {"reason": r.reason, "evidence": r.evidence}})),
-            }
-        }
-        "drain" => {
-            if p.get("cancel").and_then(|v| v.as_bool()).unwrap_or(false) {
-                sup.undrain();
-                return Ok(json!({"drained": false}));
-            }
-            let grace = Duration::from_secs(p.get("grace_s").and_then(|v| v.as_u64()).unwrap_or(600));
-            Ok(sup.drain(grace).await)
-        }
-        m if m.starts_with("kickoff.") || m.starts_with("directions.") => {
-            let r = crate::kickoff::rpc(m, p).await;
-            // An approval creates or activates a competition: look at once.
-            sup.poke();
-            r
-        }
-        other => bail!("method not found: {other}"),
-    }
+#[allow(dead_code)]
+pub async fn route(api: &Arc<Api>, method: &str, p: Value) -> std::result::Result<Value, ApiErr> {
+    api.dispatch(method, p).await
 }
 
 // ---------- client ----------
@@ -322,9 +317,10 @@ mod tests {
         assert!(format!("{e}").contains("method not found"));
         // comp.*
         let l = call_at(&p, "comp.list", json!({})).await.unwrap();
-        assert_eq!(l["comps"]["alpha"], "active");
+        assert_eq!(l["activity"]["alpha"], "active");
+        assert_eq!(l["comps"][0]["slug"], "alpha");
         call_at(&p, "comp.pause", json!({"slug": "alpha"})).await.unwrap();
-        assert_eq!(call_at(&p, "comp.list", json!({})).await.unwrap()["comps"]["alpha"], "paused");
+        assert_eq!(call_at(&p, "comp.list", json!({})).await.unwrap()["activity"]["alpha"], "paused");
         call_at(&p, "comp.resume", json!({"slug": "alpha"})).await.unwrap();
         assert!(call_at(&p, "comp.pause", json!({"slug": "../etc"})).await.is_err());
         assert!(call_at(&p, "comp.pause", json!({})).await.unwrap_err().to_string().contains("slug"));

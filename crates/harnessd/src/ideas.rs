@@ -130,6 +130,13 @@ pub fn gate_check(ws: &Ws, draft: &IdeaDraft, source: IdeaSource) -> Result<Opti
             evidence: vec![],
         }));
     }
+    // Research ideas (docs/research-lane.md): verified ref, lever, GPU hours, ablation plan,
+    // seed-σ test, rules and licence.
+    if source == IdeaSource::Research {
+        if let Err((reason, evidence)) = crate::research::gate::check(ws, draft) {
+            return Ok(Some(Rejection { reason, evidence }));
+        }
+    }
     // Public work (docs/m1-s3.md): a public twin is never a parent; ideas never carry public code.
     let ideas_only = crate::ops::load_comp(ws).map(|c| crate::provenance::ideas_only(&c)).unwrap_or(true);
     if let Some(p) = draft.parent.as_deref().filter(|p| !p.is_empty()) {
@@ -161,8 +168,32 @@ pub fn gate_check(ws: &Ws, draft: &IdeaDraft, source: IdeaSource) -> Result<Opti
     }
     // User ideas are never refused by tombstones (add() attaches a warning instead), but an
     // exact repeat of a queued or finished idea is still a duplicate.
+    // Scoped tombstones: a method whose paper was tombstoned may come back only by naming the
+    // condition that has changed; then its own tombstones no longer block the text match.
+    let paper = draft.research.as_ref().and_then(|m| m.paper.clone());
+    let changed = draft.research.as_ref().and_then(|m| m.changed_condition.clone()).filter(|c| c.trim().chars().count() >= 15);
     if source != IdeaSource::User {
-        if let Some((t, sim)) = tombstone_matches(ws, draft)?.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+        if let Some(p) = &paper {
+            if let Some(t) = tombstones(ws)?.into_iter().find(|t| t.scope.as_ref().and_then(|s| s.paper.as_deref()) == Some(p.as_str())) {
+                if changed.is_none() {
+                    let sc = t.scope.clone().unwrap_or_default();
+                    return Ok(Some(Rejection {
+                        reason: format!(
+                            "{p} was tombstoned ({}: measured Δ {}{}, scope {}): re-propose it only with `changed_condition` naming what is different now",
+                            t.id,
+                            sc.delta.map(|d| format!("{d:+.5}")).unwrap_or_else(|| "n/a".into()),
+                            sc.ci.map(|(a, b)| format!(", CI {a:+.5}..{b:+.5}")).unwrap_or_default(),
+                            [sc.family.clone(), sc.setting.clone()].into_iter().flatten().collect::<Vec<_>>().join(", ")
+                        ),
+                        evidence: vec![format!("{}: claim: {} | reason: {}", t.id, t.claim, t.reason)],
+                    }));
+                }
+            }
+        }
+    }
+    if source != IdeaSource::User {
+        let same_paper = |t: &Tombstone| paper.is_some() && changed.is_some() && t.scope.as_ref().and_then(|s| s.paper.as_ref()) == paper.as_ref();
+        if let Some((t, sim)) = tombstone_matches(ws, draft)?.into_iter().filter(|(t, _)| !same_paper(t)).max_by(|a, b| a.1.total_cmp(&b.1)) {
             let mut evidence = vec![format!("{}: claim: {} | reason: {}", t.id, t.claim, t.reason)];
             evidence.extend(t.evidence.iter().cloned());
             return Ok(Some(Rejection {
@@ -175,6 +206,11 @@ pub fn gate_check(ws: &Ws, draft: &IdeaDraft, source: IdeaSource) -> Result<Opti
     let mut best: Option<(Idea, f64)> = None;
     for i in list(ws)? {
         if i.status == IdeaStatus::Rejected {
+            continue;
+        }
+        // A tombstoned method re-proposed under a named changed condition is not a duplicate of
+        // its own earlier, finished run.
+        if changed.is_some() && i.status == IdeaStatus::Done && paper.is_some() && i.draft.research.as_ref().and_then(|m| m.paper.as_ref()) == paper.as_ref() {
             continue;
         }
         let sim = jaccard(&dt, &draft_tokens(&i.draft));
@@ -223,9 +259,41 @@ pub fn add(ws: &Ws, draft: IdeaDraft, source: IdeaSource) -> Result<std::result:
     }
     let mut draft = draft;
     draft.priority = Some(draft.priority.unwrap_or(3).clamp(1, 5));
-    let idea = Idea { id: format!("i{n:04}"), ts, source, draft, status: IdeaStatus::Queued, deadline, exp: None, reason };
+    let mut idea = Idea { id: format!("i{n:04}"), ts, source, draft, status: IdeaStatus::Queued, deadline, exp: None, reason };
+    // OpenRAIL, Llama/Gemma and non-commercial licences wait on a user gate before dispatch.
+    if source == IdeaSource::Research {
+        if let Some(m) = idea.draft.research.clone() {
+            if let Some(g) = crate::research::gate::licence_gate(ws, &idea.id, &m) {
+                idea.draft.research.as_mut().unwrap().licence_gate = Some(g.clone());
+                idea.reason = Some(format!("waiting on licence gate {g}"));
+            }
+        }
+    }
     store::append_jsonl(&ideas_path(ws), &idea)?;
     Ok(Ok(idea))
+}
+
+/// Research lane: one retry of a research idea whose experiment ended `debug-failed` (no gate:
+/// the original already passed it; the duplicate check would refuse the copy).
+pub fn add_retry(ws: &Ws, from: &Idea) -> Result<Idea> {
+    let n = list(ws)?.len() + 1;
+    let mut draft = from.draft.clone();
+    draft.priority = Some(1);
+    if let Some(m) = draft.research.as_mut() {
+        m.retry_of = Some(from.id.clone());
+    }
+    let idea = Idea {
+        id: format!("i{n:04}"),
+        ts: Utc::now(),
+        source: from.source,
+        draft,
+        status: IdeaStatus::Queued,
+        deadline: None,
+        exp: None,
+        reason: Some(format!("retry of {} after debug-failed (one retry, then the tombstone \"infeasible in budget\")", from.id)),
+    };
+    store::append_jsonl(&ideas_path(ws), &idea)?;
+    Ok(idea)
 }
 
 pub fn set_status(ws: &Ws, id: &str, status: IdeaStatus, exp: Option<&str>, reason: Option<&str>) -> Result<()> {
@@ -254,9 +322,35 @@ pub fn pick_next(ws: &Ws, since_user: u32, now: DateTime<Utc>) -> Result<Option<
             return Ok(Some(u.clone()));
         }
     }
+    // Research ideas: never while a licence gate is undecided; otherwise their dispatch share by
+    // phase is both reserved and capped (docs/research-lane.md "Slot shares").
+    queued.retain(|i| i.source != IdeaSource::Research || !i.draft.research.as_ref().map(|m| crate::research::gate::blocked_by_gate(ws, m)).unwrap_or(false));
+    let (share, r, n) = research_window(ws)?;
+    let (mut research, mut others): (Vec<Idea>, Vec<Idea>) = queued.into_iter().partition(|i| i.source == IdeaSource::Research);
+    research.sort_by_key(prio);
     // Stable sort: ties keep oldest-first order.
-    queued.sort_by_key(prio);
-    Ok(queued.into_iter().next())
+    others.sort_by_key(prio);
+    if !research.is_empty() && crate::research::gate::research_due(r, n, share) {
+        return Ok(research.into_iter().next());
+    }
+    if let Some(o) = others.into_iter().next() {
+        return Ok(Some(o));
+    }
+    // Only research ideas left: run them rather than idle, except when the share is 0 (T-7d on).
+    Ok(if share > 0.0 { research.into_iter().next() } else { None })
+}
+
+/// (research share now, research ideas among the last dispatched, dispatched counted).
+fn research_window(ws: &Ws) -> Result<(f64, usize, usize)> {
+    let st = crate::context::load_state(ws).unwrap_or_default();
+    let phase = st.deadline_phase.clone().unwrap_or_else(|| "explore".into());
+    let mut disp: Vec<Idea> = list(ws)?.into_iter().filter(|i| i.exp.is_some() && i.source != IdeaSource::Harness).collect();
+    disp.sort_by(|a, b| a.exp.cmp(&b.exp));
+    let early = st.champion.is_none() || disp.len() < crate::research::gate::EARLY_EXPS;
+    let share = crate::research::gate::dispatch_share(&phase, early);
+    let w = &disp[disp.len().saturating_sub(crate::research::gate::SHARE_WINDOW)..];
+    let r = w.iter().filter(|i| i.source == IdeaSource::Research).count();
+    Ok((share, r, w.len()))
 }
 
 /// Queued user ideas past their deadline (to escalate).
@@ -299,6 +393,12 @@ pub fn user_avoid_match(ws: &Ws, draft: &IdeaDraft) -> Result<Option<(Tombstone,
 }
 
 pub fn add_tombstone(ws: &Ws, claim: &str, reason: &str, evidence: Vec<String>, source: &str) -> Result<Tombstone> {
+    // A tombstone on an experiment of a research idea carries the paper, Δ with CI and scope.
+    let scope = evidence.iter().find_map(|e| crate::research::tomb_scope_for_exp(ws, e));
+    add_tombstone_scoped(ws, claim, reason, evidence, source, scope)
+}
+
+pub fn add_tombstone_scoped(ws: &Ws, claim: &str, reason: &str, evidence: Vec<String>, source: &str, scope: Option<crate::research::TombScope>) -> Result<Tombstone> {
     let n = tombstones(ws)?.len() + 1;
     let t = Tombstone {
         id: format!("t{n:04}"),
@@ -308,6 +408,7 @@ pub fn add_tombstone(ws: &Ws, claim: &str, reason: &str, evidence: Vec<String>, 
         evidence,
         source: source.to_string(),
         retired: false,
+        scope,
     };
     store::append_jsonl(&tombstones_path(ws), &t)?;
     Ok(t)

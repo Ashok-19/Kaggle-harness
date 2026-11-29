@@ -130,7 +130,7 @@ fn comp_types_round_trip() {
     };
     rt(s.clone());
     rt(CompListParams { include_archived: true });
-    rt(CompList { comps: vec![s.clone()], activity: [("titanic".to_string(), json!("paused"))].into(), running: vec![] });
+    rt(CompList { comps: vec![s.clone()], activity: [("titanic".to_string(), json!("paused"))].into(), running: vec![], order_rev: "ab".into() });
     rt(CompDetail { summary: s, comp: json!({"slug": "titanic"}), state: json!({}), plan: Plan::default(), mission_md: "#".into(), goal_block: "G".into(), revs: Revs::default() });
     rt(PauseParams { slug: None, all: true, m: m() });
     rt(PauseResult { ok: true, paused: true, slugs: vec!["a".into()] });
@@ -166,9 +166,9 @@ fn gate_and_plan_types_round_trip() {
 #[test]
 fn kickoff_types_round_trip() {
     rt(KickoffStartParams { comp: "https://www.kaggle.com/competitions/titanic".into(), slug: None, text: "aim high".into(), max_rounds: Some(3), wait: false });
-    rt(KickoffAnswerParams { slug: "t".into(), answers: [("1".to_string(), "b".to_string())].into(), go: true, wait: false, m: m() });
-    rt(KickoffEditParams { slug: "t".into(), toml: "x = 1".into(), m: m() });
-    rt(KickoffApproveParams { slug: "t".into(), toml: None, m: m() });
+    rt(KickoffAnswerParams { slug: "t".into(), answers: [("1".to_string(), "b".to_string())].into(), notes: Default::default(), go: true, wait: false, m: m() });
+    rt(KickoffEditParams { slug: "t".into(), toml: "x = 1".into(), draft: None, m: m() });
+    rt(KickoffApproveParams { slug: "t".into(), toml: None, draft: None, confirmed: None, m: m() });
     let k: KickoffView = rt_json(json!({"slug": "t", "stage": "interview", "round": 1, "running": false, "questions": [{"text": "?"}], "coverage": {}, "updated": "t"}));
     assert!(k.extra.contains_key("coverage"));
 }
@@ -188,12 +188,12 @@ fn idea_and_direction_types_round_trip() {
     let t = Tombstone { id: "t1".into(), ts: "t".into(), claim: "c".into(), reason: "r".into(), evidence: vec![], source: "user".into(), retired: false };
     rt(TombstonesParams { slug: "t".into(), all: false });
     rt(TombstoneList { tombstones: vec![t] });
-    let d = Direction { id: "D1".into(), ts: "t".into(), text: "no external data".into(), class: "constraint".into(), status: "active".into(), enforcement: "allowed_sources = []".into(), compiled: json!({}), link: None, source: "app".into(), escalated: false };
+    let d = Direction { id: "D1".into(), ts: "t".into(), text: "no external data".into(), class: "constraint".into(), status: "active".into(), enforcement: "allowed_sources = []".into(), compiled: json!({}), link: None, source: "app".into(), escalated: false, rev: "r1".into() };
     rt(DirectionsList { directions: vec![d.clone()], rev: "r".into() });
     rt(DirectionAddParams { slug: "t".into(), text: "x".into(), class: Some("avoid".into()), compiled: Some(json!({"terms": ["a"]})), m: m() });
     rt(DirectionEditParams { slug: "t".into(), id: "D1".into(), text: "y".into(), class: None, compiled: None, m: m() });
     rt(DirectionRetireParams { slug: "t".into(), id: "D1".into(), m: m() });
-    rt(DirectionResult { direction: d });
+    rt(DirectionResult { direction: d, rev: "r".into() });
 }
 
 #[test]
@@ -230,9 +230,9 @@ fn results_types_round_trip() {
 
 #[test]
 fn transcript_and_log_types_round_trip() {
-    let run = RunInfo { run: "e0002/r0".into(), role: "experimenter".into(), exp: Some("e0002".into()), bytes: 10, modified: "t".into(), live: false };
+    let run = RunInfo { started: Some("t".into()), ended: None, run: "e0002/r0".into(), role: "experimenter".into(), exp: Some("e0002".into()), bytes: 10, modified: "t".into(), live: false };
     rt(RunsList { runs: vec![run] });
-    rt(TranscriptParams { slug: "t".into(), run: "e0002/r0".into(), offset: Some(0), before: None, limit: Some(200) });
+    rt(TranscriptParams { slug: "t".into(), run: "e0002/r0".into(), exp: None, role: None, offset: Some(0), before: None, limit: Some(200) });
     let bodies = vec![
         ItemBody::Init { model: "sonnet".into(), tools: 12 },
         ItemBody::Text { role: "assistant".into(), text: "**hi**".into() },
@@ -258,6 +258,14 @@ fn action_kaggle_git_types_round_trip() {
     rt(ActParams { slug: "t".into(), idea: Some("baseline".into()), exp: None, parent: Some("e1".into()), task: None, reason: None, diverge: true, m: m(), long: LongOpts { wait: true } });
     rt(JobsParams { slug: "t".into(), exp: None, limit: Some(20) });
     rt(JobsList { jobs: vec![json!({"kind": "full"})], pending: vec![] });
+    rt(CompOrderSetParams { slugs: vec!["a".into(), "b".into()], m: m() });
+    rt(CompOrder { slugs: vec!["a".into()], rev: "r".into() });
+    rt(NotifySettings { desktop: DesktopNotify::PingsPosts, sound: NotifySound::Soft, quiet: Some("22:00-07:00".into()), rev: "r".into() });
+    assert_eq!(serde_json::to_value(DesktopNotify::PingsPosts).unwrap(), json!("pings+posts"));
+    assert_eq!(serde_json::from_value::<NotifySound>(json!("off")).unwrap(), NotifySound::Off);
+    rt(NotifySettingsSetParams { desktop: Some(DesktopNotify::Off), sound: None, quiet: Some("none".into()), m: m() });
+    assert_eq!(class_of(methods::QUOTA_GET), Some(MethodClass::Read));
+    assert_eq!(class_of(methods::COMP_ORDER_SET), Some(MethodClass::Write));
     rt(Quota { quota: json!({"gpu": 30}), sessions: json!(null) });
     rt(ObjectiveParams { slug: "gq".into(), task: Some("t1".into()), refs: vec!["a/b".into()], top: Some(5), kaggle: true, m: m(), long: LongOpts { wait: false }, ..Default::default() });
     rt(ObjectiveStatus { goal_block: "g".into(), in_flight: vec![] });
@@ -288,7 +296,7 @@ fn limits_usage_types_round_trip() {
 #[test]
 fn slack_secret_misc_types_round_trip() {
     let si = SecretInfo { set: true, fingerprint: Some("deadbeef".into()), last4: Some("…abcd".into()), detail: None };
-    rt(SecretsStatus { slack_bot: si.clone(), slack_app: SecretInfo::default(), kaggle: si, slack: SlackSettings { channel: "C1".into(), user: "U1".into(), team_id: None, app_id: None, quiet: Some("22:00-07:00".into()), digest_time: "08:30".into(), socket_ready: false, configured: true } });
+    rt(SecretsStatus { slack_bot: si.clone(), slack_app: SecretInfo::default(), kaggle: si, slack: SlackSettings { channel: "C1".into(), user: "U1".into(), team_id: None, app_id: None, quiet: Some("22:00-07:00".into()), digest_time: "08:30".into(), socket_ready: false, configured: true }, semantic_scholar: SecretInfo::default() });
     rt(SecretSetParams { name: secret_names::SLACK_BOT.into(), value: "xoxb-1".into() });
     rt(SlackConfigParams { channel: Some("C1".into()), quiet: Some("none".into()), ..Default::default() });
     rt(Manifest { manifest: "display_information: {}".into() });
@@ -298,4 +306,71 @@ fn slack_secret_misc_types_round_trip() {
     rt(DebugContext { system_prompt: "s".into(), brief: "b".into(), command: "c".into(), approx_tokens: 3 });
     rt(PyInfo { python: Some("/py".into()), binds: vec![("/a".into(), "/b".into())] });
     rt(PySetupParams { from: None, long: LongOpts { wait: true } });
+}
+
+#[test]
+fn app_screen_additions_round_trip() {
+    for mth in [methods::KICKOFF_LIST, methods::PLAN_HISTORY, methods::EXP_STAGES, methods::RESEARCH_QUESTIONS, methods::RESEARCH_PAPERS, methods::RESEARCH_CLAIMS, methods::RESEARCH_REPORT, methods::GPU_LEDGER, methods::PACKAGE_STATUS, methods::CV_STATUS] {
+        assert_eq!(class_of(mth), Some(MethodClass::Read), "{mth}");
+    }
+    for mth in [methods::WORKER_STOP, methods::RESEARCH_ASK, methods::RESEARCH_TOGGLE] {
+        assert_eq!(class_of(mth), Some(MethodClass::Write), "{mth}");
+    }
+    assert!(topics::ALL.contains(&topics::EXP) && topics::ALL.contains(&topics::RESEARCH));
+    // Kickoff.
+    rt(KickoffListParams { all: true });
+    rt(KickoffList { kickoffs: vec![KickoffSummary { slug: "s".into(), competition: "c".into(), stage: "interview".into(), round: 1, max_rounds: 5, running: false, waiting_on_user: true, waiting_for: Some("answers".into()), open_questions: 2, has_contract: false, error: None, updated: "2026-11-29T00:00:00Z".into(), rev: "r".into() }] });
+    let prog = KickoffProgress { ts: "t".into(), key: "metric".into(), line: "metric: accuracy [fact; x]".into(), value: Some("accuracy".into()), tag: Some("fact".into()), evidence: Some("x".into()) };
+    rt(prog.clone());
+    let draft = KickoffDraft {
+        fields: vec![DraftField { key: "metric".into(), value: json!("accuracy"), tag: "fact".into(), evidence: "page".into(), must_confirm: true }],
+        plan: DraftPlan { bet: "b".into(), champion_family: "gbdt".into(), kill_criterion: "k".into(), review_at: Some("2026-12-01".into()), phase: "baseline".into() },
+        plan_errors: vec![],
+        directions: vec![DraftDirection { text: "No NNs.".into(), class: "avoid".into(), enforcement: "tombstone".into(), compiled: json!({"terms": ["nn"]}) }],
+        seed_ideas: vec![IdeaDraft { text: "t".into(), ..Default::default() }],
+        warnings: vec!["w".into()],
+        blockers: vec![],
+    };
+    rt(draft.clone());
+    rt(KickoffEditParams { slug: "s".into(), toml: String::new(), draft: Some(draft.clone()), m: m() });
+    rt(KickoffApproveParams { slug: "s".into(), toml: None, draft: None, confirmed: Some(vec!["metric".into()]), m: m() });
+    rt(KickoffAnswerParams { slug: "s".into(), answers: [("q1".to_string(), "a".to_string())].into_iter().collect(), notes: [("q1".to_string(), "my note".to_string())].into_iter().collect(), go: false, wait: false, m: m() });
+    // An old client's toml-only edit still parses.
+    let e: KickoffEditParams = serde_json::from_value(json!({"slug": "s", "toml": "[plan]"})).unwrap();
+    assert!(e.draft.is_none() && e.toml == "[plan]");
+    let kv: KickoffView = rt_json(json!({"slug": "s", "stage": "draft", "progress": [prog], "draft": draft, "must_confirm": ["metric"], "waiting_on_user": true, "competition": "c"}));
+    assert!(kv.draft.is_some() && kv.extra.contains_key("competition"));
+    // Stages, worker stop.
+    let stg = ExpStage { slug: "s".into(), exp: "e0001".into(), stage: stages::SMOKE.into(), status: stages::STARTED.into(), ts: "t".into(), detail: "".into(), lane: "holdout".into(), derived: false };
+    rt(stg.clone());
+    rt(ExpStages { slug: "s".into(), exp: "e0001".into(), stages: vec![stg], current: Some("smoke".into()) });
+    rt(WorkerStopParams { slug: "s".into(), exp: Some("e0001".into()), role: None, requeue: true, m: m() });
+    rt(WorkerStopped { ok: true, slug: "s".into(), run: "e0001/r0".into(), unit: "hk-x.scope".into(), role: "experimenter".into(), exp: Some("e0001".into()), idea: Some("i0001".into()), requeue: true });
+    // Plan history.
+    rt(PlanHistory { slug: "s".into(), versions: vec![PlanVersion { version: 1, ts: "t".into(), how: "plan_diff".into(), who: "you (app)".into(), why: "w".into(), gate: Some("g1".into()), expected_gain: "+0.01".into(), evidence: vec!["e1".into()], plan: Plan { bet: "b".into(), ..Default::default() }, changes: vec![PlanChange { field: "bet".into(), before: json!(""), after: json!("b") }] }], rev: "r".into() });
+    // Research.
+    let q = ResearchQuestion { id: "q0001".into(), ts: "t".into(), question: "q?".into(), hook: "plan".into(), kill_by: None, trigger: "ask".into(), status: "open".into(), asked_by: "user".into(), empties: 0, runs: 0, outcome: vec![] };
+    rt(ResearchQuestions { questions: vec![q.clone()], open: 1, max_open: 3, enabled: true });
+    rt(ResearchAsked { question: q });
+    rt(ResearchParams { slug: "s".into(), all: true });
+    rt(ResearchAskParams { slug: "s".into(), question: "q".into(), decision_hook: "plan".into(), kill_by: Some("2026-12-01".into()), m: m() });
+    rt(ResearchToggleParams { slug: "s".into(), on: true, m: m() });
+    rt(ResearchToggled { slug: "s".into(), enabled: true, rev: "r".into() });
+    rt(ResearchPapers { papers: vec![ResearchPaper { id: "arXiv:1".into(), version: Some(2), title: "t".into(), method: "m".into(), claim: json!({"gain": "+1"}), strength: "B".into(), applicability: json!({}), status: "candidate".into(), effective_status: "adopted".into(), reason: "".into(), question: Some("q0001".into()), code: None, measured: Some("e1 Δ +0.01".into()), ts: "t".into() }] });
+    rt(ResearchClaims { claims: vec![ResearchClaim { id: "c1".into(), kind: "observation".into(), text: "x".into(), paper: None, section: None, quote: Some("q".into()), topic: Some(5), exp: None, derives_from: vec![], question: None, ts: "t".into() }] });
+    let ss = ResearchSourceStats { source: "research".into(), ideas: 2, experiments: 1, scored: 1, promoted: 1, hit_rate: Some(1.0), accepted_delta: 0.01 };
+    rt(ResearchReport { slug: "s".into(), enabled: true, runs: 1, runs_by_outcome: [("idea".to_string(), 1)].into_iter().collect(), tokens_in: 1, tokens_out: 2, cost_usd: 0.1, five_hour_used: 0.02, questions_open: 1, questions_closed: 0, papers: 0, claims: 0, by_source: vec![ss.clone()], ab: vec![ss], attribution: vec!["a".into()], toggles: vec![("t".into(), false)], text: "x".into() });
+    // GPU, package, CV.
+    rt(GpuLedgerParams { slug: Some("s".into()) });
+    rt(GpuLedger { quota: Some(GpuQuotaView { total_h: 30.0, used_h: 5.0, remaining_h: 25.0, refresh_at: "t".into() }), quota_at: Some("t".into()), week_start: Some("t".into()), resets_at: Some("t".into()), share_elapsed: Some(0.5), user_reserve_h: 0.0, pool_h: Some(30.0), pool_remaining_h: Some(22.0), comps: vec![GpuCompUse { slug: "s".into(), cap_h: 10.0, effective_cap_h: 10.0, used_h: 1.5, open_h: 0.0, package_h: 0.0, package_reserve_h: Some(1.5), pace_allowed_h: Some(7.5), remaining_h: 8.5 }], multipliers: vec![GpuMultiplier { accel: "T4x2".into(), multiplier: 1.2, samples: 3 }], rows: vec![GpuLedgerRow { ts: "t".into(), kind: "settle".into(), comp: "s".into(), exp: "e1".into(), kref: None, accel: "T4x2".into(), reserved_h: 2.6, used_h: Some(1.5), elapsed_h: None, purpose: "train".into(), note: None }] });
+    rt(PackageStatus { slug: "s".into(), code: Some(json!({"cpu_limit_h": 9.0})), problems: vec!["p".into()], jobs: vec![PackageJob { exp: "e1".into(), stage: "failed".into(), members: vec![PackageMember { exp: "e1".into(), weight: 1.0 }], messy: [("empty".to_string(), "crashed".to_string())].into_iter().collect(), failure_class: Some("threw_exception".into()), ..Default::default() }], submissions: vec![PackageSubmission { sha: "abc".into(), exp: "e1".into(), submitted: 1, failures: 1, classes: vec!["timeout".into()], ..Default::default() }], governor: PackageGovernor { runtime_scale: 1.25, pending: None, submitted: 1, failed: 1, scored: 0, harsh: Default::default() } });
+    rt(CvStatus { slug: "s".into(), scheme: json!({"scheme": "group"}), explicit: true, epoch: 1, epochs: vec![CvEpoch { epoch: 1, split_sha: Some("x".into()), scheme: Some("group".into()), ts: None, holdout_rows: Some(170), experiments: 2, current: true }], adversarial_auc: Some(0.55), mimic: [("random".to_string(), 0.6)].into_iter().collect(), pending: None, pending_gate: None, proposed: Some(json!({"id": "g1"})), draining: false });
+    // Additions to existing types stay optional on the wire.
+    let ri: RunInfo = serde_json::from_value(json!({"run": "e1/r0", "role": "experimenter", "bytes": 1, "modified": "t", "live": false})).unwrap();
+    assert!(ri.started.is_none() && ri.ended.is_none());
+    let tp: TranscriptParams = serde_json::from_value(json!({"slug": "s", "exp": "e0001"})).unwrap();
+    assert!(tp.run.is_empty());
+    rt(TranscriptParams { slug: "s".into(), run: "latest".into(), exp: Some("e1".into()), role: Some("experimenter".into()), offset: None, before: None, limit: None });
+    let dres: DirectionResult = serde_json::from_value(json!({"direction": {"id": "D1", "ts": "t", "text": "x", "class": "avoid", "status": "active"}})).unwrap();
+    assert!(dres.rev.is_empty() && dres.direction.rev.is_empty());
 }

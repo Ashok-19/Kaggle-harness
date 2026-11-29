@@ -1,0 +1,28 @@
+[package]
+name = "hk-app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The hk desktop app (iced 0.14): a thin client of the hk serve control socket."
+
+[[bin]]
+name = "hk-app"
+path = "src/main.rs"
+
+[lib]
+name = "hk_app"
+path = "src/lib.rs"
+
+[dependencies]
+# Same exact pin as hk-ui (it draws through iced_graphics internals).
+iced = { version = "=0.14.0", default-features = false, features = ["advanced", "wgpu", "x11", "crisp", "thread-pool", "tokio"] }
+hk-ui = { path = "../hk-ui" }
+hk-proto = { path = "../hk-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "process", "sync", "macros"] }
+libc = "0.2"
+
+[dev-dependencies]

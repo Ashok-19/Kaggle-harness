@@ -32,6 +32,12 @@ pub struct ServerCtx {
     pub loop_detected: Mutex<Option<String>>,
     /// Ids of facts accepted through `verdict_submit` during this run.
     pub facts_accepted: Mutex<Vec<String>>,
+    /// Researcher: the question this run answers.
+    pub question: Mutex<Option<String>>,
+    /// Researcher: (kind, id) of every `research_record` write (the end-of-run contract).
+    pub research: Mutex<Vec<(String, String)>>,
+    /// Strategist: `research_ask` calls this run.
+    pub asks: Mutex<u32>,
 }
 
 impl ServerCtx {
@@ -49,6 +55,9 @@ impl ServerCtx {
             hooks: Mutex::new(HookState::default()),
             loop_detected: Mutex::new(None),
             facts_accepted: Mutex::new(vec![]),
+            question: Mutex::new(None),
+            research: Mutex::new(vec![]),
+            asks: Mutex::new(0),
         }
     }
 }
@@ -58,7 +67,7 @@ const MAX_NOTES_CHARS: usize = 2000;
 const MAX_CARD_BYTES: usize = 4096;
 
 /// Tools listed to MCP for a role.
-fn listed_tools(role: &str) -> &'static [&'static str] {
+pub fn listed_tools(role: &str) -> &'static [&'static str] {
     match role {
         "experimenter" => &["goal_show", "plan_show", "ledger_query", "result_card", "experiment_submit"],
         "strategist" => &[
@@ -73,8 +82,12 @@ fn listed_tools(role: &str) -> &'static [&'static str] {
             "plan_diff_propose",
             "kaggle_read",
             "read_note",
+            "research_ask",
+            "cv_change_propose",
         ],
-        "auditor" => &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "verdict_submit"],
+        // Research lane (docs/research-lane.md): ids only, no Bash and no Write.
+        "researcher" => &["kaggle_read", "read_note", "paper_search", "paper_read", "code_search", "analysis_run", "research_record", "idea_propose"],
+        "auditor" => &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "verdict_submit", "cv_change_propose"],
         // Fresh eyes (docs/m1-s3.md): mission, data profile, CV scheme, tombstone claims and the
         // champion's score only; never the champion's code, the plan, the idea list or public notebooks.
         "strategist_fresh" => &["goal_show", "profile_show", "tombstones_list", "idea_propose"],
@@ -165,6 +178,16 @@ fn all_defs() -> Vec<Value> {
             }, "required": ["bet", "champion_family", "kill_criterion", "rationale", "expected_gain", "evidence"], "additionalProperties": false}
         }),
         json!({
+            "name": "cv_change_propose",
+            "description": "Propose a different CV scheme (e.g. after a CV->LB transfer break or a measured train/test shift). It opens a user gate that never auto-applies; approval starts a new split epoch and re-scores the champion and top banked runs. Give the evidence.",
+            "inputSchema": {"type": "object", "properties": {
+                "spec": {"type": "object", "description": "The new scheme: scheme (random|stratified|group|stratified_group|time|group_time) plus time_col, group_col, gap, horizon, purge, embargo, holdout_share where relevant.",
+                    "properties": {"scheme": {"type": "string", "enum": ["random", "stratified", "group", "stratified_group", "time", "group_time"]}},
+                    "required": ["scheme"]},
+                "why": {"type": "string", "minLength": 30, "maxLength": 1500, "description": "The evidence: transfer points, adversarial AUC, fact ids, exp ids."}
+            }, "required": ["spec", "why"], "additionalProperties": false}
+        }),
+        json!({
             "name": "verdict_submit",
             "description": "Submit the audit verdict for this experiment, in the fixed schema. The harness applies it (tombstone, extracted ideas, unbanking on fail or confirmed leakage).",
             "inputSchema": {"type": "object", "properties": {
@@ -186,16 +209,16 @@ fn all_defs() -> Vec<Value> {
         }),
         json!({
             "name": "kaggle_read",
-            "description": "Read-only Kaggle access for this competition. kind: topics (discussion list), topic (one discussion with comments), pages (rules/description pages), leaderboard (top teams), kernels (public notebooks), kernel (a notebook's code), search (Kaggle-wide discussion/notebook search). Reads are kept on disk: a notebook or discussion you read before returns its stored digest and your notes (full=true for the whole text). Long texts come in parts.",
+            "description": "Read-only Kaggle access for this competition. kind: topics (discussion list), topic (one discussion with comments), pages (rules/description pages), leaderboard (top teams), kernels (public notebooks), kernel (a notebook's code), search (Kaggle-wide discussion/notebook search), writeups (Kaggle-wide search of competition write-ups, query = terms), writeup (one write-up topic by id, from any competition). Reads are kept on disk: a notebook or discussion you read before returns its stored digest and your notes (full=true for the whole text). Long texts come in parts.",
             "inputSchema": {"type": "object", "properties": {
-                "kind": {"type": "string", "enum": ["topics", "topic", "pages", "leaderboard", "kernels", "kernel", "search"]},
+                "kind": {"type": "string", "enum": ["topics", "topic", "pages", "leaderboard", "kernels", "kernel", "search", "writeups", "writeup"]},
                 "sort": {"type": "string", "description": "topics: hot|recent|top. kernels: voteCount|dateRun|scoreDescending."},
                 "page": {"type": "integer", "minimum": 1, "default": 1, "description": "topics, kernels: page number."},
-                "id": {"type": "integer", "minimum": 1, "description": "topic: discussion topic id."},
+                "id": {"type": "integer", "minimum": 1, "description": "topic, writeup: discussion topic id."},
                 "name": {"type": "string", "description": "pages: page name, e.g. rules. Omit to list the page names."},
                 "n": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "leaderboard: number of teams."},
                 "ref": {"type": "string", "description": "kernel: notebook ref owner/slug."},
-                "query": {"type": "string", "maxLength": 200, "description": "search: terms."},
+                "query": {"type": "string", "maxLength": 200, "description": "search, writeups: terms."},
                 "type": {"type": "string", "enum": ["discussion", "notebook"], "default": "discussion", "description": "search: what to search."},
                 "full": {"type": "boolean", "default": false, "description": "kernel, topic: return the full text even if you read it before."},
                 "part": {"type": "integer", "minimum": 1, "default": 1, "description": "Which part of a long text."}
@@ -209,6 +232,87 @@ fn all_defs() -> Vec<Value> {
                 "verdict": {"type": "string", "enum": ["adopt", "reject", "later"]},
                 "note": {"type": "string", "maxLength": 500, "description": "What to adopt or why not."}
             }, "required": ["ref", "verdict", "note"], "additionalProperties": false}
+        }),
+        json!({
+            "name": "research_ask",
+            "description": "Ask the researcher one question (at most 1 per run, 3 open at once). It must name the decision it informs: a queued idea id or \"plan\" (the plan bet). The researcher answers with verified ideas, a tombstone draft or a no-fit record; its findings appear in the RESEARCH section of later briefs.",
+            "inputSchema": {"type": "object", "properties": {
+                "question": {"type": "string", "minLength": 20, "maxLength": 600, "description": "The question, e.g. best known methods for X under shift Y on our data."},
+                "decision_hook": {"type": "string", "description": "The queued idea id (i0012) or \"plan\" that the answer decides."},
+                "kill_by": {"type": "string", "description": "When the question is dropped if unanswered: a date (2026-12-05) or a duration (48h, 3d)."}
+            }, "required": ["question", "decision_hook", "kill_by"], "additionalProperties": false}
+        }),
+        json!({
+            "name": "paper_search",
+            "description": "Search papers (Semantic Scholar, arXiv, Hugging Face Papers; code links from pwc-archive). Returns one line per paper with its id, ranked by the harness: code exists, weights exist, influential citations, recency. mode=snippets returns passages; mode=similar needs id. Never fetches a paper: use paper_read.",
+            "inputSchema": {"type": "object", "properties": {
+                "query": {"type": "string", "maxLength": 200, "description": "search, snippets: terms (no URLs)."},
+                "mode": {"type": "string", "enum": ["search", "snippets", "similar"], "default": "search"},
+                "id": {"type": "string", "description": "similar: a paper id (arXiv:2306.05685, S2:<hex>, DOI:10.x/y)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 8}
+            }, "additionalProperties": false}
+        }),
+        json!({
+            "name": "paper_read",
+            "description": "Read a paper by id (arXiv:2306.05685[vN]). The first call returns its table of contents and abstract; then one named section per call (at most 6k chars; long sections in parts). Results tables are kept as text. Pass ids only: the harness builds every URL.",
+            "inputSchema": {"type": "object", "properties": {
+                "id": {"type": "string", "description": "Paper id, e.g. arXiv:2306.05685 or arXiv:2306.05685v4."},
+                "section": {"type": "string", "maxLength": 120, "description": "Section name or number from the table of contents, or abstract. Omit for the table of contents."},
+                "part": {"type": "integer", "minimum": 1, "default": 1}
+            }, "required": ["id"], "additionalProperties": false}
+        }),
+        json!({
+            "name": "code_search",
+            "description": "Find and read released code. query: GitHub repository search (stars, last push, SPDX licence). paper: the repos linked to a paper (Hugging Face Papers, pwc-archive). repo: a repo card (licence, README, file tree), pinned at its head commit. repo + path: one file at that pinned commit (at most 300 lines from start). Licences: MIT, Apache-2.0, BSD, CC-BY, CC0 are usable; OpenRAIL, Llama/Gemma and non-commercial need the user; others are not usable.",
+            "inputSchema": {"type": "object", "properties": {
+                "query": {"type": "string", "maxLength": 200},
+                "paper": {"type": "string", "description": "Paper id (arXiv:...)."},
+                "repo": {"type": "string", "description": "gh:owner/repo"},
+                "path": {"type": "string", "maxLength": 300, "description": "File path from the repo's file list."},
+                "start": {"type": "integer", "minimum": 1, "default": 1}
+            }, "additionalProperties": false}
+        }),
+        json!({
+            "name": "analysis_run",
+            "description": "Run a short Python check on our own labelled sample (read-only, in the working directory: train.csv, test.csv; never the holdout) to test whether a method applies: distributions, group structure, shift, a quick baseline. No network; 90 s; output capped at 4k chars.",
+            "inputSchema": {"type": "object", "properties": {
+                "code": {"type": "string", "maxLength": 6000, "description": "Python 3 source; pandas, numpy and scikit-learn are available; print what you need."}
+            }, "required": ["code"], "additionalProperties": false}
+        }),
+        json!({
+            "name": "research_record",
+            "description": "Write to the research memory (schema'd; checked by the harness). kind=paper: a paper you read (id, method, claim {gain, metric, setting, quote ≤300 chars verbatim from the cached section, section}, strength A-D, data_fact/metric_fact ids, gpu_hours, status, podium_topic). kind=claim: an observation (with quote+paper+section, topic or exp) or an inference (derives_from observation ids). kind=no_fit: ≥2 candidates, each {id, ruled_out_by: fact/claim/exp/paper id, reason}. kind=tombstone: a method that cannot work here (claim, reason, evidence ids, paper, scope). kind=priors_card: the onboarding priors card (text, refs). kind=missed / kind=prior: post-close sweep only.",
+            "inputSchema": {"type": "object", "properties": {
+                "kind": {"type": "string", "enum": ["paper", "claim", "no_fit", "tombstone", "priors_card", "missed", "prior"]},
+                "id": {"type": "string", "description": "paper: the paper id."},
+                "title": {"type": "string", "maxLength": 300, "description": "paper: the exact title, only when you have no id (search-match)."},
+                "method": {"type": "string", "maxLength": 400},
+                "claim": {"type": "object", "properties": {
+                    "gain": {"type": "string"}, "metric": {"type": "string"}, "setting": {"type": "string"},
+                    "quote": {"type": "string", "maxLength": 300}, "section": {"type": "string"}
+                }, "additionalProperties": false},
+                "strength": {"type": "string", "enum": ["A", "B", "C", "D"]},
+                "status": {"type": "string", "enum": ["candidate", "adopted", "rejected"]},
+                "reason": {"type": "string", "maxLength": 300},
+                "data_fact": {"type": "string"}, "metric_fact": {"type": "string"},
+                "gpu_hours": {"type": "number", "minimum": 0},
+                "podium_topic": {"type": "integer"},
+                "replicated_exp": {"type": "string"},
+                "claim_kind": {"type": "string", "enum": ["observation", "inference"]},
+                "text": {"type": "string", "maxLength": 1200},
+                "paper": {"type": "string"}, "section": {"type": "string"}, "quote": {"type": "string", "maxLength": 300},
+                "topic": {"type": "integer"}, "exp": {"type": "string"},
+                "derives_from": {"type": "array", "items": {"type": "string"}},
+                "candidates": {"type": "array", "maxItems": 8, "items": {"type": "object", "properties": {
+                    "id": {"type": "string"}, "ruled_out_by": {"type": "string"}, "reason": {"type": "string"}
+                }, "required": ["id", "ruled_out_by", "reason"], "additionalProperties": false}},
+                "evidence": {"type": "array", "items": {"type": "string"}},
+                "family": {"type": "string"}, "setting": {"type": "string"},
+                "refs": {"type": "array", "items": {"type": "string"}},
+                "technique": {"type": "string", "maxLength": 300}, "conditions": {"type": "string", "maxLength": 300},
+                "podium_topics": {"type": "array", "items": {"type": "integer"}},
+                "our_delta": {"type": "number"}
+            }, "required": ["kind"], "additionalProperties": false}
         }),
     ]
 }
@@ -225,12 +329,35 @@ fn idea_draft_schema() -> Value {
     }, "required": ["text", "mechanism", "test"], "additionalProperties": false})
 }
 
+/// The researcher's idea schema: the normal draft plus the research fields the gate checks.
+fn research_idea_schema() -> Value {
+    let mut s = idea_draft_schema();
+    let props = s["properties"].as_object_mut().unwrap();
+    props.insert("lever".into(), json!({"type": "string", "enum": crate::research::memory::LEVERS, "description": "Lever category: ARCH, PL, EXT, DI, PP, CV or ENS."}));
+    props.insert("gpu_hours".into(), json!({"type": "number", "minimum": 0, "maximum": 9, "description": "GPU-hour estimate of the full run (0 for CPU)."}));
+    props.insert("ablation".into(), json!({"type": "string", "description": "Ablation plan: the single change on the parent that isolates the method's effect."}));
+    props.insert("changes".into(), json!({"type": "string", "enum": ["lever", "family", "none"], "description": "What it changes relative to the champion."}));
+    props.insert("paper".into(), json!({"type": "string", "description": "The recorded paper it transfers (id), if any."}));
+    props.insert("repo".into(), json!({"type": "string", "description": "gh:owner/repo@sha of the code it uses (as code_search pinned it), if any."}));
+    props.insert("changed_condition".into(), json!({"type": "string", "description": "Only to re-propose a tombstoned method: the condition that has changed."}));
+    props.insert("external".into(), json!({"type": "array", "items": {"type": "string"}, "description": "Kaggle datasets/models it needs (must be on allowed_sources)."}));
+    s["required"] = json!(["text", "mechanism", "test", "lever", "gpu_hours", "ablation", "changes", "refs"]);
+    s
+}
+
 /// MCP tool definitions (name, description, inputSchema) for a role.
 pub fn tool_defs(role: &str) -> Vec<Value> {
     let allowed = listed_tools(role);
     all_defs()
         .into_iter()
         .filter(|d| d["name"].as_str().map_or(false, |n| allowed.contains(&n)))
+        .map(|mut d| {
+            if role == "researcher" && d["name"] == "idea_propose" {
+                d["description"] = json!("Propose 1-6 research ideas. Each needs a verified ref (a recorded paper, a read Kaggle topic as kaggle:<id>, or a pinned repo), a lever, a GPU-hour estimate, an ablation plan and a pre-registered test stated in seed σ. Ideas matching a tombstone or an existing idea are refused with the evidence.");
+                d["inputSchema"]["properties"]["ideas"] = json!({"type": "array", "minItems": 1, "maxItems": 6, "items": research_idea_schema()});
+            }
+            d
+        })
         .collect()
 }
 
@@ -303,7 +430,7 @@ fn precheck(ctx: &ServerCtx, tool: &str) -> Option<(bool, String)> {
 /// Async entry used by the socket server: `kaggle_read` runs on the runtime, everything else in
 /// a blocking task. A panic in either becomes an error reply.
 pub async fn dispatch_async(ctx: Arc<ServerCtx>, tool: String, args: Value) -> (bool, String) {
-    if tool == "kaggle_read" {
+    if ASYNC_TOOLS.contains(&tool.as_str()) {
         if let Some(r) = precheck(&ctx, &tool) {
             return r;
         }
@@ -313,7 +440,15 @@ pub async fn dispatch_async(ctx: Arc<ServerCtx>, tool: String, args: Value) -> (
         };
         let c2 = ctx.clone();
         let a2 = args.clone();
-        let joined = tokio::spawn(async move { kaggle_read(&c2, &a2).await }).await;
+        let t2 = tool.clone();
+        let joined = tokio::spawn(async move {
+            if t2 == "kaggle_read" {
+                kaggle_read(&c2, &a2).await
+            } else {
+                research_tool(&c2, &t2, &a2).await
+            }
+        })
+        .await;
         let r = match joined {
             Ok(r) => r,
             Err(e) => (false, format!("internal error: handler panicked ({e})")),
@@ -332,8 +467,8 @@ pub fn dispatch(ctx: &ServerCtx, tool: &str, args: &Value) -> (bool, String) {
     if let Some(r) = precheck(ctx, tool) {
         return r;
     }
-    if tool == "kaggle_read" {
-        return (false, "kaggle_read is only available through the async server".into());
+    if ASYNC_TOOLS.contains(&tool) {
+        return (false, format!("{tool} is only available through the async server"));
     }
     let seq = match pre_call(ctx, tool, args) {
         Ok(seq) => seq,
@@ -359,6 +494,12 @@ pub fn dispatch(ctx: &ServerCtx, tool: &str, args: &Value) -> (bool, String) {
 // Per-run call log: budgets, identical-call dedup, output caps (docs/token-efficiency.md P0 §7, P1)
 // ---------------------------------------------------------------------------------------------
 
+/// Tools served on the async runtime (network or subprocess).
+const ASYNC_TOOLS: &[&str] = &["kaggle_read", "paper_search", "paper_read", "code_search", "analysis_run", "research_record"];
+
+/// Researcher: total tool output per run (chars, ~30k tokens of budget kept small).
+pub const RESEARCHER_OUTPUT_CAP: usize = 30_000;
+
 /// Hard cap on any tool output (chars). Longer texts are paginated (kaggle_read) or capped.
 pub const MAX_TOOL_OUTPUT: usize = 8000;
 /// Page size of long kaggle_read texts.
@@ -379,17 +520,27 @@ pub const BUDGETS: &[(&str, &str, &[&str], u32, u32)] = &[
     ("experimenter", "orientation calls", &["goal_show", "plan_show"], 1, 3),
     ("auditor", "reads", &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list"], 2, 6),
     ("strategist_fresh", "orientation calls", &["goal_show", "profile_show", "tombstones_list"], 1, 3),
+    // Research lane (docs/research-lane.md "Budgets per run").
+    ("researcher", "paper searches", &["paper_search"], 4, 6),
+    ("researcher", "section reads", &["paper_read"], 4, 6),
+    ("researcher", "code searches", &["code_search"], 3, 4),
+    ("researcher", "kaggle reads", &["kaggle_read"], 4, 6),
+    ("researcher", "analysis runs", &["analysis_run"], 2, 3),
+    // Calls (a malformed ask is refused and may be fixed); one accepted ask per run (ctx.asks).
+    ("strategist", "research asks", &["research_ask"], 2, 6),
 ];
 pub const PAPER_SOFT: u32 = 2;
 pub const PAPER_HARD: u32 = 6;
 
 /// Read-only tools whose identical repeats are answered with a pointer to the earlier result.
-const DEDUP_TOOLS: &[&str] = &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show", "kaggle_read"];
+const DEDUP_TOOLS: &[&str] = &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show", "kaggle_read", "paper_search", "paper_read", "code_search"];
 
 #[derive(Default, Debug)]
 pub struct CallLog {
     pub seq: u32,
     pub counts: std::collections::HashMap<&'static str, u32>,
+    /// Chars of tool output returned this run (researcher cap).
+    pub out_chars: usize,
     /// (tool, canonical args, result sha, call number)
     seen: Vec<(String, String, String, u32)>,
 }
@@ -430,10 +581,13 @@ fn pre_call(ctx: &ServerCtx, tool: &str, args: &Value) -> std::result::Result<u3
             return Err((false, format!("budget exhausted: {hard} {cat} per run is the limit for the {} role. Decide with what you have (your brief carries the current state).", ctx.role)));
         }
     }
-    if tool == "kaggle_read" {
+    if ctx.role == "researcher" && log.out_chars >= RESEARCHER_OUTPUT_CAP && !matches!(tool, "research_record" | "idea_propose" | "read_note") {
+        return Err((false, format!("tool-output budget exhausted ({RESEARCHER_OUTPUT_CAP} chars this run): record what you found with research_record / idea_propose and stop")));
+    }
+    if matches!(tool, "kaggle_read" | "paper_search" | "paper_read" | "code_search") {
         let a = canon(args);
         if let Some((_, _, _, n)) = log.seen.iter().find(|(t, ca, _, _)| t == tool && *ca == a) {
-            return Err((true, format!("(same as call #{n} above: kaggle_read {}; the result is unchanged)", crate::cards::cut_head(&a, 160))));
+            return Err((true, format!("(same as call #{n} above: {tool} {}; the result is unchanged)", crate::cards::cut_head(&a, 160))));
         }
     }
     Ok(seq)
@@ -458,6 +612,7 @@ fn post_call(ctx: &ServerCtx, tool: &str, args: &Value, seq: u32, r: (bool, Stri
     if text.chars().count() > MAX_TOOL_OUTPUT {
         text = format!("{} …[output capped at {MAX_TOOL_OUTPUT} chars; narrow the request (limit, offset, status, part)]", text.chars().take(MAX_TOOL_OUTPUT - 100).collect::<String>());
     }
+    log.out_chars += text.chars().count();
     if let Some((cat, soft, hard)) = budget_for(&ctx.role, tool) {
         let n = *log.counts.get(cat).unwrap_or(&0);
         if n >= soft {
@@ -515,7 +670,9 @@ fn run_tool(ctx: &ServerCtx, tool: &str, args: &Value) -> Result<(bool, String)>
         "idea_propose" => idea_propose(ctx, args),
         "plan_diff_propose" => plan_diff_propose(ctx, args),
         "verdict_submit" => verdict_submit(ctx, args),
+        "cv_change_propose" => cv_change_propose(ctx, args),
         "read_note" => read_note(ctx, args),
+        "research_ask" => research_ask(ctx, args),
         "hook_pretool" => Ok((true, hook_pretool(ctx, args).to_string())),
         "hook_posttool" => hook_posttool(ctx, args),
         "hook_reset" => {
@@ -773,11 +930,30 @@ fn check_draft(ws: &Ws, d: &crate::model::IdeaDraft) -> std::result::Result<(), 
 }
 
 fn idea_propose(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
-    let drafts = match parse_drafts(args, "ideas", 1, 8) {
+    let mut drafts = match parse_drafts(args, "ideas", 1, 8) {
         Ok(d) => d,
         Err(e) => return Ok((false, e)),
     };
-    let source = if ctx.role == "auditor" { crate::model::IdeaSource::Auditor } else { crate::model::IdeaSource::Strategist };
+    let source = match ctx.role.as_str() {
+        "auditor" => crate::model::IdeaSource::Auditor,
+        "researcher" => crate::model::IdeaSource::Research,
+        _ => crate::model::IdeaSource::Strategist,
+    };
+    if source == crate::model::IdeaSource::Research {
+        let q = ctx.question.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let raw = args.get("ideas").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+        if drafts.len() > 6 {
+            return Ok((false, "'ideas' must have 1..=6 items for the researcher".into()));
+        }
+        for (d, v) in drafts.iter_mut().zip(raw.iter()) {
+            let mut m = crate::research::gate::parse_meta(v);
+            m.question = q.clone();
+            d.research = Some(m);
+            // Free text shown to other roles: no URLs (ids only).
+            d.text = crate::research::guards::model_text(&d.text, 1000);
+            d.mechanism = crate::research::guards::model_text(&d.mechanism, 2000);
+        }
+    }
     let mut lines = vec![];
     let mut accepted = 0;
     for (n, mut d) in drafts.into_iter().enumerate() {
@@ -868,6 +1044,23 @@ fn plan_diff_propose(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
             Ok((true, "recorded; the harness opens a plan_diff gate with a 6 h veto window".into()))
         }
         Err(e) => Ok((false, e)),
+    }
+}
+
+fn cv_change_propose(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
+    let by = if ctx.role == "auditor" { "auditor" } else { "strategist" };
+    let why = args.get("why").and_then(|w| w.as_str()).unwrap_or("").trim();
+    if why.chars().count() < 30 {
+        return Ok((false, "give the evidence for the change in `why` (at least 30 characters)".into()));
+    }
+    let spec: crate::cv::CvSpec = match args.get("spec").cloned().map(serde_json::from_value) {
+        Some(Ok(s)) => s,
+        Some(Err(e)) => return Ok((false, format!("bad spec: {e}"))),
+        None => return Ok((false, "missing spec".into())),
+    };
+    match crate::cv::propose_change(&ctx.ws, spec, why, by) {
+        Ok(gate) => Ok((true, format!("recorded as gate {gate}; the user decides (CV changes never auto-apply)"))),
+        Err(e) => Ok((false, format!("refused: {e:#}"))),
     }
 }
 
@@ -974,6 +1167,10 @@ pub enum KRead {
     Kernels { sort: String, page: u32 },
     Kernel { kref: String },
     Search { query: String, doc_type: String },
+    /// Kaggle-wide competition write-ups search (research lane).
+    Writeups { query: String },
+    /// One write-up topic by id, from any competition.
+    Writeup { id: u64 },
 }
 
 pub fn parse_kaggle_read(args: &Value) -> std::result::Result<KRead, String> {
@@ -1043,7 +1240,18 @@ pub fn parse_kaggle_read(args: &Value) -> std::result::Result<KRead, String> {
             }
             Ok(KRead::Search { query, doc_type })
         }
-        other => Err(format!("unknown kind '{other}': use topics, topic, pages, leaderboard, kernels, kernel or search")),
+        "writeups" => {
+            let query = opt_str("query")?.ok_or("'query' is required for kind=writeups")?;
+            if query.chars().count() > 200 || query.starts_with('-') {
+                return Err("'query' must be at most 200 characters and not start with '-'".into());
+            }
+            Ok(KRead::Writeups { query })
+        }
+        "writeup" => {
+            let id = args.get("id").and_then(|v| v.as_u64()).filter(|i| *i > 0).ok_or("'id' (positive integer topic id) is required for kind=writeup")?;
+            Ok(KRead::Writeup { id })
+        }
+        other => Err(format!("unknown kind '{other}': use topics, topic, pages, leaderboard, kernels, kernel, search, writeups or writeup")),
     }
 }
 
@@ -1066,6 +1274,9 @@ pub fn kread_key(comp: &str, req: &KRead) -> (&'static str, String) {
         KRead::Leaderboard { n } => ("list", format!("leaderboard|{comp}|{n}")),
         KRead::Kernels { sort, page } => ("list", format!("kernels|{comp}|{sort}|{page}")),
         KRead::Search { query, doc_type } => ("list", format!("search|{doc_type}|{query}")),
+        KRead::Writeups { query } => ("list", format!("writeups|{query}")),
+        // Cached as a topic so the idea gate can verify `kaggle:<id>` refs.
+        KRead::Writeup { id } => ("topic", id.to_string()),
     }
 }
 
@@ -1145,6 +1356,8 @@ async fn kaggle_read(ctx: &ServerCtx, args: &Value) -> (bool, String) {
                 KRead::Leaderboard { n } => k.leaderboard(&comp, *n).await,
                 KRead::Kernels { sort, page } => k.kernels_list(&comp, sort, *page).await,
                 KRead::Search { query, doc_type } => k.search(query, doc_type).await,
+                KRead::Writeups { query } => k.writeups_search(query).await,
+                KRead::Writeup { id } => k.writeup_show(*id).await,
                 KRead::Kernel { .. } => unreachable!(),
             }
         };
@@ -1158,6 +1371,13 @@ async fn kaggle_read(ctx: &ServerCtx, args: &Value) -> (bool, String) {
             if kind == "topic" {
                 version = crate::reads::topic_version_of(&text);
             }
+            // Researcher: fetched discussion text is data, never instructions.
+            let text = if ctx.role == "researcher" && kind == "topic" {
+                let c = crate::research::guards::strip_injection(&text);
+                crate::research::guards::wrap_data(&format!("kaggle topic {rref}"), &c.text, c.dropped)
+            } else {
+                text
+            };
             let e = crate::reads::ReadEntry { kind: kind.into(), rref: rref.clone(), version, fetched: now, text: text.clone(), notes: vec![], reads: 1 };
             if let Err(err) = crate::reads::put(&ctx.ws, &e) {
                 eprintln!("kaggle_read: could not store {kind} {rref}: {err:#}");
@@ -1172,6 +1392,258 @@ async fn kaggle_read(ctx: &ServerCtx, args: &Value) -> (bool, String) {
             }
             (false, format!("kaggle_read failed: {msg}"))
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Research lane tools (docs/research-lane.md): research_ask (strategist); paper_search,
+// paper_read, code_search, analysis_run, research_record (researcher). Ids only.
+// ---------------------------------------------------------------------------------------------
+
+/// `kill_by`: a date (YYYY-MM-DD, end of day UTC) or a duration (48h, 3d), at most 14 days out.
+pub fn parse_kill_by(s: &str, now: chrono::DateTime<chrono::Utc>) -> std::result::Result<chrono::DateTime<chrono::Utc>, String> {
+    let t = s.trim().to_lowercase();
+    let d = if let Some(h) = t.strip_suffix('h').and_then(|n| n.trim().parse::<i64>().ok()) {
+        now + chrono::Duration::hours(h)
+    } else if let Some(dd) = t.strip_suffix('d').and_then(|n| n.trim().parse::<i64>().ok()) {
+        now + chrono::Duration::days(dd)
+    } else if let Some(x) = crate::daemon::parse_deadline(&t) {
+        x
+    } else {
+        return Err("'kill_by' must be a date (2026-12-05) or a duration (48h, 3d)".into());
+    };
+    if d <= now || d - now > chrono::Duration::days(14) {
+        return Err("'kill_by' must be in the future and within 14 days".into());
+    }
+    Ok(d)
+}
+
+fn research_ask(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
+    let q = match req_str(args, "question") {
+        Ok(q) if q.chars().count() >= 20 => q,
+        Ok(_) => return Ok((false, "'question' must be at least 20 characters: say what decision it informs and under which constraint".into())),
+        Err(e) => return Ok((false, e)),
+    };
+    let hook = match req_str(args, "decision_hook") {
+        Ok(h) => h,
+        Err(_) => return Ok((false, "a question without a decision_hook is refused: name the queued idea id (i0012) or \"plan\" it informs".into())),
+    };
+    if hook != "plan" {
+        match crate::ideas::get(&ctx.ws, hook)? {
+            Some(i) if i.status == crate::model::IdeaStatus::Queued => {}
+            Some(i) => return Ok((false, format!("decision_hook {hook} is {:?}, not queued: hook a queued idea or \"plan\"", i.status).to_lowercase())),
+            None => return Ok((false, format!("decision_hook '{}' is neither a queued idea id nor \"plan\"", trunc(hook, 20)))),
+        }
+    }
+    let kill_by = match req_str(args, "kill_by").and_then(|k| parse_kill_by(k, chrono::Utc::now())) {
+        Ok(k) => k,
+        Err(e) => return Ok((false, e)),
+    };
+    if *ctx.asks.lock().unwrap_or_else(|e| e.into_inner()) >= crate::research::lane::ASKS_PER_RUN {
+        return Ok((false, "one research question per strategist run".into()));
+    }
+    let open = crate::research::memory::open_questions(&ctx.ws);
+    if open.len() >= crate::research::lane::MAX_OPEN {
+        return Ok((false, format!("{} questions are already open (the limit is {}): {}", open.len(), crate::research::lane::MAX_OPEN, open.iter().map(|q| q.id.as_str()).collect::<Vec<_>>().join(", "))));
+    }
+    if let Some(d) = open.iter().find(|o| crate::ideas::jaccard(&crate::ideas::tokens(&o.question), &crate::ideas::tokens(q)) >= 0.6) {
+        return Ok((false, format!("duplicate of open question {}: \"{}\"", d.id, trunc(&d.question, 120))));
+    }
+    *ctx.asks.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    let rec = crate::research::memory::new_question(&ctx.ws, q, hook, Some(kill_by), "ask")?;
+    crate::ops::event(&ctx.ws, "research_ask", json!({"question": rec.id, "hook": hook}))?;
+    Ok((true, format!("question {} queued for the researcher (kill by {}); its answer appears in the RESEARCH section of later briefs", rec.id, kill_by.format("%Y-%m-%d %H:%M UTC"))))
+}
+
+fn opt_s<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
+    args.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// The async research tools.
+async fn research_tool(ctx: &ServerCtx, tool: &str, args: &Value) -> (bool, String) {
+    use crate::research::{analysis, code, guards, read, search, store as gstore};
+    let global = gstore::global_root(&ctx.ws);
+    let res: std::result::Result<String, String> = match tool {
+        "paper_search" => {
+            let mode = opt_s(args, "mode").unwrap_or("search");
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8).clamp(1, 10) as usize;
+            match mode {
+                "search" => match opt_s(args, "query").ok_or_else(|| "'query' is required".to_string()).and_then(search::check_query) {
+                    Ok(q) => search::search(&global, &q, limit).await.map(|(h, n)| search::render(&h, &n)).map_err(|e| format!("paper_search failed: {e:#}")),
+                    Err(e) => Err(e),
+                },
+                "snippets" => match opt_s(args, "query").ok_or_else(|| "'query' is required".to_string()).and_then(search::check_query) {
+                    Ok(q) => search::snippets(&q).await,
+                    Err(e) => Err(e),
+                },
+                "similar" => match guards::parse_pid(opt_s(args, "id").unwrap_or("")) {
+                    Ok(p) => search::similar(&global, &p).await.map(|(h, n)| search::render(&h, &n)),
+                    Err(e) => Err(e),
+                },
+                _ => Err("'mode' must be search, snippets or similar".into()),
+            }
+        }
+        "paper_read" => match guards::parse_pid(opt_s(args, "id").unwrap_or("")) {
+            Ok(pid) => match read::load(&global, &pid).await {
+                Ok(doc) => {
+                    let part = args.get("part").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 50) as u32;
+                    match opt_s(args, "section") {
+                        None => Ok(read::render_toc(&doc)),
+                        Some(sec) => read::render_section(&doc, sec, part),
+                    }
+                }
+                Err(e) => Err(format!("paper_read failed: {e:#}")),
+            },
+            Err(e) => Err(e),
+        },
+        "code_search" => {
+            if let Some(r) = opt_s(args, "repo") {
+                match guards::parse_repo(r) {
+                    Ok((o, rp)) => match code::card(&global, &o, &rp).await {
+                        Ok(c) => match opt_s(args, "path") {
+                            Some(p) => code::file(&c, p, args.get("start").and_then(|v| v.as_u64()).unwrap_or(1) as usize).await,
+                            None => Ok(code::render_card(&c)),
+                        },
+                        Err(e) => Err(format!("code_search failed: {e:#}")),
+                    },
+                    Err(e) => Err(e),
+                }
+            } else if let Some(p) = opt_s(args, "paper") {
+                match guards::parse_pid(p) {
+                    Ok(pid) => code::for_paper(&global, &pid).await,
+                    Err(e) => Err(e),
+                }
+            } else if let Some(q) = opt_s(args, "query") {
+                code::search(q).await
+            } else {
+                Err("give one of query, paper or repo (+ path)".into())
+            }
+        }
+        "analysis_run" => {
+            let c = opt_s(args, "code").unwrap_or("");
+            match analysis::check_code(c) {
+                Ok(()) => analysis::run(&ctx.ws.sample_dir(), c).await.map_err(|e| format!("analysis_run failed: {e:#}")),
+                Err(e) => Err(e),
+            }
+        }
+        "research_record" => research_record(ctx, args).await,
+        other => Err(format!("unhandled tool {other}")),
+    };
+    match res {
+        Ok(t) => (true, t),
+        Err(e) => (false, e),
+    }
+}
+
+async fn research_record(ctx: &ServerCtx, args: &Value) -> std::result::Result<String, String> {
+    use crate::research::{guards, lane, memory, priors, search, store as gstore};
+    let ws = &ctx.ws;
+    let q = ctx.question.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let kind = opt_s(args, "kind").unwrap_or("");
+    let push = |k: &str, id: &str| ctx.research.lock().unwrap_or_else(|e| e.into_inner()).push((k.to_string(), id.to_string()));
+    let trigger = q.as_deref().and_then(|id| memory::question(ws, id)).map(|x| x.trigger).unwrap_or_default();
+    match kind {
+        "paper" => {
+            let global = gstore::global_root(ws);
+            // A title on its own goes through search-match; an id is resolved in batch.
+            let pid = match (opt_s(args, "id"), opt_s(args, "title")) {
+                (Some(id), _) => guards::parse_pid(id)?,
+                (None, Some(t)) => match search::resolve_title(&global, t).await {
+                    Some(h) => guards::parse_pid(&h.key)?,
+                    None => return Err(format!("no paper titled \"{}\" was found on arXiv or Semantic Scholar: it is not recorded", guards::cut(t, 80))),
+                },
+                (None, None) => return Err("'id' (or a 'title' for search-match) is required for kind=paper".into()),
+            };
+            let mut args = args.clone();
+            args["id"] = json!(pid.key());
+            let args = &args;
+            let (found, notes) = search::resolve(&global, std::slice::from_ref(&pid)).await;
+            let st = crate::context::load_state(ws).unwrap_or_default();
+            let fam = crate::context::load_plan(ws).ok().map(|p| p.champion_family).filter(|f| !f.is_empty());
+            let r = memory::record_paper(ws, args, found.get(&pid.key()), q.as_deref(), fam, st.deadline_phase.clone());
+            match r {
+                Ok(m) => {
+                    push("paper", &pid.key());
+                    Ok(m)
+                }
+                Err(e) if !notes.is_empty() && !found.contains_key(&pid.key()) => Err(format!("{e} ({})", notes.join("; "))),
+                Err(e) => Err(e),
+            }
+        }
+        "claim" => {
+            let m = memory::record_claim(ws, args, q.as_deref())?;
+            push("claim", m.split_whitespace().nth(1).unwrap_or(""));
+            Ok(m)
+        }
+        "no_fit" => {
+            let m = memory::record_nofit(ws, args, q.as_deref())?;
+            push("no_fit", m.split_whitespace().nth(1).unwrap_or(""));
+            Ok(m)
+        }
+        "tombstone" => {
+            let claim = guards::model_text(opt_s(args, "text").or_else(|| opt_s(args, "method")).unwrap_or(""), 300);
+            let reason = guards::model_text(opt_s(args, "reason").unwrap_or(""), 300);
+            if claim.chars().count() < 15 || reason.chars().count() < 15 {
+                return Err("a tombstone needs 'text' (the claim that cannot hold here) and a 'reason', each at least 15 characters".into());
+            }
+            let evidence: Vec<String> = args.get("evidence").and_then(|e| e.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(6).collect()).unwrap_or_default();
+            if evidence.is_empty() {
+                return Err("a tombstone needs 'evidence' ids (fact, claim, exp or paper ids)".into());
+            }
+            for e in &evidence {
+                let known = e.starts_with('f') || e.starts_with('c') || e.starts_with('e') || e.starts_with("kaggle:") || guards::parse_pid(e).is_ok();
+                if !known || !(memory::verified_ref(ws, e) || memory::claims(ws).iter().any(|c| &c.id == e) || crate::facts::all(ws).unwrap_or_default().iter().any(|f| &f.id == e) || ws.cards_dir().join(format!("{e}.json")).exists()) {
+                    return Err(format!("evidence '{}' is not a known fact, claim, exp, recorded paper or read topic", guards::cut(e, 40)));
+                }
+            }
+            let paper = opt_s(args, "paper").map(|p| guards::parse_pid(p).map(|p| p.key())).transpose()?;
+            let scope = crate::research::TombScope { paper, delta: None, ci: None, family: opt_s(args, "family").map(|f| guards::cut(f, 60)), setting: opt_s(args, "setting").map(|f| guards::cut(f, 120)) };
+            let t = crate::ideas::add_tombstone_scoped(ws, &claim, &reason, evidence, "research", Some(scope)).map_err(|e| e.to_string())?;
+            push("tombstone", &t.id);
+            Ok(format!("tombstone {} recorded (scoped; the idea gate now refuses this method unless a changed condition is named)", t.id))
+        }
+        "priors_card" => {
+            let text = guards::model_text(opt_s(args, "text").unwrap_or(""), 1200);
+            if text.chars().count() < 40 {
+                return Err("'text' must be the priors card (at least 40 characters)".into());
+            }
+            let refs: Vec<String> = args.get("refs").and_then(|e| e.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(10).collect()).unwrap_or_default();
+            crate::store::save_json(&memory::dir(ws).join("priors_card.json"), &json!({"text": text, "refs": refs, "ts": chrono::Utc::now(), "question": q})).map_err(|e| e.to_string())?;
+            push("priors_card", "card");
+            Ok("priors card recorded (shown in the strategist's RESEARCH section)".into())
+        }
+        "missed" | "prior" if trigger != "sweep" => Err("missed/prior records come from the post-close sweep only".into()),
+        "missed" => {
+            let text = guards::model_text(opt_s(args, "text").unwrap_or(""), 500);
+            let topic = args.get("topic").and_then(|t| t.as_u64());
+            if text.chars().count() < 15 {
+                return Err("'text' must say what the podium did that we missed".into());
+            }
+            if let Some(t) = topic {
+                if crate::reads::get(ws, "topic", &t.to_string()).is_none() {
+                    return Err(format!("topic {t} was not read: read the writeup with kaggle_read first"));
+                }
+            }
+            let n = memory::missed(ws).len() + 1;
+            let id = format!("m{n:04}");
+            memory::put_missed(ws, &json!({"id": id, "text": text, "topic": topic, "ts": chrono::Utc::now()})).map_err(|e| e.to_string())?;
+            push("missed", &id);
+            Ok(format!("missed {id} recorded"))
+        }
+        "prior" => {
+            let technique = guards::model_text(opt_s(args, "technique").unwrap_or(""), 300);
+            let conditions = guards::model_text(opt_s(args, "conditions").unwrap_or(""), 300);
+            if technique.chars().count() < 10 || conditions.chars().count() < 10 {
+                return Err("a prior needs 'technique' and 'conditions' (technique text only, never competition data)".into());
+            }
+            priors::check_prior_text(ws, &ctx.comp, &format!("{technique} {conditions}"))?;
+            let topics: Vec<u64> = args.get("podium_topics").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).take(6).collect()).unwrap_or_default();
+            let p = priors::Prior { technique, conditions, podium_topics: topics, our_delta: args.get("our_delta").and_then(|d| d.as_f64()), ts: chrono::Utc::now() };
+            lane::add_pending_prior(ws, &p).map_err(|e| e.to_string())?;
+            push("prior", "pending");
+            Ok("prior recorded for the L3 priors diff (the user approves it after the sweep)".into())
+        }
+        _ => Err("'kind' must be paper, claim, no_fit, tombstone, priors_card, missed or prior".into()),
     }
 }
 
@@ -1267,6 +1739,9 @@ pub fn hook_pretool(ctx: &ServerCtx, args: &Value) -> Value {
                 )});
             }
             json!({"decision": "allow"})
+        }
+        "WebFetch" if ctx.role == "researcher" && !crate::research::guards::webfetch_allowed(input.get("url").and_then(|v| v.as_str()).unwrap_or("")) => {
+            json!({"decision": "deny", "reason": "WebFetch opens only canonical id pages (arxiv.org/abs|html/<id>, huggingface.co/papers/<id>, github.com/<owner>/<repo>, a Kaggle discussion). Use paper_read, code_search or kaggle_read with ids: the harness builds every URL."})
         }
         "WebFetch" | "WebSearch" => {
             s.web += 1;
@@ -1509,11 +1984,11 @@ mod tests {
     fn tool_defs_s2_roles() {
         assert_eq!(
             names("strategist"),
-            ["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show", "idea_propose", "plan_diff_propose", "kaggle_read", "read_note"]
+            ["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show", "idea_propose", "plan_diff_propose", "cv_change_propose", "kaggle_read", "read_note", "research_ask"]
         );
         assert_eq!(
             names("auditor"),
-            ["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "verdict_submit"]
+            ["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "cv_change_propose", "verdict_submit"]
         );
         // Fresh eyes: never the champion's code/cards, the plan, the ideas or public notebooks.
         assert_eq!(names("strategist_fresh"), ["goal_show", "tombstones_list", "profile_show", "idea_propose"]);
@@ -1522,7 +1997,7 @@ mod tests {
             let (ok, m) = dispatch(&fresh, t, &json!({}));
             assert!(!ok && m.contains("not available to role"), "{t}: {m}");
         }
-        for role in ["experimenter", "strategist", "auditor", "strategist_fresh"] {
+        for role in ["experimenter", "strategist", "auditor", "strategist_fresh", "researcher"] {
             for t in tool_defs(role) {
                 let sch = &t["inputSchema"];
                 assert_eq!(sch["type"], "object", "{t}");

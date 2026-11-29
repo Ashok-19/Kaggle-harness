@@ -1,0 +1,13 @@
+{
+  "onboarded": true,
+  "diverge_streak": 0,
+  "day": "2026-11-28",
+  "runs_today": 1,
+  "payoff_reviewed": false,
+  "enabled": true,
+  "toggles": [],
+  "domain": null,
+  "retried": [],
+  "infeasible": [],
+  "sweep_done": false
+}

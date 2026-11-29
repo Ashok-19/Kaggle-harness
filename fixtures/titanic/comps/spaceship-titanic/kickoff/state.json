@@ -1,0 +1,122 @@
+{
+  "slug": "spaceship-titanic",
+  "competition": "spaceship-titanic",
+  "user_text": "Aim for the top 10%. No external data. Try group features from the PassengerId prefix.",
+  "stage": "interview",
+  "round": 1,
+  "max_rounds": 5,
+  "questions": [
+    {
+      "id": "q1",
+      "coverage": "gpu_budget",
+      "text": "How many Kaggle GPU hours a week may this competition use?",
+      "options": [
+        {
+          "key": "a",
+          "label": "None (CPU only)",
+          "selects": "param:gpu_hours_week=0"
+        },
+        {
+          "key": "b",
+          "label": "5 hours",
+          "selects": "param:gpu_hours_week=5"
+        }
+      ],
+      "recommended": "a"
+    },
+    {
+      "id": "q2",
+      "coverage": "autonomy_risk",
+      "text": "May the harness probe the leaderboard with audited new champions on its own?",
+      "options": [
+        {
+          "key": "a",
+          "label": "Yes, within the daily budget",
+          "selects": "param:auto_lb_probe=true"
+        },
+        {
+          "key": "b",
+          "label": "No, ask me first",
+          "selects": "param:auto_lb_probe=false"
+        }
+      ],
+      "recommended": "a"
+    }
+  ],
+  "answers": [],
+  "candidates": [
+    {
+      "id": "A",
+      "bet": "LightGBM on group and cabin-deck features",
+      "family": "gbdt"
+    },
+    {
+      "id": "B",
+      "bet": "CatBoost on raw columns",
+      "family": "gbdt"
+    }
+  ],
+  "coverage": {
+    "ambition": {
+      "status": "resolved",
+      "by": "your text: \"Aim for the top 10%.\""
+    },
+    "gpu_budget": {
+      "status": "open",
+      "by": ""
+    },
+    "autonomy_risk": {
+      "status": "open",
+      "by": ""
+    },
+    "external_data": {
+      "status": "resolved",
+      "by": "your text: \"No external data.\""
+    },
+    "public_code": {
+      "status": "open",
+      "by": ""
+    },
+    "cv": {
+      "status": "n/a",
+      "by": "no time or group structure flagged"
+    },
+    "hidden_test": {
+      "status": "n/a",
+      "by": "not a code competition"
+    },
+    "hypotheses": {
+      "status": "resolved",
+      "by": "your text: \"Try group features from the PassengerId prefix.\""
+    },
+    "no_gos": {
+      "status": "open",
+      "by": ""
+    }
+  },
+  "converged": false,
+  "go": false,
+  "stop_reason": null,
+  "gate": null,
+  "usage": {
+    "extractor": {
+      "input_tokens": 1200,
+      "output_tokens": 800,
+      "cache_read_tokens": 0,
+      "cache_creation_tokens": 0,
+      "cost_usd": 0.02,
+      "turns": 1
+    },
+    "interviewer_r1": {
+      "input_tokens": 3000,
+      "output_tokens": 900,
+      "cache_read_tokens": 0,
+      "cache_creation_tokens": 0,
+      "cost_usd": 0.06,
+      "turns": 1
+    }
+  },
+  "notes": [],
+  "error": null,
+  "updated": "2026-11-29T08:12:40.000Z"
+}

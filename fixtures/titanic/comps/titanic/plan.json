@@ -1,0 +1,6 @@
+{
+  "bet": "Move from generic GBM feature engineering to woman-child-group (WCG) family rules: gender model plus group-fate overrides for women and boys, then fit small subgroup models only on the residual adult males and solo females. The champion is over-fitting: its LB of 0.758 is below the gender-only 0.766. Public WCG approaches score 0.816–0.828 LB without cheating.",
+  "champion_family": "gradient boosting on engineered features (e0001)",
+  "kill_criterion": "Drop WCG as the base if its LB probe is < 0.78, or if it fails to beat the plain gender model's holdout by ≥ 2 rows (about 0.011), by 2026-12-05. Judge decisions on holdout and LB together, because the 179-row holdout has a standard error of about 0.03.",
+  "review_at": "2026-12-05"
+}

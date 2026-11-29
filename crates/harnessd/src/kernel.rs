@@ -22,6 +22,8 @@ pub const QUANTUM_EVALUATOR: &str = include_str!("../../../kit/evaluators/quantu
 pub const BUILD_CELL: &str = include_str!("../../../kit/build_cell.py");
 /// Harness-side verification / extraction / assembly (desktop and Kaggle verify kernels).
 pub const OBJECTIVE_TOOL: &str = include_str!("../../../kit/objective_tool.py");
+/// Code competitions: the package (submission) kernel's cell (docs/mechanics.md §2).
+pub const PACKAGE_CELL: &str = include_str!("../../../kit/package_cell.py");
 
 /// Evaluator source shipped with the harness, by name (`hk comp new --evaluator <name>`).
 pub fn builtin_evaluator(name: &str) -> Option<&'static str> {
@@ -81,19 +83,82 @@ pub struct HkResult {
     /// exact_objective full mode: {complete, sources, bytes} or {complete: false, error}.
     #[serde(default)]
     pub submission: Option<Value>,
+    // ---- docs/mechanics.md: timings, memory, device, the saved model ----
+    #[serde(default)]
+    pub fit_s: Option<f64>,
+    /// Holdout + test predict time.
+    #[serde(default)]
+    pub predict_s: Option<f64>,
+    #[serde(default)]
+    pub peak_ram_mb: Option<f64>,
+    #[serde(default)]
+    pub peak_vram_mb: Option<f64>,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub time_budget_s: Option<f64>,
+    /// Code competitions, full mode: hash of the saved `hk_model/` files.
+    #[serde(default)]
+    pub model_sha: Option<String>,
+    #[serde(default)]
+    pub model_bytes: Option<u64>,
+    #[serde(default)]
+    pub n_dropped_gap: Option<u64>,
 }
 
 /// The split as stored in `split/split.json` (ids as strings).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Split {
     pub holdout_ids: Vec<String>,
-    /// fold index per non-holdout id
-    pub folds: std::collections::BTreeMap<String, u32>,
+    /// fold index per non-holdout id (-2: a gap row dropped by a time split).
+    pub folds: std::collections::BTreeMap<String, i32>,
     pub seed: u64,
+    /// docs/mechanics.md §3: scheme, columns, gap, horizon, purge, embargo, per-row time keys...
+    /// kept as the split job wrote them (the kit reads them).
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
-/// Wall-clock budget handed to `hk.time_left()` (Kaggle kernels stop at 9h).
+impl Split {
+    pub fn scheme(&self) -> crate::cv::Scheme {
+        self.extra.get("scheme").and_then(|v| v.as_str()).and_then(crate::cv::Scheme::parse).unwrap_or_default()
+    }
+}
+
+/// Wall-clock budget of exact-objective kernels (holdout kernels derive theirs from the timeout).
 pub const TIME_BUDGET_S: u64 = 30_000;
+
+/// Per-run options of a holdout kernel (docs/mechanics.md §1, §2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunOpts {
+    /// `hk.time_left()` budget: 0.85 × the kernel timeout minus the predict time.
+    pub budget_s: u64,
+    /// "cpu" | "cuda"
+    pub device: String,
+    /// Full runs of code competitions save `hk_model/` for the package kernel.
+    pub save_model: bool,
+    pub code_competition: bool,
+    /// Gateway competitions under a time scheme: predict the holdout in time order in batches.
+    pub batch_rows: Option<u64>,
+}
+
+impl RunOpts {
+    /// Defaults for a kernel of `timeout_s` on CPU.
+    pub fn for_timeout(comp: &Comp, mode: Mode, timeout_s: u64) -> RunOpts {
+        let code = comp.code.is_some();
+        RunOpts {
+            budget_s: crate::gpu::kit_budget(timeout_s, crate::gpu::predict_reserve(timeout_s, None)),
+            device: "cpu".into(),
+            save_model: code && mode == Mode::Full,
+            code_competition: code,
+            batch_rows: comp.cv.as_ref().and_then(|c| c.batch_rows).filter(|_| comp.code.as_ref().map(|c| c.mode == crate::package::CodeMode::Gateway).unwrap_or(false)),
+        }
+    }
+}
+
+/// Kernel timeouts of holdout runs (the kit's budget follows from them).
+pub const SMOKE_TIMEOUT_S: u64 = 30 * 60;
+pub const FULL_TIMEOUT_S: u64 = 3 * 3600;
 
 pub fn kit_sha() -> String {
     let mut h = Sha256::new();
@@ -111,7 +176,7 @@ fn split_b64(split: &Split) -> Result<String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(enc.finish()?))
 }
 
-fn config_value(comp: &Comp, split: &Split, exp: &str, mode: &str) -> Result<Value> {
+fn config_value(comp: &Comp, split: &Split, exp: &str, mode: &str, opts: &RunOpts) -> Result<Value> {
     Ok(json!({
         "competition": comp.competition,
         "slug": comp.slug,
@@ -128,15 +193,25 @@ fn config_value(comp: &Comp, split: &Split, exp: &str, mode: &str) -> Result<Val
         "seed": comp.seed,
         "smoke_rows": comp.smoke_rows,
         "kit_sha": kit_sha(),
-        "time_budget_s": TIME_BUDGET_S,
+        "time_budget_s": opts.budget_s,
+        "device": opts.device,
+        "save_model": opts.save_model,
+        "code_competition": opts.code_competition,
+        "batch_rows": opts.batch_rows,
         "split_b64": split_b64(split)?,
     }))
 }
 
-/// Config for local runs (`work/_sample/hk_config.json`). MODE is "local"; holdout ids are withheld.
+/// Config for local runs (`work/_sample/hk_config.json`). MODE is "local"; holdout ids are
+/// withheld (and so are their time keys).
 pub fn local_config_json(comp: &Comp, split: &Split) -> String {
-    let s = Split { holdout_ids: vec![], folds: split.folds.clone(), seed: split.seed };
-    config_value(comp, &s, "local", "local").map(|v| v.to_string()).unwrap_or_default()
+    let mut extra = split.extra.clone();
+    if let Some(Value::Object(keys)) = extra.get_mut("keys") {
+        keys.retain(|k, _| split.folds.contains_key(k));
+    }
+    let s = Split { holdout_ids: vec![], folds: split.folds.clone(), seed: split.seed, extra };
+    let opts = RunOpts { budget_s: 3600, device: "cpu".into(), save_model: false, code_competition: comp.code.is_some(), batch_rows: None };
+    config_value(comp, &s, "local", "local", &opts).map(|v| v.to_string()).unwrap_or_default()
 }
 
 /// A Python string literal for `s` (a JSON string is a valid Python literal).
@@ -144,9 +219,15 @@ fn py_str(s: &str) -> String {
     serde_json::to_string(s).expect("string serializes")
 }
 
+/// A holdout kernel with the default options for its mode's timeout (CPU).
 pub fn assemble_experiment(comp: &Comp, split: &Split, exp: &str, mode: Mode, solution: &str) -> Result<String> {
+    let t = if mode == Mode::Smoke { SMOKE_TIMEOUT_S } else { FULL_TIMEOUT_S };
+    assemble_experiment_with(comp, split, exp, mode, solution, &RunOpts::for_timeout(comp, mode, t))
+}
+
+pub fn assemble_experiment_with(comp: &Comp, split: &Split, exp: &str, mode: Mode, solution: &str, opts: &RunOpts) -> Result<String> {
     let mode_s = mode.as_str();
-    let cfg = config_value(comp, split, exp, mode_s)?.to_string();
+    let cfg = config_value(comp, split, exp, mode_s, opts)?.to_string();
     let sha = kit_sha();
     Ok(format!(
         r#"# === hk config ===
@@ -407,9 +488,92 @@ pub fn assemble_split(comp: &Comp) -> Result<String> {
         "holdout_frac": comp.holdout_frac,
         "n_folds": comp.n_folds,
         "seed": comp.seed,
+        "cv": crate::cv::spec_of(comp).job_config(),
     })
     .to_string();
     Ok(format!("# === hk split config ===\nimport json\nHK_CONFIG = json.loads({})\n# === hk split job ===\n{}\n", py_str(&cfg), SPLIT_JOB))
+}
+
+// ---------------------------------------------------------------- code competitions
+
+/// Hash of the kit plus the package cell.
+pub fn package_kit_sha() -> String {
+    let mut h = Sha256::new();
+    h.update(KIT_SRC.as_bytes());
+    h.update(PACKAGE_CELL.as_bytes());
+    hex::encode(h.finalize())
+}
+
+/// The package kernel (docs/mechanics.md §2), deterministic: config (members, output file, mode,
+/// hidden rows, holdout ids for the rehearsal, never labels), the kit, the package cell and each
+/// member's solution source (as strings; the cell runs only their `load`/`predict`).
+/// Members are ordered by exp so the same inputs always give the same bytes.
+pub fn assemble_package(cfg: &Value, members: &[(String, String)]) -> Result<String> {
+    let mut ms: Vec<&(String, String)> = members.iter().collect();
+    ms.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut srcs = serde_json::Map::new();
+    for (e, src) in ms {
+        srcs.insert(e.clone(), Value::String(src.clone()));
+    }
+    let cfg_s = serde_json::to_string(cfg)?;
+    let srcs_s = serde_json::to_string(&Value::Object(srcs))?;
+    Ok(format!(
+        r#"# === hk package config ===
+import json, sys, types
+HK_CONFIG = json.loads({cfg})
+# === hk_kit {sha} ===
+_HK_KIT_SRC = {kit}
+hk = types.ModuleType("hk")
+hk.__file__ = "hk_kit.py"
+hk._HK_CONFIG = dict(HK_CONFIG, split_b64=None, mode="package")
+sys.modules["hk"] = hk
+exec(compile(_HK_KIT_SRC, "hk_kit.py", "exec"), hk.__dict__)
+# === hk package cell ===
+_HK_PKG_SRC = {cell}
+_hk_pc = {{"__name__": "hk_package_cell", "HK_CONFIG": HK_CONFIG}}
+exec(compile(_HK_PKG_SRC, "package_cell.py", "exec"), _hk_pc)
+# === member solutions (load/predict only) ===
+_HK_MEMBERS = json.loads({srcs})
+_hk_pc["main"](_HK_MEMBERS)
+"#,
+        cfg = py_str(&cfg_s),
+        sha = package_kit_sha(),
+        kit = py_str(KIT_SRC),
+        cell = py_str(PACKAGE_CELL),
+        srcs = py_str(&srcs_s),
+    ))
+}
+
+/// Holdout ids for the package rehearsal (gzip + base64, like the split).
+pub fn ids_b64(ids: &[String]) -> Result<String> {
+    use base64::Engine;
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&serde_json::to_vec(ids)?)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(enc.finish()?))
+}
+
+/// The wheels kernel (internet on, CPU): `pip download` of the pinned requirements into
+/// `/kaggle/working/wheels`, installed by the package with `--no-index --find-links`.
+pub fn assemble_wheels(reqs: &[String]) -> String {
+    let r = serde_json::to_string(reqs).unwrap_or_else(|_| "[]".into());
+    format!(
+        "# === hk wheels kernel ===
+import json, subprocess, sys, os
+REQS = json.loads({})
+os.makedirs('/kaggle/working/wheels', exist_ok=True)
+r = subprocess.run([sys.executable, '-m', 'pip', 'download', '-d', '/kaggle/working/wheels'] + REQS, capture_output=True, text=True)
+print(r.stdout[-4000:]); print(r.stderr[-4000:], file=sys.stderr)
+print('HK_WHEELS ' + json.dumps({{'ok': r.returncode == 0, 'reqs': REQS, 'files': sorted(os.listdir('/kaggle/working/wheels'))}}), flush=True)
+",
+        py_str(&r)
+    )
+}
+
+/// The `HK_PACKAGE {json}` line of a package kernel.
+pub fn parse_package(log: &str) -> Option<Value> {
+    parse_marker(log, "HK_PACKAGE ")
 }
 
 /// Find the last parseable `HK_RESULT {json}` in a log (tolerates line prefixes).
@@ -623,6 +787,250 @@ def predict(model, features):
         println!("{log}");
         assert!(log.contains("LOCAL_CHECK ok") && log.contains("\"mode\": \"local\""), "{log}");
         assert!(log.contains("(400, )") || log.contains("shape (400,)"), "{log}");
+    }
+
+    // ------------------------------------------------------------ mechanics: CV schemes, packages
+
+    fn have_sklearn() -> bool {
+        Command::new("python3").arg("-c").arg("import sklearn, pandas").status().map(|s| s.success()).unwrap_or(false)
+    }
+
+    /// Daily rows over 2020 for 30 stores; test starts 10 days after train ends, spans 60 days,
+    /// and has 6 stores never seen in train.
+    const GEN_TS: &str = r#"
+import numpy as np, pandas as pd, os, sys
+d = sys.argv[1]; os.makedirs(d, exist_ok=True)
+rng = np.random.RandomState(0)
+rows = []
+for i in range(1500):
+    day = pd.Timestamp("2020-01-01") + pd.Timedelta(days=int(rng.randint(0, 300)))
+    rows.append((i + 1, day.strftime("%Y-%m-%d"), "s%d" % rng.randint(0, 24), rng.normal()))
+tr = pd.DataFrame(rows, columns=["id", "date", "store", "x"])
+tr["y"] = (tr.x + rng.normal(0, 0.5, len(tr)) > 0).astype(int)
+tr.to_csv(d + "/train.csv", index=False)
+te = []
+for i in range(400):
+    day = pd.Timestamp("2020-01-01") + pd.Timedelta(days=int(310 + rng.randint(0, 61)))
+    te.append((10000 + i, day.strftime("%Y-%m-%d"), "s%d" % rng.randint(0, 30), rng.normal()))
+te = pd.DataFrame(te, columns=["id", "date", "store", "x"])
+te.to_csv(d + "/test.csv", index=False)
+pd.DataFrame({"id": te.id, "y": 0}).to_csv(d + "/sample_submission.csv", index=False)
+"#;
+
+    /// Checks the split's own invariants from inside a kernel: cv_splits purge, gap rows absent
+    /// from training, holdout after train in time.
+    const CV_SOLUTION: &str = r#"
+import hk
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import LogisticRegression
+
+def fit(train, unlabeled):
+    ids = set(train[hk.ID_COL].astype(str))
+    dropped = {k for k, v in hk._SPLIT["folds"].items() if v == -2}
+    assert not (ids & dropped), "gap rows reached fit()"
+    splits = hk.cv_splits(train)
+    assert len(splits) >= 2, len(splits)
+    if hk.SCHEME in ("time", "group_time"):
+        t = (pd.to_datetime(train["date"]) - pd.Timestamp("1970-01-01")).dt.total_seconds().to_numpy()
+        for tr, va in splits:
+            assert t[tr].max() < t[va].min() - float(hk._SPLIT.get("purge") or 0) + 1e-6
+    if hk.SCHEME in ("group", "stratified_group"):
+        for tr, va in splits:
+            assert not (set(train.store.iloc[tr]) & set(train.store.iloc[va])), "a group in train and validation"
+    hk.report(n_splits=len(splits), scheme=hk.SCHEME, device=hk.DEVICE, budget=round(hk.time_left()))
+    return LogisticRegression().fit(train[["x"]], train["y"])
+
+def predict(model, features):
+    return model.predict(features[["x"]])
+"#;
+
+    fn ts_comp(cv: crate::cv::CvSpec) -> Comp {
+        Comp { slug: "ts".into(), competition: "ts".into(), id_col: "id".into(), target_cols: vec!["y".into()], sample_submission: "sample_submission.csv".into(), cv: Some(cv), ..comp() }
+    }
+
+    fn run_split(t: &Path, c: &Comp) -> (Split, Value, String) {
+        let (input, work) = (t.join("input"), t.join("work"));
+        let sp = t.join("split_kernel.py");
+        std::fs::write(&sp, assemble_split(c).unwrap()).unwrap();
+        let log = run_py(&[sp.to_str().unwrap()], t, &input, &work);
+        let prof = parse_profile(&log).unwrap_or_else(|| panic!("no profile: {log}"));
+        let split: Split = serde_json::from_slice(&std::fs::read(work.join("hk_split.json")).unwrap()).unwrap();
+        (split, prof, log)
+    }
+
+    #[test]
+    fn e2e_time_group_schemes() {
+        if !have_sklearn() {
+            eprintln!("skipping: python3 with sklearn/pandas unavailable");
+            return;
+        }
+        use crate::cv::{CvSpec, Scheme};
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let (input, work) = (t.join("input"), t.join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        let gen = t.join("gen.py");
+        std::fs::write(&gen, GEN_TS).unwrap();
+        run_py(&[gen.to_str().unwrap(), input.join("ts").to_str().unwrap()], t, &input, &work);
+        let train: Vec<(String, String, String)> = std::fs::read_to_string(input.join("ts/train.csv")).unwrap().lines().skip(1).map(|l| {
+            let v: Vec<&str> = l.split(',').collect();
+            (v[0].to_string(), v[1].to_string(), v[2].to_string())
+        }).collect();
+        let date = |id: &str| train.iter().find(|r| r.0 == id).unwrap().1.clone();
+        let store = |id: &str| train.iter().find(|r| r.0 == id).unwrap().2.clone();
+
+        // time: the holdout is the last stretch (≥ the 60-day test span, ≥ 10%), the 10-day gap
+        // before the cutoff is dropped (fold -2), folds are expanding time blocks.
+        let c = ts_comp(CvSpec { scheme: Scheme::Time, time_col: Some("date".into()), ..Default::default() });
+        let (split, prof, _) = run_split(t, &c);
+        assert_eq!(split.scheme(), Scheme::Time);
+        assert!((split.extra["gap_measured"].as_f64().unwrap() - 10.0 * 86400.0).abs() < 86400.0 * 1.01, "{:?}", split.extra.get("gap_measured"));
+        let hold_min = split.holdout_ids.iter().map(|i| date(i)).min().unwrap();
+        let rest_max = split.folds.iter().filter(|(_, f)| **f >= 0).map(|(i, _)| date(i)).max().unwrap();
+        assert!(rest_max < hold_min, "train rows before the holdout: {rest_max} vs {hold_min}");
+        assert!(split.holdout_ids.len() >= 150, "≥ 10% of rows: {}", split.holdout_ids.len());
+        let dropped: Vec<&String> = split.folds.iter().filter(|(_, f)| **f == -2).map(|(i, _)| i).collect();
+        assert!(!dropped.is_empty() && dropped.iter().all(|i| date(i) < hold_min && date(i) > rest_max), "gap rows sit between train and holdout");
+        assert_eq!(prof["n_dropped_gap"].as_u64().unwrap() as usize, dropped.len());
+        assert!(prof["mimic"]["holdout_auc"].is_number() && prof["mimic"]["random_auc"].is_number(), "{}", prof["mimic"]);
+        assert!(work.join("hk_holdout_blocks.csv").exists());
+        // A full kernel under the time scheme: cv_splits purges, gap rows never reach fit().
+        let s = assemble_experiment(&c, &split, "e0001", Mode::Full, CV_SOLUTION).unwrap();
+        let script = t.join("kernel.py");
+        std::fs::write(&script, s).unwrap();
+        let log = run_py(&[script.to_str().unwrap()], t, &input, &work);
+        let r = parse_result(&log).unwrap_or_else(|| panic!("{log}"));
+        assert!(r.ok, "{log}");
+        assert_eq!(r.n_dropped_gap, Some(dropped.len() as u64));
+        assert!(r.fit_s.is_some() && r.predict_s.is_some() && r.peak_ram_mb.unwrap() > 10.0, "{r:?}");
+        assert_eq!(r.device.as_deref(), Some("cpu"));
+        assert!(log.contains("\"scheme\": \"time\""), "{log}");
+        // The budget follows the 3 h timeout: 0.85 × 10800 − 540 s predict reserve.
+        assert_eq!(r.time_budget_s, Some((0.85 * 10800.0 - 540.0f64).floor()));
+
+        // group: whole stores held out; group-disjoint folds.
+        let c = ts_comp(CvSpec { scheme: Scheme::StratifiedGroup, group_col: Some("store".into()), ..Default::default() });
+        let (split, prof, _) = run_split(t, &c);
+        let hs: std::collections::BTreeSet<String> = split.holdout_ids.iter().map(|i| store(i)).collect();
+        let rs: std::collections::BTreeSet<String> = split.folds.keys().map(|i| store(i)).collect();
+        assert!(hs.is_disjoint(&rs), "a store in holdout and train");
+        let share = prof["split"]["holdout_share"].as_f64().unwrap();
+        assert!((0.1..=0.5).contains(&share), "{share}");
+        let s = assemble_experiment(&c, &split, "e0002", Mode::Smoke, CV_SOLUTION).unwrap();
+        std::fs::write(&script, s).unwrap();
+        let log = run_py(&[script.to_str().unwrap()], t, &input, &work);
+        assert!(parse_result(&log).unwrap().ok, "{log}");
+
+        // group_time: one cutoff plus whole held-out series (the unseen-series share of test).
+        let c = ts_comp(CvSpec { scheme: Scheme::GroupTime, time_col: Some("date".into()), group_col: Some("store".into()), ..Default::default() });
+        let (split, prof, _) = run_split(t, &c);
+        assert!(prof["split"]["held_series"].as_u64().unwrap() >= 1);
+        let rest_stores: std::collections::BTreeSet<String> = split.folds.iter().filter(|(_, f)| **f >= 0).map(|(i, _)| store(i)).collect();
+        let held_only: Vec<String> = hs_of(&split, &store).into_iter().filter(|s| !rest_stores.contains(s)).collect();
+        assert!(!held_only.is_empty(), "series held out entirely");
+        let s = assemble_experiment(&c, &split, "e0003", Mode::Smoke, CV_SOLUTION).unwrap();
+        std::fs::write(&script, s).unwrap();
+        let log = run_py(&[script.to_str().unwrap()], t, &input, &work);
+        assert!(parse_result(&log).unwrap().ok, "{log}");
+    }
+
+    fn hs_of(split: &Split, store: &dyn Fn(&str) -> String) -> std::collections::BTreeSet<String> {
+        split.holdout_ids.iter().map(|i| store(i)).collect()
+    }
+
+    /// Code competition: the full run saves `hk_model/`, fit() sees no test rows, the package
+    /// kernel loads the model, predicts, rehearses (5%/20% timing, messy input) and writes a valid
+    /// output file; the gate passes. A solution that breaks on NaNs fails the gate.
+    #[test]
+    fn e2e_package_rehearsal() {
+        if !have_sklearn() {
+            eprintln!("skipping: python3 with sklearn/pandas unavailable");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let (input, work) = (t.join("input"), t.join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        let gen = t.join("gen.py");
+        std::fs::write(&gen, GEN_DATA).unwrap();
+        run_py(&[gen.to_str().unwrap(), input.join("titanic").to_str().unwrap()], t, &input, &work);
+        let mut c = comp();
+        c.code = Some(crate::package::CodeCfg { hidden_rows: Some(3000), runtime_noise_s: 30.0, ..Default::default() });
+        let (split, _, _) = run_split(t, &c);
+        let sol = SOLUTION.replace("def fit(train, unlabeled):\n", "def fit(train, unlabeled):\n    assert len(unlabeled) == 180, len(unlabeled)\n");
+        let opts = RunOpts::for_timeout(&c, Mode::Full, FULL_TIMEOUT_S);
+        assert!(opts.save_model && opts.code_competition);
+        let s = assemble_experiment_with(&c, &split, "e0001", Mode::Full, &sol, &opts).unwrap();
+        let script = t.join("kernel.py");
+        std::fs::write(&script, s).unwrap();
+        let log = run_py(&[script.to_str().unwrap()], t, &input, &work);
+        let r = parse_result(&log).unwrap_or_else(|| panic!("{log}"));
+        assert!(r.ok, "{log}");
+        assert!(r.model_sha.as_deref().map(|s| s.len() == 64).unwrap_or(false), "{r:?}");
+        let man: Value = serde_json::from_slice(&std::fs::read(work.join("hk_model/manifest.json")).unwrap()).unwrap();
+        assert_eq!(man["exp"], "e0001");
+        assert!(man["files"]["model.joblib"]["sha256"].is_string() && man["pip_freeze"].as_array().map(|a| !a.is_empty()).unwrap_or(false));
+        // The training kernel's output, attached to the package kernel.
+        let attached = input.join("hk-titanic-e0001-f");
+        std::fs::create_dir_all(&attached).unwrap();
+        std::fs::rename(work.join("hk_model"), attached.join("hk_model")).unwrap();
+        let job = crate::package::PkgJob { exp: "e0001".into(), members: vec![crate::package::Member { exp: "e0001".into(), weight: 1.0 }], ..Default::default() };
+        let cfg = crate::package::package_config(&c, &split.holdout_ids, &job, 0).unwrap();
+        let pkg = assemble_package(&cfg, &[("e0001".to_string(), sol.clone())]).unwrap();
+        assert_eq!(pkg, assemble_package(&cfg, &[("e0001".to_string(), sol.clone())]).unwrap(), "deterministic");
+        let ps = t.join("package.py");
+        std::fs::write(&ps, &pkg).unwrap();
+        let log = run_py(&[ps.to_str().unwrap()], t, &input, &work);
+        let rep = parse_package(&log).unwrap_or_else(|| panic!("no HK_PACKAGE: {log}"));
+        assert_eq!(rep["output_valid"], true, "{rep}");
+        assert!(rep["messy"].as_object().unwrap().values().all(|v| v == "ok"), "{rep}");
+        assert_eq!(rep["hidden_rows"], 3000);
+        assert!(rep["projected_s"].as_f64().unwrap() > 0.0 && rep["timings"]["n_5"] == 150 && rep["timings"]["n_20"] == 600, "{rep}");
+        let sub = std::fs::read_to_string(work.join("submission.csv")).unwrap();
+        assert_eq!(sub.lines().count(), 401);
+        assert!(crate::package::rehearsal_gate(&rep, c.code.as_ref().unwrap(), 1.0).is_ok(), "{:?}", crate::package::rehearsal_gate(&rep, c.code.as_ref().unwrap(), 1.0));
+        // A solution that can't take NaNs: the messy-input rehearsal catches it, the gate fails.
+        let fragile = sol.replace("return model.predict(prep(features))", "assert not features['Pclass'].isna().any(), 'NaN in input'\n    return model.predict(prep(features))");
+        let pkg = assemble_package(&cfg, &[("e0001".to_string(), fragile)]).unwrap();
+        std::fs::write(&ps, &pkg).unwrap();
+        let log = run_py(&[ps.to_str().unwrap()], t, &input, &work);
+        let rep = parse_package(&log).unwrap_or_else(|| panic!("{log}"));
+        let gate = crate::package::rehearsal_gate(&rep, c.code.as_ref().unwrap(), 1.0).unwrap_err();
+        assert!(gate.iter().any(|g| g.contains("nans")), "{gate:?}");
+        // The hidden rerun: output written, no rehearsal, no HK_PACKAGE line.
+        let out = Command::new("python3").arg(&ps).current_dir(t).env("HK_INPUT_DIR", &input).env("HK_WORK_DIR", &work).env("KAGGLE_IS_COMPETITION_RERUN", "1").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(!text.contains("HK_PACKAGE"), "{text}");
+    }
+
+    #[test]
+    fn local_gpu_check_needs_a_gpu() {
+        if !have_sklearn() {
+            return;
+        }
+        // HK_DEVICE=cuda without a usable GPU (no torch here): the check says so instead of running on CPU.
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let sample = t.join("work/_sample");
+        std::fs::create_dir_all(&sample).unwrap();
+        std::fs::write(sample.join("hk.py"), KIT_SRC).unwrap();
+        let split = Split { holdout_ids: vec![], folds: Default::default(), seed: 1, extra: Default::default() };
+        std::fs::write(sample.join("hk_config.json"), local_config_json(&comp(), &split)).unwrap();
+        std::fs::write(sample.join("run_local.py"), RUN_LOCAL).unwrap();
+        std::fs::write(sample.join("train.csv"), "PassengerId,Sex,Survived\n1,male,0\n2,female,1\n").unwrap();
+        std::fs::write(sample.join("test.csv"), "PassengerId,Sex\n3,male\n").unwrap();
+        std::fs::create_dir_all(t.join("work/e0001")).unwrap();
+        std::fs::write(t.join("work/e0001/solution.py"), "def fit(t, u):\n    return 0\ndef predict(m, f):\n    return [0] * len(f)\n").unwrap();
+        let w = t.join("work");
+        let out = Command::new("python3").args(["_sample/run_local.py", "e0001/solution.py"]).current_dir(&w).env("HK_DEVICE", "cuda").env("PATH", "/usr/bin:/bin").output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let has_torch_gpu = Command::new("python3").args(["-c", "import torch; assert torch.cuda.is_available()"]).status().map(|s| s.success()).unwrap_or(false);
+        if has_torch_gpu {
+            assert!(text.contains("LOCAL_GPU_CHECK ok"), "{text}");
+        } else {
+            assert!(text.contains("LOCAL_CHECK FAILED") || text.contains("LOCAL_GPU_CHECK ok"), "{text}");
+        }
     }
 
     // ------------------------------------------------------------ exact_objective

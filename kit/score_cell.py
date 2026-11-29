@@ -3,11 +3,20 @@
 The kernel script execs this source BEFORE the agent code (so config and library
 references are captured first) and calls `main(solution, load_error)` afterwards.
 It reloads the data from disk, implements its own metrics, and prints one HK_RESULT line.
+
+docs/mechanics.md: it times fit and predict separately, records peak RAM and VRAM, drops the
+split's gap rows (fold -2) from training, and in code competitions `fit()` sees only the
+holdout's unlabeled features (no test rows) and the full run saves the model (`hk_model/`:
+the solution's `save(model, dir)` or joblib, plus a manifest of hashes, pip freeze and the kit
+hash) so the package kernel can attach it.
 """
 import copy
 import hashlib
 import json
 import os
+import subprocess
+import sys
+import threading
 import time
 import traceback
 
@@ -24,7 +33,87 @@ def _split():
     return json.loads(gzip.decompress(base64.b64decode(_CFG["split_b64"])))
 
 
-_HOLDOUT = set(str(i) for i in _split()["holdout_ids"])
+_SPLIT = _split()
+_HOLDOUT = set(str(i) for i in _SPLIT["holdout_ids"])
+_DROPPED = set(k for k, v in _SPLIT.get("folds", {}).items() if int(v) == -2)
+
+
+class _Peak:
+    """Peak RAM (ru_maxrss) and peak VRAM (nvidia-smi samples, or torch's allocator)."""
+
+    def __init__(self):
+        self.vram_mb = None
+        self._stop = False
+        self._t = None
+        if _CFG.get("device") == "cuda":
+            self._t = threading.Thread(target=self._poll, daemon=True)
+            self._t.start()
+
+    def _poll(self):
+        while not self._stop:
+            try:
+                out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                                     capture_output=True, text=True, timeout=10).stdout
+                v = sum(float(x) for x in out.split() if x.strip())
+                self.vram_mb = max(self.vram_mb or 0.0, v)
+            except Exception:
+                return
+            time.sleep(2)
+
+    def result(self):
+        self._stop = True
+        try:
+            import resource
+            ram = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+            ram += resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024.0
+        except Exception:
+            ram = None
+        v = self.vram_mb
+        if "torch" in sys.modules:
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    tv = sum(torch.cuda.max_memory_reserved(i) for i in range(torch.cuda.device_count())) / 2**20
+                    v = max(v or 0.0, tv)
+            except Exception:
+                pass
+        return (round(ram, 1) if ram else None), (round(v, 1) if v else None)
+
+
+def _save_model(sol, model, work, res):
+    """hk_model/: the solution's save(model, dir) or joblib, plus manifest.json."""
+    d = os.path.join(work, "hk_model")
+    os.makedirs(d, exist_ok=True)
+    if callable(getattr(sol, "save", None)):
+        sol.save(model, d)
+        how = "solution.save"
+    else:
+        import joblib
+        joblib.dump(model, os.path.join(d, "model.joblib"))
+        how = "joblib"
+    files = {}
+    for root, _dirs, fs in os.walk(d):
+        for f in sorted(fs):
+            p = os.path.join(root, f)
+            rel = os.path.relpath(p, d)
+            if rel == "manifest.json":
+                continue
+            h = hashlib.sha256()
+            with open(p, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            files[rel] = {"sha256": h.hexdigest(), "bytes": os.path.getsize(p)}
+    try:
+        freeze = subprocess.run([sys.executable, "-m", "pip", "freeze"], capture_output=True, text=True, timeout=120).stdout.splitlines()
+    except Exception:
+        freeze = []
+    man = {"exp": _CFG["exp"], "kit_sha": _CFG.get("kit_sha"), "saved_by": how, "files": files,
+           "pip_freeze": freeze, "python": sys.version.split()[0], "device": _CFG.get("device", "cpu")}
+    man["model_sha"] = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+    with open(os.path.join(d, "manifest.json"), "w") as f:
+        json.dump(man, f)
+    res["model_sha"] = man["model_sha"]
+    res["model_bytes"] = sum(v["bytes"] for v in files.values())
 
 
 # ---------------------------------------------------------------- metrics (plain numpy)
@@ -153,20 +242,48 @@ def _pred_frame(ids, pred, cols):
     return df
 
 
+def _read(p):
+    if p.endswith(".parquet"):
+        return pd.read_parquet(p)
+    return pd.read_csv(p)
+
+
+def _predict_batched(sol, model, x, batch, order_key):
+    """Gateway competitions: predict in time order, in batches the size of the gateway's."""
+    if not batch or batch <= 0:
+        return sol.predict(model, x.copy())
+    order = np.argsort(order_key, kind="stable") if order_key is not None else np.arange(len(x))
+    parts = []
+    for s in range(0, len(order), int(batch)):
+        ix = order[s:s + int(batch)]
+        p = sol.predict(model, x.iloc[ix].reset_index(drop=True).copy())
+        if isinstance(p, (pd.DataFrame, pd.Series)):
+            p = p.to_numpy()
+        parts.append(np.asarray(p))
+    stacked = np.concatenate(parts, axis=0)
+    out = np.empty_like(stacked)
+    out[order] = stacked
+    return out
+
+
 def _run(sol, res):
     cfg = _CFG
     root = os.environ.get("HK_INPUT_DIR", "/kaggle/input")
     work = os.environ.get("HK_WORK_DIR", "/kaggle/working")
     os.makedirs(work, exist_ok=True)
     smoke = cfg["mode"] == "smoke"
+    code = bool(cfg.get("code_competition"))
     idc, targets, seed = cfg["id_col"], cfg["target_cols"], int(cfg["seed"])
 
     d = _find_dir(root, cfg["train_file"], cfg["test_file"])
-    train = pd.read_csv(os.path.join(d, cfg["train_file"]))
-    test = pd.read_csv(os.path.join(d, cfg["test_file"]))
+    train = _read(os.path.join(d, cfg["train_file"]))
+    test = _read(os.path.join(d, cfg["test_file"]))
 
-    hmask = train[idc].astype(str).isin(_HOLDOUT).to_numpy()
-    fit_df = train[~hmask].reset_index(drop=True)
+    ids = train[idc].astype(str)
+    hmask = ids.isin(_HOLDOUT).to_numpy()
+    dmask = ids.isin(_DROPPED).to_numpy() & ~hmask
+    res["n_dropped_gap"] = int(dmask.sum())
+    fit_df = train[~hmask & ~dmask].reset_index(drop=True)
     hold = train[hmask].reset_index(drop=True)
     if len(hold) == 0:
         raise ValueError("no holdout rows found in train; split does not match data")
@@ -178,12 +295,28 @@ def _run(sol, res):
 
     x_hold = hold.drop(columns=targets)
     x_test = test.drop(columns=[c for c in targets if c in test.columns])
-    unlabeled = pd.concat([x_hold, x_test], ignore_index=True)
+    # Code competitions: the hidden test isn't there at fit time, so fit() sees only the
+    # holdout's unlabeled features; anything that uses test rows belongs in predict().
+    unlabeled = x_hold if code else pd.concat([x_hold, x_test], ignore_index=True)
 
+    t0 = time.time()
     model = sol.fit(fit_df.copy(), unlabeled.copy())
+    res["fit_s"] = round(time.time() - t0, 2)
     multi_proba = cfg["task"] == "multiclass" and cfg["metric"] == "logloss"
-    p_hold = _validate(sol.predict(model, x_hold.copy()), len(x_hold), "holdout", classes, multi_proba)
+    batch = cfg.get("batch_rows")
+    tkey = None
+    keys = _SPLIT.get("keys")
+    if batch and keys:
+        tkey = np.array([keys.get(str(i)) if keys.get(str(i)) is not None else np.inf for i in x_hold[idc]], dtype=float)
+    t1 = time.time()
+    p_hold = _validate(_predict_batched(sol, model, x_hold, batch, tkey), len(x_hold), "holdout", classes, multi_proba)
+    res["predict_holdout_s"] = round(time.time() - t1, 2)
+    t2 = time.time()
     p_test = _validate(sol.predict(model, x_test.copy()), len(x_test), "test", classes, multi_proba)
+    res["predict_s"] = round(time.time() - t1, 2)
+    res["predict_test_s"] = round(time.time() - t2, 2)
+    if cfg.get("save_model") and not smoke:
+        _save_model(sol, model, work, res)
 
     y = hold[targets[0]].to_numpy() if len(targets) == 1 else hold[targets].to_numpy()
     s = _metric(cfg["metric"], y, p_hold, classes)
@@ -240,7 +373,9 @@ def _conform(sub, sample, pcols):
 def main(sol, load_error=None):
     res = {"exp": _CFG["exp"], "mode": _CFG["mode"], "ok": False, "error": None,
            "holdout_score": None, "pred_hash": None, "n_holdout": None, "n_test": None,
-           "runtime_s": None, "kit_sha": _CFG.get("kit_sha")}
+           "runtime_s": None, "kit_sha": _CFG.get("kit_sha"), "device": _CFG.get("device", "cpu"),
+           "time_budget_s": _CFG.get("time_budget_s")}
+    peak = _Peak()
     try:
         if load_error:
             res["error"] = ("solution failed to load:\n" + load_error)[-3000:]
@@ -251,4 +386,5 @@ def main(sol, load_error=None):
         res["error"] = traceback.format_exc()[-3000:]
         res["holdout_score"] = res["pred_hash"] = None
     res["runtime_s"] = round(time.time() - _T0, 2)
+    res["peak_ram_mb"], res["peak_vram_mb"] = peak.result()
     print("\nHK_RESULT " + json.dumps(res), flush=True)

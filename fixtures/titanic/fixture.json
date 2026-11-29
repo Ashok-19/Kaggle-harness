@@ -1,0 +1,8 @@
+{
+  "files": 40,
+  "note": "hk mock-record; home paths replaced by /home/user. Re-recorded from this fixture to add exp.stage events (reconstructed from the logs) and the titanic research/ memory. Synthetic, for app development: comps/spaceship-titanic/kickoff (an interview in progress) and gpu_state.json (quota numbers only).",
+  "re_recorded": "2026-11-29",
+  "recorded": "2026-11-28T20:43:34.481Z",
+  "replay_events": 131,
+  "slug": "titanic"
+}

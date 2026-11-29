@@ -67,13 +67,21 @@ impl DoctorEnv {
 }
 
 async fn out(bin: &str, args: &[&str], secs: u64) -> Result<(bool, String), String> {
-    let mut c = Command::new(bin);
-    c.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
-    match tokio::time::timeout(Duration::from_secs(secs), c.output()).await {
-        Err(_) => Err(format!("{bin} timed out")),
-        Ok(Err(e)) => Err(format!("cannot run {bin}: {e}")),
-        Ok(Ok(o)) => Ok((o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))),
+    // ETXTBSY ("text file busy", os error 26) is transient: another thread forked while the
+    // executable was still open for writing (fresh installs, upgrades, tests). Retry briefly.
+    for attempt in 0..5 {
+        let mut c = Command::new(bin);
+        c.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
+        match tokio::time::timeout(Duration::from_secs(secs), c.output()).await {
+            Err(_) => return Err(format!("{bin} timed out")),
+            Ok(Err(e)) if e.raw_os_error() == Some(26) && attempt < 4 => {
+                tokio::time::sleep(Duration::from_millis(30 * (attempt + 1))).await;
+            }
+            Ok(Err(e)) => return Err(format!("cannot run {bin}: {e}")),
+            Ok(Ok(o)) => return Ok((o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))),
+        }
     }
+    Err(format!("cannot run {bin}: text file busy"))
 }
 
 /// "2.1.332" out of "2.1.332 (Claude Code)".

@@ -1,0 +1,4 @@
+{"ts":"2026-11-28T09:25:46.440409400Z","exp":"e0006","mode":"smoke","kernel_ref":"user/hk-titanic-smoke","idea_id":null,"status":"pending","ok":null,"score":null,"note":null}
+{"ts":"2026-11-28T09:26:29.205595707Z","exp":"e0006","mode":"smoke","kernel_ref":"user/hk-titanic-smoke","idea_id":null,"status":"done","ok":true,"score":0.8435754189944135,"note":null}
+{"ts":"2026-11-28T09:26:33.625665148Z","exp":"e0006","mode":"full","kernel_ref":"user/hk-titanic-full","idea_id":null,"status":"pending","ok":null,"score":null,"note":null}
+{"ts":"2026-11-28T09:27:16.866541908Z","exp":"e0006","mode":"full","kernel_ref":"user/hk-titanic-full","idea_id":null,"status":"done","ok":true,"score":0.8435754189944135,"note":null}

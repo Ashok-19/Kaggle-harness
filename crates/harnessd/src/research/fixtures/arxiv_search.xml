@@ -1,0 +1,87 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <id>https://arxiv.org/api/KO0NWwuhFXPWhDycUqG8KDgAnYk</id>
+  <title>arXiv Query: search_query=all:"pseudo labeling" AND all:tabular&amp;id_list=&amp;start=0&amp;max_results=3</title>
+  <updated>2026-11-28T21:11:12Z</updated>
+  <link href="https://arxiv.org/api/query?search_query=all:%22pseudo+labeling%22+AND+all:tabular&amp;start=0&amp;max_results=3&amp;id_list=" type="application/atom+xml"/>
+  <opensearch:itemsPerPage>3</opensearch:itemsPerPage>
+  <opensearch:totalResults>24</opensearch:totalResults>
+  <opensearch:startIndex>0</opensearch:startIndex>
+  <entry>
+    <id>http://arxiv.org/abs/2302.14013v3</id>
+    <title>Revisiting Self-Training with Regularized Pseudo-Labeling for Tabular Data</title>
+    <updated>2023-03-13T01:32:16Z</updated>
+    <link href="https://arxiv.org/abs/2302.14013v3" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2302.14013v3" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Recent progress in semi- and self-supervised learning has caused a rift in the long-held belief about the need for an enormous amount of labeled data for machine learning and the irrelevancy of unlabeled data. Although it has been successful in various data, there is no dominant semi- and self-supervised learning method that can be generalized for tabular data (i.e. most of the existing methods require appropriate tabular datasets and architectures). In this paper, we revisit self-training which can be applied to any kind of algorithm including the most widely used architecture, gradient boosting decision tree, and introduce curriculum pseudo-labeling (a state-of-the-art pseudo-labeling technique in image) for a tabular domain. Furthermore, existing pseudo-labeling techniques do not assure the cluster assumption when computing confidence scores of pseudo-labels generated from unlabeled data. To overcome this issue, we propose a novel pseudo-labeling approach that regularizes the confidence scores based on the likelihoods of the pseudo-labels so that more reliable pseudo-labels which lie in high density regions can be obtained. We exhaustively validate the superiority of our approaches using various models and tabular datasets.</summary>
+    <category term="cs.LG" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.AI" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2023-02-27T18:12:56Z</published>
+    <arxiv:comment>10 pages for the main part and 8 extra pages for the appendix. 2 figures and 3 tables for the main part</arxiv:comment>
+    <arxiv:primary_category term="cs.LG"/>
+    <author>
+      <name>Minwook Kim</name>
+    </author>
+    <author>
+      <name>Juseong Kim</name>
+    </author>
+    <author>
+      <name>Giltae Song</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2604.18266v1</id>
+    <title>Enhancing Tabular Anomaly Detection via Pseudo-Label-Guided Generation</title>
+    <updated>2026-04-20T13:42:30Z</updated>
+    <link href="https://arxiv.org/abs/2604.18266v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2604.18266v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Identifying anomalous instances in tabular data is essential for improving data reliability and maintaining system stability. Due to the scarcity of ground-truth anomaly labels, existing methods mainly rely on unsupervised anomaly detection models, or exploit a small number of labeled anomalies to facilitate detection via sample generation or contrastive learning. However, unsupervised methods lack sufficient anomaly awareness, while current generation and contrastive approaches tend to compute anomalies globally, overlooking the localized anomaly patterns of tabular features, resulting in suboptimal detection performance. To address these limitations, we propose PLAG, a pseudo-label-guided anomaly generation method designed to enhance tabular anomaly detection. Specifically, by utilizing pseudo-anomalies as guidance signals and decoupling the overall anomaly quantification of a sample into an accumulation of feature-level abnormalities, PLAG not only effectively obviates the need for scarce ground-truth labels but also provides a novel perspective for the model to comprehend localized anomalous signals at a fine-grained level. Furthermore, a two-stage data selection strategy is proposed, integrating format verification and uncertainty estimation to rigorously filter candidate samples, thereby ensuring the fidelity and diversity of the synthetic anomalies. Ultimately, these filtered synthetic anomalies serve as robust discriminative guidance, empowering the model to better separate normal and anomalous instances. Extensive experiments demonstrate that PLAG achieves state-of-the-art performance against eight representative baselines. Moreover, as a flexible framework, it integrates seamlessly with existing unsupervised detectors, consistently boosting F1-scores by 0.08 to 0.21.</summary>
+    <category term="cs.AI" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-04-20T13:42:30Z</published>
+    <arxiv:comment>13 pages, 6 figures</arxiv:comment>
+    <arxiv:primary_category term="cs.AI"/>
+    <author>
+      <name>Wei Huang</name>
+    </author>
+    <author>
+      <name>Yuxuan Xiong</name>
+    </author>
+    <author>
+      <name>Hezhe Qiao</name>
+    </author>
+    <author>
+      <name>Yu-Ming Shang</name>
+    </author>
+    <author>
+      <name>Xiangling Fu</name>
+    </author>
+    <author>
+      <name>Guansong Pang</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2406.13733v1</id>
+    <title>You can't handle the (dirty) truth: Data-centric insights improve pseudo-labeling</title>
+    <updated>2024-06-19T17:58:40Z</updated>
+    <link href="https://arxiv.org/abs/2406.13733v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2406.13733v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Pseudo-labeling is a popular semi-supervised learning technique to leverage unlabeled data when labeled samples are scarce. The generation and selection of pseudo-labels heavily rely on labeled data. Existing approaches implicitly assume that the labeled data is gold standard and 'perfect'. However, this can be violated in reality with issues such as mislabeling or ambiguity. We address this overlooked aspect and show the importance of investigating labeled data quality to improve any pseudo-labeling method. Specifically, we introduce a novel data characterization and selection framework called DIPS to extend pseudo-labeling. We select useful labeled and pseudo-labeled samples via analysis of learning dynamics. We demonstrate the applicability and impact of DIPS for various pseudo-labeling methods across an extensive range of real-world tabular and image datasets. Additionally, DIPS improves data efficiency and reduces the performance distinctions between different pseudo-labelers. Overall, we highlight the significant benefits of a data-centric rethinking of pseudo-labeling in real-world settings.</summary>
+    <category term="cs.LG" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.AI" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2024-06-19T17:58:40Z</published>
+    <arxiv:comment>Published in the Journal of Data-centric Machine Learning Research (DMLR) *Seedat &amp; Huynh contributed equally</arxiv:comment>
+    <arxiv:primary_category term="cs.LG"/>
+    <author>
+      <name>Nabeel Seedat</name>
+    </author>
+    <author>
+      <name>Nicolas Huynh</name>
+    </author>
+    <author>
+      <name>Fergus Imrie</name>
+    </author>
+    <author>
+      <name>Mihaela van der Schaar</name>
+    </author>
+  </entry>
+</feed>

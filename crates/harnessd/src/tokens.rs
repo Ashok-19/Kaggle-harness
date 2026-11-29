@@ -110,7 +110,7 @@ pub fn role_of(run: &str) -> (String, Option<String>) {
     if first.len() == 5 && first.starts_with('e') && first[1..].bytes().all(|b| b.is_ascii_digit()) {
         return ("experimenter".into(), Some(first.to_string()));
     }
-    for r in ["strategist_fresh", "strategist", "auditor"] {
+    for r in ["strategist_fresh", "strategist", "auditor", "researcher"] {
         if first.starts_with(&format!("{r}-")) {
             return (r.into(), None);
         }

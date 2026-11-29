@@ -756,7 +756,10 @@ pub async fn decide(home: &Path, slug: &str, gate: &str, approve: bool, via: &st
     note_via(slug, gate, via);
     match ops::gate_decide(&ws, gate, approve).await {
         // The gate message itself is edited in place (wire.rs, GateDecided).
-        Ok(()) => Out::default(),
+        Ok(()) => {
+            crate::api::gates::record_via(&ws, gate, &format!("Slack {via}"), if approve { "approved" } else { "rejected" });
+            Out::default()
+        }
         Err(e) => {
             take_via(slug, gate);
             Out::receipt(Some(slug), format!("{gate} could not be {}: {}", if approve { "approved" } else { "rejected" }, f::esc(&f::cap(&format!("{e:#}"), 200))))
