@@ -10,6 +10,7 @@ mod events;
 #[cfg(test)]
 mod safety_tests;
 mod bank;
+mod carrier;
 mod context;
 mod daemon;
 mod engine;
@@ -697,6 +698,13 @@ enum ObjectiveCmd {
     DriftCheck { slug: String },
     /// Re-verify the bank after a data change.
     Reverify { slug: String },
+    /// The champion carrier (a private Kaggle dataset per workspace): its state; `--sync` makes
+    /// it hold the current champions now (creates or versions the dataset; never public).
+    Carrier {
+        slug: String,
+        #[arg(long)]
+        sync: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1547,6 +1555,14 @@ async fn objective_cmd(cmd: ObjectiveCmd) -> Result<()> {
             let (ws, comp) = open(&slug)?;
             let kg = kjobs::Kaggle::new().ok();
             println!("{}", objective::reverify_bank(&ws, &comp, kg.as_ref()).await?);
+        }
+        ObjectiveCmd::Carrier { slug, sync } => {
+            let (ws, comp) = open(&slug)?;
+            if sync {
+                carrier::mark_dirty(&ws, "manual sync")?;
+                println!("{:?}", carrier::sync_once(&ws, &carrier::SyncOpts::real()).await?);
+            }
+            println!("{}", carrier::describe(&ws, &comp)?);
         }
     }
     Ok(())

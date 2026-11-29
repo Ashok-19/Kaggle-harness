@@ -459,8 +459,15 @@ Defaults (user's choice): 4 cores, 4 GB RAM, GPU on with a 3 GB VRAM cap, 512 ta
 - CPU is the default.
 
 **Hard guards (code, not prompts):**
-- Private-only, with read-back verification.
-- A command allowlist. No deletes, no `--public`, no forum posting.
+- Private-only, with read-back verification. This covers kernels, and the one dataset the harness
+  creates: the exact-objective champion carrier `<user>/hk-<slug>-champions`. It is never created
+  with `-u/--public`, and `isPrivate` is read back before and after every version; one that is
+  not private disables the carrier ([champion-access.md](champion-access.md) "Carrier").
+- A command allowlist. No deletes, no `--public` / `-u`, no `datasets version --delete-old-versions`,
+  no `datasets metadata --update`, no forum posting. Datasets are limited to our own carrier
+  (`<user>/hk-*-champions`).
+- Agent-code (build) kernels attach only our build kernels, the champion's public notebook and
+  this workspace's carrier dataset: never a kernel whose script holds audit salts.
 - The submission governor:
   - files are pre-validated and de-duplicated by hash
   - daily cap minus a reserve

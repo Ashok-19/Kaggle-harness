@@ -253,8 +253,30 @@ pub fn promote(ws: &Ws, rec: &TaskBankRec, why: &str) -> Result<()> {
     let prev = cs.get(&rec.task).map(|c| c.sha256.clone());
     cs.insert(rec.task.clone(), TaskChampion { sha256: rec.sha256.clone(), since: now(), label: rec.source.label(), previous: prev.clone() });
     store::save_json(&champions_path(ws), &cs)?;
+    // The champion carrier may need a new version (synced in the background, debounced).
+    if let Err(e) = crate::carrier::mark_dirty(ws, &format!("promotion {} {}", rec.task, short(&rec.sha256))) {
+        eprintln!("champion carrier: could not mark a sync: {e:#}");
+    }
     ops::event(ws, "task_champion", json!({"task": rec.task, "sha": rec.sha256, "source": rec.source.label(), "cost_score": rec.cost_score,
         "cost_audit_worst": rec.cost_audit_worst, "previous": prev, "why": why}))
+}
+
+/// The bank row's `path` no longer serves its bytes (a public notebook deleted, made private or
+/// replaced): a new row with `path_dead`, so the path is never attached or fetched again (the
+/// champion carrier re-homes the bytes). Idempotent.
+pub fn mark_path_dead(ws: &Ws, task: &str, sha: &str, why: &str) -> Result<bool> {
+    let Some(r) = bank_find(ws, task, sha)? else { return Ok(false) };
+    if r.path_dead.is_some() {
+        return Ok(false);
+    }
+    let mut n = r.clone();
+    n.ts = now();
+    n.path_dead = Some(why.to_string());
+    n.note = Some(format!("path dead: {why}"));
+    store::append_jsonl(&bank_path(ws), &n)?;
+    ops::event(ws, "champion_source_dead", json!({"task": task, "sha256": sha, "path": r.path, "why": why}))?;
+    let _ = crate::carrier::mark_dirty(ws, &format!("source dead {task} {}", short(sha)));
+    Ok(true)
 }
 
 /// An unsound experiment (failed audit): its artifacts are voided and any task champion it
@@ -460,6 +482,8 @@ pub fn bank_rec(comp: &Comp, r: &CandResult, source: TaskSource, licence: &str, 
         note: r.gate.clone(),
         attribution,
         local_only: false,
+        carrier: None,
+        path_dead: None,
     })
 }
 
@@ -490,9 +514,12 @@ pub fn apply_results(ws: &Ws, comp: &Comp, doc: &VerifyDoc, place: &dyn Fn(&Cand
             "cost_audit_worst": r.cost_audit_worst, "salts": format!("{}/{}", r.salts_passed, r.salts_total), "spread": r.spread,
             "gate": r.gate, "error": r.error.as_ref().map(|e| store::tail(e, 600)), "acceptance": acc}));
         let Some((src, licence, path, bytes, attr)) = place(r) else { continue };
-        let Some(rec) = bank_rec(comp, r, src, &licence, &path, bytes, doc.data_sha.clone(), attr) else { continue };
+        let Some(mut rec) = bank_rec(comp, r, src, &licence, &path, bytes, doc.data_sha.clone(), attr) else { continue };
         // The same artifact verified again: keep one row unless this one went further.
         let known = bank_find(ws, &rec.task, &rec.sha256)?;
+        if let Some(k) = &known {
+            rec.carrier = k.carrier.clone();
+        }
         let further = known.as_ref().map(|k| k.status != TaskBankStatus::Verified || rec.salts_passed > k.salts_passed || k.data_sha != rec.data_sha).unwrap_or(true);
         if further {
             bank_add(ws, &rec)?;
@@ -698,13 +725,13 @@ pub fn kernel_slug(ws: &Ws, what: &str) -> String {
 }
 
 /// A harness-owned objective kernel spec: pinned docker image, CPU, no internet.
-pub fn harness_spec(ws: &Ws, comp: &Comp, kg: &Kaggle, what: &str, code: String, kernel_sources: Vec<String>, public: &[String]) -> Result<JobSpec> {
-    let spec = spec_of(ws, comp, what, code, kernel_sources)?;
+pub fn harness_spec(ws: &Ws, comp: &Comp, kg: &Kaggle, what: &str, code: String, kernel_sources: Vec<String>, dataset_sources: Vec<String>, public: &[String]) -> Result<JobSpec> {
+    let spec = spec_of(ws, comp, what, code, kernel_sources, dataset_sources)?;
     kjobs::check_sources_harness(&spec, &comp.competition, &comp.allowed_sources, kg.username(), &ws.slug, public)?;
     Ok(spec)
 }
 
-fn spec_of(ws: &Ws, comp: &Comp, what: &str, code: String, kernel_sources: Vec<String>) -> Result<JobSpec> {
+fn spec_of(ws: &Ws, comp: &Comp, what: &str, code: String, kernel_sources: Vec<String>, dataset_sources: Vec<String>) -> Result<JobSpec> {
     let o = cfg(comp)?;
     let slug = kernel_slug(ws, what);
     Ok(JobSpec {
@@ -712,7 +739,7 @@ fn spec_of(ws: &Ws, comp: &Comp, what: &str, code: String, kernel_sources: Vec<S
         title: slug,
         code,
         competition_sources: vec![comp.competition.clone()],
-        dataset_sources: vec![],
+        dataset_sources,
         kernel_sources,
         accel: Accel::Cpu,
         internet: false,
@@ -761,8 +788,9 @@ pub const EXPOSABLE_LICENCES: &[&str] = &["own", DEFAULT_LICENCE];
 const CHAMPION_VIEWS_TOTAL_MB: u64 = 300;
 const MB: u64 = 1024 * 1024;
 
-/// Where a build kernel finds the champion's bytes: our own build kernel's
-/// `hk_artifacts/<zip>`, or a public notebook's output searched by sha (`@extract`).
+/// Where a build kernel finds the champion's bytes: the workspace's champion carrier dataset
+/// (preferred), our own build kernel's `hk_artifacts/<zip>`, or a public notebook's output
+/// searched by sha (`@extract`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ChampionAttach {
     pub task: String,
@@ -778,6 +806,10 @@ pub struct ChampionAttach {
     /// `champion_info_public`: all the build child learns besides the files.
     #[serde(default)]
     pub info: Value,
+    /// `owner/slug` is the workspace's champion carrier dataset (`carrier.rs`) and `file` the
+    /// champion's zip in it: attached as a dataset source, found by manifest and sha.
+    #[serde(default)]
+    pub dataset: bool,
 }
 
 impl ChampionAttach {
@@ -808,7 +840,7 @@ pub fn champion_access_log(ws: &Ws) -> PathBuf {
 }
 
 /// Drop harness-side paths (code snapshots) from an attribution, at any depth.
-fn clean_attr(v: &Value) -> Value {
+pub(crate) fn clean_attr(v: &Value) -> Value {
     match v {
         Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| k.as_str() != "code_snapshot").map(|(k, v)| (k.clone(), clean_attr(v))).collect()),
         Value::Array(a) => Value::Array(a.iter().map(clean_attr).collect()),
@@ -861,32 +893,49 @@ pub fn champion_info_public(ws: &Ws, rec: &TaskBankRec) -> Value {
 }
 
 /// `<owner>/hk-<slug>-eNNNN-build`: one of our build kernels (their scripts hold no secret).
-fn is_build_kref(ws: &Ws, kref: &str) -> bool {
+pub(crate) fn is_build_kref(ws: &Ws, kref: &str) -> bool {
     regex::Regex::new(&format!(r"^[^/]+/hk-{}-e\d{{4,}}-build$", regex::escape(&ws.slug))).map(|r| r.is_match(kref)).unwrap_or(false)
 }
 
-/// The latest failed build-kernel resolution of these bytes since the bank row was written.
-fn attach_failure(ws: &Ws, rec: &TaskBankRec) -> Option<String> {
+/// The latest failed build-kernel resolution of these bytes from a source `of` accepts, after
+/// `since` (the bank row, or the carrier version).
+fn attach_failure(ws: &Ws, rec: &TaskBankRec, since: DateTime<Utc>, of: &dyn Fn(&str) -> bool) -> Option<String> {
     let rows: Vec<Value> = store::read_jsonl(&champion_access_log(ws)).ok()?;
     // "not attached" is Kaggle's side (no mount): not evidence that the bytes are gone.
-    let f = rows.iter().rev().find(|r| r["task"].as_str() == Some(rec.task.as_str()) && r["sha256"].as_str() == Some(rec.sha256.as_str()) && !r["why"].as_str().unwrap_or("").contains("not attached"))?;
+    let f = rows.iter().rev().find(|r| {
+        r["task"].as_str() == Some(rec.task.as_str()) && r["sha256"].as_str() == Some(rec.sha256.as_str()) && !r["why"].as_str().unwrap_or("").contains("not attached") && of(r["kernel_ref"].as_str().unwrap_or(""))
+    })?;
     let ts: DateTime<Utc> = serde_json::from_value(f["ts"].clone()).ok()?;
-    (ts > rec.ts).then(|| format!("a build at {} could not resolve these bytes ({}); not attached until a re-verify or ingest re-homes the row", ts.format("%Y-%m-%d %H:%M"), f["why"].as_str().unwrap_or("?")))
+    (ts > since).then(|| format!("a build at {} could not resolve these bytes ({}); not attached until a re-verify, ingest or carrier version re-homes the row", ts.format("%Y-%m-%d %H:%M"), f["why"].as_str().unwrap_or("?")))
 }
 
 fn champion_attach(ws: &Ws, rec: &TaskBankRec) -> (Option<ChampionAttach>, Option<String>) {
-    if rec.local_only {
-        return (None, Some("held only locally: no Kaggle kernel serves these bytes".into()));
+    let info = champion_info_public(ws, rec);
+    // The carrier first: our own private dataset, holding exactly these bytes in a ready version.
+    if let Some(h) = crate::carrier::held(ws, &rec.task, &rec.sha256) {
+        let dref = h.dataset.clone();
+        match attach_failure(ws, rec, h.since, &|k| k == dref) {
+            Some(why) => return (None, Some(why)),
+            None => {
+                let (owner, slug) = h.owner_slug();
+                return (Some(ChampionAttach { task: rec.task.clone(), sha256: rec.sha256.clone(), owner, slug, file: h.zip.clone(), public: false, exp: None, info, dataset: true }), None);
+            }
+        }
     }
-    if let Some(why) = attach_failure(ws, rec) {
+    if rec.local_only {
+        return (None, Some("held only locally: no Kaggle kernel serves these bytes (the champion carrier will)".into()));
+    }
+    if let Some(why) = &rec.path_dead {
+        return (None, Some(format!("its source is gone ({why}); the champion carrier re-homes it at the next sync")));
+    }
+    if let Some(why) = attach_failure(ws, rec, rec.ts, &|k| !crate::kjobs::is_carrier_ref(k.split('/').next().unwrap_or(""), k)) {
         return (None, Some(why));
     }
-    let info = champion_info_public(ws, rec);
     match rec.source.kind.as_str() {
         // Wherever the bank keeps a public row (an ingest kernel of ours holds audit salts in its
         // script), the build attaches the original public notebook and finds the bytes by sha.
         "public" => match rec.source.public_ref.as_deref().and_then(|p| p.split_once('/')) {
-            Some((owner, slug)) => (Some(ChampionAttach { task: rec.task.clone(), sha256: rec.sha256.clone(), owner: owner.into(), slug: slug.into(), file: "@extract".into(), public: true, exp: None, info }), None),
+            Some((owner, slug)) => (Some(ChampionAttach { task: rec.task.clone(), sha256: rec.sha256.clone(), owner: owner.into(), slug: slug.into(), file: "@extract".into(), public: true, exp: None, info, dataset: false }), None),
             None => (None, Some("public row without a public notebook ref".into())),
         },
         "exp" => {
@@ -898,10 +947,31 @@ fn champion_attach(ws: &Ws, rec: &TaskBankRec) -> (Option<ChampionAttach>, Optio
                 return (None, Some(format!("held in {kref}, which is not one of our build kernels")));
             }
             let (owner, slug) = kref.split_once('/').unwrap_or(("", kref));
-            (Some(ChampionAttach { task: rec.task.clone(), sha256: rec.sha256.clone(), owner: owner.into(), slug: slug.into(), file: file.into(), public: false, exp: rec.source.exp.clone(), info }), None)
+            (Some(ChampionAttach { task: rec.task.clone(), sha256: rec.sha256.clone(), owner: owner.into(), slug: slug.into(), file: file.into(), public: false, exp: rec.source.exp.clone(), info, dataset: false }), None)
         }
         k => (None, Some(format!("{k} rows are not attachable"))),
     }
+}
+
+/// The licence half of the exposure gate: the row's own licence and that of every origin it
+/// derives from are exposable, and public bytes only when the policy is not ideas-only. Also
+/// decides what the champion carrier may hold (build kernels read all of it).
+pub fn exposable(comp: &Comp, rec: &TaskBankRec) -> std::result::Result<(), String> {
+    if !EXPOSABLE_LICENCES.contains(&rec.licence.as_str()) {
+        return Err(format!("licence {}: bytes not exposed", rec.licence));
+    }
+    let chain = derived_chain(rec);
+    for a in &chain {
+        if let Some(l) = a.get("licence").and_then(Value::as_str) {
+            if !EXPOSABLE_LICENCES.contains(&l) {
+                return Err(format!("derived from {} under licence {l}: bytes not exposed", a.get("ref").and_then(Value::as_str).unwrap_or("a public source")));
+            }
+        }
+    }
+    if !chain.is_empty() && crate::provenance::ideas_only(comp) {
+        return Err("the public code policy is ideas-only: public bytes are not exposed".into());
+    }
+    Ok(())
 }
 
 /// The one place that decides whether a task champion's bytes may be exposed (local view, build
@@ -913,19 +983,8 @@ pub fn champion_access(ws: &Ws, comp: &Comp, task: &str) -> Result<std::result::
     if rec.status != TaskBankStatus::Verified {
         return Ok(Err(format!("the champion {} is void until re-verified (data drift)", short(&rec.sha256))));
     }
-    if !EXPOSABLE_LICENCES.contains(&rec.licence.as_str()) {
-        return Ok(Err(format!("licence {}: bytes not exposed", rec.licence)));
-    }
-    let chain = derived_chain(&rec);
-    for a in &chain {
-        if let Some(l) = a.get("licence").and_then(Value::as_str) {
-            if !EXPOSABLE_LICENCES.contains(&l) {
-                return Ok(Err(format!("derived from {} under licence {l}: bytes not exposed", a.get("ref").and_then(Value::as_str).unwrap_or("a public source"))));
-            }
-        }
-    }
-    if !chain.is_empty() && crate::provenance::ideas_only(comp) {
-        return Ok(Err("the public code policy is ideas-only: public bytes are not exposed".into()));
+    if let Err(why) = exposable(comp, &rec) {
+        return Ok(Err(why));
     }
     let cap_mb = crate::limits::load().map(|c| c.local.artifact_mb).unwrap_or(100);
     let stored = artifact_store(ws, task, &rec.sha256);
@@ -1151,9 +1210,9 @@ fn gc_views(root: &Path, keep: &[PathBuf]) {
 }
 
 /// A build kernel spec: like `harness_spec`, but its sources pass `kjobs::check_build_sources`
-/// (only our own build kernels and the champion's public notebook).
-pub fn build_spec(ws: &Ws, comp: &Comp, kg: &Kaggle, what: &str, code: String, kernel_sources: Vec<String>, public: &[String]) -> Result<JobSpec> {
-    let spec = spec_of(ws, comp, what, code, kernel_sources)?;
+/// (only our own build kernels, the champion's public notebook and the champion carrier).
+pub fn build_spec(ws: &Ws, comp: &Comp, kg: &Kaggle, what: &str, code: String, kernel_sources: Vec<String>, dataset_sources: Vec<String>, public: &[String]) -> Result<JobSpec> {
+    let spec = spec_of(ws, comp, what, code, kernel_sources, dataset_sources)?;
     kjobs::check_build_sources(&spec, &comp.competition, &comp.allowed_sources, kg.username(), &ws.slug, public)?;
     Ok(spec)
 }
@@ -1363,7 +1422,10 @@ pub async fn reverify_bank(ws: &Ws, comp: &Comp, kg: Option<&Kaggle>) -> Result<
             continue;
         }
         let all: Vec<&TaskBankRec> = void.iter().filter(|r| &r.task == task).collect();
-        let (recs, local): (Vec<&TaskBankRec>, Vec<&TaskBankRec>) = all.into_iter().partition(|r| r.path.starts_with("kaggle:") && !r.local_only);
+        // On Kaggle: in the champion carrier, or in a kernel output whose path is still alive.
+        let (recs, local): (Vec<&TaskBankRec>, Vec<&TaskBankRec>) = all
+            .into_iter()
+            .partition(|r| !r.local_only && (crate::carrier::held(ws, &r.task, &r.sha256).is_some() || (r.path.starts_with("kaggle:") && r.path_dead.is_none())));
         if !local.is_empty() {
             let open = ops::gates(ws)?.values().any(|g| g.kind == "local_only_drift" && g.status == GateStatus::Open && g.data["task"] == json!(task));
             if !open {
@@ -1526,8 +1588,23 @@ pub async fn push_reverify_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, task: &str,
     let ev = evaluator_src(ws, comp)?;
     let mut arts = vec![];
     let mut sources: Vec<String> = vec![];
+    let mut datasets: Vec<String> = vec![];
     let reference = json!({"cost_score": o.reference_costs.get(task), "cost_smoke": null, "source": "reference"});
     for r in recs {
+        // The champion carrier first (our private dataset; the public source may be gone).
+        if let Some(h) = crate::carrier::held(ws, &r.task, &r.sha256) {
+            let (owner, slug) = h.owner_slug();
+            let salts = fresh_salts(ws, o.audit_salts.max(8), &format!("reverify {task}:{}", short(&r.sha256)))?;
+            arts.push(json!({"id": format!("rv:{}", r.sha256), "task": task, "owner": owner, "slug": slug, "file": h.zip, "dataset": true, "zip_sha256": h.zip_sha256, "sha256": r.sha256,
+                "champion": reference, "audit_salts": salts.iter().map(|s| json!({"id": s.id, "salt": s.salt})).collect::<Vec<_>>()}));
+            if !datasets.contains(&h.dataset) {
+                datasets.push(h.dataset.clone());
+            }
+            continue;
+        }
+        if r.path_dead.is_some() {
+            continue;
+        }
         let Some(rest) = r.path.strip_prefix("kaggle:") else { continue };
         let Some((kref, file)) = rest.rsplit_once(':') else { continue };
         let (owner, slug) = kref.split_once('/').context("bad kernel ref")?;
@@ -1541,11 +1618,12 @@ pub async fn push_reverify_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, task: &str,
     let st = load_state(ws)?;
     let mut cfgv = json!({"exp": format!("reverify-{task}"), "kit_sha": crate::kernel::build_kit_sha(), "evaluator_sha": o.evaluator_sha, "artifacts": arts,
         "plan": {"score_salt": o.score_salt, "smoke_gate": o.smoke_gate, "min_rel_gain": o.min_rel_gain, "workers": KAGGLE_VERIFY_WORKERS, "candidates": [], "reference_smoke": st.reference_smoke, "evaluator_sha": o.evaluator_sha}});
-    guard_verify_cfg(&mut cfgv, comp, &sources);
+    let refs: Vec<String> = sources.iter().chain(&datasets).cloned().collect();
+    guard_verify_cfg(&mut cfgv, comp, &refs);
     let code = crate::kernel::assemble_verify(&ev, &cfgv)?;
     // Public sources among them (ingested artifacts kept in an ingest kernel are ours).
     let public: Vec<String> = sources.iter().filter(|k| !k.starts_with(&format!("{}/hk-{}-", kg.username(), ws.slug))).cloned().collect();
-    let spec = harness_spec(ws, comp, kg, &format!("reverify-{task}"), code, sources.clone(), &public)?;
+    let spec = harness_spec(ws, comp, kg, &format!("reverify-{task}"), code, sources.clone(), datasets.clone(), &public)?;
     let job = ws.jobs_dir().join("_reverify").join(task);
     let k = kg.push_timed(&spec, &job.join("push"), VERIFY_KERNEL_TIMEOUT).await?;
     let _ = std::fs::remove_file(job.join("push").join("main.py"));
@@ -1586,7 +1664,9 @@ pub async fn collect_reverify(ws: &Ws, comp: &Comp, kg: &Kaggle, task: &str, blo
     let mut n = 0;
     for r in &doc.results {
         let Some(old) = r.sha256.as_ref().and_then(|s| void.get(s)) else { continue };
-        if let Some(rec) = bank_rec(comp, r, old.source.clone(), &old.licence, &old.path, old.bytes, doc.data_sha.clone(), old.attribution.clone()) {
+        if let Some(mut rec) = bank_rec(comp, r, old.source.clone(), &old.licence, &old.path, old.bytes, doc.data_sha.clone(), old.attribution.clone()) {
+            rec.carrier = old.carrier.clone();
+            rec.path_dead = old.path_dead.clone();
             bank_add(ws, &rec)?;
             n += 1;
             if accept_task(o, r, None, o.reference_costs[task]).accept && best.as_ref().map(|b| rec.cost_audit_worst < b.cost_audit_worst).unwrap_or(true) {
@@ -1614,7 +1694,12 @@ pub async fn collect_reverify(ws: &Ws, comp: &Comp, kg: &Kaggle, task: &str, blo
     let mut local = vec![];
     for (sha, why) in &skipped {
         if let Some(old) = void.get(sha) {
-            let mut r = old.clone();
+            // A public notebook that no longer serves these bytes is never retried; the carrier
+            // re-homes them when they are a champion's.
+            if old.source.kind == "public" && old.path.ends_with(":@extract") && !why.contains("carrier") && (why.contains("changed") || why.contains("not attached")) {
+                mark_path_dead(ws, task, sha, why)?;
+            }
+            let mut r = bank_find(ws, task, sha)?.unwrap_or_else(|| old.clone());
             r.ts = now();
             r.local_only = true;
             r.note = Some(format!("local only: {why}"));
@@ -1658,8 +1743,26 @@ pub async fn local_artifact(ws: &Ws, comp: &Comp, kg: &Kaggle, rec: &TaskBankRec
     if mb > cap {
         bail!("{} artifact is {mb} MB, above the local artifact cap of {cap} MB: it stays on Kaggle (attach it to a kernel instead)", rec.task);
     }
+    // Our private champion carrier (preferred over a public source that may be gone).
+    if let Some(h) = crate::carrier::held(ws, &rec.task, &rec.sha256) {
+        let tmp = ws.root.join("artifacts").join(".dl").join(format!("c{}", &rec.sha256[..16.min(rec.sha256.len())]));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let f = kg.dataset_download_file(&h.dataset, &h.zip, &tmp, h.zip_bytes).await?;
+        let got = std::fs::read(&f)?;
+        if store::sha256_hex(&got) != h.zip_sha256 {
+            let _ = std::fs::remove_dir_all(&tmp);
+            bail!("{} from {} does not match the carrier's zip_sha256; deleted", h.zip, h.dataset);
+        }
+        paths::ensure_dir(dest.parent().unwrap())?;
+        std::fs::rename(&f, &dest)?;
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Ok(dest);
+    }
     if rec.local_only {
         bail!("{} artifact {} is held only locally and its copy is missing", rec.task, short(&rec.sha256));
+    }
+    if let Some(why) = &rec.path_dead {
+        bail!("{} artifact {}: its Kaggle source is gone ({why}) and the champion carrier does not hold it", rec.task, short(&rec.sha256));
     }
     let rest = &rec.path["kaggle:".len()..];
     let (kref, file) = rest.rsplit_once(':').context("bad kaggle artifact path")?;
@@ -2102,7 +2205,7 @@ pub async fn push_ingest_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, snaps: &[Publ
     guard_verify_cfg(&mut cfgv, comp, &refs);
     let code = crate::kernel::assemble_verify(&ev, &cfgv)?;
     let what = format!("ing-{}", &store::sha256_hex(refs.join(",").as_bytes())[..8]);
-    let spec = harness_spec(ws, comp, kg, &what, code, refs.clone(), &refs)?;
+    let spec = harness_spec(ws, comp, kg, &what, code, refs.clone(), vec![], &refs)?;
     let job = ws.jobs_dir().join("_ingest").join(&what);
     let k = kg.push_timed(&spec, &job.join("build"), VERIFY_KERNEL_TIMEOUT).await?;
     store::save_json(&job.join("sources.json"), &json!({"kernel_ref": k, "sources": snaps, "tasks": tasks, "verify_tasks": verify_tasks}))?;
@@ -2273,6 +2376,8 @@ pub(crate) mod tests {
             note: None,
             attribution: None,
             local_only: false,
+            carrier: None,
+            path_dead: None,
         }
     }
 

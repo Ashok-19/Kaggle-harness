@@ -263,6 +263,25 @@ pub fn check_allowed(args: &[&str]) -> Result<()> {
             }
             _ => false,
         },
+        // The champion carrier (carrier.rs): our own private dataset only.
+        "datasets" => {
+            let has = |f: &str| args.iter().any(|a| *a == f);
+            match a1 {
+                // Always private: `-u/--public` never (the CLI's default is private).
+                "create" => has("-p") && !has("-u") && !has("--public"),
+                // A new version never deletes the old ones.
+                "version" => has("-p") && has("-m") && !has("-d") && !has("--delete-old-versions"),
+                // Read-only. Never `metadata --update`: it rewrites isPrivate (false when absent).
+                "metadata" => has("-p") && !has("--update"),
+                "status" | "files" => true,
+                // Read-only: is our carrier in the account at all (status answers 403 for a
+                // dataset that does not exist yet).
+                "list" => has("--mine") && has("--csv"),
+                // One named file at a time (local is light).
+                "download" => has("-f"),
+                _ => false,
+            }
+        }
         "search" => true,
         "quota" => true,
         // Research lane, read-only: `forums topics list --category competition_write_ups` only.
@@ -298,6 +317,17 @@ pub fn check_sources(spec: &JobSpec, competition: &str, allowed: &[crate::model:
     Ok(())
 }
 
+/// The workspace's champion carrier: one PRIVATE dataset per exact-objective workspace
+/// (`carrier.rs`). It holds only per-task champion zips and a manifest, never a salt.
+pub fn carrier_ref(user: &str, ws_slug: &str) -> String {
+    format!("{user}/hk-{ws_slug}-champions")
+}
+
+/// `<user>/hk-<slug>-champions` of this account (any workspace).
+pub fn is_carrier_ref(user: &str, r: &str) -> bool {
+    Regex::new(&format!(r"^{}/hk-[a-z0-9][a-z0-9-]*-champions$", regex::escape(user))).map(|re| re.is_match(r)).unwrap_or(false)
+}
+
 /// Sources of a harness-owned exact-objective kernel (verify / ingest): the competition, our own
 /// `hk-<slug>-` kernels, and public notebooks only when the caller passes them explicitly (public
 /// artifact ingestion under `EnsembleAllowed`). Build kernels (agent code) never get public sources.
@@ -305,6 +335,9 @@ pub fn check_sources_harness(spec: &JobSpec, competition: &str, allowed: &[crate
     let own = format!("{user}/hk-{slug}-");
     let mut rest = spec.clone();
     rest.kernel_sources.retain(|k| !(k.starts_with(&own) || public.iter().any(|p| p == k)));
+    // This workspace's own champion carrier (private, ours); any other dataset needs the allowlist.
+    let carrier = carrier_ref(user, slug);
+    rest.dataset_sources.retain(|d| *d != carrier);
     for k in &spec.kernel_sources {
         if !k.starts_with(&own) && !public.iter().any(|p| p == k) && !allowed.iter().any(|a| &a.reference == k) {
             bail!("source refused: kernel '{k}' is neither ours ({own}*) nor a public source being ingested");
@@ -318,9 +351,10 @@ pub fn check_sources_harness(spec: &JobSpec, competition: &str, allowed: &[crate
 
 /// Sources of a build kernel (agent code reads every attached input, and Kaggle may expose an
 /// attached kernel's rendered source): only our own *build* kernels (`<user>/hk-<slug>-eNNNN-build`,
-/// whose scripts hold no secret beyond the score salt) and the champion's original public
-/// notebook (`public`). Verify, ingest, re-verify and package kernels embed audit salts or
-/// harness config and are refused, as is any other kernel (docs/champion-access.md).
+/// whose scripts hold no secret beyond the score salt), the champion's original public
+/// notebook (`public`) and this workspace's champion carrier dataset. Verify, ingest, re-verify
+/// and package kernels embed audit salts or harness config and are refused, as is any other
+/// kernel or dataset (docs/champion-access.md).
 pub fn check_build_sources(spec: &JobSpec, competition: &str, allowed: &[crate::model::AllowedSource], user: &str, slug: &str, public: &[String]) -> Result<()> {
     let build = Regex::new(&format!(r"^{}/hk-{}-e\d{{4,}}-build$", regex::escape(user), regex::escape(slug))).expect("regex");
     let own = format!("{user}/hk-");
@@ -338,10 +372,51 @@ pub fn check_build_sources(spec: &JobSpec, competition: &str, allowed: &[crate::
             bail!("source refused: invalid kernel ref '{k}'");
         }
     }
-    if !spec.dataset_sources.is_empty() {
-        bail!("source refused for a build kernel: no datasets may be attached ({:?})", spec.dataset_sources);
+    // Exactly one dataset may be attached: this workspace's champion carrier (private, ours,
+    // champion zips and a manifest only). Any other dataset is refused, even when allowlisted.
+    let carrier = carrier_ref(user, slug);
+    if let Some(d) = spec.dataset_sources.iter().find(|d| **d != carrier) {
+        bail!("source refused for a build kernel: dataset '{d}' is not this workspace's champion carrier ({carrier})");
     }
     check_sources_harness(spec, competition, allowed, user, slug, public)
+}
+
+/// A permanent CLI failure that means "no such dataset / kernel".
+pub fn is_forbidden(text: &str) -> bool {
+    let t = text.to_lowercase();
+    t.contains("403") || t.contains("forbidden")
+}
+
+/// Does `datasets list --mine --csv` output list `dref` (first CSV column)?
+pub fn mine_lists(csv: &str, dref: &str) -> bool {
+    csv.lines().any(|l| l.split(',').next().map(|r| r.trim().eq_ignore_ascii_case(dref)).unwrap_or(false))
+}
+
+pub fn is_not_found(text: &str) -> bool {
+    let t = text.to_lowercase();
+    t.contains("404") || t.contains("not found")
+}
+
+/// `datasets status --format json` (`{"status", "current_version_number"}`), or the plain
+/// status word of older CLIs.
+pub fn parse_dataset_status(text: &str) -> Result<(String, Option<u64>)> {
+    if let Ok(Some(v)) = parse_json_output(text) {
+        if let Some(st) = v.get("status").and_then(Value::as_str) {
+            return Ok((st.to_lowercase(), v.get("current_version_number").and_then(Value::as_u64)));
+        }
+    }
+    let w = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").trim_matches('"').to_lowercase();
+    if w.is_empty() || w.contains(' ') {
+        bail!("unrecognised datasets status output: {}", tail(text.trim(), 200));
+    }
+    Ok((w, None))
+}
+
+/// The read-back of `datasets metadata`: private only when `isPrivate` is true (top level or
+/// under `info`); an absent field (the SDK drops false defaults) counts as public.
+pub fn metadata_is_private(v: &Value) -> bool {
+    let f = |o: &Value| o.get("isPrivate").or_else(|| o.get("is_private")).and_then(Value::as_bool);
+    f(v).or_else(|| v.get("info").and_then(f)) == Some(true)
 }
 
 /// Does a failed `competitions submissions` call mean "not entered / rules not accepted"?
@@ -598,7 +673,8 @@ pub fn local_download(kind: &str, expected: Option<u64>, dest: &Path) -> Result<
     let b = crate::limits::load().map(|c| c.local).unwrap_or_default();
     let cap_mb = match kind {
         "comp_mirror" => b.comp_mirror_total_mb,
-        "artifact" => b.artifact_mb.max(b.public_output_mb),
+        // "carrier_stage": a copy into the carrier's upload dir when a hardlink is impossible.
+        "artifact" | "carrier_stage" => b.artifact_mb.max(b.public_output_mb),
         "public_output" => b.public_output_mb,
         "kernel_output" => b.kernel_output_mb,
         "paper" => b.paper_mb,
@@ -610,6 +686,12 @@ pub fn local_download(kind: &str, expected: Option<u64>, dest: &Path) -> Result<
     let used = if dest.starts_with(&home) { home_used_cached(&home) } else { 0 };
     crate::limits::download_ok(&b, kind, want, cap_mb, free, total, used).map_err(|e| anyhow!(e))?;
     Ok(cap_mb * 1024 * 1024)
+}
+
+/// RLIMIT_FSIZE of a dataset upload: the CLI only reads the staged files, but a temp copy it
+/// might make is never cut off below the staged size.
+fn upload_fsize(dir: &Path) -> u64 {
+    (DEFAULT_FSIZE_MB * 1024 * 1024).max(crate::limits::dir_size(dir) + DEFAULT_FSIZE_MB * 1024 * 1024)
 }
 
 fn log_download(kind: &str, dest: &Path) {
@@ -1042,6 +1124,115 @@ impl Kaggle {
         self.exec_capped(&["competitions", "download", competition, "-f", file, "-p", &d, "-q"], Duration::from_secs(1800), Retry::Always, cap).await?;
         log_download("comp_mirror", dest);
         Ok(())
+    }
+
+    // ---------- the champion carrier: our own private dataset (carrier.rs) ----------
+
+    fn own_carrier(&self, dref: &str) -> Result<()> {
+        if !is_carrier_ref(&self.username, dref) {
+            bail!("kjobs: {dref} is not one of our champion carriers ({}/hk-<slug>-champions)", self.username);
+        }
+        Ok(())
+    }
+
+    /// `(status, current version)` of our dataset; None when it does not exist (404).
+    pub async fn dataset_status(&self, dref: &str) -> Result<Option<(String, Option<u64>)>> {
+        self.own_carrier(dref)?;
+        match self.exec(&["datasets", "status", dref, "--format", "json"]).await {
+            Ok(o) => parse_dataset_status(&format!("{}\n{}", o.stdout, o.stderr)).map(Some),
+            Err(e) if !is_transient_err(&e) && is_not_found(&format!("{e:#}")) => Ok(None),
+            // Kaggle answers 403 (not 404) for a dataset that does not exist yet. Absent only if
+            // our own dataset list confirms it; otherwise it is a real access problem.
+            Err(e) if !is_transient_err(&e) && is_forbidden(&format!("{e:#}")) => {
+                let slug = dref.split_once('/').map(|x| x.1).unwrap_or(dref);
+                let o = self.exec(&["datasets", "list", "--mine", "--csv", "-s", slug]).await?;
+                if mine_lists(&o.stdout, dref) {
+                    Err(e.context(format!("{dref} exists in this account but its status is forbidden")))
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Create our carrier dataset from `dir` (`dataset-metadata.json` plus flat files). PRIVATE:
+    /// the public flag is never passed (asserted here, refused by `check_allowed`), and the CLI's
+    /// own confirmation must say "private".
+    pub async fn dataset_create_private(&self, dir: &Path, dref: &str) -> Result<()> {
+        self.own_carrier(dref)?;
+        let meta: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("dataset-metadata.json")).context("no dataset-metadata.json")?)?;
+        if meta["id"].as_str() != Some(dref) {
+            bail!("dataset-metadata.json names {:?}, not {dref}", meta["id"]);
+        }
+        let d = dir.to_string_lossy().to_string();
+        let args = ["datasets", "create", "-p", d.as_str(), "-r", "skip", "-q"];
+        assert!(!args.iter().any(|a| *a == "-u" || a.starts_with("--public")), "a carrier dataset is never created public");
+        let out = self.exec_capped(&args, Duration::from_secs(1800), Retry::SafeOnly, upload_fsize(dir)).await?;
+        let text = format!("{}\n{}", out.stdout, out.stderr);
+        let lt = text.to_lowercase();
+        if lt.contains("public dataset") {
+            bail!("SAFETY: kaggle reports {dref} as a PUBLIC dataset after create: {}", tail(text.trim(), 400));
+        }
+        if lt.contains("creation error") || !lt.contains("private dataset is being created") {
+            bail!("kaggle datasets create rejected: {}", tail(text.trim(), 500));
+        }
+        Ok(())
+    }
+
+    /// A new version of our carrier dataset from `dir` (old versions are never deleted).
+    pub async fn dataset_version(&self, dir: &Path, dref: &str, notes: &str) -> Result<()> {
+        self.own_carrier(dref)?;
+        let d = dir.to_string_lossy().to_string();
+        let args = ["datasets", "version", "-p", d.as_str(), "-m", notes, "-r", "skip", "-q"];
+        let out = self.exec_capped(&args, Duration::from_secs(1800), Retry::SafeOnly, upload_fsize(dir)).await?;
+        let text = format!("{}\n{}", out.stdout, out.stderr);
+        if !text.to_lowercase().contains("dataset version is being created") {
+            bail!("kaggle datasets version rejected: {}", tail(text.trim(), 500));
+        }
+        Ok(())
+    }
+
+    /// Read back our dataset's visibility (`datasets metadata`): true only when the metadata
+    /// says `isPrivate: true` (an absent field counts as public).
+    pub async fn dataset_is_private(&self, dref: &str) -> Result<bool> {
+        self.own_carrier(dref)?;
+        let tmp = std::env::temp_dir().join(format!("hk-kjobs-dsmeta-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp)?;
+        let tmps = tmp.to_string_lossy().to_string();
+        let r = self.exec(&["datasets", "metadata", dref, "-p", &tmps]).await;
+        let v = r.and_then(|_| {
+            let raw = std::fs::read_to_string(tmp.join("dataset-metadata.json")).context("no dataset-metadata.json in the read-back")?;
+            serde_json::from_str::<Value>(&raw).context("dataset-metadata.json is not JSON")
+        });
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(metadata_is_private(&v?))
+    }
+
+    /// File names of the current version of our dataset.
+    pub async fn dataset_files(&self, dref: &str) -> Result<Vec<String>> {
+        self.own_carrier(dref)?;
+        let out = self.exec(&["datasets", "files", dref, "--format", "json", "--page-size", "200"]).await?;
+        Ok(json_array(&out, "dataset files")?.iter().map(|v| jstr(v, "name")).filter(|n| !n.is_empty()).collect())
+    }
+
+    /// Download one file of our carrier into `dest`, through the local download gate (the
+    /// artifact cap, the disk floor, the home cap). Returns its path.
+    pub async fn dataset_download_file(&self, dref: &str, file: &str, dest: &Path, expected: u64) -> Result<PathBuf> {
+        self.own_carrier(dref)?;
+        if file.is_empty() || file.contains('/') || file.contains("..") {
+            bail!("bad carrier file name {file:?}");
+        }
+        std::fs::create_dir_all(dest)?;
+        let d = dest.to_string_lossy().to_string();
+        let cap = local_download("artifact", Some(expected), dest)?;
+        self.exec_capped(&["datasets", "download", dref, "-f", file, "-p", &d, "-q"], Duration::from_secs(900), Retry::Always, cap).await?;
+        log_download("artifact", dest);
+        let p = dest.join(file);
+        if !p.is_file() {
+            bail!("{dref} download left no {file} in {}", dest.display());
+        }
+        Ok(p)
     }
 
     /// Push with a kernel timeout; returns "<user>/<slug>". Callers record a pending row
@@ -1587,6 +1778,18 @@ pub fn format_topic(v: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn forbidden_status_is_absent_only_when_not_ours() {
+        assert!(is_forbidden("403 Client Error: Forbidden for url: x"));
+        let csv = "ref,title,size\nuser/casmi,CASMI,1\nuser/hk-gq-champions,hk gq champions,2\n";
+        assert!(mine_lists(csv, "user/hk-gq-champions"));
+        assert!(!mine_lists(csv, "user/hk-gq"));
+        assert!(!mine_lists("No datasets found", "user/hk-gq-champions"));
+        assert!(check_allowed(&["datasets", "list", "--mine", "--csv", "-s", "hk-gq-champions"]).is_ok());
+        assert!(check_allowed(&["datasets", "list", "-s", "x"]).is_err(), "only our own list");
+    }
+
     use super::*;
 
     fn spec() -> JobSpec {
@@ -1619,8 +1822,20 @@ mod tests {
         }
         // Even declared as "public", our own non-build kernels stay refused.
         assert!(check_build_sources(&mk("u/hk-gq-ing-051c0617"), "comp-q", &[], "u", "gq", &["u/hk-gq-ing-051c0617".into()]).is_err());
-        // No datasets; no foreign competition.
+        // No datasets but this workspace's champion carrier; no foreign competition.
         assert!(check_build_sources(&JobSpec { dataset_sources: vec!["a/b".into()], ..mk("u/hk-gq-e0001-build") }, "comp-q", &[], "u", "gq", &public).is_err());
+        let ds = |d: &[&str]| JobSpec { dataset_sources: d.iter().map(|x| x.to_string()).collect(), kernel_sources: vec![], ..mk("x") };
+        assert!(check_build_sources(&ds(&["u/hk-gq-champions"]), "comp-q", &[], "u", "gq", &public).is_ok(), "the carrier");
+        for bad in [&["u/hk-other-champions"][..], &["stranger/hk-gq-champions"], &["u/hk-gq-champions", "a/b"], &["u/hk-gq-ing-051c0617"]] {
+            let e = check_build_sources(&ds(bad), "comp-q", &[], "u", "gq", &public).unwrap_err().to_string();
+            assert!(e.contains("source refused"), "{bad:?}: {e}");
+        }
+        // Even an allowlisted dataset is refused for agent code.
+        let allowed = vec![crate::model::AllowedSource { reference: "a/b".into(), kind: crate::model::SourceKind::Dataset, licence: String::new(), note: String::new() }];
+        assert!(check_build_sources(&ds(&["a/b"]), "comp-q", &allowed, "u", "gq", &public).is_err());
+        // Verify / re-verify kernels may attach the carrier too.
+        assert!(check_sources_harness(&ds(&["u/hk-gq-champions"]), "comp-q", &[], "u", "gq", &[]).is_ok());
+        assert!(check_sources_harness(&ds(&["u/hk-other-champions"]), "comp-q", &[], "u", "gq", &[]).is_err());
         assert!(check_build_sources(&JobSpec { competition_sources: vec!["other".into()], ..mk("u/hk-gq-e0001-build") }, "comp-q", &[], "u", "gq", &public).is_err());
     }
 
@@ -1743,9 +1958,41 @@ mod tests {
         assert!(check_allowed(&["quota"]).is_ok());
         assert!(check_allowed(&["kernels", "delete", "a/b"]).is_err());
         assert!(check_allowed(&["datasets", "create"]).is_err());
+        // The champion carrier: private create, versions that keep old ones, read-only reads.
+        assert!(check_allowed(&["datasets", "create", "-p", "d", "-r", "skip", "-q"]).is_ok());
+        for bad in [&["datasets", "create", "-p", "d", "-u"][..], &["datasets", "create", "-p", "d", "--public"], &["datasets", "version", "-p", "d", "-m", "x", "-d"],
+            &["datasets", "version", "-p", "d", "-m", "x", "--delete-old-versions"], &["datasets", "metadata", "u/x", "-p", "d", "--update"], &["datasets", "delete", "u/x"],
+            &["datasets", "download", "u/x"], &["datasets", "version", "-p", "d"]] {
+            assert!(check_allowed(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_allowed(&["datasets", "version", "-p", "d", "-m", "x", "-r", "skip"]).is_ok());
+        assert!(check_allowed(&["datasets", "metadata", "u/x", "-p", "d"]).is_ok());
+        assert!(check_allowed(&["datasets", "status", "u/x", "--format", "json"]).is_ok());
+        assert!(check_allowed(&["datasets", "download", "u/x", "-f", "a.hkz", "-p", "d"]).is_ok());
         assert!(check_allowed(&["config", "view"]).is_err());
         assert!(check_allowed(&["kernels", "push", "--public"]).is_err());
         assert!(check_allowed(&[]).is_err());
+    }
+
+    #[test]
+    fn carrier_refs_status_and_privacy() {
+        assert_eq!(carrier_ref("u", "gq"), "u/hk-gq-champions");
+        assert!(is_carrier_ref("u", "u/hk-gq-champions") && !is_carrier_ref("u", "v/hk-gq-champions") && !is_carrier_ref("u", "u/hk-gq-e0001-build"));
+        assert_eq!(parse_dataset_status("{\"status\": \"ready\", \"current_version_number\": 3}\n").unwrap(), ("ready".into(), Some(3)));
+        assert_eq!(parse_dataset_status("pending\n").unwrap(), ("pending".into(), None));
+        assert!(parse_dataset_status("").is_err());
+        assert!(metadata_is_private(&json!({"info": {"isPrivate": true}})) && metadata_is_private(&json!({"isPrivate": true})));
+        assert!(!metadata_is_private(&json!({"info": {"title": "x"}})), "an absent field is public");
+        assert!(!metadata_is_private(&json!({"info": {"isPrivate": false}})));
+        assert!(is_not_found("404 Client Error: Not Found for url"));
+    }
+
+    #[tokio::test]
+    async fn dataset_calls_refuse_other_datasets() {
+        let k = Kaggle::with_username("me".into());
+        let e = k.dataset_status("me/some-data").await.unwrap_err();
+        assert!(e.to_string().contains("not one of our champion carriers"), "{e:#}");
+        assert!(k.dataset_create_private(Path::new("/nonexistent"), "other/hk-x-champions").await.is_err());
     }
 
     #[tokio::test]

@@ -891,6 +891,17 @@ pub fn migrate_local_is_light(home: &Path) -> Vec<(String, Vec<String>)> {
     out
 }
 
+/// Approved exact_objective workspaces in `home` (the champion carrier's serve-start sync).
+pub fn carrier_workspaces(home: &Path) -> Vec<Ws> {
+    let Ok(rd) = std::fs::read_dir(home.join("comps")) else { return vec![] };
+    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.join("comp.json").is_file()).collect();
+    dirs.sort();
+    dirs.into_iter()
+        .filter(|d| read_json(&d.join("comp.json")).map(|c| c.get("scorer").and_then(|v| v.as_str()) == Some("exact_objective") && c.get("approved").and_then(|v| v.as_bool()) == Some(true)).unwrap_or(false))
+        .map(|d| Ws { slug: d.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(), root: d })
+        .collect()
+}
+
 /// SIGINT the workers this process started (scopes whose processes we parent).
 pub async fn sigint_workers() -> Vec<String> {
     let me = std::process::id();
@@ -1155,6 +1166,16 @@ pub async fn main_cli(hold: bool) -> Result<()> {
     // exact_objective workspaces (verify on Kaggle; bank rows pointed back at their kernels).
     for (slug, notes) in migrate_local_is_light(&home) {
         log("INFO", Some(&slug), &format!("local-is-light migration: {}", notes.join("; ")));
+    }
+    // The champion carrier: once at serve start, every approved exact_objective workspace
+    // (paused ones too: it only uploads existing local champion zips to our private dataset;
+    // no kernel, no Claude call). Held: marked only; the first tick after release syncs.
+    for ws in carrier_workspaces(&home) {
+        match crate::carrier::mark_dirty(&ws, "serve start") {
+            Ok(()) if !hold => crate::carrier::kick(&ws),
+            Ok(()) => log("INFO", Some(&ws.slug), "champion carrier sync deferred: the supervisor is held"),
+            Err(e) => log("WARN", Some(&ws.slug), &format!("champion carrier: {e:#}")),
+        }
     }
 
     let sup = Supervisor::new(SupCfg::real(home.clone()), real_runner(), real_pinger(), Arc::new(SysClock));

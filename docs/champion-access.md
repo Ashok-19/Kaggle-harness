@@ -1,6 +1,8 @@
 # Champion access for exact-objective workers
 
-Status: implemented (2026-11-29; see "Implementation status" at the end). Scope: `scorer = ExactObjective` (gq).
+Status: implemented (2026-11-29; see "Implementation status" at the end). The champion carrier
+(a private dataset per workspace, see "Carrier") followed on 2026-11-30. Scope:
+`scorer = ExactObjective` (gq).
 
 ## Problem
 
@@ -31,7 +33,9 @@ build kernel and a verify kernel.
 
    A build kernel may attach only:
    - (a) our own *build* kernels, matching `^<user>/hk-<slug>-e\d{4,}-build$`;
-   - (b) the champion's original public notebook.
+   - (b) the champion's original public notebook;
+   - (c) this workspace's champion carrier dataset `<user>/hk-<slug>-champions` (no other
+     dataset, even an allowlisted one).
 
    This is enforced by a new `kjobs::check_build_sources`, called from `push_build`. A bank path
    that points at an ingest kernel (gq invsqrt and dqi: `hk-gq-ing-051c0617`) is mapped back to
@@ -222,8 +226,9 @@ Python (`kit/tests/test_objective_tool.py`):
 - **Share `objective_tool.extract()` with the build cell.** It needs the evaluator (not in build
   kernels by design), and its ambiguity rule refuses outputs that hold several variants. Find by
   known sha is simpler and strictly safer.
-- **A Kaggle dataset holding champions.** A new outward action, versioning and quota, for no gain
-  over attaching kernels.
+- **A Kaggle dataset holding champions.** Rejected at first (a new outward action, versioning and
+  quota, for no gain over attaching kernels). Reversed on 2026-11-29 when gq's public source
+  disappeared: see "Carrier".
 - **Download the champion to expose it locally.** Forbidden (local is light). Kaggle-only bytes
   stay Kaggle-only.
 - **Rely on the smoke gate alone for copies.** It is correct, but it spends a verify kernel (about
@@ -231,12 +236,96 @@ Python (`kit/tests/test_objective_tool.py`):
 - **Give the build child the zip and let `hk` unpack it.** It moves sha checking into code the
   agent controls.
 
-## Deferred
+## Carrier (implemented 2026-11-30)
 
-- **Carrier kernel.** Re-homes a public champion's bytes into our own salt-free kernel output at
-  promotion time, so a public author can't take them away. Trigger: the first
-  `champion_access.jsonl` failure with `why="public output changed"`. Until then, `@extract` is
-  enough. The same re-homing would also fix today's re-verify of public rows.
+**Why.** On 2026-11-29 all three gq champions came from one public notebook
+(`ozertuu/google-quantum-ai-vqcc-33-25906-sota-apex`) that then returned 404. Build kernels logged
+`champion_attach_failed ... is not attached`, and re-verify and on-demand fetches that relied on
+`@extract` from that notebook could no longer work. The surviving bytes were the local zips in
+`artifacts/<task>/<sha>.zip` and, for dqi and invsqrt, our ingest kernel's output. That output
+may never be attached to agent code, because the ingest script embeds audit salts.
+
+**What.** One PRIVATE Kaggle dataset per exact-objective workspace, `<user>/hk-<slug>-champions`
+(`carrier.rs`). It is chosen over a carrier *kernel* because a dataset has no script to leak and
+is versioned by Kaggle.
+
+- **Contents, flat:**
+  - `<task>-<sha16>.hkz`: the exact bytes of each carried champion's local per-task zip. It is
+    not named `.zip` because Kaggle may unpack archives on upload; the kernel side copes with
+    that anyway.
+  - `manifest.json`: `{kind: "carrier", workspace, competition, entries: [{task, sha256, zip,
+    zip_sha256, zip_bytes, source, licence, attribution, derived_from, cost_score}]}`. It never
+    holds a salt, a salt id or a harness path (`code_snapshot` is dropped).
+- **What is carried:** every task champion (verified, or void during a data-drift re-verify)
+  that passes the licence half of the exposure gate (`objective::exposable`; build kernels read
+  the whole carrier) and that no build kernel of ours serves. Public rows always qualify, and
+  so do local-only rows and rows with a dead path. Own-build champions stay in their build
+  output. A champion without a local zip is listed in `not_carried`; nothing is downloaded to
+  build the carrier.
+- **Staging.** Files are staged by hardlink into `objective/.carrier-stage-*` (mode 700). When a
+  link is impossible, the file is copied through `kjobs::local_download("carrier_stage")`, which
+  applies the artifact cap, the free-disk floor and the home cap. The stage dir is removed after
+  the upload, and leftovers are removed at the next sync.
+- **Privacy, enforced in code:**
+  - `datasets create` is never given `-u/--public`. This is asserted in
+    `Kaggle::dataset_create_private` and refused by `check_allowed`, which also refuses
+    `version -d/--delete-old-versions` and `metadata --update` (that one rewrites `isPrivate`).
+  - The CLI's reply must say "private Dataset is being created".
+  - The `datasets metadata` read-back must say `isPrivate: true`, both before uploading a new
+    version and after every version becomes ready. An absent field counts as public.
+  - A read-back that is not private sets `safety` in `objective/carrier.json`, emits the
+    `carrier_not_private` event, pings the user, and disables the carrier (nothing is pushed or
+    attached) until the user fixes it by hand.
+- **Readiness.** `datasets status --format json` is polled until the version after the previous
+  one is `ready`, and `datasets files` must list every file. Only then are
+  `objective/carrier.json` → `entries` (the source of truth) and the bank rows updated.
+- **Bank rows.** A carried row gets `carrier = "kaggle-dataset:<user>/hk-<slug>-champions:<file>"`
+  and `local_only = false`. A row that leaves the carrier gets `carrier = null`. `path` keeps the
+  original origin (provenance), and a re-verify or re-bank keeps both fields.
+- **Sync.**
+  - `objective::promote` calls `carrier::mark_dirty`, and serve start marks every approved
+    exact-objective workspace (paused ones too, but not while the supervisor is held).
+  - `carrier::kick` runs at serve start and on every objective tick. It starts one background
+    task per workspace, which syncs after a 90 s debounce, so one version holds a batch of
+    promotions. It never blocks the loop.
+  - Unchanged contents (the same `(task, sha256)` set) push nothing. A failure emits a
+    `carrier_sync_failed` event and is retried after 1 min, 5 min, 15 min, 1 h, then every 3 h.
+  - `hk objective carrier <slug> [--sync]` shows the state, or syncs now.
+- **Consumers prefer the carrier:**
+  - `champion_attach` attaches the carrier as a dataset source (`ChampionAttach.dataset`)
+    before an own-build output or `@extract`.
+  - `push_reverify_kernel` lists a carried row as `{dataset: true, file, zip_sha256}` with the
+    carrier in `dataset_sources`.
+  - `local_artifact` (submission and probe assembly) uses the local copy first, then
+    `datasets download -f <file>` through the local download gate (zip_sha256 checked), and only
+    then the kernel path.
+- **Kernel side.**
+  - In the build cell, `_find_champion` with `dataset: true` finds the carrier mount
+    (`/kaggle/input/<slug>`, `/kaggle/input/datasets/<owner>/<slug>`, else a bounded walk) and
+    reads the `kind: carrier` manifest. It takes the entry for the task and sha whose file
+    matches `zip_sha256`, unzips it safely and checks the task sha. If Kaggle unpacked the file,
+    the same sha search as `@extract` finds it.
+  - In re-verify kernels, `objective_tool.carrier_artifact` does the same, and also checks the
+    harness's `zip_sha256`. When the archive was unpacked, it re-zips into a temp dir.
+  - `source_slugs` / `source_refs` include the carrier, so `find_comp_dir` and
+    `guard_comp_dir` never take it for competition data.
+- **Dead public paths.** The public path is marked dead (`path_dead` on a new bank row, event
+  `champion_source_dead`, carrier marked dirty) when either:
+  - a build reports that a public notebook's output changed, or that it was not mounted twice;
+  - a re-verify kernel skips a public `@extract` row for that reason.
+
+  A dead path is never attached or fetched again.
+- **Failure rules.** A carrier resolution failure that is not "not attached" blocks attaching
+  the carrier for that `(task, sha)` until the next carrier version. Failures of other sources
+  are judged against the bank row, as before.
+
+**Limits.**
+- A non-exposable champion (a stated licence other than the defaults, or public bytes under an
+  ideas-only policy) is never carried, so its re-verify still depends on its kernel path.
+- Previous champions leave the carrier at the next version, so a re-verify of old non-champion
+  public rows can still end local-only (user gate).
+- A build pushed while a new version is processing mounts whatever Kaggle serves at run time.
+  The sha check makes this safe, but the champion may be missing (`ok=false`).
 
 ## Implementation status
 
@@ -273,7 +362,7 @@ Implemented as planned, with these deviations (found in the code or the live gq 
 - Flat staging is general: it covers any task whose layout puts every file in one subdirectory
   (dfthcsos in gq). Inside zips the search goes to the same depth (6) as for loose files.
 
-Still deferred: the carrier kernel.
+The carrier (see "Carrier") replaced the deferred carrier kernel on 2026-11-30.
 
 Tests: `champion_access_gate`, `champion_access_maps_ingest_paths_to_public_extract`,
 `zip_uncompressed_size_reads_the_directory` (objective.rs);
@@ -285,6 +374,18 @@ Tests: `champion_access_gate`, `champion_access_maps_ingest_paths_to_public_extr
 `verify_kernel_comp_dir_skips_attached_outputs`, `local_kit_champion_path` (kernel.rs);
 `test_unpack_keeps_one_task_sha_checked` (kit/tests/test_objective_tool.py).
 
-Not covered by a test: the no-change debug round. Resuming the worker needs a live Claude
-session; only the commit path is tested.
+Carrier tests: `serve_start_sync_creates_a_private_carrier_and_versions_on_change` and
+`plan_gates_licence_and_local_copies` (carrier.rs, fake kaggle CLI);
+`carrier_refs_status_and_privacy`, `dataset_calls_refuse_other_datasets`, `allowlist` and
+`check_build_sources_refuses_secret_kernels` (kjobs.rs); `push_build_attaches_the_champion_carrier`
+and `reverify_and_local_copy_come_from_the_carrier` (objstep.rs);
+`build_kernel_resolves_champion_from_carrier_mount` and `verify_kernel_resolves_carried_artifacts`
+(kernel.rs).
+
+Not covered by a test:
+- The no-change debug round. Resuming the worker needs a live Claude session; only the commit
+  path is tested.
+- The carrier's background `kick` loop (a no-op under `cfg(test)`). `sync` itself is tested
+  directly.
+- The real Kaggle CLI's output wording and the real mount path of a private dataset in a kernel.
 

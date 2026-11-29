@@ -366,17 +366,19 @@ async fn push_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta) -> Re
     let exp = meta.exp.clone();
     let task = meta.obj.as_ref().context("no objective meta")?.task.clone();
     let solution = std::fs::read_to_string(ws.exp_dir(&exp).join("solution.py"))?;
-    // Agent code: the only kernel source is the task champion's (our own build kernel, or its
-    // original public notebook), resolved by `champion_access` and checked by
-    // `check_build_sources`; the cell finds the bytes by sha (docs/champion-access.md).
+    // Agent code: the only source is the task champion's (the workspace's private champion
+    // carrier dataset, our own build kernel, or its original public notebook), resolved by
+    // `champion_access` and checked by `check_build_sources`; the cell finds the bytes by sha
+    // (docs/champion-access.md).
     let access = obj::champion_access(ws, comp, &task)?;
     let mut attach = access.as_ref().ok().and_then(|a| a.attach.clone());
     let mut refused = None;
     let spec = loop {
         let code = kernel::assemble_build(comp, &exp, &task, &solution, attach.as_ref())?;
-        let sources: Vec<String> = attach.iter().map(|a| a.kref()).collect();
+        let sources: Vec<String> = attach.iter().filter(|a| !a.dataset).map(|a| a.kref()).collect();
+        let datasets: Vec<String> = attach.iter().filter(|a| a.dataset).map(|a| a.kref()).collect();
         let public: Vec<String> = attach.iter().filter(|a| a.public).map(|a| a.kref()).collect();
-        match obj::build_spec(ws, comp, kg, &build_what(&exp), code, sources, &public) {
+        match obj::build_spec(ws, comp, kg, &build_what(&exp), code, sources, datasets, &public) {
             Ok(s) => break s,
             Err(e) if attach.is_some() => {
                 // Never attach what the check refuses; build without the champion instead.
@@ -518,7 +520,22 @@ fn record_champion_used(ws: &Ws, meta: &mut ExpMeta, used: Option<Value>) -> Res
     if !ok {
         let row = json!({"ts": now(), "task": base["task"], "sha256": base["sha256"], "exp": exp, "kernel_ref": base["kernel_ref"], "why": u["why"]});
         store::append_jsonl(&obj::champion_access_log(ws), &row)?;
-        ops::event(ws, "champion_attach_failed", row)?;
+        ops::event(ws, "champion_attach_failed", row.clone())?;
+        // A public notebook that no longer serves the bytes: its output changed, or it was not
+        // mounted twice (deleted or made private). Marked dead, never attached again; the
+        // champion carrier re-homes the champion.
+        let (task, sha, kref, why) = (row["task"].as_str().unwrap_or(""), row["sha256"].as_str().unwrap_or(""), row["kernel_ref"].as_str().unwrap_or(""), row["why"].as_str().unwrap_or(""));
+        if let Some(rec) = obj::bank_find(ws, task, sha)? {
+            if rec.source.kind == "public" && rec.source.public_ref.as_deref() == Some(kref) {
+                let misses = store::read_jsonl::<Value>(&obj::champion_access_log(ws))?
+                    .iter()
+                    .filter(|r| r["task"].as_str() == Some(task) && r["sha256"].as_str() == Some(sha) && r["kernel_ref"].as_str() == Some(kref) && r["why"].as_str().unwrap_or("").contains("not attached"))
+                    .count();
+                if why.contains("public output changed") || misses >= 2 {
+                    obj::mark_path_dead(ws, task, sha, &format!("{kref}: {why}"))?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -683,7 +700,7 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                             let build_ref = ob.build_kref.clone().context("no build kernel")?;
                             obj::guard_verify_cfg(&mut cfgv, comp, std::slice::from_ref(&build_ref));
                             let code = kernel::assemble_verify(&ev, &cfgv)?;
-                            let spec = obj::harness_spec(ws, comp, kg, &verify_what(exp), code, vec![build_ref], &[])?;
+                            let spec = obj::harness_spec(ws, comp, kg, &verify_what(exp), code, vec![build_ref], vec![], &[])?;
                             let dir = ws.jobs_dir().join(exp).join("kverify");
                             println!("  {exp}: verify kernel {} pushing ...", spec.slug);
                             let k = kg.push_timed(&spec, &dir.join("push"), VERIFY_TIMEOUT).await?;
@@ -1388,6 +1405,82 @@ esac
         let meta: Value = store::load_json(&d.path().join("fx/meta-hk-gq-e0002-verify.json")).unwrap();
         assert_eq!(meta["kernel_sources"], json!(["u/hk-gq-e0002-build"]));
         assert_eq!(store::read_jsonl::<Value>(&obj::champion_access_log(&ws)).unwrap().len(), 1, "an ok resolution logs nothing");
+    }
+
+    /// A champion held by the carrier: the build kernel attaches the carrier dataset and no
+    /// kernel (the public notebook is gone), its config names it as a dataset, the base points
+    /// at it; `check_build_sources` refuses any other dataset. A public notebook that a build
+    /// could not mount twice is marked dead and never attached again.
+    #[tokio::test]
+    async fn push_build_attaches_the_champion_carrier() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, comp) = fake_ws(d.path());
+        let sa = "a".repeat(64);
+        let sb = "b".repeat(64);
+        crate::carrier::tests::public_champion(&ws, "a", &sa, "37", "kaggle:ozertuu/sota-apex:@extract");
+        let kg = crate::carrier::tests::test_kaggle(d.path());
+        assert!(matches!(crate::carrier::sync(&ws, &comp, &kg, &crate::carrier::tests::fast()).await.unwrap(), crate::carrier::Synced::Pushed { created: true, .. }));
+        let (exp, early) = dispatch_solution(&ws, &comp, &kg, "improve a", "a", "def build(out_dir, tasks=None):\n    pass\n").await.unwrap();
+        assert!(early.is_none());
+        let slug = format!("hk-gq-{exp}-build");
+        let meta: Value = store::load_json(&d.path().join(format!("fx/meta-{slug}.json"))).unwrap();
+        assert_eq!(meta["dataset_sources"], json!(["u/hk-gq-champions"]));
+        assert_eq!(meta["kernel_sources"], json!([]), "never the dead public notebook, never an ingest kernel");
+        assert_eq!(meta["is_private"], json!(true));
+        let code = std::fs::read_to_string(d.path().join(format!("fx/main-{slug}.py"))).unwrap();
+        assert!(code.contains("hk-gq-champions") && code.contains(&format!("a-{}.hkz", &sa[..16])), "the champion spec names the carrier");
+        assert!(!code.contains("audit_salts") && !code.contains("public_salts"));
+        let base = step::load_meta(&ws, &exp).unwrap().obj.unwrap().champion_base.unwrap();
+        assert_eq!(base["kernel_ref"], json!("u/hk-gq-champions"));
+        assert!(obj::build_spec(&ws, &comp, &kg, "e0099-build", "x".into(), vec![], vec!["u/other-data".into()], &[]).is_err());
+        assert!(obj::build_spec(&ws, &comp, &kg, "e0099-build", "x".into(), vec![], vec!["u/hk-gq-champions".into()], &[]).is_ok());
+        // Without the carrier: a public notebook not mounted twice is dead, never attached again.
+        let mut pb = crate::objective::tests::rec("b", &sb, 400.0, Some(400.0), "public");
+        pb.source = TaskSource { kind: "public".into(), public_ref: Some("ozertuu/sota-apex".into()), ..Default::default() };
+        pb.licence = obj::DEFAULT_LICENCE.into();
+        pb.path = "kaggle:ozertuu/sota-apex:@extract".into();
+        obj::bank_add(&ws, &pb).unwrap();
+        obj::promote(&ws, &pb, "t").unwrap();
+        assert!(obj::champion_access(&ws, &comp, "b").unwrap().unwrap().attach.is_some_and(|a| a.public && !a.dataset));
+        for i in 0..2 {
+            let mut m = ExpMeta { exp: format!("e00{}", 50 + i), obj: Some(ObjMeta { task: "b".into(), champion_base: Some(json!({"task": "b", "sha256": sb, "kernel_ref": "ozertuu/sota-apex"})), ..Default::default() }), ..Default::default() };
+            record_champion_used(&ws, &mut m, Some(json!({"task": "b", "sha256": sb, "ok": false, "why": "champion source ozertuu/sota-apex is not attached"}))).unwrap();
+            assert_eq!(obj::champion(&ws, "b").unwrap().unwrap().path_dead.is_some(), i == 1, "dead after the second miss");
+        }
+        let acc = obj::champion_access(&ws, &comp, "b").unwrap().unwrap();
+        assert!(acc.attach.is_none() && acc.why_kernel.as_deref().unwrap_or("").contains("source is gone"), "{:?}", acc.why_kernel);
+        assert!(crate::carrier::load(&ws).unwrap().dirty_since.is_some(), "the carrier re-homes it");
+        assert!(crate::events::read_all::<Event>(&ws).iter().any(|e| e.kind == "champion_source_dead"));
+    }
+
+    /// gq after a data change: the carried public champion (its notebook gone) is re-verified
+    /// on Kaggle from the carrier (a dataset source, no kernel source), not gated as local-only;
+    /// a lost local copy is fetched back from the carrier (zip_sha256 checked).
+    #[tokio::test]
+    async fn reverify_and_local_copy_come_from_the_carrier() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, comp) = fake_ws(d.path());
+        let sa = "a".repeat(64);
+        crate::carrier::tests::public_champion(&ws, "a", &sa, "37", "kaggle:ozertuu/sota-apex:@extract");
+        obj::mark_path_dead(&ws, "a", &sa, "ozertuu/sota-apex: 404").unwrap();
+        let kg = crate::carrier::tests::test_kaggle(d.path());
+        crate::carrier::sync(&ws, &comp, &kg, &crate::carrier::tests::fast()).await.unwrap();
+        // The local copy is lost: fetched back from the carrier, never from the dead notebook.
+        let local = obj::artifact_store(&ws, "a", &sa);
+        let bytes = std::fs::read(&local).unwrap();
+        std::fs::remove_file(&local).unwrap();
+        let rec = obj::champion(&ws, "a").unwrap().unwrap();
+        assert_eq!(obj::local_artifact(&ws, &comp, &kg, &rec).await.unwrap(), local);
+        assert_eq!(std::fs::read(&local).unwrap(), bytes);
+        let calls = std::fs::read_to_string(d.path().join("fx/calls")).unwrap();
+        assert!(calls.contains(&format!("datasets download u/hk-gq-champions -f a-{}.hkz", &sa[..16])) && !calls.contains("kernels output"), "{calls}");
+        assert!(obj::observe_data_sha(&ws, &comp, "d9", "test").unwrap());
+        let msg = obj::reverify_bank(&ws, &comp, Some(&kg)).await.unwrap();
+        assert!(msg.contains("a: re-verify kernel u/hk-gq-reverify-a pushed") && !msg.contains("user gate"), "{msg}");
+        let meta: Value = store::load_json(&d.path().join("fx/meta-hk-gq-reverify-a.json")).unwrap();
+        assert_eq!((meta["dataset_sources"].clone(), meta["kernel_sources"].clone()), (json!(["u/hk-gq-champions"]), json!([])));
+        let code = std::fs::read_to_string(d.path().join("fx/main-hk-gq-reverify-a.py")).unwrap();
+        assert!(code.contains("hk-gq-champions") && code.contains(&format!("a-{}.hkz", &sa[..16])));
     }
 
     /// Rows built on a champion with a public origin carry `derived_from` (licence stays own);

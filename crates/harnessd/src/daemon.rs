@@ -715,6 +715,8 @@ async fn after_row_objective(ws: &Ws, row: &LedgerRow, audit: bool) -> Result<()
 /// In-flight experiments were already moved forward by `reconcile` at the start of the tick.
 async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
     let kg = crate::kjobs::Kaggle::new()?;
+    // The champion carrier (promotions mark it): a debounced background sync, never waited on.
+    crate::carrier::kick(ws);
     let ost = crate::objective::load_state(ws)?;
     // Data drift: the bank is void; re-verify it before anything else.
     if ost.drift.is_some() {

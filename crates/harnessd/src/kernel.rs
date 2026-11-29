@@ -399,8 +399,9 @@ _hk_main(_HK_KIT_SRC, _HK_SOLUTION_SRC, _HK_EVAL_SRC)
 
 /// Config of a build kernel: what the child process and the build cell see. No salts besides
 /// the score salt, no evaluator, no fallback. `champ`: the task champion's bytes in an attached
-/// kernel output (the cell resolves them by sha and gives the child only a path and `info`);
-/// `source_slugs` lists the attached kernels so `find_comp_dir` never picks one of them.
+/// kernel output or in the champion carrier dataset (the cell resolves them by sha and gives the
+/// child only a path and `info`); `source_slugs` lists the attached sources so `find_comp_dir`
+/// never picks one of them.
 pub fn build_config(comp: &Comp, exp: &str, task: &str, champ: Option<&crate::objective::ChampionAttach>) -> Result<Value> {
     let o = comp.objective.as_ref().context("not an exact_objective competition (no objective config)")?;
     let mut v = json!({
@@ -423,7 +424,7 @@ pub fn build_config(comp: &Comp, exp: &str, task: &str, champ: Option<&crate::ob
         "source_slugs": champ.map(|c| vec![c.kref()]).unwrap_or_default(),
     });
     if let Some(c) = champ {
-        v["champion"] = json!({"task": c.task, "sha256": c.sha256, "owner": c.owner, "slug": c.slug, "file": c.file, "exp": c.exp, "info": c.info});
+        v["champion"] = json!({"task": c.task, "sha256": c.sha256, "owner": c.owner, "slug": c.slug, "file": c.file, "exp": c.exp, "info": c.info, "dataset": c.dataset});
     }
     Ok(v)
 }
@@ -1382,6 +1383,7 @@ def build(out_dir, tasks=None):
             public,
             exp: (!public).then(|| "e0001".to_string()),
             info: json!({"task": task, "sha256": sha, "cost_score": 40.0, "source": if public { "public:x" } else { "e0001:c0" }, "licence": "own"}),
+            dataset: false,
         }
     }
 
@@ -1520,6 +1522,115 @@ def build(out_dir, tasks=None):
         // 5. Not attached at all.
         let (u, _) = run(&input.join("missing"), "a", &want, "e0006");
         assert!(u["why"].as_str().unwrap().contains("not attached"), "{u}");
+    }
+
+    /// A carrier dataset attach (`dataset: true`): the build cell finds the champion by the
+    /// carrier manifest (task + sha, zip_sha256) at either mount (`<input>/<slug>` and
+    /// `<input>/datasets/<owner>/<slug>`), or by sha when Kaggle unpacked the zip on upload;
+    /// another entry of the carrier is ignored; a carrier without these bytes is ok=false.
+    #[test]
+    fn build_kernel_resolves_champion_from_carrier_mount() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let (input, work) = (t.join("input"), t.join("work"));
+        put(&input.join("comp-q/sample_submission/a.txt"), "100");
+        let c = q_comp();
+        let want = files_sha(&[("a.txt", "37")]);
+        let other = files_sha(&[("b.txt", "480")]);
+        let carrier = |root: &Path, unpacked: bool| {
+            let _ = std::fs::remove_dir_all(input.join("hk-gq-champions"));
+            let _ = std::fs::remove_dir_all(input.join("datasets"));
+            std::fs::create_dir_all(root).unwrap();
+            let za = format!("a-{}.hkz", &want[..16]);
+            let zb = format!("b-{}.hkz", &other[..16]);
+            write_zip(&root.join(&zb), &[("b.txt", "480")]);
+            if unpacked {
+                put(&root.join(format!("a-{}", &want[..16])).join("a.txt"), "37");
+            } else {
+                write_zip(&root.join(&za), &[("a.txt", "37")]);
+            }
+            let zsha = std::fs::read(root.join(&za)).map(|b| crate::store::sha256_hex(&b)).unwrap_or_default();
+            std::fs::write(root.join("manifest.json"), json!({"kind": "carrier", "entries": [
+                {"task": "b", "sha256": other, "zip": zb, "zip_sha256": "x"},
+                {"task": "a", "sha256": want, "zip": za, "zip_sha256": zsha}]}).to_string()).unwrap();
+        };
+        let sol = "import hk, os, shutil\ndef build(out_dir, tasks=None):\n    try:\n        shutil.copytree(hk.champion_path('a'), out_dir, dirs_exist_ok=True)\n        print('CHAMP')\n    except RuntimeError as e:\n        print('NOCHAMP', e)\n        open(os.path.join(out_dir, 'a.txt'), 'w').write('50')\n";
+        let mut a = attach("a", &want, "u/hk-gq-champions", &format!("a-{}.hkz", &want[..16]), false);
+        a.dataset = true;
+        let v = build_config(&c, "e0002", "a", Some(&a)).unwrap();
+        assert_eq!((v["champion"]["dataset"].as_bool(), v["source_slugs"].clone()), (Some(true), json!(["u/hk-gq-champions"])));
+        for (i, (root, unpacked)) in [(input.join("datasets/u/hk-gq-champions"), false), (input.join("hk-gq-champions"), false), (input.join("datasets/u/hk-gq-champions"), true)].into_iter().enumerate() {
+            carrier(&root, unpacked);
+            let _ = std::fs::remove_dir_all(&work);
+            std::fs::create_dir_all(&work).unwrap();
+            let (r, log) = run_obj(t, &assemble_build(&c, &format!("e000{}", i + 2), "a", sol, Some(&a)).unwrap());
+            assert!(r.ok && log.contains("CHAMP"), "{root:?} {log}");
+            let used = r.champion_used.unwrap();
+            assert_eq!(used["ok"], json!(true), "{used}");
+            let man: Value = serde_json::from_slice(&std::fs::read(work.join("hk_artifacts/manifest.json")).unwrap()).unwrap();
+            assert_eq!(man["candidates"][0]["sha256"], json!(want));
+        }
+        // The carrier does not hold these bytes: ok=false (a blocking why, not "not attached").
+        let mut miss = a.clone();
+        miss.sha256 = files_sha(&[("a.txt", "36")]);
+        let (r, log) = run_obj(t, &assemble_build(&c, "e0009", "a", sol, Some(&miss)).unwrap());
+        assert!(r.ok && log.contains("NOCHAMP"), "{log}");
+        let why = r.champion_used.unwrap()["why"].as_str().unwrap().to_string();
+        assert!(why.contains("champion carrier") && !why.contains("not attached"), "{why}");
+        std::fs::remove_dir_all(input.join("datasets")).unwrap();
+        let (r, _) = run_obj(t, &assemble_build(&c, "e0010", "a", sol, Some(&a)).unwrap());
+        assert!(r.champion_used.unwrap()["why"].as_str().unwrap().contains("not attached"));
+    }
+
+    /// Re-verify kernels: `carrier_artifact` returns the carried zip by manifest and zip_sha256
+    /// (the harness's too), re-zips the task's files when Kaggle unpacked the archive, and says
+    /// why when the carrier lacks the bytes.
+    #[test]
+    fn verify_kernel_resolves_carried_artifacts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let tool = t.join("objective_tool.py");
+        std::fs::write(&tool, OBJECTIVE_TOOL).unwrap();
+        let root = t.join("input");
+        let ds = root.join("datasets/u/hk-gq-champions");
+        let want = files_sha(&[("a.txt", "37")]);
+        let za = format!("a-{}.hkz", &want[..16]);
+        std::fs::create_dir_all(&ds).unwrap();
+        write_zip(&ds.join(&za), &[("a.txt", "37")]);
+        let zsha = crate::store::sha256_hex(&std::fs::read(ds.join(&za)).unwrap());
+        std::fs::write(ds.join("manifest.json"), json!({"kind": "carrier", "entries": [{"task": "a", "sha256": want, "zip": za, "zip_sha256": zsha}]}).to_string()).unwrap();
+        let script = r#"
+import hashlib, importlib.util, json, os, sys, types, zipfile
+spec = importlib.util.spec_from_file_location("t", sys.argv[1]); T = importlib.util.module_from_spec(spec); spec.loader.exec_module(T)
+ev = types.ModuleType("ev")
+def task_artifacts(root, task):
+    return [task + ".txt"] if os.path.isfile(os.path.join(root, task + ".txt")) else []
+def sha_files(root, rels):
+    h = hashlib.sha256()
+    for r in sorted(rels):
+        h.update(r.encode() + b"\0"); h.update(open(os.path.join(root, r), "rb").read()); h.update(b"\0")
+    return h.hexdigest()
+ev.task_artifacts, ev.sha_files = task_artifacts, sha_files
+T.EV = ev
+root, want, za, zsha = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+a = {"id": "rv:x", "task": "a", "owner": "u", "slug": "hk-gq-champions", "file": za, "dataset": True, "sha256": want, "zip_sha256": zsha}
+z, why = T.carrier_artifact(root, a)
+assert why is None and z.endswith(za), (z, why)
+z, why = T.carrier_artifact(root, dict(a, zip_sha256="0" * 64))
+assert z is None or not z.endswith(za), "the harness's zip_sha256 must match too"
+ds = os.path.join(root, "datasets", "u", "hk-gq-champions")
+os.remove(os.path.join(ds, za)); os.makedirs(os.path.join(ds, "a-x")); open(os.path.join(ds, "a-x", "a.txt"), "w").write("37")
+z, why = T.carrier_artifact(root, a)
+assert why is None and not z.startswith(root) and zipfile.ZipFile(z).namelist() == ["a.txt"], (z, why)
+z, why = T.carrier_artifact(root, dict(a, sha256="1" * 64))
+assert z is None and "has no a artifact" in why, why
+z, why = T.carrier_artifact(root, dict(a, slug="nope"))
+assert z is None and "not attached" in why, why
+print("CARRIER_OK")
+"#;
+        let out = Command::new("python3").args(["-c", script]).arg(&tool).arg(&root).arg(&want).arg(&za).arg(&zsha).current_dir(t).output().unwrap();
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(log.contains("CARRIER_OK"), "{log}");
     }
 
     /// find_comp_dir in the build cell: the competition mount first; an attached output that

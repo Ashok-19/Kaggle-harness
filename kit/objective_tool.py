@@ -140,13 +140,15 @@ def unpack(zpath, task, dest, max_bytes=None):
 # ---------------------------------------------------------------- competition data in kernels
 
 def _source_dirs(root, refs):
-    """Where attached kernel outputs are mounted: <root>/<slug> and <root>/notebooks/<owner>/<slug>."""
+    """Where attached kernel outputs and datasets are mounted: <root>/<slug>,
+    <root>/notebooks/<owner>/<slug> and <root>/datasets/<owner>/<slug>."""
     out = [os.path.join(root, "notebooks")]
     for ref in refs or []:
         owner, _, slug = str(ref).rpartition("/")
         out.append(os.path.join(root, slug))
         if owner:
             out.append(os.path.join(root, "notebooks", owner, slug))
+            out.append(os.path.join(root, "datasets", owner, slug))
     return [os.path.realpath(p) for p in out]
 
 
@@ -542,6 +544,64 @@ def main(argv=None):
     return 2
 
 
+# ---------------------------------------------------------------- the champion carrier
+
+def _carrier_mount(root, owner, slug):
+    """<root>/<slug> or <root>/datasets/<owner>/<slug>, else a dir of that name (depth <= 3)."""
+    for c in (os.path.join(root, slug), os.path.join(root, "datasets", owner, slug)):
+        if os.path.isdir(c):
+            return c
+    for d, dirs, _ in os.walk(root):
+        dirs.sort()
+        if os.path.basename(d) == slug and d != root:
+            return d
+        if d.count(os.sep) - root.count(os.sep) >= 3:
+            dirs[:] = []
+    return None
+
+
+def carrier_artifact(root, a):
+    """A carried artifact's zip (re-verify kernels; docs/champion-access.md): the entry of the
+    attached carrier's manifest.json (kind "carrier", task + sha256) whose file matches its
+    zip_sha256 (and the harness's, when given); if Kaggle unpacked it on upload, the task's files
+    found by sha and re-zipped into a temp dir (never the working dir). Returns (zip, None) or
+    (None, why)."""
+    task, want = a["task"], a["sha256"]
+    src = _carrier_mount(root, a.get("owner", ""), a["slug"])
+    if src is None:
+        return None, "champion carrier %s is not attached" % a["slug"]
+    for d, dirs, files in os.walk(src):
+        dirs[:] = sorted(x for x in dirs if x != "__MACOSX")
+        if d.count(os.sep) - src.count(os.sep) >= 3:
+            dirs[:] = []
+        if "manifest.json" not in files:
+            continue
+        try:
+            with open(os.path.join(d, "manifest.json")) as f:
+                m = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(m, dict) or m.get("kind") != "carrier":
+            continue
+        for e in m.get("entries") or []:
+            if e.get("task") != task or e.get("sha256") != want:
+                continue
+            zp = os.path.join(d, os.path.basename(str(e.get("zip") or "")))
+            if not os.path.isfile(zp) or os.path.islink(zp):
+                continue
+            zs = sha_file(zp)
+            if zs == e.get("zip_sha256") and (not a.get("zip_sha256") or zs == a["zip_sha256"]):
+                return zp, None
+    for d, dirs, _ in os.walk(src):
+        dirs[:] = sorted(x for x in dirs if x != "__MACOSX")
+        rels = EV.task_artifacts(d, task)
+        if rels and all(stat.S_ISREG(os.lstat(os.path.join(d, r)).st_mode) for r in rels) and EV.sha_files(d, rels) == want:
+            out = os.path.join(tempfile.mkdtemp(prefix="hk_carrier_"), task + ".zip")
+            write_zip(out, d, rels)
+            return out, None
+    return None, "the champion carrier %s has no %s artifact with sha %s" % (a["slug"], task, want[:12])
+
+
 # ---------------------------------------------------------------- Kaggle verify kernel
 
 def kernel_main(cfg, evaluator_src):
@@ -594,7 +654,12 @@ def kernel_main(cfg, evaluator_src):
         skipped = []
         for a in cfg.get("artifacts") or []:
             hit = None
-            if a["file"] == "@extract":
+            if a.get("dataset"):
+                hit, why = carrier_artifact(root, a)
+                if hit is None:
+                    skipped.append({"id": a["id"], "sha256": a["sha256"], "why": why})
+                    continue
+            elif a["file"] == "@extract":
                 src = None
                 for cand in (os.path.join(root, a["slug"]), os.path.join(root, "notebooks", a.get("owner", ""), a["slug"])):
                     if os.path.isdir(cand):

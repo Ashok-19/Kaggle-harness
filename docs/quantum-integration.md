@@ -27,13 +27,14 @@ An experiment is one task and one generator. `build(out_dir)` is either a constr
 
 1. **Build kernel** (agent code only, no evaluator):
    - Per-experiment slug: `hk-<slug>-<exp>-build`. A slug that is never pushed again keeps serving its output.
-   - The only kernel source is the task champion's ([champion-access.md](champion-access.md)): our own `hk-<slug>-eNNNN-build` kernel, or the champion's original public notebook (never an ingest, verify or re-verify kernel, whose scripts hold audit salts). `kjobs::check_build_sources` enforces this at push. The build cell finds the bytes by the bank sha, copies them to a private read-only dir, and the child gets only `hk.champion_path(task)` and `hk.champion_info(task)`. A failed resolution never fails the build; it is recorded as `champion_used`.
+   - The only source is the task champion's ([champion-access.md](champion-access.md)): the workspace's private champion carrier dataset `<user>/hk-<slug>-champions` (preferred), our own `hk-<slug>-eNNNN-build` kernel, or the champion's original public notebook. It is never an ingest, verify or re-verify kernel, whose scripts hold audit salts, and never another dataset. `kjobs::check_build_sources` enforces this at push. The build cell finds the bytes by the bank sha, copies them to a private read-only dir, and the child gets only `hk.champion_path(task)` and `hk.champion_info(task)`. A failed resolution never fails the build; it is recorded as `champion_used`.
    - The docker image is pinned to the metric's digest.
    - Timeout: up to the session limit; the build checkpoints using `hk.time_left()`.
 2. **Verify job** (harness code only, on the downloaded artifacts; their sha256 is checked against the manifest):
    - **Where it runs:**
      - Every task is verified in a Kaggle CPU verify kernel (`hk-<slug>-<exp>-verify`, 4 verifier workers, the build kernel attached). Local is light ([adaptive-compute.md](adaptive-compute.md)): nothing is verified on the desktop, and `run_tool` refuses `verify` before spawning. `desktop_tasks` defaults to `[]`, and older workspaces are migrated at serve start.
      - The artifacts stay in the build kernel's output (`kaggle:<build kref>:hk_artifacts/<zip>` in the bank); zip assembly fetches champions on demand, within the local download cap.
+     - **Champion carrier.** Champions that none of our build outputs serve (public rows, local-only rows, dead paths) are uploaded from their local zips to one PRIVATE dataset per workspace, `<user>/hk-<slug>-champions`. The upload happens after promotions (debounced, in the background) and at serve start. The bank row records `carrier`. Build, re-verify and assembly prefer the carrier over a public notebook that may vanish. A public path that stops serving its bytes is marked `path_dead` and never retried. See [champion-access.md](champion-access.md) "Carrier".
    - **In order:**
      - smoke-verify every candidate;
      - full verification only if the smoke cost is below 1.02 × the task champion;

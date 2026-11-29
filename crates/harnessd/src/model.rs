@@ -991,6 +991,15 @@ pub struct TaskBankRec {
     /// re-verify raises a user gate instead).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_only: bool,
+    /// `kaggle-dataset:<user>/hk-<slug>-champions:<file>`: the workspace's private champion
+    /// carrier holds these bytes (`carrier.rs`; the carrier's own state is the source of truth,
+    /// this field records it on the row).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<String>,
+    /// Why `path` no longer serves these bytes (a public notebook deleted, made private or
+    /// replaced): it is never attached or fetched again; the carrier re-homes the row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_dead: Option<String>,
 }
 
 /// `champions.json`: per task, a pointer into the bank (the overall score is computed on read).

@@ -11,10 +11,12 @@ or into out_dir/c0, out_dir/c1, out_dir/c2 (at most HK_CONFIG["max_candidates"])
 submission layout. An optional out_dir/proxy_costs.json maps a candidate ("c0") to its
 self-reported proxy cost (a number) or {task: number}.
 
-Champion (docs/champion-access.md): HK_CONFIG["champion"] = {task, sha256, owner, slug, file, info}
-names the task champion's bytes in an attached kernel output: our own build kernel's
-hk_artifacts/<zip> (manifest and zip sha checked), or "@extract" from a public notebook's output
-(found by the bank sha among its loose files, zips and flat dfthcsos files; no evaluator needed).
+Champion (docs/champion-access.md): HK_CONFIG["champion"] = {task, sha256, owner, slug, file, info,
+dataset} names the task champion's bytes: in the workspace's champion carrier dataset (dataset:
+true; manifest.json kind "carrier", entry by task + sha256, zip_sha256 checked, else found by sha
+if Kaggle unpacked the zip on upload), in our own build kernel's hk_artifacts/<zip> (manifest and
+zip sha checked), or "@extract" from a public notebook's output (found by the bank sha among its
+loose files, zips and flat dfthcsos files; no evaluator needed).
 They are copied, sha-checked, into a private read-only dir outside the working directory before
 build() runs; the child config gets only champions = {task: {dir, info}} (or {dir: null, why}),
 which hk.champion_path(task) reads. A failed resolution never fails the build.
@@ -102,13 +104,14 @@ def _input_root():
 
 
 def _source_dirs(base):
-    """Mount points of attached kernel outputs (config source_slugs) under an input root."""
+    """Mount points of attached kernel outputs and datasets (config source_slugs) under an input root."""
     out = [os.path.join(base, "notebooks")]
     for ref in _CFG.get("source_slugs") or []:
         owner, _, slug = str(ref).rpartition("/")
         out.append(os.path.join(base, slug))
         if owner:
             out.append(os.path.join(base, "notebooks", owner, slug))
+            out.append(os.path.join(base, "datasets", owner, slug))
     return [os.path.realpath(p) for p in out]
 
 
@@ -242,7 +245,7 @@ def _search_by_sha(src, task, want, tmp):
     for d, _, files in _walk(src):
         for n in sorted(files):
             p = os.path.join(d, n)
-            if not n.endswith(".zip") or not stat.S_ISREG(os.lstat(p).st_mode) or os.path.getsize(p) > _MAX_ZIP:
+            if not n.endswith((".zip", ".hkz")) or not stat.S_ISREG(os.lstat(p).st_mode) or os.path.getsize(p) > _MAX_ZIP:
                 continue
             z = tempfile.mkdtemp(prefix="hk_czip_", dir=tmp)
             try:
@@ -274,16 +277,70 @@ def _source_dir(owner, slug):
     return None
 
 
+def _carrier_dir(owner, slug):
+    """Mount of the champion carrier dataset: <input>/<slug> or <input>/datasets/<owner>/<slug>,
+    else the first dir of that name in a bounded walk (depth <= 3)."""
+    base = _input_root()
+    for c in (os.path.join(base, slug), os.path.join(base, "datasets", owner, slug)):
+        if os.path.isdir(c):
+            return c
+    for d, dirs, _ in os.walk(base):
+        dirs[:] = sorted(x for x in dirs if x != "__MACOSX")
+        if os.path.basename(d) == slug and d != base:
+            return d
+        if len(os.path.relpath(d, base).split(os.sep)) >= 3:
+            dirs[:] = []
+    return None
+
+
+def _from_carrier(src, task, want, tmp):
+    """(root, rels) of the champion in a carrier mount: the manifest entry (kind "carrier",
+    task + sha256) whose zip matches zip_sha256, unpacked; else, if Kaggle unpacked archives on
+    upload, the same files found by sha. Every hit is task-sha checked."""
+    for d, _, files in _walk(src, 3):
+        if "manifest.json" not in files:
+            continue
+        try:
+            with open(os.path.join(d, "manifest.json")) as f:
+                m = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(m, dict) or m.get("kind") != "carrier":
+            continue
+        for e in m.get("entries") or []:
+            if e.get("task") != task or e.get("sha256") != want:
+                continue
+            zp = os.path.join(d, os.path.basename(str(e.get("zip") or "")))
+            if not os.path.isfile(zp) or not stat.S_ISREG(os.lstat(zp).st_mode) or _sha_file(zp) != e.get("zip_sha256"):
+                continue
+            z = tempfile.mkdtemp(prefix="hk_czip_", dir=tmp)
+            _safe_unzip(zp, z)
+            for zd, _, _ in _walk(z):
+                rels = _match(zd, task, want)
+                if rels:
+                    return zd, rels
+    return _search_by_sha(src, task, want, tmp)
+
+
 def _find_champion(spec, dest):
     """Copy the champion's task files into dest, sha-checked. Returns (dir or None, why)."""
     task, want = spec.get("task"), spec.get("sha256")
-    src = _source_dir(spec.get("owner", ""), spec.get("slug", ""))
-    if src is None:
-        return None, "champion source %s/%s is not attached" % (spec.get("owner"), spec.get("slug"))
+    if spec.get("dataset"):
+        src = _carrier_dir(spec.get("owner", ""), spec.get("slug", ""))
+        if src is None:
+            return None, "champion carrier %s/%s is not attached" % (spec.get("owner"), spec.get("slug"))
+    else:
+        src = _source_dir(spec.get("owner", ""), spec.get("slug", ""))
+        if src is None:
+            return None, "champion source %s/%s is not attached" % (spec.get("owner"), spec.get("slug"))
     tmp = tempfile.mkdtemp(prefix="hk_champ_")
     try:
         root, rels = None, None
-        if spec.get("file") == "@extract":
+        if spec.get("dataset"):
+            root, rels = _from_carrier(src, task, want, tmp)
+            if root is None:
+                return None, "the champion carrier %s has no %s artifact with sha %s" % (spec.get("slug"), task, str(want)[:12])
+        elif spec.get("file") == "@extract":
             root, rels = _search_by_sha(src, task, want, tmp)
             if root is None:
                 return None, "public output changed: no %s artifact with sha %s in %s" % (task, str(want)[:12], spec.get("slug"))
