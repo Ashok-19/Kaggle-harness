@@ -232,7 +232,12 @@ pub fn decide(st: &CtlState, s: &Sample, c: &Ceiling, jobs: &[JobView], cfg: &Ad
     let tight = (cfg.tight_gb * GIB as f64) as u64;
     let emerg = (cfg.emergency_gb * GIB as f64) as u64;
     n.full2_n = if s.user_mem_full >= 2.0 { st.full2_n + 1 } else { 0 };
-    let m3 = s.mem_avail < emerg || s.user_mem_full >= 10.0 || s.full_burst;
+    // The host `full` trigger also counts the harness's own stalls (a new worker faulting in
+    // with swap full), so a burst is the user's emergency only when their own cgroups stalled
+    // in the same interval or memory is actually short. Seen live: a burst with 4.6 GB free
+    // and zero user stall evicted the worker that had just started.
+    let burst = s.full_burst && (s.user_mem_full >= 1.0 || s.mem_avail < r);
+    let m3 = s.mem_avail < emerg || s.user_mem_full >= 10.0 || burst;
     let m2 = s.mem_avail < r || n.full2_n >= 2 || s.user_mem_some >= 15.0;
     let m1 = s.mem_avail < tight || s.user_mem_some >= 5.0;
     let mtarget = if m3 { 3 } else if m2 { 2 } else if m1 { 1 } else { 0 };
@@ -354,8 +359,10 @@ pub fn decide(st: &CtlState, s: &Sample, c: &Ceiling, jobs: &[JobView], cfg: &Ad
     }
     n.reason = if n.mem >= 2 {
         format!("memory critical: {free_txt}")
-    } else if n.mem == 1 {
+    } else if n.mem == 1 && s.mem_avail < tight {
         format!("memory tight: {free_txt} (needs {:.1})", cfg.tight_gb)
+    } else if n.mem == 1 {
+        format!("settling after memory pressure ({free_txt}, your stall {:.1} %)", s.user_mem_some)
     } else if n.over_ceiling {
         format!("above the '{}' profile: holding until it shrinks", c.name)
     } else if n.cpu >= 1 {
@@ -377,7 +384,11 @@ pub fn admission(st: &CtlState, s: &Sample, cfg: &Adaptive, kind: Kind, est: u64
         return Some(format!("hold-only for {:.0} min after {} evictions in an hour", (st.hold_only_until.unwrap() - now) / 60.0, st.evictions.len()));
     }
     if st.mem >= 1 {
-        return Some(format!("{:.1} GB RAM free (needs {:.1})", gb(s.mem_avail), cfg.tight_gb));
+        return Some(if s.mem_avail < (cfg.tight_gb * GIB as f64) as u64 {
+            format!("{:.1} GB RAM free (needs {:.1})", gb(s.mem_avail), cfg.tight_gb)
+        } else {
+            format!("settling after memory pressure ({:.1} GB free)", gb(s.mem_avail))
+        });
     }
     if st.over_ceiling {
         return Some("the harness is above the active profile; waiting for it to shrink".into());
@@ -994,6 +1005,29 @@ mod tests {
         assert!(a.contains(&Action::SliceQuota(4.0)));
         assert!(a.iter().any(|x| matches!(x, Action::SliceMemory { max, .. } if *max == 4 * GIB)));
         assert!(run(&mut st, &calm(), &ceil(), &[], 2.0).is_empty(), "nothing re-applied while calm");
+    }
+
+    #[test]
+    fn harness_own_stall_burst_is_not_the_users_emergency() {
+        // The live sample (2026-11-29 16:11:47): host trigger fired twice, 4.6 GB free, swap
+        // full, the user's cgroups had no memory stall; only the new worker stalled.
+        let w = [job("hk-experimenter-a.scope", Kind::Claude, 0.0, GIB / 3)];
+        let mut st = CtlState::default();
+        run(&mut st, &calm(), &ceil(), &w, 0.0);
+        let mut s = Sample { mem_avail: 4_890_000_000, ncpu: 16, hk_mem: GIB / 3, full_burst: true, ..Default::default() };
+        let a = run(&mut st, &s, &ceil(), &w, 2.0);
+        assert!(st.mem < 3 && !a.iter().any(|x| matches!(x, Action::Evict { .. })), "{a:?}");
+        // The same burst while the user stalled too is still an emergency.
+        s.user_mem_full = 2.0;
+        let a = run(&mut st, &s, &ceil(), &w, 4.0);
+        assert_eq!(st.mem, 3);
+        assert!(a.iter().any(|x| matches!(x, Action::Evict { .. })));
+        // And a burst with memory actually short (under the reserve).
+        let mut st = CtlState::default();
+        run(&mut st, &calm(), &ceil(), &w, 0.0);
+        let s = Sample { mem_avail: GIB, ncpu: 16, hk_mem: GIB / 3, full_burst: true, ..Default::default() };
+        run(&mut st, &s, &ceil(), &w, 2.0);
+        assert_eq!(st.mem, 3);
     }
 
     #[test]
