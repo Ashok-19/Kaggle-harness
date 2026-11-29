@@ -42,11 +42,20 @@ fn menu_btn<'a>(tk: &Tokens, i: Option<Icon>, l: &'a str, open: bool, msg: Msg) 
     button(container(r).center_y(Length::Fill)).height(28).padding([0, 8]).style(theme::ghost(tk, open)).on_press(msg).into()
 }
 
+/// A muted inline error with one Retry (G40): what failed, then the single fix.
+pub fn error_line<'a>(tk: &Tokens, what: String, retry: Option<Msg>) -> El<'a> {
+    let mut r = row![icon_c(Icon::CircleAlert, 14.0, tk.red), small(tk, what).color(tk.text2)].spacing(8).align_y(Alignment::Center);
+    if let Some(m) = retry {
+        r = r.push(link(tk, "Retry", Some(m)));
+    }
+    r.wrap().into()
+}
+
 pub fn status_line<'a>(tk: &Tokens, st: Status<'_>, what: &str) -> Option<El<'a>> {
     match st {
         Status::Ready(_) => None,
         Status::Loading | Status::Missing => Some(tip(tk, skeleton(tk), format!("Loading {what}…"), iced::widget::tooltip::Position::Top)),
-        Status::Failed(e) => Some(row![icon_c(Icon::CircleAlert, 14.0, tk.red), small(tk, format!("Could not read {what}: {e}")).color(tk.text2)].spacing(8).align_y(Alignment::Center).into()),
+        Status::Failed(e, k) => Some(error_line(tk, format!("Could not read {what}: {e}"), Some(r(RMsg::Refresh(k))))),
     }
 }
 
@@ -133,7 +142,7 @@ fn toolbar<'a>(app: &'a App, slug: &str, t: Option<&ledger::Table>) -> El<'a> {
     let actions = row![
         menu_btn(tk, Some(Icon::Filter), "Filter", filter_open, r(RMsg::Menu(Some("filter")))),
         icon_btn(tk, Icon::Columns, "Columns: choose and reorder (drag a header edge to resize)".into(), Some(r(RMsg::ColumnsMenu(!app.r.columns_menu))), app.r.columns_menu),
-        icon_btn(tk, Icon::Ellipsis, "More: copy, export".into(), Some(r(RMsg::Menu(Some("more")))), more_open),
+        icon_btn(tk, Icon::Ellipsis, app.keymap.tip("More: copy, export", "ledger.export"), Some(r(RMsg::Menu(Some("more")))), more_open),
         icon_btn(tk, Icon::Refresh, "Reload the ledger".into(), Some(r(RMsg::Refresh(Key::Ledger(slug.into())))), false),
     ]
     .spacing(2)
@@ -159,7 +168,7 @@ fn toolbar<'a>(app: &'a App, slug: &str, t: Option<&ledger::Table>) -> El<'a> {
             tk,
             column![
                 super::overlays::menu_item(tk, "Copy rows as TSV".into(), Some("Ctrl+C: the selected row".into()), t.map(|_| r(RMsg::CopyVisible))),
-                super::overlays::menu_item(tk, "Export CSV…".into(), None, t.map(|_| r(RMsg::ExportCsv))),
+                super::overlays::menu_item(tk, "Export CSV…".into(), app.keymap.hint("ledger.export"), t.map(|_| r(RMsg::ExportCsv))),
                 container(small(tk, format!("Exports to {}", app.settings.data.export_dir))).padding([4, 10]),
             ],
             280.0,
@@ -434,21 +443,24 @@ fn detail<'a>(app: &'a App, slug: &'a str, exp: &'a str) -> El<'a> {
                     })
                     .unwrap_or_else(|| "—".into()),
             ));
-            meta = meta.push(kv(
-                tk,
-                "Kernel",
-                row_.kernel_ref.clone().unwrap_or_else(|| "—".into()),
-            ));
+            meta = meta.push(
+                row![
+                    label(tk, "Kernel").width(110),
+                    path_text(tk, row_.kernel_ref.as_deref().unwrap_or("—"), 48)
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
             let commit_row: El<'_> = match commit {
                 Some(c) => row![
                     label(tk, "Commit").width(110),
                     tip(
                         tk,
-                        button(num(tk, c.chars().take(12).collect::<String>()).size(tk.small))
+                        button(mono(tk, fmt::mid_hash(&c)).size(tk.small))
                             .padding(0)
                             .style(theme::ghost(tk, false))
                             .on_press(Msg::Copy(c.clone())),
-                        "Click to copy the full sha".into(),
+                        format!("{c} · click to copy"),
                         iced::widget::tooltip::Position::Bottom
                     )
                 ]
@@ -559,17 +571,9 @@ fn detail<'a>(app: &'a App, slug: &'a str, exp: &'a str) -> El<'a> {
                         .against
                         .clone()
                         .unwrap_or_else(|| "no parent (whole file)".into());
-                    let shas = format!(
-                        "{} → {}",
-                        df.against_commit
-                            .as_deref()
-                            .map(|c| &c[..c.len().min(10)])
-                            .unwrap_or("—"),
-                        df.commit
-                            .as_deref()
-                            .map(|c| &c[..c.len().min(10)])
-                            .unwrap_or("—")
-                    );
+                    let (sa, sb) = (df.against_commit.as_deref().unwrap_or("—"), df.commit.as_deref().unwrap_or("—"));
+                    let shas = format!("{} → {}", fmt::mid_hash(sa), fmt::mid_hash(sb));
+                    let shas_tip = format!("Parent commit {sa} → this commit {sb}");
                     body = body.push(
                         row![
                             small(tk, format!("against {against}")).color(tk.text),
@@ -581,7 +585,7 @@ fn detail<'a>(app: &'a App, slug: &'a str, exp: &'a str) -> El<'a> {
                                 .color(tk.red),
                             spacer(),
                             // The commits line only when there are commits to show.
-                            if df.against_commit.is_some() || df.commit.is_some() { tip(tk, mono(tk, shas).color(tk.muted).size(tk.label), "Parent commit → this commit".into(), iced::widget::tooltip::Position::Bottom) } else { Space::new().into() },
+                            if df.against_commit.is_some() || df.commit.is_some() { tip(tk, mono(tk, shas).color(tk.muted).size(tk.label), shas_tip, iced::widget::tooltip::Position::Bottom) } else { Space::new().into() },
                             icon_btn(tk, Icon::Copy, "Copy diff".into(), Some(Msg::Copy(df.diff.clone())), false)
                         ]
                         .spacing(10)
@@ -672,7 +676,7 @@ fn job_line<'a>(app: &'a App, j: &serde_json::Value) -> El<'a> {
             .size(tk.label)
             .color(tk.muted)
             .width(64),
-        small(tk, js(j, "kernel_ref").to_string()),
+        path_text(tk, js(j, "kernel_ref"), 40),
     ]
     .spacing(8)
     .align_y(Alignment::Center)
@@ -857,7 +861,7 @@ pub fn jobs_pane(app: &App) -> El<'_> {
         }
         None => {
             let why = match app.r.status(&Key::Quota) {
-                Status::Failed(e) => e.clone(),
+                Status::Failed(e, _) => e.clone(),
                 _ => "Not read yet.".into(),
             };
             q = q.push(small(tk, why));
@@ -927,16 +931,11 @@ pub fn jobs_pane(app: &App) -> El<'_> {
                 );
                 for p in j.pending.iter().take(10) {
                     jc = jc.push(
-                        small(
-                            tk,
-                            format!(
-                                "{} · {} · {}",
-                                js(p, "exp"),
-                                js(p, "mode"),
-                                js(p, "kernel_ref")
-                            ),
-                        )
-                        .color(tk.text),
+                        row![
+                            small(tk, format!("{} · {} ·", js(p, "exp"), js(p, "mode"))).color(tk.text),
+                            path_text(tk, js(p, "kernel_ref"), 48)
+                        ]
+                        .spacing(4),
                     );
                 }
             }

@@ -61,7 +61,7 @@ impl Undo {
 
 /// Attribution of every decided gate: gate id → "via ...", from `decision_via` events.
 pub fn attributions(ws: &Ws) -> BTreeMap<String, String> {
-    let rows: Vec<crate::model::Event> = crate::store::read_jsonl(&ws.events()).unwrap_or_default();
+    let rows: Vec<crate::model::Event> = crate::events::read_all(ws);
     let mut m = BTreeMap::new();
     for e in rows {
         match e.kind.as_str() {
@@ -143,6 +143,13 @@ pub async fn decide(api: &Arc<Api>, pp: p::GateDecideParams, approve: bool) -> R
     if api.undo.held(&ws.slug, &g.id) {
         return Err(busy(format!("{} {} has a decision waiting out its undo window", ws.slug, g.id)));
     }
+    if approve {
+        // G09: e.g. a kickoff gate whose must-confirm fields were never confirmed.
+        if let Err(e) = crate::ops::approval_precheck(&ws, &g) {
+            let _ = crate::ops::event(&ws, "approval_refused", json!({"gate": g.id, "kind": g.kind, "via": via_label(&pp.via), "why": format!("{e:#}")}));
+            return Err(not_allowed(format!("{e:#}")));
+        }
+    }
     let irreversible = crate::slackfmt::irreversible(&g.kind);
     if approve && api.sup.held() && matches!(g.kind.as_str(), "submit" | "final_pick") {
         return Err(not_allowed("the service is held: submitting to Kaggle waits until you start it"));
@@ -167,11 +174,14 @@ pub async fn decide(api: &Arc<Api>, pp: p::GateDecideParams, approve: bool) -> R
             match apply(&a2, &ws, &gid, true, &via2).await {
                 Ok(_) => {}
                 Err(e) => {
+                    let _ = crate::ops::event(&ws, "decision_failed", json!({"gate": gid, "via": via2, "error": format!("{e:#}")}));
                     a2.publish(topics::GATE, kinds::GATE_FAILED, Some(&slug), json!({"id": gid, "error": format!("{e:#}")}));
                 }
             }
         });
         api.undo.m.lock().unwrap().insert(token.clone(), Entry { slug: ws.slug.clone(), gate: g.id.clone(), until, until_s: until_s.clone(), approve, kind: Kind::Held { approve, timer: timer.abort_handle() } });
+        // G34: durable, so a restart inside the window can tell the user it was lost.
+        let _ = crate::ops::event(&ws, "decision_pending", json!({"gate": g.id, "via": via, "until": until_s}));
         api.publish(topics::GATE, kinds::GATE_PENDING, Some(&ws.slug), json!({"id": g.id, "kind": g.kind, "decision": "approve", "until": until_s, "via": via}));
         let gv = view(api, &ws, &g, &attributions(&ws));
         return Ok(p::GateDecided { ok: true, gate: gv, undo_token: Some(token), undo_until: Some(until_s), deferred: true });

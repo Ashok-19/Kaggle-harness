@@ -55,8 +55,60 @@ hk-app --socket "$XDG_RUNTIME_DIR/hk/mock.sock"
 
 ## Upgrade
 
-Install the newer `.deb` the same way. Then run `hk service install` again so the per-user copy
-of the binary matches (`hk stop` first if it is running).
+The supported path is the `.deb`: install the newer one the same way, then run
+`hk service install` again so the per-user copy of the binary matches (`hk stop` first if it is
+running). From a source tree, `hk service upgrade` builds **both** `hk` and `hk-app`, installs
+them under `~/.local/lib/hk/` (links `~/.local/bin/hk` and `~/.local/bin/hk-app`), drains the
+running service (10 min grace) and restarts it. Restart the app afterwards.
+
+Every build carries a build id (git sha, `-dirty` for uncommitted changes, and the UTC build
+time): `hk service build-id` prints it and the service reports it in `hello.build`, so a stale
+service is visible even when the protocol version did not change.
+
+## Staying up for days
+
+- The service is a **user** unit: logging out stops your user manager and with it `hk`. Stay
+  logged in (a locked screen is fine). `loginctl enable-linger` would keep it running after
+  logout, but that is your choice; the harness never sets it.
+- The service writes its own log, rotated by size (10 MB × 5), at
+  `~/.local/share/kaggle-harness/logs/hk.log` (`hk service log-file`, or `logs.tail` from the
+  app). On machines whose user journal is volatile ("No journal files were found"), set
+  `Storage=persistent` in `/etc/systemd/journald.conf` if you also want `journalctl` history
+  across reboots.
+- Disk use is bounded by retention (worker transcripts gzipped after 7 days and deleted after
+  60, except the champion's and banked runs; kernel build dirs deleted after 3 days; event logs
+  rotated monthly; the harness workers' own Claude session files under `~/.claude/projects`
+  cleaned the same way — never your own sessions). Override in
+  `~/.local/share/kaggle-harness/retention.json`.
+
+## Safety switches
+
+- `HK_NO_SUBMIT=1` in the service environment, or a file `~/.local/share/kaggle-harness/no_submit`,
+  refuses every submission (LB probes, user-approved submits, finals, code packages). A refusal
+  is recorded as `submit_refused`, never as a failure.
+- Extra usage: if a Claude call reports overage billing, all dispatch stops at once and you get
+  a ping. Turn extra usage off in your Claude account, then `hk usage clear-overage` (or
+  `usage.set {clear_overage: true}`).
+- "Start paused" in the app (`hk serve --hold`, `service.hold`) writes
+  `~/.local/share/kaggle-harness/hold`, so a crash restart comes back held; releasing removes it.
+
+## A second, isolated service (tests)
+
+`--instance NAME` (or `HK_INSTANCE=NAME`) gives everything its own name:
+
+| | default | `--instance e2e` |
+|---|---|---|
+| unit | `hk.service`, `hk-alert.service` | `hk-e2e.service`, `hk-e2e-alert.service` |
+| harness home | `~/.local/share/kaggle-harness` | `~/.local/share/kaggle-harness-e2e` |
+| socket | `$XDG_RUNTIME_DIR/hk/ctl.sock` | `$XDG_RUNTIME_DIR/hk-e2e/ctl.sock` |
+| worker scopes | `hk-*.scope` | `hkx-e2e-*.scope` |
+
+`hk --instance e2e service install` writes that unit (still no `[Install]` section) with
+`HK_NO_SUBMIT=1` (set `HK_NO_SUBMIT=0` in the installing shell to allow submissions) and the
+installing shell's `HK_KAGGLE_BIN`, if any. `HK_HOME` and `HK_RUNTIME_DIR` still override the
+paths. Start and stop it with `hk --instance e2e start|stop`; point the app at it with
+`hk-app --instance e2e --socket "$XDG_RUNTIME_DIR/hk-e2e/ctl.sock"`. The two services never
+share a socket, a home, a lock or a worker scope.
 
 ## Uninstall
 

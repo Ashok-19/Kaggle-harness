@@ -18,21 +18,50 @@ fn narrow(app: &App) -> bool {
     app.size.width > 0.0 && app.size.width < SIDEBAR_OVERLAY_BELOW
 }
 
+/// The main area's width in logical pixels (the window minus the inline sidebar and the side
+/// pane), for layouts that must reflow before they clip.
+pub fn main_width(app: &App) -> f32 {
+    let side = if side_drawn(app) && !app.layout.right_expanded && !narrow(app) { app.layout.sidebar_width + 7.0 } else { 0.0 };
+    let pane = app.layout.right_width.max(PANE_MIN) + 7.0;
+    let w = app.size.width - side;
+    match pane_drawn(app) {
+        Some(_) if !app.layout.right_expanded && w - pane >= MAIN_MIN => w - pane,
+        Some(_) => 0.0,
+        None => w,
+    }
+}
+
+/// The sidebar is drawn (shown, or sliding out).
+fn side_drawn(app: &App) -> bool {
+    app.layout.sidebar_visible || app.motion.closing_sidebar
+}
+
+/// The sidebar, sliding in or out from the left while it animates.
+fn sidebar_slide(app: &App) -> El<'_> {
+    let p = app.motion.value(&crate::motion::Key::Sidebar, 1.0);
+    hk_ui::motion::slide(sidebar(app), p, hk_ui::motion::Edge::Left).into()
+}
+
+/// The right pane on screen: the open one, or the one sliding out.
+fn pane_drawn(app: &App) -> Option<Pane> {
+    app.right_pane().or(app.motion.closing_pane)
+}
+
 pub fn shell(app: &App) -> El<'_> {
     let tk = &app.tk;
     let overlay_sidebar = narrow(app);
     let body: El<'_> = {
         let main = super::screens::main_view(app);
         let mut parts: Vec<El<'_>> = vec![];
-        let side_inline = app.layout.sidebar_visible && !app.layout.right_expanded && !overlay_sidebar;
+        let side_inline = side_drawn(app) && !app.layout.right_expanded && !overlay_sidebar;
         if side_inline {
-            parts.push(sidebar(app));
+            parts.push(sidebar_slide(app));
             parts.push(handle(tk, Drag::Sidebar));
         }
         let side_w = if side_inline { app.layout.sidebar_width + 7.0 } else { 0.0 };
         let pane_w = app.layout.right_width.max(PANE_MIN);
         let cramped = app.size.width > 0.0 && app.size.width - side_w - pane_w - 7.0 < MAIN_MIN;
-        match app.right_pane() {
+        match pane_drawn(app) {
             Some(p) if app.layout.right_expanded => parts.push(right_pane(app, p, true, true)),
             // Too narrow for both: the pane covers the main area.
             Some(p) if cramped => parts.push(right_pane(app, p, false, true)),
@@ -44,9 +73,9 @@ pub fn shell(app: &App) -> El<'_> {
             None => parts.push(container(main).width(Length::Fill).height(Length::Fill).into()),
         }
         let r: El<'_> = row(parts).height(Length::Fill).into();
-        if overlay_sidebar && app.layout.sidebar_visible && !app.layout.right_expanded {
+        if overlay_sidebar && side_drawn(app) && !app.layout.right_expanded {
             let close = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill).style(theme::bg(tk.scrim))).on_press(Msg::Act("sidebar.toggle".into()));
-            let side = container(sidebar(app)).style(theme::floating(tk));
+            let side = hk_ui::motion::slide(container(sidebar(app)).style(theme::floating(tk)), app.motion.value(&crate::motion::Key::Sidebar, 1.0), hk_ui::motion::Edge::Left);
             stack![r, opaque(close), opaque(side)].into()
         } else {
             r
@@ -56,7 +85,7 @@ pub fn shell(app: &App) -> El<'_> {
 }
 
 fn handle<'a>(tk: &Tokens, d: Drag) -> El<'a> {
-    let line = container(Space::new()).width(1).height(Length::Fill).style(theme::bg(tk.hairline));
+    let line = container(Space::new()).width(tk.hair).height(Length::Fill).style(theme::bg(tk.hairline));
     mouse_area(container(line).center_x(7).height(Length::Fill)).on_press(Msg::DragStart(d)).interaction(iced::mouse::Interaction::ResizingHorizontally).into()
 }
 
@@ -75,7 +104,7 @@ fn titlebar(app: &App) -> El<'_> {
     ]
     .spacing(2)
     .align_y(Alignment::Center);
-    let inline_side = app.layout.sidebar_visible && !app.layout.right_expanded && !narrow(app);
+    let inline_side = side_drawn(app) && !app.layout.right_expanded && !narrow(app);
     let left: El<'_> = if inline_side { container(left).width(app.layout.sidebar_width + 7.0).into() } else { container(left).padding(pad(0.0, 12.0, 0.0, 0.0)).into() };
 
     // Title: "titanic · Explore ⌄" (the competition actions menu).
@@ -100,6 +129,7 @@ fn titlebar(app: &App) -> El<'_> {
     let mut panes = row![].spacing(2).align_y(Alignment::Center);
     let pane_act = |p: Pane| match p {
         Pane::Ledger => "nav.ledger",
+        Pane::Records => "records.open",
         _ => "",
     };
     // The objective bank only for exact-objective competitions.
@@ -107,15 +137,24 @@ fn titlebar(app: &App) -> El<'_> {
     for p in Pane::ALL.into_iter().filter(|p| *p != Pane::Objective || exact || app.right_pane() == Some(Pane::Objective)) {
         panes = panes.push(icon_btn(tk, p.icon(), km.tip(p.label(), pane_act(p)), Some(Msg::TogglePane(p)), app.right_pane() == Some(p)));
     }
-    let all_paused = !app.vm.comps.is_empty() && app.vm.comps.iter().filter(|c| !c.meta.archived && c.approved).all(|c| c.activity == "paused");
+    // "All paused" only when there is something to pause: at least one approved competition.
+    let mut live = app.vm.comps.iter().filter(|c| !c.meta.archived && c.approved).peekable();
+    let all_paused = live.peek().is_some() && live.all(|c| c.activity == "paused");
     let can_pause = app.vm.can_write();
     let pause_fg = if !can_pause { theme::alpha(tk.muted, 0.4) } else if all_paused { tk.warn } else { tk.muted };
     let pause_all = tip(
         tk,
         not_allowed(
-            button(container(row![icon_c(if all_paused { Icon::CirclePlay } else { Icon::CirclePause }, 16.0, pause_fg), text(if all_paused { "All paused" } else { "Pause all" }).font(medium(tk.ui)).size(tk.size).color(if can_pause { tk.text } else { theme::alpha(tk.text, 0.4) })].spacing(6).align_y(Alignment::Center)).center_y(Length::Fill))
+            button(container({
+                // Narrow windows (and high zoom): icon only, so the window controls never clip.
+                let mut r = row![icon_c(if all_paused { Icon::CirclePlay } else { Icon::CirclePause }, 16.0, pause_fg)].spacing(6).align_y(Alignment::Center);
+                if !narrow(app) {
+                    r = r.push(text(if all_paused { "All paused" } else { "Pause all" }).font(medium(tk.ui)).size(tk.size).color(if can_pause { tk.text } else { theme::alpha(tk.text, 0.4) }));
+                }
+                r
+            }).center_y(Length::Fill))
                 .height(32)
-                .padding([0, 10])
+                .padding([0, if narrow(app) { 8 } else { 10 }])
                 .style(theme::ghost(tk, false))
                 .on_press_maybe(can_pause.then_some(Msg::PauseAll)),
             can_pause,
@@ -151,7 +190,7 @@ fn titlebar(app: &App) -> El<'_> {
 }
 
 fn vline_short<'a>(tk: &Tokens) -> El<'a> {
-    container(Space::new()).width(1).height(20).style(theme::bg(tk.hairline)).into()
+    container(Space::new()).width(tk.hair).height(20).style(theme::bg(tk.hairline)).into()
 }
 
 /// A segmented control: track = sidebar colour, 28 high, radius 8.
@@ -190,9 +229,11 @@ pub fn needs_you<'a>(tk: &Tokens) -> El<'a> {
 }
 
 /// A competition's status icon (16 px box): a spinner while running, the blue dot for a gate.
-pub fn status_icon<'a>(tk: &Tokens, d: Dot) -> El<'a> {
+pub fn status_icon<'a>(app: &App, d: Dot) -> El<'a> {
+    let tk = &app.tk;
     match d {
         Dot::Gate => needs_you(tk),
+        Dot::Running => container(spinner(app, 14.0, dot_color(tk, d))).center(16).into(),
         _ => container(icon_c(d.icon(), 14.0, dot_color(tk, d))).center(16).into(),
     }
 }
@@ -205,7 +246,9 @@ fn push_group<'a>(app: &'a App, order: &[String], list: iced::widget::Column<'a,
         return list;
     }
     let collapsed = app.layout.collapsed.iter().any(|g| g == name);
-    let head = button(row![label(tk, name), icon_c(if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, 12.0, tk.faint)].spacing(4).align_y(Alignment::Center)).padding(pad(16.0, 8.0, 6.0, 12.0)).style(theme::ghost(tk, false)).on_press(Msg::ToggleGroup(name.into()));
+    // The chevron turns from right (collapsed) to down (open) over 150 ms.
+    let open = app.motion.value(&crate::motion::Key::Group(name.into()), if collapsed { 0.0 } else { 1.0 });
+    let head = button(row![label(tk, name), chevron(app, open * 90.0, 12.0, tk.faint)].spacing(4).align_y(Alignment::Center)).padding(pad(16.0, 8.0, 6.0, 12.0)).style(theme::ghost(tk, false)).on_press(Msg::ToggleGroup(name.into()));
     let mut l = list.push(head);
     if !collapsed {
         for c in comps {
@@ -282,7 +325,7 @@ fn comp_row<'a>(app: &'a App, c: &'a hk_proto::CompSummary, idx: Option<usize>) 
         Some((s, v)) if *s == c.slug => text_input("display name", v).id(crate::app::RENAME_ID).on_input(Msg::RenameInput).on_submit(Msg::RenameCommit).font(tk.ui).size(tk.size).padding([3, 6]).style(theme::input(tk)).into(),
         _ => container(text(&c.name).font(tk.ui).size(tk.size).color(if c.meta.archived { tk.muted } else { tk.text }).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true).into(),
     };
-    let mut line = row![tip(tk, status_icon(tk, dot), dot.label().to_string(), iced::widget::tooltip::Position::Right), name].spacing(10).align_y(Alignment::Center);
+    let mut line = row![tip(tk, status_icon(app, dot), dot.label().to_string(), iced::widget::tooltip::Position::Right), name].spacing(10).align_y(Alignment::Center);
     // Quiet marks, then the score right-aligned in muted tabular figures.
     if let Some(cd) = c.veto_due.as_deref().and_then(|d| fmt::countdown(d, now)).filter(|s| s != "due") {
         line = line.push(tip(tk, row![icon_c(Icon::Clock, 12.0, tk.muted), num(tk, cd).size(tk.label).color(tk.muted)].spacing(3).align_y(Alignment::Center), "A plan change applies when this runs out: veto it in the Plan pane".into(), iced::widget::tooltip::Position::Bottom));
@@ -396,7 +439,7 @@ fn account_row(app: &App) -> El<'_> {
         .padding([4, 8])
         .style(theme::row_style(tk, app.menu == Some(Menu::Service), false))
         .on_press(Msg::Menu(Some(Menu::Service)));
-    let pill = tip(tk, pill, if s.detail.is_empty() { "hk.service".into() } else { s.detail.clone() }, iced::widget::tooltip::Position::Top);
+    let pill = tip(tk, pill, if s.detail.is_empty() { crate::service::unit() } else { s.detail.clone() }, iced::widget::tooltip::Position::Top);
     let usage = app.vm.usage.as_ref().and_then(|u| u.reading.as_ref());
     let meters = column![meter(tk, "5h", usage.and_then(|r| r.five_hour)), meter(tk, "7d", usage.and_then(|r| r.seven_day))].spacing(4);
     let quota_text = app.vm.quota.as_ref().and_then(|q| quota_line(&q.quota)).unwrap_or_else(|| "—".into());
@@ -404,6 +447,24 @@ fn account_row(app: &App) -> El<'_> {
     let quota = tip(tk, row![small(tk, "Kaggle GPU").width(76), num(tk, quota_text).size(tk.small).color(tk.muted)].spacing(8).align_y(Alignment::Center), quota_tip, iced::widget::tooltip::Position::Top);
     let claude = tip(tk, row![small(tk, "Claude").width(76), meters].spacing(8).align_y(Alignment::Center), usage.map(|r| format!("Claude 5-hour and 7-day usage · {}", r.status)).unwrap_or_else(|| "Claude usage".into()), iced::widget::tooltip::Position::Top);
     let mut col = column![pill, claude, quota].spacing(8);
+    // Long ops (G27), also those already running when the app connected: the service menu
+    // lists them with Cancel.
+    let running = app.vm.running_ops().count();
+    if running > 0 {
+        let l = row![spinner(app, 14.0, tk.accent), small(tk, format!("{} running", plural(running, "operation", "operations"))).color(tk.text2), icon_c(Icon::ChevronRight, 12.0, tk.muted)].spacing(6).align_y(Alignment::Center);
+        col = col.push(button(l).padding([2, 0]).style(theme::ghost(tk, false)).on_press(Msg::Menu(Some(Menu::Service))));
+    }
+    // Slack posts held while you are here (G47).
+    if let Some(pr) = app.vm.presence.as_ref().filter(|p| p.held > 0) {
+        col = col.push(tip(tk, small(tk, format!("Slack held while you're here ({})", pr.held)), "Non-urgent Slack posts wait while you use the app; what you have not seen here goes out once you are away (Settings › Notifications)".into(), iced::widget::tooltip::Position::Top));
+    }
+    if app.vm.usage.as_ref().is_some_and(|u| u.overage_stop.is_some()) {
+        col = col.push(row![icon_c(Icon::CircleAlert, 14.0, tk.red), button(small(tk, "Stopped: extra usage would be billed").color(tk.red)).padding(0).style(theme::link_btn(tk)).on_press(Msg::Nav(Route::Overview))].spacing(6).align_y(Alignment::Center));
+    }
+    // A background read that failed (G40): muted, with Retry.
+    if let Some((f, e)) = app.vm.fetch_err.iter().next() {
+        col = col.push(super::ledger_view::error_line(tk, format!("Could not refresh {}: {}", f.what(), crate::ledger::one_line(e, 60)), Some(Msg::RetryFetch(f.clone()))));
+    }
     if s.state == ServiceState::Failed && !s.log_tail.is_empty() {
         let mut lines = column![].spacing(1);
         for l in s.log_tail.iter().rev().take(5).rev() {
@@ -444,10 +505,18 @@ fn right_pane(app: &App, p: Pane, expanded: bool, fill: bool) -> El<'_> {
     .height(44)
     .padding(pad(0.0, 8.0, 0.0, 16.0));
     let body = super::screens::pane_body(app, p);
+    // Data on screen whose last refresh failed (G40): it stays, marked stale, with Retry.
+    let stale = app.r_stale(crate::data::pane_slug(app).as_deref());
+    let body: El<'_> = match stale.first() {
+        Some((k, e)) if p != Pane::Ledger => column![super::ledger_view::error_line(tk, format!("Last refresh failed: {}", crate::ledger::one_line(e, 80)), Some(Msg::R(crate::data::RMsg::Refresh(k.clone())))), body].spacing(10).into(),
+        _ => body,
+    };
     let w: Length = if expanded || fill { Length::Fill } else { Length::Fixed(app.layout.right_width.max(PANE_MIN)) };
     // The ledger pane fills the height and scrolls its own virtual table.
     let body: El<'_> = if p == Pane::Ledger { container(body).padding(16).width(Length::Fill).height(Length::Fill).into() } else { scroll(tk, container(body).padding(16).width(Length::Fill)).height(Length::Fill).into() };
-    container(column![head, hairline(tk), body]).width(w).height(Length::Fill).style(theme::bg(tk.bg)).into()
+    let pane = container(column![head, hairline(tk), body]).width(w).height(Length::Fill).style(theme::bg(tk.bg));
+    // Slides in from (and out to) the right edge; the layout is final from the first frame.
+    hk_ui::motion::slide(pane, app.motion.value(&crate::motion::Key::Pane, 1.0), hk_ui::motion::Edge::Right).into()
 }
 
 /// "Copy diagnostics": service state, versions, last log lines, connection counters.

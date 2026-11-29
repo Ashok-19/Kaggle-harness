@@ -35,6 +35,8 @@ methods! {
     SERVICE_HOLD = "service.hold": Write,
     SERVICE_RELEASE = "service.release": Write,
     APP_FOCUS = "app.focus": Read,
+    APP_PRESENCE = "app.presence": Read,
+    LOGS_TAIL = "logs.tail": Read,
     // Long operations.
     OP_LIST = "op.list": Read,
     OP_GET = "op.get": Read,

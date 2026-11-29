@@ -69,9 +69,15 @@ pub fn log(level: &str, slug: Option<&str>, msg: &str) {
         _ => "<6>",
     };
     let p = if crate::sdnotify::under_systemd() { prio } else { "" };
-    match slug {
-        Some(s) => println!("{p}{level} [{s}] {msg}"),
-        None => println!("{p}{level} [hk] {msg}"),
+    let line = match slug {
+        Some(s) => format!("{level} [{s}] {msg}"),
+        None => format!("{level} [hk] {msg}"),
+    };
+    println!("{p}{line}");
+    // G14: the same line in the size-rotated file under the harness home (once stdout is
+    // captured, the println above already reaches it).
+    if !crate::logfile::captured() {
+        crate::logfile::write_line(&line);
     }
 }
 
@@ -143,6 +149,31 @@ pub fn auth_failure(text: &str) -> Option<&'static str> {
     None
 }
 
+fn ws_home(ws: &Ws) -> PathBuf {
+    ws.root.parent().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_else(paths::hk_home)
+}
+
+/// The user paused or resumed `ws` themselves: the login watcher forgets it (G04).
+pub fn forget_auth_pause(ws: &Ws) {
+    let home = ws_home(ws);
+    let _l = crate::store::lock_exclusive(&auth_paused_path(&home));
+    let mut m = load_auth_paused(&home);
+    if m.remove(&ws.slug).is_some() {
+        let _ = crate::store::save_json(&auth_paused_path(&home), &m);
+    }
+}
+
+/// Auth-paused slugs the watcher may resume now: listed in `auth_paused.json` for a login that
+/// works again, and still paused for "auth" (a later user pause wins).
+pub fn auth_resumable(paused: &BTreeMap<String, String>, claude_ok: bool, kaggle_ok: bool, reason_of: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    paused
+        .iter()
+        .filter(|(_, which)| if which.as_str() == "kaggle" { kaggle_ok } else { claude_ok })
+        .filter(|(slug, _)| reason_of(slug).as_deref() == Some("auth"))
+        .map(|(s, w)| (s.clone(), w.clone()))
+        .collect()
+}
+
 fn auth_paused_path(home: &Path) -> PathBuf {
     home.join("auth_paused.json")
 }
@@ -154,11 +185,20 @@ fn load_auth_paused(home: &Path) -> BTreeMap<String, String> {
 /// Pause a competition whose credentials expired, remember why (it is resumed when the
 /// credentials work again) and ping the user.
 pub fn auth_pause(ws: &Ws, which: &str, text: &str) -> Result<()> {
-    let home = ws.root.parent().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_else(paths::hk_home);
-    ops::set_paused(ws, true)?;
-    let mut m = load_auth_paused(&home);
-    m.insert(ws.slug.clone(), which.to_string());
-    crate::store::save_json(&auth_paused_path(&home), &m)?;
+    let home = ws_home(ws);
+    // Already paused by the user: stays a user pause (the watcher must never resume it).
+    let st = crate::context::load_state(ws)?;
+    if st.paused && st.pause_reason.as_deref() != Some("auth") {
+        ops::event(ws, "auth_failed_while_paused", json!({"which": which, "error": crate::store::tail(text, 400)}))?;
+        return Ok(());
+    }
+    ops::set_paused_for(ws, true, "auth")?;
+    {
+        let _l = crate::store::lock_exclusive(&auth_paused_path(&home))?;
+        let mut m = load_auth_paused(&home);
+        m.insert(ws.slug.clone(), which.to_string());
+        crate::store::save_json(&auth_paused_path(&home), &m)?;
+    }
     ops::event(ws, "auth_paused", json!({"which": which, "error": crate::store::tail(text, 400)}))?;
     let fix = if which == "kaggle" { "check ~/.kaggle/kaggle.json (`kaggle competitions list`)" } else { "run `claude` and log in again" };
     ops::notify_level(Level::Ping, &format!("hk {}: {which} login expired", ws.slug), &format!("Paused this competition; the service keeps running. Fix: {fix}. It resumes by itself once the login works."));
@@ -470,6 +510,13 @@ impl Supervisor {
 
     /// Hold (no loops, no timers) or release. Takes effect at once.
     pub fn set_hold(self: &Arc<Self>, on: bool) {
+        // G08: the hold survives a crash restart (`Restart=on-failure` brings it back held).
+        let f = hold_path(&self.cfg.home);
+        if on {
+            let _ = crate::store::write_atomic(&f, chrono::Utc::now().to_rfc3339().as_bytes());
+        } else {
+            let _ = std::fs::remove_file(&f);
+        }
         if self.hold.swap(on, Ordering::SeqCst) != on {
             self.emit(if on { "hold" } else { "release" }, None, Value::Null);
             self.reconcile(None);
@@ -778,8 +825,8 @@ fn panic_text(je: tokio::task::JoinError) -> String {
 // ---------- worker scopes ----------
 
 async fn scope_units() -> Vec<String> {
-    let Ok(out) = tokio::process::Command::new("systemctl").args(["--user", "list-units", "--type=scope", "--all", "--no-legend", "--plain", "hk-*"]).output().await else { return vec![] };
-    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_whitespace().next()).filter(|u| u.starts_with("hk-") && u.ends_with(".scope")).map(String::from).collect()
+    let Ok(out) = tokio::process::Command::new("systemctl").args(["--user", "list-units", "--type=scope", "--all", "--no-legend", "--plain", &paths::scope_glob()]).output().await else { return vec![] };
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_whitespace().next()).filter(|u| paths::is_my_scope(u)).map(String::from).collect()
 }
 
 fn ppid_of(pid: u32) -> Option<u32> {
@@ -899,24 +946,139 @@ async fn auth_task(sup: Arc<Supervisor>, mut stop: watch::Receiver<bool>) {
             Ok(k) => k.quota().await.map(|_| true).or_else(|e| if auth_failure(&format!("{e:#}")).is_some() { Ok::<bool, ()>(false) } else { Err(()) }).unwrap_or(false),
             Err(_) => false,
         };
-        let mut left = paused.clone();
+        let reason_of = |slug: &str| sup.ws(slug).ok().and_then(|ws| crate::context::load_state(&ws).ok()).filter(|st| st.paused).map(|st| st.pause_reason.unwrap_or_else(|| "user".into()));
+        let resume = auth_resumable(&paused, claude_ok, kaggle_ok, reason_of);
+        let mut done = vec![];
         for (slug, which) in &paused {
             let ok = if which == "kaggle" { kaggle_ok } else { claude_ok };
-            if ok {
-                if let Ok(ws) = sup.ws(slug) {
-                    let _ = ops::set_paused(&ws, false);
-                    let _ = ops::event(&ws, "auth_resumed", json!({"which": which}));
-                    ops::notify_level(Level::Post, &format!("hk {slug}: resumed"), &format!("The {which} login works again."));
-                }
-                left.remove(slug);
+            if !ok {
+                continue;
             }
+            if resume.iter().any(|(s, _)| s == slug) {
+                if let Ok(ws) = sup.ws(slug) {
+                    if ops::set_paused_for(&ws, false, "auth").is_ok() {
+                        let _ = ops::event(&ws, "auth_resumed", json!({"which": which}));
+                        ops::notify_level(Level::Post, &format!("hk {slug}: resumed"), &format!("The {which} login works again."));
+                    }
+                }
+            }
+            // Resumed, or no longer an auth pause (the user paused or resumed it): forget it.
+            done.push(slug.clone());
         }
-        let _ = crate::store::save_json(&auth_paused_path(&sup.cfg.home), &left);
+        {
+            let _l = crate::store::lock_exclusive(&auth_paused_path(&sup.cfg.home));
+            let mut m = load_auth_paused(&sup.cfg.home);
+            m.retain(|k, _| !done.contains(k));
+            let _ = crate::store::save_json(&auth_paused_path(&sup.cfg.home), &m);
+        }
         sup.poke();
     }
 }
 
 // ---------- `hk serve` ----------
+
+/// `$HK_HOME/hold`: written by `--hold` / `service.hold`, removed by `service.release` (G08).
+pub fn hold_path(home: &Path) -> PathBuf {
+    home.join("hold")
+}
+
+/// G37: any workspace written by a newer hk (schema above this build's) stops the start.
+pub fn newer_schema(home: &Path) -> Vec<String> {
+    let mut bad = vec![];
+    for e in std::fs::read_dir(home.join("comps")).into_iter().flatten().flatten() {
+        let root = e.path();
+        for (f, max) in [("state.json", crate::model::STATE_SCHEMA), ("comp.json", crate::model::COMP_SCHEMA)] {
+            if let Some(s) = read_json(&root.join(f)).and_then(|v| v.get("schema").and_then(|x| x.as_u64())) {
+                if s > max as u64 {
+                    bad.push(format!("{}/{f} (schema {s} > {max})", e.file_name().to_string_lossy()));
+                }
+            }
+        }
+    }
+    bad
+}
+
+/// G34: approvals waiting out their undo window when the service went down were lost (they live
+/// in memory and fail safe). Tell the user, once per restart.
+pub(crate) fn lost_undo_windows(home: &Path) -> Vec<(String, String)> {
+    let mut lost = vec![];
+    for e in std::fs::read_dir(home.join("comps")).into_iter().flatten().flatten() {
+        let ws = Ws { slug: e.file_name().to_string_lossy().to_string(), root: e.path() };
+        let Ok(gs) = ops::gates(&ws) else { continue };
+        let evs: Vec<crate::model::Event> = crate::events::read_since(&ws, Utc::now() - chrono::Duration::hours(6));
+        for ev in evs.iter().filter(|e| e.kind == "decision_pending") {
+            let Some(g) = ev.data["gate"].as_str() else { continue };
+            let settled = evs.iter().any(|x| x.ts > ev.ts && matches!(x.kind.as_str(), "decision_via" | "gate_decided" | "decision_lost" | "decision_failed" | "decision_cancelled") && (x.data["gate"].as_str() == Some(g) || x.data["id"].as_str() == Some(g)));
+            if !settled && gs.get(g).map(|x| x.status == crate::model::GateStatus::Open).unwrap_or(false) {
+                lost.push((ws.slug.clone(), g.to_string()));
+                let _ = ops::event(&ws, "decision_lost", json!({"gate": g, "via": ev.data["via"]}));
+            }
+        }
+    }
+    lost
+}
+
+/// G26/G33: finish interrupted approvals and resume kickoffs nobody drives.
+fn recover_kickoffs(home: &Path, resume: bool) -> Vec<String> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(home.join("comps")).into_iter().flatten().flatten() {
+        let ws = Ws { slug: e.file_name().to_string_lossy().to_string(), root: e.path() };
+        match crate::kickoff::recover(&ws, resume) {
+            Ok(Some(what)) => out.push(format!("{} ({what})", ws.slug)),
+            Ok(None) => {}
+            Err(err) => log("WARN", Some(&ws.slug), &format!("kickoff recovery: {err:#}")),
+        }
+    }
+    out
+}
+
+/// G48: one Slack message when a kickoff has waited on you for more than 10 min (per wait).
+fn kickoff_waits(home: &Path) {
+    for e in std::fs::read_dir(home.join("comps")).into_iter().flatten().flatten() {
+        let ws = Ws { slug: e.file_name().to_string_lossy().to_string(), root: e.path() };
+        let Ok(Some(st)) = crate::kickoff::load_state(&ws) else { continue };
+        let Some(what) = crate::kickoff::waiting_for(&st, crate::kickoff::is_running(&ws.slug)) else { continue };
+        if Utc::now() - st.updated < chrono::Duration::minutes(10) {
+            continue;
+        }
+        let key = format!("{what}@{}", st.updated.to_rfc3339());
+        let marker = crate::kickoff::dir(&ws).join("slack_waiting.txt");
+        if std::fs::read_to_string(&marker).ok().as_deref() == Some(key.as_str()) {
+            continue;
+        }
+        let _ = std::fs::write(&marker, &key);
+        let ask = match what {
+            "entry" => format!("join the competition and accept its rules at https://www.kaggle.com/competitions/{}/rules, then press Recheck", st.competition),
+            "answers" => format!("{} interview question(s) wait for your answers", st.questions.len()),
+            "approval" => "the drafted contract waits for your approval".to_string(),
+            _ => format!("it stopped with an error: {}", st.error.clone().unwrap_or_default()),
+        };
+        let _ = ops::event(&ws, "kickoff_waiting", json!({"for": what}));
+        ops::notify_level(Level::Ping, &format!("hk {}: kickoff waiting for you in the app", ws.slug), &ask);
+    }
+}
+
+/// Hourly upkeep: retention and the workspace cap for every workspace (G25).
+async fn upkeep_task(sup: Arc<Supervisor>, mut stop: watch::Receiver<bool>) {
+    let mut last_sweep: Option<std::time::Instant> = None;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            _ = stop.changed() => return,
+        }
+        kickoff_waits(&sup.cfg.home);
+        if last_sweep.map(|t| t.elapsed() >= Duration::from_secs(3600)).unwrap_or(true) {
+            last_sweep = Some(std::time::Instant::now());
+            let home = sup.cfg.home.clone();
+            let r = tokio::task::spawn_blocking(move || crate::retention::sweep(&home, std::time::SystemTime::now())).await;
+            if let Ok(r) = r {
+                if r.any() {
+                    log("INFO", None, &format!("retention: {} compressed, {} deleted, {} build dirs, {} claude session files, {:.1} MB freed", r.compressed, r.deleted, r.builds, r.sessions, r.freed as f64 / 1e6));
+                }
+            }
+        }
+    }
+}
 
 fn config_error(msg: String) -> ! {
     log("ERROR", None, &format!("configuration error: {msg}"));
@@ -932,6 +1094,15 @@ pub async fn main_cli(hold: bool) -> Result<()> {
     if let Err(e) = paths::ensure_dir(&home.join("locks")) {
         config_error(format!("{e:#}"));
     }
+    crate::logfile::init(&home);
+    if let Err(e) = crate::logfile::capture_stdio() {
+        eprintln!("log file: stdout not captured: {e}");
+    }
+    let newer = newer_schema(&home);
+    if !newer.is_empty() {
+        config_error(format!("written by a newer hk; upgrade this one first: {}", newer.join(", ")));
+    }
+    let hold = hold || hold_path(&home).exists();
     let _lock = match ServeLock::acquire(&home) {
         Ok(Some(l)) => l,
         Ok(None) => config_error(format!("another supervisor (pid {}) already runs for {}", supervisor_pid_in(&home).unwrap_or(0), home.display())),
@@ -947,7 +1118,7 @@ pub async fn main_cli(hold: bool) -> Result<()> {
         Ok(p) => p,
         Err(e) => config_error(format!("{e:#}")),
     };
-    log("INFO", None, &format!("hk serve {} (pid {}), home {}, hook_exe {}", env!("CARGO_PKG_VERSION"), std::process::id(), home.display(), exe.display()));
+    log("INFO", None, &format!("hk serve {} build {} (pid {}), instance {}, home {}, hook_exe {}", env!("CARGO_PKG_VERSION"), crate::build_id(), std::process::id(), paths::instance().unwrap_or_else(|| "default".into()), home.display(), exe.display()));
     let stale = stop_stale_scopes().await;
     if !stale.is_empty() {
         log("WARN", None, &format!("stopped {} orphan worker scope(s): {}", stale.len(), stale.join(", ")));
@@ -958,7 +1129,16 @@ pub async fn main_cli(hold: bool) -> Result<()> {
     if hold {
         // Start paused: the socket and reads only until `service.release`.
         sup.set_hold(true);
-        log("INFO", None, "held (--hold): nothing is dispatched until the app (or `service.release`) starts it");
+        log("INFO", None, "held (--hold or a saved hold): nothing is dispatched until the app (or `service.release`) starts it");
+    }
+    // Held: approvals are finished, but no kickoff round (a Claude call) is resumed.
+    let resumed = recover_kickoffs(&home, !hold);
+    if !resumed.is_empty() {
+        log("INFO", None, &format!("kickoffs recovered: {}", resumed.join(", ")));
+    }
+    let lost = lost_undo_windows(&home);
+    for (slug, g) in &lost {
+        ops::notify_level(Level::Ping, &format!("hk {slug}: your approval of {g} was lost in a restart"), &format!("The service restarted while {g} waited out its 60 s undo window, so nothing happened. Approve it again if you still want it."));
     }
     // Loop happenings and kickoff pushes reach socket clients through crate::api::bus.
     let scan = discover(&home, Utc::now());
@@ -987,6 +1167,7 @@ pub async fn main_cli(hold: bool) -> Result<()> {
         tokio::spawn(clock_task(sup.clone(), stop_rx.clone())),
         tokio::spawn(net_task(sup.clone(), stop_rx.clone())),
         tokio::spawn(auth_task(sup.clone(), stop_rx.clone())),
+        tokio::spawn(upkeep_task(sup.clone(), stop_rx.clone())),
         tokio::spawn({
             let s = sup.clone();
             crate::wire::timers_all(move || if s.held() { vec![] } else { s.active_slugs() }, stop_rx.clone())

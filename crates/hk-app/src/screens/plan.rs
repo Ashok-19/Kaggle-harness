@@ -20,7 +20,7 @@ fn field<'a>(tk: &crate::theme::Tokens, l: &'a str, v: String) -> El<'a> {
 pub fn pane(app: &App, slug: &str) -> El<'static> {
     let tk = &app.tk;
     let Some(pv) = app.sx.store.plan(slug) else {
-        return small(tk, app.sx.store.error(&DKey::Plan(slug.into())).map(|e| format!("Could not read the plan: {e}")).unwrap_or_else(|| "Loading the plan…".into())).into();
+        return super::read_line(app, &DKey::Plan(slug.into()), "the plan", "Loading the plan…");
     };
     let p = &pv.plan;
     let mut col = column![].spacing(16);
@@ -97,10 +97,11 @@ pub fn pane(app: &App, slug: &str) -> El<'static> {
             }
             col = col.push(h);
         }
-        Some(_) => {}
+        Some(_) => col = col.push(column![hairline(tk), section(tk, "History"), small(tk, "No applied versions yet: plan v1 lands when the kickoff is approved.")].spacing(10)),
         None => {
             if let Some(e) = app.sx.store.error(&DKey::PlanHistory(slug.into())) {
-                col = col.push(small(tk, format!("Could not read the plan history: {e}")));
+                let _ = e;
+                col = col.push(super::read_line(app, &DKey::PlanHistory(slug.into()), "the plan history", ""));
             }
         }
     }

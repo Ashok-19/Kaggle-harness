@@ -313,7 +313,28 @@ impl Api {
             m::APP_FOCUS => {
                 let f: p::FocusParams = parse(params)?;
                 APP_FOCUSED.store(f.focused, Ordering::SeqCst);
+                if api.mode == Mode::Live {
+                    crate::presence::report(f.focused);
+                }
                 Ok(json!({"ok": true}))
+            }
+            m::APP_PRESENCE => {
+                let f: p::PresenceParams = parse(params)?;
+                APP_FOCUSED.store(f.focused, Ordering::SeqCst);
+                if api.mode == Mode::Live {
+                    crate::presence::report(f.focused);
+                }
+                to_v(p::Presence {
+                    holding: crate::presence::holding(),
+                    held: crate::wire::away_held() as u32,
+                    last_focused: crate::presence::last_focused().map(|t| ts_s(&t)),
+                    away_only: crate::presence::away_only(),
+                })
+            }
+            m::LOGS_TAIL => {
+                let lp: p::LogsTailParams = parse(params)?;
+                let n = lp.lines.unwrap_or(200).clamp(1, 5000) as usize;
+                to_v(p::LogsTail { path: crate::logfile::path_in(&api.home).display().to_string(), lines: crate::logfile::tail(&api.home, n, lp.grep.as_deref()) })
             }
             m::OP_LIST => Ok(to_v(p::OpList { ops: api.ops.list() })?),
             m::OP_GET => {

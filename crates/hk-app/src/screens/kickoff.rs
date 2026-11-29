@@ -346,11 +346,7 @@ fn composer(app: &App) -> El<'_> {
 pub fn flow<'a>(app: &'a App, slug: &'a str) -> El<'a> {
     let tk = &app.tk;
     let Some(kv) = kvm(app, slug) else {
-        let msg = match app.sx.store.error(&DKey::Kickoff(slug.into())) {
-            Some(e) => format!("Could not read the kickoff: {e}"),
-            None => "Loading the kickoff…".into(),
-        };
-        let mut col = column![small(tk, msg)].spacing(10);
+        let mut col = column![super::read_line(app, &DKey::Kickoff(slug.into()), "the kickoff", "Loading the kickoff…")].spacing(10);
         if app.sx.store.error(&DKey::Kickoff(slug.into())).is_some() {
             col = col.push(secondary_btn(tk, "Forget this kickoff", Some(k(KMsg::Forget(slug.into())))));
         }
@@ -419,7 +415,7 @@ fn status_line<'a>(app: &'a App, kv: &KVm) -> El<'a> {
     }
     if kv.running {
         r = r.push(spacer());
-        r = r.push(row![icon_c(Icon::Loader, 14.0, tk.accent), meta(tk, "Working")].spacing(4).align_y(Alignment::Center));
+        r = r.push(row![crate::ui::spinner(app, 14.0, tk.accent), meta(tk, "Working")].spacing(4).align_y(Alignment::Center));
     }
     column![head, r.spacing(16)].spacing(8).into()
 }
@@ -484,7 +480,7 @@ fn interview<'a>(app: &'a App, kv: &KVm) -> El<'a> {
     let busy = app.sx.kick.busy.is_some();
     if kv.questions.is_empty() || kv.running {
         let t = if kv.running { format!("The interviewer is preparing round {}…", kv.round + 1) } else { "No open questions.".to_string() };
-        let mut col = column![row![icon_c(Icon::Loader, 16.0, tk.accent), small(tk, t).color(tk.text)].spacing(8)].spacing(8);
+        let mut col = column![row![crate::ui::spinner(app, 16.0, tk.accent), small(tk, t).color(tk.text)].spacing(8)].spacing(8);
         if !kv.running {
             col = col.push(row![secondary_btn(tk, "Enough, go to the draft", (!busy && app.vm.can_dispatch()).then(|| k(KMsg::Send(slug.clone(), false, true))))]);
         }
@@ -523,7 +519,7 @@ fn interview<'a>(app: &'a App, kv: &KVm) -> El<'a> {
         tip(tk, secondary_btn(tk, "Enough, go to the draft", can.then(|| k(KMsg::Send(slug.clone(), false, true)))), "G".into(), iced::widget::tooltip::Position::Top),
         secondary_btn(tk, "Send the recommendations", (changed > 0 && can).then(|| k(KMsg::Send(slug.clone(), true, false)))),
         spacer(),
-        small(tk, if app.vm.can_dispatch() { format!("{} answered so far", kv.answered) } else { "Read-only: answering needs the real service".into() }),
+        small(tk, if !app.vm.can_dispatch() { "Read-only: answering needs the real service".to_string() } else if kv.answered == 0 { String::new() } else { format!("{} from earlier rounds", crate::ui::plural(kv.answered, "answer", "answers")) }),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
@@ -534,10 +530,29 @@ fn interview<'a>(app: &'a App, kv: &KVm) -> El<'a> {
             "n/a" => (Icon::Minus, tk.faint),
             _ => (Icon::CircleDashed, tk.faint),
         };
-        cov = cov.push(row![icon_c(i, 14.0, col_c), meta(tk, crate::fmt::cap(c))].spacing(4).align_y(Alignment::Center));
+        cov = cov.push(row![icon_c(i, 14.0, col_c), meta(tk, coverage_label(c))].spacing(4).align_y(Alignment::Center));
     }
     let head = column![row![title(tk, format!("Interview · round {}/{}", kv.round.max(1), kv.max_rounds)), small(tk, format!("{} · the recommended option is preselected", crate::ui::plural(kv.questions.len(), "question", "questions")))].spacing(10).align_y(Alignment::Center), container(cov).clip(true)].spacing(6);
     card(tk, Some(head.into()), column![col, hairline(tk), foot].spacing(14).into())
+}
+
+/// Interview coverage items as words: "CV", "GPU budget", "No-gos".
+pub fn coverage_label(c: &str) -> String {
+    match c {
+        "cv" => "CV".into(),
+        "gpu_budget" => "GPU budget".into(),
+        "no_gos" => "No-gos".into(),
+        "autonomy_risk" => "Autonomy and risk".into(),
+        "lb_probes" => "LB probes".into(),
+        other => crate::fmt::cap(other)
+            .split(' ')
+            .map(|w| match w.to_ascii_lowercase().as_str() {
+                "cv" | "gpu" | "lb" | "id" => w.to_ascii_uppercase(),
+                _ => w.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
 }
 
 fn approval_form<'a>(app: &'a App, kv: &KVm) -> El<'a> {

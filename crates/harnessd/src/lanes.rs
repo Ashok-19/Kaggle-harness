@@ -91,6 +91,13 @@ pub struct Lane {
     pub dispatched: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub owner_pid: u32,
+    /// The owner's process start time (G30: a reused pid is not the owner).
+    #[serde(default)]
+    pub owner_start: Option<u64>,
+    /// A worker round (kernel debug) waits for the usage governor (G28): spawned once Claude
+    /// may run again.
+    #[serde(default)]
+    pub pending_spawn: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -209,10 +216,16 @@ fn spawn_worker(ws: &Ws, comp: &Comp, exp: &str) {
             println!("  {exp2}: worker task error: {e:#}");
             if let Ok(mut l) = load(&ws2, &exp2) {
                 if l.stage == Stage::Worker {
-                    let meta = step::load_meta(&ws2, &exp2).unwrap_or_default();
-                    l.failed_row = Some(step::base_row_pub(&meta, ExpStatus::WorkerFailed, Some(format!("harness error in the worker phase: {e:#}"))));
-                    l.stage = Stage::Failed;
-                    let _ = save(&ws2, &l);
+                    if format!("{e:#}").contains("supervisor is stopping") {
+                        // Refused because the service is stopping: not the idea's fault.
+                        let _ = requeue_interrupted(&ws2, &mut l, "was not started: the service was stopping");
+                        let _ = save(&ws2, &l);
+                    } else {
+                        let meta = step::load_meta(&ws2, &exp2).unwrap_or_default();
+                        l.failed_row = Some(step::base_row_pub(&meta, ExpStatus::WorkerFailed, Some(format!("harness error in the worker phase: {e:#}"))));
+                        l.stage = Stage::Failed;
+                        let _ = save(&ws2, &l);
+                    }
                 }
             }
         }
@@ -227,7 +240,11 @@ async fn worker_task(ws: &Ws, comp: &Comp, exp: &str) -> Result<()> {
     let mut lane = load(ws, exp)?;
     let mut meta = step::load_meta(ws, exp)?;
     let mut wc = lane.wc.clone();
-    let end = step::worker_phase(ws, comp, &mut meta, &mut wc).await?;
+    let end = step::worker_phase(ws, comp, &mut meta, &mut wc).await;
+    // G22: the lane's rate-limit reading reaches state.json too (the engine already saved it
+    // account-wide for the governor).
+    step::save_rate(ws, &mut wc)?;
+    let end = end?;
     let mut lane2 = load(ws, exp)?;
     lane2.wc = wc;
     match end {
@@ -241,9 +258,25 @@ async fn worker_task(ws: &Ws, comp: &Comp, exp: &str) -> Result<()> {
             lane2.failed_row = Some(row);
             lane2.stage = Stage::Failed;
         }
+        WorkerEnd::Interrupted(why) => {
+            // G23: no ledger row; the lane closes and the idea goes back to the queue.
+            requeue_interrupted(ws, &mut lane2, &why)?;
+        }
     }
     lane = lane2;
     save(ws, &lane)
+}
+
+/// Close a lane without a ledger row and requeue its idea (usage limit, G23).
+pub(crate) fn requeue_interrupted(ws: &Ws, lane: &mut Lane, why: &str) -> Result<()> {
+    lane.failed_row = None;
+    lane.stage = Stage::Failed;
+    lane.committed = true;
+    if let Some(id) = &lane.idea_id {
+        crate::ideas::set_status(ws, id, IdeaStatus::Queued, None, Some(&format!("requeued: {} {why}", lane.exp)))?;
+    }
+    ops::event(ws, "exp_interrupted", json!({"exp": lane.exp, "idea": lane.idea_id, "why": why}))?;
+    Ok(())
 }
 
 fn kernel_solution_path(ws: &Ws, exp: &str) -> PathBuf {
@@ -377,6 +410,7 @@ pub async fn dispatch(ws: &Ws, comp: &Comp, idea: &Idea) -> Result<String> {
         champion_at_dispatch: champ,
         dispatched: Some(now()),
         owner_pid: std::process::id(),
+        owner_start: Some(paths::my_start()),
         ..Default::default()
     };
     if let Some(src) = rerun {
@@ -427,8 +461,13 @@ fn kernel_failed(ws: &Ws, comp: &Comp, lane: &mut Lane, mode: Mode, kr: KernelRu
         lane.smoke = None;
         lane.full = None;
         lane.owner_pid = std::process::id();
+        lane.owner_start = Some(paths::my_start());
+        // G28: while the usage governor waits, the debug round waits in its lane.
+        lane.pending_spawn = crate::usage::claude_wait().is_some();
         save(ws, lane)?;
-        spawn_worker(ws, comp, &lane.exp);
+        if !lane.pending_spawn {
+            spawn_worker(ws, comp, &lane.exp);
+        }
         return Ok(());
     }
     fail_lane(ws, lane, &meta, mode, kr)
@@ -481,17 +520,37 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                     if task_running(ws, &exp) {
                         return Ok(());
                     }
-                    if lane.owner_pid != std::process::id() && lane.owner_pid != 0 && paths_pid_alive(lane.owner_pid) {
+                    let mine = lane.owner_pid == std::process::id() && lane.owner_start.map(|s| s == paths::my_start()).unwrap_or(true);
+                    if !mine && lane.owner_pid != 0 && paths::pid_alive_since(lane.owner_pid, lane.owner_start) {
                         return Ok(());
                     }
-                    // Interrupted by a restart during the worker phase.
-                    let meta = step::load_meta(ws, &exp).unwrap_or_default();
-                    lane.failed_row = Some(step::base_row_pub(&meta, ExpStatus::WorkerFailed, Some("interrupted by a harness restart during the worker phase".into())));
-                    lane.stage = Stage::Failed;
-                    save(ws, &lane)?;
-                    if let Some(c) = commit_failed(ws, &mut lane, true)? {
-                        out.push(c);
+                    // A debug round waiting for the governor (G28): spawn it once Claude may run.
+                    if lane.pending_spawn {
+                        if crate::usage::claude_wait().is_none() {
+                            lane.pending_spawn = false;
+                            lane.owner_pid = std::process::id();
+                            lane.owner_start = Some(paths::my_start());
+                            save(ws, &lane)?;
+                            spawn_worker(ws, comp, &exp);
+                        }
+                        return Ok(());
                     }
+                    // Our own worker task may have just finished and moved the lane on since
+                    // `all()` read it: judge the lane as it is now, never the stale copy.
+                    if mine {
+                        match load(ws, &exp) {
+                            Ok(fresh) if fresh.stage != Stage::Worker || !fresh.in_flight() => return Ok(()),
+                            Ok(fresh) => lane = fresh,
+                            Err(_) => return Ok(()),
+                        }
+                        if task_running(ws, &exp) {
+                            return Ok(());
+                        }
+                    }
+                    // Interrupted by a restart during the worker phase: no ledger row, the
+                    // idea goes back to the queue (the restart is not the idea's fault).
+                    requeue_interrupted(ws, &mut lane, "was interrupted by a harness restart during the worker phase")?;
+                    save(ws, &lane)?;
                 }
                 Stage::Failed => {
                     if let Some(c) = commit_failed(ws, &mut lane, false)? {
@@ -652,10 +711,6 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
     Ok(out)
 }
 
-fn paths_pid_alive(pid: u32) -> bool {
-    std::path::Path::new(&format!("/proc/{pid}")).exists()
-}
-
 /// The auditor reads the result card: write what is known before the audit.
 fn preliminary_card(ws: &Ws, lane: &Lane) -> Result<()> {
     let s = lane.scored.as_ref().context("not scored")?;
@@ -760,6 +815,11 @@ pub async fn apply(ws: &Ws, comp: &Comp, auditor: Auditor) -> Result<Vec<Committ
                     lane.audit_note = Some(note);
                 }
                 None => {
+                    // G23: an audit stopped by the usage limit is not an attempt; it waits.
+                    if crate::usage::claude_wait().is_some() {
+                        save(ws, &lane)?;
+                        break;
+                    }
                     lane.audit_attempts += 1;
                     if lane.audit_attempts < AUDIT_ATTEMPTS {
                         save(ws, &lane)?;
@@ -791,7 +851,7 @@ pub async fn apply(ws: &Ws, comp: &Comp, auditor: Auditor) -> Result<Vec<Committ
             let mut st = crate::context::load_state(ws)?;
             if st.champion.as_ref().map(|c| c.exp == exp).unwrap_or(false) {
                 st.champion = st.prev_champion.take();
-                store::save_json(&ws.state_json(), &st)?;
+                crate::context::save_state(&ws, &st)?;
             }
         }
         if let Some(src) = lane.rerun_of() {
@@ -832,7 +892,10 @@ pub async fn progress(ws: &Ws, comp: &Comp) -> Result<Vec<Committed>> {
     }
     let kg = Kaggle::new()?;
     let mut out = advance(ws, comp, &kg).await?;
-    out.extend(apply(ws, comp, Auditor::Real).await?);
+    // G28: audits are Claude calls; while the governor waits, scored lanes wait to be applied.
+    if crate::usage::claude_wait().is_none() {
+        out.extend(apply(ws, comp, Auditor::Real).await?);
+    }
     Ok(out)
 }
 
@@ -988,7 +1051,7 @@ esac
         let bin = fake(d.path());
         let gov: &'static kjobs::Governor = Box::leak(Box::new(kjobs::Governor::new_in(d.path().join("sessions"), 2, 4)));
         let kg = Kaggle::with_bin("u", bin.to_str().unwrap()).with_governor(gov);
-        // A worker phase interrupted by a restart (owner dead, no task): failed row, idea requeued.
+        // A worker phase interrupted by a restart (owner dead, no task): no ledger row, idea requeued.
         let idea = crate::ideas::add(&ws, IdeaDraft { text: "a gradient boosted baseline".into(), ..Default::default() }, IdeaSource::User).unwrap().unwrap();
         crate::ideas::set_status(&ws, &idea.id, IdeaStatus::Running, Some("e0003"), None).unwrap();
         step::save_meta_pub(&ws, &ExpMeta { exp: "e0003".into(), idea: "x".into(), idea_id: Some(idea.id.clone()), ..Default::default() }).unwrap();
@@ -999,8 +1062,10 @@ esac
         let e3 = load(&ws, "e0003").unwrap();
         assert!(e3.committed && e3.stage == Stage::Failed);
         assert_eq!(crate::ideas::get(&ws, &idea.id).unwrap().unwrap().status, IdeaStatus::Queued);
-        let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger()).unwrap();
-        assert!(rows.iter().any(|r| r.exp == "e0003" && r.status == ExpStatus::WorkerFailed));
+        let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger()).unwrap_or_default();
+        assert!(!rows.iter().any(|r| r.exp == "e0003"), "a restart is not the idea's failure: no ledger row");
+        let ev: Vec<serde_json::Value> = crate::events::read_all(&ws);
+        assert!(ev.iter().any(|e| e["kind"] == "exp_interrupted" && e["data"]["exp"] == "e0003"));
         // "Restart": the session governor is rebuilt from pending rows; the lane keeps polling.
         let fresh: &'static kjobs::Governor = Box::leak(Box::new(kjobs::Governor::new_in(d.path().join("sessions2"), 2, 4)));
         let pend: Vec<_> = step::pending_latest(&ws).unwrap().into_iter().filter(|p| p.status == PendingStatus::Pending).map(|p| (p.kernel_ref, crate::sessions::Kind::Cpu, "comp-x".to_string(), p.ts, std::time::Duration::from_secs(3600))).collect();
@@ -1166,7 +1231,7 @@ def predict(model, features):
         }
         loop {
             let j = crate::package::load_job(&ws, &cpu_exp).unwrap();
-            if matches!(j.stage.as_str(), "submit" | "failed" | "done" | "poll") {
+            if matches!(j.stage.as_str(), "submit" | "await_gate" | "refused" | "failed" | "done" | "poll") {
                 println!("package: stage {} gate {:?} projected {:?} failure {:?}\nrehearsal: {}", j.stage, j.gate, j.projected_s, j.failure, j.rehearsal.clone().unwrap_or_default());
                 assert_ne!(j.stage, "poll", "nothing may be submitted");
                 break;

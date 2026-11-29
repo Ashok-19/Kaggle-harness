@@ -1,0 +1,36 @@
+# S1: first run, setup wizard checks (service not running yet)
+log "S1 wizard"
+sleep 2s
+dump s1-start
+shot s1-wizard
+press recheck
+sleep 8s
+dump s1-checks
+shot s1-checks
+# Python env for local checks
+press py.setup
+wait toasts ~= "ython" timeout=600
+dump s1-py
+# S3: start paused
+log "S3 start paused"
+press service start-paused
+wait connection == connected timeout=90
+wait service.held == true timeout=30
+dump s3-held
+shot s3-held
+# S4: release, stop, start
+log "S4 release/stop/start"
+press release
+sleep 2s
+wait service.held == false timeout=30
+press service stop
+wait connection == down timeout=120
+dump s4-stopped
+press service start
+wait connection == connected timeout=90
+assert service.held == false
+dump s4-started
+shot s4-started
+press setup.done
+sleep 1s
+exit

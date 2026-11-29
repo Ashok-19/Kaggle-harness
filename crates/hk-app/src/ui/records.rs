@@ -160,6 +160,10 @@ fn events<'a>(app: &'a App, slug: &str) -> El<'a> {
                     .align_y(Alignment::Start),
                 );
             }
+            if l.is_empty() {
+                let q = app.r.events_q.trim();
+                col = col.push(if q.is_empty() { empty_state(tk, Icon::ScrollText, "No events yet: the service logs each step, gate and audit here.", None) } else { empty_state(tk, Icon::Search, format!("No events match “{q}”."), None) });
+            }
             col = col.push(lines);
             if p.and_then(|p| p.next_cursor.as_ref()).is_some() {
                 col = col.push(secondary_btn(tk, "Load older", Some(r(RMsg::EventsMore))));
@@ -352,14 +356,14 @@ fn git<'a>(app: &'a App, slug: &str) -> El<'a> {
             let mut line = row![tip(
                 tk,
                 button(
-                    num(tk, sha.chars().take(8).collect::<String>())
+                    mono(tk, fmt::mid_hash(&sha))
                         .size(tk.label)
                         .color(tk.link)
                 )
                 .padding(0)
                 .style(theme::ghost(tk, false))
                 .on_press(Msg::Copy(sha.clone())),
-                "Copy the sha".into(),
+                format!("{sha} · click to copy"),
                 iced::widget::tooltip::Position::Bottom
             )]
             .spacing(8)
@@ -453,8 +457,152 @@ fn sources<'a>(app: &'a App, slug: &str) -> El<'a> {
     col.into()
 }
 
+/// One labelled row of the settings form: the label and a muted help line on the left, the
+/// control on the right; a changed field's label is primary (unchanged: secondary).
+fn form_row<'a>(tk: &Tokens, key: &str, help: &'a str, changed: bool, control: El<'a>) -> El<'a> {
+    let l = txt(tk, crate::compset::label(key)).size(tk.size).color(if changed { tk.text } else { tk.text2 });
+    let l = if changed { l.font(medium(tk.ui)) } else { l };
+    let mut left = column![l].spacing(1).width(Length::FillPortion(5));
+    if !help.is_empty() {
+        left = left.push(small(tk, help));
+    }
+    row![left, container(control).width(Length::FillPortion(6))].spacing(12).align_y(Alignment::Center).into()
+}
+
+/// The competition settings editor (G15) and the notes (G45): what `comp.settings.set` and
+/// `comp.notes.set` take. Save sends only the changed fields with the revision it was read at.
+fn settings_tab<'a>(app: &'a App, slug: &str) -> El<'a> {
+    use crate::compset::{self as cs, shown};
+    let tk = &app.tk;
+    let k = Key::CompSettings(slug.into());
+    let can = app.vm.can_write();
+    let Some(Got::CompSettings(sv)) = app.r.got.get(&k) else {
+        return super::ledger_view::status_line(tk, app.r.status(&k), "the settings").unwrap_or_else(|| small(tk, "").into());
+    };
+    let st = &sv.settings;
+    let empty = std::collections::BTreeMap::new();
+    let edits = app.r.cs_edit.get(slug).unwrap_or(&empty);
+    let changed = |key: &str| edits.get(key).is_some_and(|v| v.trim() != cs::current(st, key).trim());
+    let edit = |key: &'static str| move |v: String| r(RMsg::CsEdit(key.into(), v));
+    let input = |key: &'static str, ph: &'static str| -> El<'a> {
+        let v = shown(st, edits, key);
+        text_input(ph, &v).on_input_maybe(can.then_some(edit(key))).on_submit(r(RMsg::CsSave)).font(tk.ui).size(tk.size).padding([5, 8]).width(Length::Fill).style(theme::input(tk)).into()
+    };
+    let numf = |key: &'static str, ph: &'static str| -> El<'a> {
+        let v = shown(st, edits, key);
+        text_input(ph, &v).on_input_maybe(can.then_some(edit(key))).on_submit(r(RMsg::CsSave)).font(tk.num_font).size(tk.size).padding([5, 8]).width(96).style(theme::input(tk)).into()
+    };
+    let pick = |key: &'static str, opts: Vec<String>| -> El<'a> {
+        let v = shown(st, edits, key);
+        let mut o = opts;
+        if !v.is_empty() && !o.contains(&v) {
+            o.insert(0, v.clone());
+        }
+        if can {
+            dropdown(tk, o, (!v.is_empty()).then_some(v), "—", 150, move |x| r(RMsg::CsEdit(key.into(), x)))
+        } else {
+            small(tk, if v.is_empty() { "—".to_string() } else { v }).color(tk.text).into()
+        }
+    };
+    let probe_on = shown(st, edits, "auto_lb_probe") == "true";
+    let probe = super::shell::segmented(tk, vec![("Off".into(), !probe_on, can.then(|| r(RMsg::CsEdit("auto_lb_probe".into(), "false".into())))), ("On".into(), probe_on, can.then(|| r(RMsg::CsEdit("auto_lb_probe".into(), "true".into()))))]);
+    let cap: u32 = shown(st, edits, "daily_submission_cap").trim().parse().unwrap_or(0);
+    let reserve: u32 = shown(st, edits, "submission_reserve").trim().parse().unwrap_or(0);
+    let limit: Option<u32> = shown(st, edits, "max_probes_per_day").trim().parse().ok().filter(|&m: &u32| m > 0);
+    let n_probes = limit.map_or(cap.saturating_sub(reserve), |m| m.min(cap.saturating_sub(reserve)));
+    let probe_help: El<'a> = if probe_on {
+        row![icon_c(Icon::Alert, 14.0, tk.warn), small(tk, format!("The harness may submit up to {} probe{} a day without asking.", n_probes, if n_probes == 1 { "" } else { "s" })).color(tk.warn)].spacing(6).align_y(Alignment::Center).into()
+    } else {
+        small(tk, "Off: every submission is a gate you approve.").into()
+    };
+    let mut col = column![
+        small(tk, "The competition's contract. Raising a cap, autonomy, a model or effort asks to confirm; lowering never does."),
+        label(tk, "Submissions"),
+        form_row(tk, "daily_submission_cap", "Kaggle's limit per day (1–100)", changed("daily_submission_cap"), numf("daily_submission_cap", "10")),
+        form_row(tk, "submission_reserve", "Kept back for you each day", changed("submission_reserve"), numf("submission_reserve", "1")),
+        form_row(tk, "auto_lb_probe", "", changed("auto_lb_probe"), probe.into()),
+        form_row(tk, "max_probes_per_day", "Automatic probes at most (empty: cap minus reserve)", changed("max_probes_per_day"), numf("max_probes_per_day", "no limit")),
+        probe_help,
+        hairline(tk),
+        label(tk, "Deadlines"),
+    ]
+    .spacing(10);
+    for (key, _) in cs::DEADLINES {
+        col = col.push(form_row(tk, key, "", changed(key), input(key, "YYYY-MM-DD or RFC 3339 · empty: none")));
+    }
+    col = col.push(hairline(tk));
+    col = col.push(label(tk, "Workspace and sources"));
+    col = col.push(form_row(tk, "workspace_cap_gb", "GB on disk for this workspace", changed("workspace_cap_gb"), row![numf("workspace_cap_gb", "20"), small(tk, "GB")].spacing(6).align_y(Alignment::Center).into()));
+    col = col.push(form_row(tk, "public_code_policy", "ideas_only: read public notebooks for ideas; ensemble_allowed: blend their outputs", changed("public_code_policy"), pick("public_code_policy", cs::POLICIES.iter().map(|x| x.to_string()).collect())));
+    col = col.push(form_row(tk, "target", "", changed("target"), input("target", "e.g. top 10%")));
+    col = col.push(form_row(tk, "out_of_scope", "Comma separated", changed("out_of_scope"), input("out_of_scope", "e.g. external data, pseudo-labels")));
+    col = col.push(hairline(tk));
+    col = col.push(label(tk, "Roles"));
+    let h = |s: &'static str, w: Length| label(tk, s).width(w);
+    col = col.push(row![h("Role", Length::FillPortion(3)), h("Model", Length::FillPortion(4)), h("Effort", Length::FillPortion(4)), h("Max turns", Length::FillPortion(3))].spacing(8));
+    for role in cs::ROLES {
+        let mk = |f: &str| -> &'static str {
+            match (role, f) {
+                ("experimenter", "model") => "experimenter.model",
+                ("experimenter", "effort") => "experimenter.effort",
+                ("experimenter", _) => "experimenter.max_turns",
+                ("strategist", "model") => "strategist.model",
+                ("strategist", "effort") => "strategist.effort",
+                ("strategist", _) => "strategist.max_turns",
+                (_, "model") => "auditor.model",
+                (_, "effort") => "auditor.effort",
+                _ => "auditor.max_turns",
+            }
+        };
+        let any = changed(mk("model")) || changed(mk("effort")) || changed(mk("max_turns"));
+        let name = txt(tk, crate::fmt::cap(role)).size(tk.size).color(if any { tk.text } else { tk.text2 });
+        col = col.push(
+            row![
+                container(name).width(Length::FillPortion(3)),
+                container(pick(mk("model"), cs::MODELS.iter().map(|x| x.to_string()).collect())).width(Length::FillPortion(4)),
+                container(pick(mk("effort"), cs::EFFORTS.iter().map(|x| x.to_string()).collect())).width(Length::FillPortion(4)),
+                container(numf(mk("max_turns"), "60")).width(Length::FillPortion(3)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    }
+    let n = edits.keys().filter(|k| changed(k)).count();
+    let mut foot = row![].spacing(8).align_y(Alignment::Center);
+    foot = foot.push(if can { small(tk, if n == 0 { "No changes".to_string() } else { plural(n, "change", "changes") }) } else { small(tk, format!("Changes are off: {}.", app.ro_reason())) });
+    foot = foot.push(spacer());
+    foot = foot.push(secondary_btn(tk, "Reset", (n > 0).then(|| r(RMsg::CsReset))));
+    foot = foot.push(primary_btn(tk, "Save", (can && n > 0).then(|| r(RMsg::CsSave))));
+    col = col.push(hairline(tk));
+    col = col.push(foot);
+    // Notes (app metadata: these work on the mock too).
+    col = col.push(vgap(8.0));
+    col = col.push(label(tk, "Notes"));
+    let nk = Key::Notes(slug.into());
+    match app.r.notes_edit.get(slug) {
+        Some(content) => {
+            let saved = match app.r.got.get(&nk) {
+                Some(Got::Notes(n)) => n.notes.trim_end().to_string(),
+                _ => String::new(),
+            };
+            let dirty = content.text().trim_end() != saved;
+            let meta_ok = can || app.vm.service.mock;
+            let ed = iced::widget::text_editor(content).placeholder("Your notes on this competition (only you see them)").on_action(|a| r(RMsg::NotesEdit(a))).font(tk.ui).size(tk.size).height(120).padding(10).style(crate::screens::widgets::editor_style(tk));
+            col = col.push(ed);
+            col = col.push(row![spacer(), secondary_btn(tk, "Save notes", (meta_ok && dirty).then(|| r(RMsg::NotesSave)))].align_y(Alignment::Center));
+        }
+        None => {
+            if let Some(l) = super::ledger_view::status_line(tk, app.r.status(&nk), "the notes") {
+                col = col.push(l);
+            }
+        }
+    }
+    col.into()
+}
+
+/// A sha cut in the middle ("7454f…dfc0"); callers put the full one in a tooltip.
 fn short_sha(s: &str) -> String {
-    s.chars().take(10).collect()
+    fmt::mid_hash(s)
 }
 
 /// The CV scheme in force, its split epochs and any pending change; then, for a code
@@ -496,13 +644,16 @@ fn cv_package<'a>(app: &'a App, slug: &str) -> El<'a> {
             let mut ep = column![row![h("Epoch", 50.0), h("Scheme", 100.0), h("Split", 90.0), h("Rows", 50.0), h("Exps", 40.0)].spacing(8)].spacing(4);
             for e in c.epochs.iter().rev() {
                 let made = e.ts.as_deref().map(|t| format!("split made {}", fmt::clock(t, twelve))).unwrap_or_else(|| "split time unknown".into());
-                let mut r0 = row![tip(tk, num(tk, e.epoch.to_string()).size(tk.small).width(50), made, iced::widget::tooltip::Position::Top), small(tk, e.scheme.clone().unwrap_or_default()).color(tk.text).width(100), num(tk, e.split_sha.as_deref().map(short_sha).unwrap_or_default()).size(tk.small).color(tk.muted).width(90), num(tk, e.holdout_rows.map(|n| n.to_string()).unwrap_or_default()).size(tk.small).width(50), num(tk, e.experiments.to_string()).size(tk.small).width(40)].spacing(8).align_y(Alignment::Center);
+                let mut r0 = row![tip(tk, num(tk, e.epoch.to_string()).size(tk.small).width(50), made, iced::widget::tooltip::Position::Top), small(tk, e.scheme.clone().unwrap_or_default()).color(tk.text).width(100), container(cut(tk, e.split_sha.as_deref().unwrap_or_default(), e.split_sha.as_deref().map(short_sha).unwrap_or_default(), |s| mono(tk, s).size(tk.label).color(tk.muted))).width(90), num(tk, e.holdout_rows.map(|n| n.to_string()).unwrap_or_default()).size(tk.small).width(50), num(tk, e.experiments.to_string()).size(tk.small).width(40)].spacing(8).align_y(Alignment::Center);
                 if e.current {
                     r0 = r0.push(word(tk, "in force", tk.good));
                 }
                 ep = ep.push(r0);
             }
             cv = cv.push(label(tk, "Split epochs"));
+            if c.epochs.is_empty() {
+                ep = ep.push(small(tk, "No split epochs yet: the first starts with the first holdout split."));
+            }
             cv = cv.push(ep);
             cv = cv.push(small(tk, "A new epoch starts when an approved CV change lands: the champion and the top banked runs are rerun under it, and scores compare only within an epoch."));
         }
@@ -536,7 +687,11 @@ fn cv_package<'a>(app: &'a App, slug: &str) -> El<'a> {
                     pc = pc.push(row![icon_c(Icon::Alert, 14.0, tk.warn), small(tk, pr.to_string()).color(tk.warn)].spacing(6));
                 }
                 let g = &ps.governor;
-                pc = pc.push(small(tk, format!("Governor: {} submitted · {} failed · {} scored · runtime ×{:.2}{}", g.submitted, g.failed, g.scored, g.runtime_scale, g.pending.as_deref().map(|p| format!(" · pending {}", short_sha(p))).unwrap_or_default())));
+                let gl = small(tk, format!("Governor: {} submitted · {} failed · {} scored · runtime ×{:.2}{}", g.submitted, g.failed, g.scored, g.runtime_scale, g.pending.as_deref().map(|p| format!(" · pending {}", short_sha(p))).unwrap_or_default()));
+                pc = pc.push(match g.pending.as_deref() {
+                    Some(p) if short_sha(p) != p => tip(tk, gl, format!("Pending {p}"), iced::widget::tooltip::Position::Bottom),
+                    _ => gl.into(),
+                });
                 if ps.jobs.is_empty() {
                     pc = pc.push(small(tk, "No package jobs yet."));
                 }
@@ -573,7 +728,8 @@ fn cv_package<'a>(app: &'a App, slug: &str) -> El<'a> {
                     pc = pc.push(container(jc).padding([6, 0]).width(Length::Fill));
                 }
                 for sb in ps.submissions.iter().take(10) {
-                    pc = pc.push(small(tk, format!("{} · {} · {} submitted, {} failed{}{}", short_sha(&sb.sha), sb.exp, sb.submitted, sb.failures, sb.scored.map(|x| format!(" · scored {x}")).unwrap_or_default(), if sb.tombstoned { " · tombstoned" } else { "" })));
+                    let sl = small(tk, format!("{} · {} · {} submitted, {} failed{}{}", short_sha(&sb.sha), sb.exp, sb.submitted, sb.failures, sb.scored.map(|x| format!(" · scored {x}")).unwrap_or_default(), if sb.tombstoned { " · tombstoned" } else { "" }));
+                    pc = pc.push(tip(tk, sl, sb.sha.clone(), iced::widget::tooltip::Position::Bottom));
                 }
             }
         },
@@ -601,11 +757,8 @@ pub fn pane(app: &App) -> El<'_> {
             r(RMsg::Tab(t)),
         ));
     }
-    let inspect = secondary_btn(
-        tk,
-        "Inspect prompt",
-        Some(r(RMsg::Drawer(Some((slug.clone(), "experimenter".into()))))),
-    );
+    // An icon, so eight tabs still fit one line in a side pane.
+    let inspect = icon_btn(tk, Icon::Eye, app.keymap.tip("Inspect the experimenter's prompt", "inspect.prompt"), Some(r(RMsg::Drawer(Some((slug.clone(), "experimenter".into()))))), false);
     let body = match app.r.tab {
         Tab::Digest => digest(app, &slug),
         Tab::Events => events(app, &slug),
@@ -614,6 +767,7 @@ pub fn pane(app: &App) -> El<'_> {
         Tab::Git => git(app, &slug),
         Tab::Sources => sources(app, &slug),
         Tab::Cv => cv_package(app, &slug),
+        Tab::Settings => settings_tab(app, &slug),
     };
     column![
         row![tabs.wrap(), spacer(), inspect]

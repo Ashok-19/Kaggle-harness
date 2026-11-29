@@ -1,0 +1,12 @@
+wait connection == connected timeout=60
+sleep 5s
+dump s16b-before
+shot s16b-before
+log "S16b upgrade"
+press service upgrade
+wait toasts ~= "Upgrade: " timeout=1500
+sleep 5s
+wait connection == connected timeout=300
+sleep 5s
+dump s16b-after
+exit

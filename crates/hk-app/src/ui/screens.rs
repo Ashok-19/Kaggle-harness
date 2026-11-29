@@ -1,6 +1,5 @@
-//! The main-area router and the screens. Kickoff, the live transcript cards, gates, ledger,
-//! limits and the rest are built in later milestones; until then each screen shows the real data
-//! that is cheap to show and an empty state with exactly one primary action.
+//! The main-area router, the right pane's router, and the shared service empty state and
+//! activity line.
 
 use super::*;
 use crate::app::{Pane, Route};
@@ -67,7 +66,7 @@ pub fn activity_line(app: &App, slug: &str) -> Option<El<'static>> {
     Some(r.into())
 }
 
-/// The right pane's content for `p` (placeholders with real data where it is cheap).
+/// The right pane's content for `p`.
 pub fn pane_body(app: &App, p: Pane) -> El<'_> {
     let tk = &app.tk;
     // The competition on screen, or the last one opened (panes stay useful on other screens).

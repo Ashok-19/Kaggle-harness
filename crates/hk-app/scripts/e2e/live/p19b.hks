@@ -1,0 +1,13 @@
+wait connection == connected timeout=60
+nav inbox
+sleep 2s
+gate reject spaceship-titanic g005
+sleep 3s
+nav setup
+sleep 2s
+press slack.ping
+sleep 4s
+press slack.ping
+sleep 6s
+dump s19b
+exit

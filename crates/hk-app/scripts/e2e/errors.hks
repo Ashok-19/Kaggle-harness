@@ -1,0 +1,19 @@
+# Error states (G40): smoke.sh stops the mock once the Settings tab is loaded, and starts it
+# again when the app shows the failed read; the read is retried after the reconnect.
+wait connection == connected timeout=30
+wait comps.titanic exists timeout=30
+select titanic
+press settings.open titanic
+wait data.CompSettings:titanic == ready
+log ready-for-stop
+wait connection == down timeout=60
+tab audits
+wait data.Audits:titanic ~= "error" timeout=20
+sleep 500ms
+press toast.close
+shot 135-read-error-retry
+log ready-for-start
+wait connection == connected timeout=60
+wait data.Audits:titanic == ready timeout=30
+sleep 500ms
+shot 136-read-retried-after-reconnect

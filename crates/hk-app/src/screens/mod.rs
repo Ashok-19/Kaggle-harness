@@ -92,11 +92,13 @@ pub struct CompUi {
     pub restored: Option<String>,
     /// The view menu (Normal / Verbose, show, recent results) is open.
     pub view_menu: bool,
+    /// The transcript's run: live, or a past run pinned from the run picker (read-only).
+    pub pick: crate::backend::RunPick,
 }
 
 impl Default for CompUi {
     fn default() -> Self {
-        CompUi { hide: 0, tools_open: false, find_open: false, find_q: String::new(), find: None, mode: comp_model::Mode::Idea, run: None, slug: None, carded: None, focus: false, note: None, restored: None, view_menu: false }
+        CompUi { hide: 0, tools_open: false, find_open: false, find_q: String::new(), find: None, mode: comp_model::Mode::Idea, run: None, slug: None, carded: None, focus: false, note: None, restored: None, view_menu: false, pick: Default::default() }
     }
 }
 
@@ -238,6 +240,8 @@ pub enum CMsg {
     CopyLast,
     OpenExp(String, String),
     Bottom,
+    /// The run picker: an option label from `comp_model::run_options`.
+    PickRun(String),
 }
 
 #[derive(Clone, Debug)]
@@ -283,6 +287,17 @@ pub enum SMsg {
     C(CMsg),
     G(GMsg),
     I(IMsg),
+    /// Read a key again after its read failed (the Retry of an error line, G40).
+    Retry(DKey),
+}
+
+/// "Could not read the …: error" with Retry when `k` failed, else `pending` (loading, or an
+/// empty state), muted.
+pub fn read_line<'a>(app: &App, k: &DKey, what: &str, pending: &str) -> crate::ui::El<'a> {
+    match app.sx.store.error(k) {
+        Some(e) => crate::ui::ledger_view::error_line(&app.tk, format!("Could not read {what}: {e}"), Some(Msg::S(SMsg::Retry(k.clone())))),
+        None => crate::ui::small(&app.tk, pending.to_string()).into(),
+    }
 }
 
 pub fn k(m: KMsg) -> Msg {
@@ -425,6 +440,12 @@ pub fn refresh(app: &mut App) {
             want(app, k);
         }
     }
+}
+
+/// The app (re)connected (G40): reads that failed while the service was away are read again,
+/// and replies of the old connection never come.
+pub fn reconnected(app: &mut App) {
+    app.sx.store.retry_errors();
 }
 
 /// After every view model.
@@ -627,8 +648,16 @@ pub fn decide(app: &mut App, slug: &str, id: &str, approve: bool) {
         app.toast(if app.vm.service.mock { "Read-only: the mock server does not decide gates" } else { "Not connected to the service" }, Tone::Info);
         return;
     }
-    app.sx.deciding.insert(key);
     let gv = app.vm.gates.iter().find(|g| g.slug == slug && g.id == id).cloned();
+    // A kickoff gate is approved only through the approval form (it carries the ticked
+    // must-confirm fields; a bare gate.approve is refused): open the form instead.
+    if approve && gv.as_ref().is_some_and(|g| g.kind == "kickoff") {
+        app.sx.kick.sel = Some(slug.to_string());
+        app.go(Route::Kickoff, true);
+        app.toast("Approve the kickoff here: tick the fields that need you, then Approve", Tone::Info);
+        return;
+    }
+    app.sx.deciding.insert(key);
     let (method, verb) = if approve { (m::GATE_APPROVE, "Approved") } else { (m::GATE_REJECT, "Rejected") };
     let mut params = json!({"slug": slug, "id": id, "via": "app"});
     if let Some(r) = gv.as_ref().map(|g| g.rev.clone()).filter(|r| !r.is_empty()) {
@@ -647,6 +676,11 @@ pub fn update(app: &mut App, msg: SMsg) -> Task<Msg> {
         SMsg::C(m) => comp::update(app, m),
         SMsg::G(m) => inbox::update(app, m),
         SMsg::I(m) => ideas::update(app, m),
+        SMsg::Retry(k) => {
+            app.sx.store.dirty.insert(k.clone());
+            want(app, k);
+            Task::none()
+        }
     };
     refresh(app);
     t

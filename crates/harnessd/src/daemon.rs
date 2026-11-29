@@ -46,7 +46,7 @@ const PLAN_VETO_H: i64 = 6;
 const CLAUDE_SLOTS: usize = 3;
 
 fn save_state(ws: &Ws, st: &State) -> Result<()> {
-    store::save_json(&ws.state_json(), st)
+    crate::context::save_state(&ws, st)
 }
 
 // ---------- global worker slots (cross-competition cap) ----------
@@ -82,8 +82,12 @@ pub fn slots_in_use() -> (usize, usize) {
     (CLAUDE_SLOTS - slot_sem().available_permits(), CLAUDE_SLOTS)
 }
 
-fn pid_alive(pid: u32) -> bool {
-    PathBuf::from(format!("/proc/{pid}")).exists()
+/// Slot files hold "<pid> <start>" (G30); a pid reused after a reboot is not the holder.
+fn slot_holder_alive(s: &str) -> bool {
+    let mut it = s.split_whitespace();
+    let Some(pid) = it.next().and_then(|p| p.parse::<u32>().ok()) else { return false };
+    let start = it.next().and_then(|x| x.parse::<u64>().ok());
+    paths::pid_alive_since(pid, start)
 }
 
 /// Take one of CLAUDE_SLOTS lock files (O_EXCL create; stale locks of dead pids are reclaimed).
@@ -103,15 +107,13 @@ pub async fn acquire_slot() -> Result<Slot> {
         for i in 0..CLAUDE_SLOTS {
             let p = dir.join(format!("claude-slot-{i}.lock"));
             if let Ok(s) = std::fs::read_to_string(&p) {
-                if let Ok(pid) = s.trim().parse::<u32>() {
-                    if !pid_alive(pid) {
-                        let _ = std::fs::remove_file(&p);
-                    }
+                if !s.trim().is_empty() && !slot_holder_alive(&s) {
+                    let _ = std::fs::remove_file(&p);
                 }
             }
             if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
                 use std::io::Write;
-                let _ = write!(f, "{}", std::process::id());
+                let _ = write!(f, "{} {}", std::process::id(), paths::my_start());
                 return Ok(Slot(p, permit));
             }
         }
@@ -374,13 +376,10 @@ fn escalate_overdue(ws: &Ws) -> Result<()> {
 /// Some(seconds to sleep) when the usage governor says pause.
 fn governor_pause(st: &State) -> Option<(u64, String)> {
     // Usage pacing (usage.rs): keep Claude use under the configured share of the seven-day
-    // window, spread evenly, and under the five-hour cap. Re-checked at least every 30 min.
-    let rl = st.last_rate.as_ref()?;
-    let cfg = crate::usage::load_cfg().unwrap_or_default();
-    match crate::usage::decide(&crate::usage::Windows::from_rate_limit(rl), now(), &cfg) {
-        crate::usage::Decision::Go => None,
-        crate::usage::Decision::Wait { seconds, why } => Some((seconds.min(1800), why)),
-    }
+    // window, spread evenly, and under the five-hour cap; the account-wide reading (any worker,
+    // lane, kickoff or research call) wins over this workspace's own. An overage stop or a
+    // reached limit waits too. Re-checked at least every 30 min.
+    crate::usage::governor_wait(st.last_rate.as_ref(), now())
 }
 
 fn strategist_trigger(ws: &Ws, st: &State) -> Result<Option<(String, bool)>> {
@@ -522,10 +521,26 @@ async fn deadlines(ws: &Ws, comp: &Comp) -> Result<String> {
     Ok(phase)
 }
 
-/// Open the final-pick gate once (due T-24h); apply its default picks if still open at due.
-async fn final_pick(ws: &Ws, comp: &Comp, fd: chrono::DateTime<chrono::Utc>) -> Result<()> {
-    let mut st = context::load_state(ws)?;
-    let due = fd - CDuration::hours(24);
+/// When an open final-pick gate pings you (G02): from T-24h every 6 h, hourly in the last 6 h,
+/// never after the deadline. Pure.
+pub fn final_ping_due(fd: chrono::DateTime<chrono::Utc>, pings: &[chrono::DateTime<chrono::Utc>], t: chrono::DateTime<chrono::Utc>) -> bool {
+    if t < fd - CDuration::hours(24) || t >= fd {
+        return false;
+    }
+    let interval = if fd - t <= CDuration::hours(6) { CDuration::hours(1) } else { CDuration::hours(6) };
+    match pings.iter().max() {
+        None => true,
+        // A little slack so a tick a minute early still counts.
+        Some(l) => t - *l >= interval - CDuration::minutes(2),
+    }
+}
+
+/// Open the final-pick gate once (at T-72h). Finals are always the user's decision (G02):
+/// nothing is ever submitted by default. From T-24h the gate pings on Slack and the desktop,
+/// every 6 h, then hourly in the last 6 h. Past the deadline `finals_expired` closes it.
+pub(crate) async fn final_pick(ws: &Ws, comp: &Comp, fd: chrono::DateTime<chrono::Utc>) -> Result<()> {
+    let st = context::load_state(ws)?;
+    let remind = fd - CDuration::hours(24);
     let gate_id = match st.final_gate.clone() {
         Some(g) => g,
         None => {
@@ -546,37 +561,45 @@ async fn final_pick(ws: &Ws, comp: &Comp, fd: chrono::DateTime<chrono::Utc>) -> 
             let id = ops::open_gate(
                 ws,
                 "final_pick",
-                &format!("Final picks {} (by holdout; applies {} if you don't decide)", picks.join(" + "), due.format("%m-%d %H:%M UTC")),
-                json!({"picks": picks, "info": info, "due": due, "rule": "best holdout + least-correlated strong candidate; public LB is only a sanity check"}),
+                &format!("Final picks {} (by holdout). Nothing is submitted unless you approve; deadline {}", picks.join(" + "), fd.format("%m-%d %H:%M UTC")),
+                json!({"picks": picks, "info": info, "due": fd, "remind_from": remind, "default": "none: never submitted without your approval",
+                       "rule": "best holdout + least-correlated strong candidate; public LB is only a sanity check"}),
             )?;
-            st.final_gate = Some(id.clone());
-            save_state(ws, &st)?;
-            // The final_pick gate message (a ping with the picks and the due time) says it all.
-            ops::fire(ws, &ops::Happening::FinalPicks { gate: id.clone(), picks: picks.clone(), due });
+            context::update_state(ws, |s| s.final_gate = Some(id.clone()))?;
+            // The final_pick gate message (a ping with the picks and the deadline) says it all.
+            ops::fire(ws, &ops::Happening::FinalPicks { gate: id.clone(), picks: picks.clone(), due: fd });
             id
         }
     };
-    let g = ops::gates(ws)?.get(&gate_id).cloned();
-    // Code competitions: final picks must be submissions that scored; package unscored picks now.
-    if let (Some(g), true) = (&g, comp.code.is_some()) {
+    let Some(g) = ops::gates(ws)?.get(&gate_id).cloned() else { return Ok(()) };
+    if g.status == GateStatus::Open && final_ping_due(fd, &st.final_pings, now()) {
+        let left = fd - now();
         let picks: Vec<String> = g.data.get("picks").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or_default();
-        match package_finals(ws, comp, &picks) {
-            Ok(v) if !v.is_empty() => println!("final pick: packaging unscored picks {}", v.join(", ")),
-            Ok(_) => {}
-            Err(e) => println!("final pick packaging: {e:#}"),
-        }
+        context::update_state(ws, |s| s.final_pings.push(now()))?;
+        ops::event(ws, "final_pick_reminder", json!({"gate": g.id, "hours_left": left.num_hours()}))?;
+        ops::notify_level(
+            crate::slackfmt::Level::Ping,
+            &format!("hk {}: final picks need you ({} h left)", ws.slug, left.num_hours()),
+            &format!("Gate {} proposes {}. Nothing is submitted unless you approve it (app, Slack 👍 or `hk gate approve {} {}`). If the deadline passes unanswered, no finals are submitted by the harness.", g.id, picks.join(" + "), ws.slug, g.id),
+        );
     }
-    if let Some(g) = g {
-        if g.status == GateStatus::Open && now() >= due {
-            match ops::submit_finals(ws, &g, "final_default").await {
-                Ok(data) => ops::decide(ws, &g, GateStatus::Approved, json!({"applied": "default at T-24h", "result": data, "picks": g.data["picks"]}))?,
-                Err(e) => {
-                    ops::event(ws, "finals_failed", json!({"error": format!("{e:#}")}))?;
-                    ops::notify_level(crate::slackfmt::Level::Ping, &format!("hk {}: final submissions failed", ws.slug), &format!("{e:#}. Select your finals on the website now."));
-                }
-            }
-        }
+    Ok(())
+}
+
+/// Past the final deadline with the final-pick gate still open: nothing is submitted; the gate
+/// closes and the event is recorded (G02). Once.
+pub(crate) fn finals_expired(ws: &Ws) -> Result<()> {
+    let st = context::load_state(ws)?;
+    let Some(id) = st.final_gate.clone() else { return Ok(()) };
+    let Some(g) = ops::gates(ws)?.get(&id).cloned() else { return Ok(()) };
+    if g.status != GateStatus::Open {
+        return Ok(());
     }
+    let mut data = g.data.clone();
+    data["expired"] = json!("the final deadline passed unanswered; nothing was submitted");
+    ops::decide(ws, &g, GateStatus::Rejected, data)?;
+    ops::event(ws, "finals_unanswered", json!({"gate": id, "picks": g.data.get("picks")}))?;
+    ops::notify_level(crate::slackfmt::Level::Ping, &format!("hk {}: final deadline passed without final picks", ws.slug), &format!("Gate {id} was never answered, so the harness submitted nothing. Kaggle picks your finals by its own rule."));
     Ok(())
 }
 
@@ -617,11 +640,11 @@ async fn after_row(ws: &Ws, comp: &Comp, idea: Option<&Idea>, c: &step::Committe
     }
     // Code competitions: an LB probe is a package submission (rehearsed first).
     if row.champion && still_champion && audited_ok && comp.code.is_some() && !crate::twins::is_twin(ws, &row.exp) {
-        if comp.autonomy.auto_lb_probe {
-            match crate::package::start(ws, comp, &row.exp, "auto") {
-                Ok(_) => println!("package job started for new champion {}", row.exp),
-                Err(e) => println!("no package job for {}: {e:#}", row.exp),
-            }
+        // G03: rehearsed first; at the submit stage an automatic probe within the auto budget
+        // self-approves, anything else opens a submit gate (as for file submissions).
+        match crate::package::start(ws, comp, &row.exp, "auto") {
+            Ok(_) => println!("package job started for new champion {}", row.exp),
+            Err(e) => println!("no package job for {}: {e:#}", row.exp),
         }
         return Ok(());
     }
@@ -802,6 +825,12 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     if !comp.approved {
         bail!("the mission gate is not approved yet");
     }
+    // G05: a paused competition does nothing at all (no entry check, reconcile, probe or plan
+    // auto-apply), so the check comes first.
+    if context::load_state(ws)?.paused {
+        println!("paused (`hk comp resume {}`)", ws.slug);
+        return Ok(300);
+    }
     if context::load_state(ws)?.entry_ok.is_none() {
         ops::entry_check(ws, &comp, &crate::kjobs::Kaggle::new()?).await?;
     }
@@ -817,9 +846,11 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         println!("paused (`hk comp resume {}`)", ws.slug);
         return Ok(300);
     }
+    let objective = crate::objective::is_objective(&comp);
     let prev_phase = st.deadline_phase.clone();
     let phase = deadlines(ws, &comp).await?;
     if phase == "closed" {
+        finals_expired(ws)?;
         let mut st = context::load_state(ws)?;
         if !st.reminded.iter().any(|r| r == "closed") {
             st.reminded.push("closed".into());
@@ -840,7 +871,6 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
             println!("frontier refresh failed: {e:#}");
         }
     }
-    let objective = crate::objective::is_objective(&comp);
     // The harness-owned public corpus: at onboarding, then daily.
     if crate::corpus::due(ws) {
         match crate::corpus::refresh(ws, &comp).await {
@@ -857,10 +887,20 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         }
     }
     if let Some((secs, why)) = governor_pause(&st) {
+        // G28: kernels keep moving while Claude waits (no Claude call is made: debug rounds and
+        // audits wait in their lanes), so finished kernels are collected and GPU time settled.
+        if !objective {
+            lanes_progress(ws, &comp).await?;
+            package_step(ws, &comp).await;
+        }
         ops::event(ws, "governor_pause", json!({"seconds": secs, "why": why}))?;
-        ops::notify(&format!("hk {}: pausing", ws.slug), &format!("{why}; sleeping {} min", secs / 60));
+        let first = context::load_state(ws)?.last_governor_notify.map(|t| now() - t > CDuration::hours(6)).unwrap_or(true);
+        if first {
+            context::update_state(ws, |s| s.last_governor_notify = Some(now()))?;
+            ops::notify(&format!("hk {}: pausing", ws.slug), &format!("{why}; sleeping {} min", secs / 60));
+        }
         println!("governor: {why}; sleeping {} min", secs / 60);
-        return Ok(secs);
+        return Ok(secs.min(600));
     }
     if objective {
         return tick_objective(ws, &comp, &phase).await;
@@ -1022,26 +1062,6 @@ async fn package_step(ws: &Ws, comp: &Comp) {
             let _ = ops::event(ws, "package_error", json!({"error": format!("{e:#}")}));
         }
     }
-}
-
-/// Code competitions at T-72h: final picks must be submissions that scored, so unscored default
-/// picks are packaged and submitted (one package job at a time on the harness lane).
-fn package_finals(ws: &Ws, comp: &Comp, picks: &[String]) -> Result<Vec<String>> {
-    let scored = crate::package::scored_exps(ws);
-    let mut started = vec![];
-    for p in picks.iter().filter(|p| !scored.contains(p)) {
-        let active = crate::package::active(ws)?;
-        if active.iter().any(|j| &j.exp == p) || !active.is_empty() {
-            break;
-        }
-        let failed = crate::package::load_job(ws, p).map(|j| j.stage == "failed").unwrap_or(false);
-        if failed {
-            continue;
-        }
-        crate::package::start(ws, comp, p, "final_default")?;
-        started.push(p.clone());
-    }
-    Ok(started)
 }
 
 /// Research lane step (docs/research-lane.md): onboarding priors, open questions, housekeeping.
@@ -1459,15 +1479,16 @@ impl Drop for DaemonLock {
 
 fn daemon_lock(ws: &Ws) -> Result<DaemonLock> {
     let p = ws.root.join("daemon.lock");
-    if let Some(pid) = std::fs::read_to_string(&p).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
-        if pid != std::process::id() && pid_alive(pid) {
+    let held = std::fs::read_to_string(&p).unwrap_or_default();
+    if let Some(pid) = held.split_whitespace().next().and_then(|s| s.parse::<u32>().ok()) {
+        if pid != std::process::id() && slot_holder_alive(&held) {
             if crate::serve::supervisor_pid() == Some(pid) {
                 bail!("the supervisor (hk serve, pid {pid}) runs {}; pause it there (`hk comp pause {}`) or `hk stop` first", ws.slug, ws.slug);
             }
             bail!("another hk loop (pid {pid}) is running for {}", ws.slug);
         }
     }
-    std::fs::write(&p, std::process::id().to_string())?;
+    std::fs::write(&p, format!("{} {}", std::process::id(), paths::my_start()))?;
     Ok(DaemonLock(p))
 }
 

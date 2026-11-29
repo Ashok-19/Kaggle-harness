@@ -495,20 +495,50 @@ fn gate_buttons(slug: &str, g: &Gate) -> Vec<Button> {
     vec![Button::new(&format!("{a} {}", g.id), "gate_approve", &v).style("primary"), Button::new(&format!("{r} {}", g.id), "gate_reject", &v).style("danger")]
 }
 
+/// Gates shown with their own buttons in one `/hk gates` reply (Slack allows 50 blocks).
+const GATES_SHOWN: usize = 20;
+
+/// One section per open gate with its own Approve/Reject row right under it, so a button can
+/// never be mistaken for another gate's.
 fn gates(home: &Path) -> Reply {
-    let mut lines = vec![];
-    let mut buttons = vec![];
+    gates_with(home, None)
+}
+
+/// The `/hk gates` list, optionally led by a note (what a tap on the list just did). A tap on
+/// the list replaces it with this, so decided gates drop out and their buttons with them.
+pub fn gates_with(home: &Path, note: Option<&str>) -> Reply {
+    let mut open = vec![];
     for s in slugs(home) {
         let ws = ws_in(home, &s);
         for g in ops::gates(&ws).unwrap_or_default().values().filter(|g| g.status == GateStatus::Open) {
-            lines.push(format!("*{s}* {} {}: {} · opened {}", g.id, f::esc(&g.kind), f::esc(&f::cap(&g.summary.replace(['[', ']'], ""), 120)), f::when(g.ts)));
-            buttons.extend(gate_buttons(&s, g));
+            open.push((s.clone(), g.clone()));
         }
     }
-    if lines.is_empty() {
-        return Reply::text("No open gates.");
+    let lead: Vec<Value> = note.map(|n| json!({"type": "context", "elements": [{"type": "mrkdwn", "text": n}]})).into_iter().collect();
+    if open.is_empty() {
+        let mut r = Reply::text("No open gates.");
+        if !lead.is_empty() {
+            let mut b = lead;
+            b.extend(r.blocks.as_array().cloned().unwrap_or_default());
+            r.blocks = Value::Array(b);
+        }
+        return r;
     }
-    Reply::list(&format!("{} open gate{}", lines.len(), if lines.len() == 1 { "" } else { "s" }), &lines, &buttons)
+    let head = format!("{} open gate{}", open.len(), if open.len() == 1 { "" } else { "s" });
+    let mut blocks = lead;
+    blocks.push(json!({"type": "section", "text": {"type": "mrkdwn", "text": head}}));
+    for (s, g) in open.iter().take(GATES_SHOWN) {
+        let line = format!("*{s}* {} · {}\n{} · opened {}", g.id, f::esc(&g.kind), f::esc(&f::cap(&g.summary.replace(['[', ']'], ""), 160)), f::when(g.ts));
+        blocks.push(json!({"type": "section", "text": {"type": "mrkdwn", "text": line}}));
+        let m = Msg { buttons: gate_buttons(s, g), ..Msg::new(None, Level::Post, "") };
+        if let Some(a) = f::render(&m, "").1.as_array().and_then(|a| a.iter().find(|b| b["type"] == "actions").cloned()) {
+            blocks.push(a);
+        }
+    }
+    if open.len() > GATES_SHOWN {
+        blocks.push(json!({"type": "context", "elements": [{"type": "mrkdwn", "text": format!("+{} more in the app's Inbox", open.len() - GATES_SHOWN)}]}));
+    }
+    Reply { text: f::plain(&head), blocks: Value::Array(blocks) }
 }
 
 fn ideas_list(home: &Path, slug: &str) -> anyhow::Result<Reply> {
@@ -802,6 +832,26 @@ impl Seen {
 mod tests {
     use super::*;
     use Cmd::*;
+
+    /// `/hk gates`: every gate has its own section with its own two buttons right under it.
+    #[test]
+    fn gates_reply_pairs_buttons_with_their_gate() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = ws_in(d.path(), "c1");
+        std::fs::create_dir_all(&ws.root).unwrap();
+        crate::store::save_json(&ws.comp_json(), &Comp { slug: "c1".into(), competition: "c1".into(), ..Default::default() }).unwrap();
+        ops::open_gate(&ws, "submit", "LB probe e0015 (holdout 0.81) [auto]", json!({})).unwrap();
+        ops::open_gate(&ws, "submit", "LB probe e0016 (holdout 0.79)", json!({})).unwrap();
+        let r = gates(d.path());
+        let b = r.blocks.as_array().unwrap();
+        assert_eq!(b.len(), 1 + 2 * 2, "head + (section, actions) per gate");
+        for (i, id) in [(1, "g001"), (3, "g002")] {
+            assert!(b[i]["text"]["text"].as_str().unwrap().contains(id));
+            let ids: Vec<&str> = b[i + 1]["elements"].as_array().unwrap().iter().map(|e| e["text"]["text"].as_str().unwrap()).collect();
+            assert!(ids.iter().all(|t| t.ends_with(id)), "{ids:?}");
+        }
+        assert!(!b[1]["text"]["text"].as_str().unwrap().contains("[auto]"));
+    }
 
     #[test]
     fn parses_slash_and_plain_text_the_same() {

@@ -265,7 +265,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Chart<'_> {
                 }
                 quad(
                     r,
-                    Rectangle::new(Point::new(px, y.round()), Size::new(pw, 1.0)),
+                    Rectangle::new(Point::new(px, y.round()), Size::new(pw, tk.hair)),
                     tk.hairline,
                     0.0,
                     None,
@@ -305,7 +305,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Chart<'_> {
             }
             quad(
                 r,
-                Rectangle::new(Point::new(px, py + ph), Size::new(pw, 1.0)),
+                Rectangle::new(Point::new(px, py + ph), Size::new(pw, tk.hair)),
                 tk.hairline,
                 0.0,
                 None,
@@ -521,7 +521,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Chart<'_> {
                 );
                 quad(
                     r,
-                    Rectangle::new(Point::new(px, hy.round()), Size::new(pw, 1.0)),
+                    Rectangle::new(Point::new(px, hy.round()), Size::new(pw, tk.hair)),
                     cc,
                     0.0,
                     None,

@@ -48,11 +48,15 @@ pub fn fire(ws: &Ws, h: &Happening) {
 }
 
 pub fn load_comp(ws: &Ws) -> Result<Comp> {
-    store::load_json(&ws.comp_json())
+    let c: Comp = store::load_json(&ws.comp_json())?;
+    if c.schema > COMP_SCHEMA {
+        bail!("{} has schema {} but this hk knows only {} (written by a newer hk; upgrade)", ws.comp_json().display(), c.schema, COMP_SCHEMA);
+    }
+    Ok(c)
 }
 
 pub fn event(ws: &Ws, kind: &str, data: Value) -> Result<()> {
-    store::append_jsonl(&ws.events(), &Event { ts: now(), kind: kind.into(), data })
+    crate::events::append(ws, &Event { ts: now(), kind: kind.into(), data })
 }
 
 pub fn mission_md(c: &Comp) -> String {
@@ -111,6 +115,7 @@ pub fn mission_md(c: &Comp) -> String {
          | Files | {tr}, {te}, {ss} |\n\
          | Holdout | {ho:.0}% of train, {nf} folds over the rest, seed {seed} |\n\
          | Daily submission cap | {cap} (final 2 picks are always a user gate) |\n\
+         | Automatic LB probes | {probe} |\n\
          | Deadline | {deadline} |\n\
          | Experimenter | {em} / {ee}, max {mt} turns |\n\n\
          ## Definition of progress\n\n\
@@ -132,6 +137,7 @@ pub fn mission_md(c: &Comp) -> String {
         nf = c.n_folds,
         seed = c.seed,
         cap = c.daily_submission_cap,
+        probe = if c.autonomy.auto_lb_probe { format!("ON: audited new champions are submitted without asking, up to {} a day (cap minus reserve {}{})", c.autonomy.max_probes_per_day.map(|m| m.min(c.daily_submission_cap.saturating_sub(c.autonomy.submission_reserve))).unwrap_or(c.daily_submission_cap.saturating_sub(c.autonomy.submission_reserve)), c.autonomy.submission_reserve, c.autonomy.max_probes_per_day.map(|m| format!(", probe limit {m}")).unwrap_or_default()) } else { "off: every LB probe is a submit gate".to_string() },
         deadline = c.deadline.as_deref().unwrap_or("not set"),
         em = c.roles.experimenter.model,
         ee = c.roles.experimenter.effort,
@@ -143,7 +149,7 @@ pub fn mission_md(c: &Comp) -> String {
 pub fn comp_new(comp: Comp) -> Result<Ws> {
     let ws = Ws::create(&comp.slug)?;
     store::save_json(&ws.comp_json(), &comp)?;
-    std::fs::write(ws.mission_md(), mission_md(&comp))?;
+    store::write_atomic(&ws.mission_md(), mission_md(&comp).as_bytes())?;
     store::save_json(&ws.state_json(), &State { phase: "onboard".into(), ..Default::default() })?;
     store::save_json(&ws.plan_json(), &Plan::default())?;
     open_gate(&ws, "mission", "Approve the objective contract (mission.md)", json!({}))?;
@@ -165,7 +171,7 @@ pub fn kickoff_contract(ws: &Ws, comp: &Comp, mission: &str, plan: &Plan, summar
     }
     let first = !ws.comp_json().exists();
     store::save_json(&ws.comp_json(), comp)?;
-    std::fs::write(ws.mission_md(), mission)?;
+    store::write_atomic(&ws.mission_md(), mission.as_bytes())?;
     store::save_json(&ws.plan_json(), plan)?;
     if !ws.state_json().exists() {
         store::save_json(&ws.state_json(), &State { phase: "onboard".into(), ..Default::default() })?;
@@ -192,16 +198,44 @@ pub fn gates(ws: &Ws) -> Result<BTreeMap<String, Gate>> {
     Ok(m)
 }
 
+/// The next gate id: one more than the highest `gNNN` so far. Pure.
+pub fn next_gate_id(existing: &BTreeMap<String, Gate>) -> String {
+    let n = existing.keys().filter_map(|k| k.strip_prefix('g').and_then(|x| x.parse::<u64>().ok())).max().unwrap_or(0) + 1;
+    format!("g{n:03}")
+}
+
 pub fn open_gate(ws: &Ws, kind: &str, summary: &str, data: Value) -> Result<String> {
-    let n = gates(ws)?.len() + 1;
-    let id = format!("g{n:03}");
-    store::append_jsonl(
-        &ws.gates(),
-        &Gate { id: id.clone(), kind: kind.into(), status: GateStatus::Open, ts: now(), summary: summary.into(), data },
-    )?;
+    // G12: id and row under the gates file lock, so the API and the loop never collide.
+    let id = {
+        let _l = store::lock_exclusive(&ws.gates())?;
+        let id = next_gate_id(&gates(ws)?);
+        store::append_jsonl(
+            &ws.gates(),
+            &Gate { id: id.clone(), kind: kind.into(), status: GateStatus::Open, ts: now(), summary: summary.into(), data },
+        )?;
+        id
+    };
     event(ws, "gate_open", json!({"id": id, "kind": kind}))?;
     fire(ws, &Happening::GateOpened { id: id.clone(), kind: kind.into(), summary: summary.into() });
     Ok(id)
+}
+
+/// An automatic probe that could not submit becomes an ordinary user gate: "[auto]" leaves the
+/// summary and `via: auto` the data, so approving it later is a user submission (it does not
+/// count toward `max_probes_per_day`). The reason is kept in `data.auto_fallback`.
+pub fn hand_to_user(ws: &Ws, id: &str, why: &str) -> Result<()> {
+    let _l = store::lock_exclusive(&ws.gates())?;
+    let Some(g) = gates(ws)?.get(id).cloned() else { return Ok(()) };
+    if g.status != GateStatus::Open {
+        return Ok(());
+    }
+    let mut data = g.data.clone();
+    if let Some(o) = data.as_object_mut() {
+        o.remove("via");
+        o.insert("auto_fallback".into(), json!(why));
+    }
+    let summary = g.summary.trim_end_matches(" [auto]").to_string();
+    store::append_jsonl(&ws.gates(), &Gate { summary, data, ts: now(), ..g })
 }
 
 pub fn decide(ws: &Ws, g: &Gate, status: GateStatus, data: Value) -> Result<()> {
@@ -229,25 +263,51 @@ pub fn gate_list(ws: &Ws, all: bool) -> Result<()> {
     Ok(())
 }
 
+/// Checks every approval path runs before an approval is accepted (or held for its undo
+/// window): the app, Slack, `hk gate approve`. G09: a kickoff gate needs its must-confirm
+/// fields confirmed through the app's form or `hk new`.
+pub fn approval_precheck(ws: &Ws, g: &Gate) -> Result<()> {
+    if g.kind == "kickoff" {
+        crate::kickoff::confirmation_ok(ws)?;
+    }
+    Ok(())
+}
+
 pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
     let gs = gates(ws)?;
     let g = gs.get(id).with_context(|| format!("no gate {id}"))?.clone();
     if g.status != GateStatus::Open {
         bail!("gate {id} is already {:?}", g.status);
     }
+    if approve {
+        if let Err(e) = approval_precheck(ws, &g) {
+            event(ws, "approval_refused", json!({"gate": id, "kind": g.kind, "why": format!("{e:#}")}))?;
+            return Err(e);
+        }
+    }
     if !approve {
         decide(ws, &g, GateStatus::Rejected, g.data.clone())?;
         crate::research::lane::on_gate_rejected(ws, &g)?;
+        if g.kind == "submit" {
+            crate::package::reject_gate(ws, &g)?;
+        }
         println!("rejected {id}");
         return Ok(());
     }
     match g.kind.as_str() {
         "mission" => {
+            // G33: the decision first, `approved` last (a crash in between leaves the loop off).
+            decide(ws, &g, GateStatus::Approved, g.data.clone())?;
             let mut c = load_comp(ws)?;
             c.approved = true;
             store::save_json(&ws.comp_json(), &c)?;
-            decide(ws, &g, GateStatus::Approved, g.data.clone())?;
             println!("mission approved. Next: `hk split {}`", ws.slug);
+        }
+        // A code-competition package (G03): approving lets the package job submit it.
+        "submit" if g.data.get("kind").and_then(|k| k.as_str()) == Some("package") => {
+            crate::package::approve_gate(ws, &g)?;
+            decide(ws, &g, GateStatus::Approved, g.data.clone())?;
+            println!("package submission {id} approved: the package job submits it on its next step");
         }
         "submit" => {
             let r = do_submit(ws, &g, "user").await;
@@ -255,6 +315,7 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
                 Ok(data) => {
                     decide(ws, &g, GateStatus::Approved, data)?;
                 }
+                Err(e) if is_refused(&e) => return Err(e),
                 Err(e) => {
                     event(ws, "submit_failed", json!({"gate": id, "error": e.to_string()}))?;
                     return Err(e);
@@ -275,10 +336,13 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
         "audit_review" => decide(ws, &g, GateStatus::Approved, g.data.clone())?,
         // Kickoff (hk new): approving writes the directions and seed ideas and approves the contract.
         "kickoff" => {
+            // G33: directions, ideas and state first, then the decision, `approved` last. Each
+            // step is idempotent; a crash in between is finished by `kickoff::recover`.
             let applied = crate::kickoff::apply_approval(ws).await?;
             let mut data = g.data.clone();
             data["applied"] = json!(applied);
             decide(ws, &g, GateStatus::Approved, data)?;
+            crate::kickoff::mark_approved(ws)?;
             println!("kickoff approved{}", if applied.is_empty() { String::new() } else { format!(":\n{applied}") });
         }
         // docs/mechanics.md §3: approving starts a new split epoch once the lanes drain.
@@ -298,6 +362,58 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
 }
 
 // ---------- submissions (LB probes) ----------
+
+/// A submission the kill switch refused (G10). Recorded as `submit_refused`, never counted as
+/// a failure.
+#[derive(Debug)]
+pub struct SubmitRefused(pub String);
+
+impl std::fmt::Display for SubmitRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "submission refused: {}", self.0)
+    }
+}
+
+impl std::error::Error for SubmitRefused {}
+
+pub fn is_refused(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<SubmitRefused>().is_some())
+}
+
+/// The code-level kill switch (G10): `HK_NO_SUBMIT` set and non-empty, or `$HK_HOME/no_submit`.
+#[cfg(test)]
+thread_local! {
+    /// Tests: the kill switch for this thread only (HK_NO_SUBMIT is process-wide).
+    pub static NO_SUBMIT_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn submit_disabled() -> Option<String> {
+    #[cfg(test)]
+    if NO_SUBMIT_TEST.with(|c| c.get()) {
+        return Some("HK_NO_SUBMIT is set (test)".into());
+    }
+    submit_disabled_in(&crate::paths::hk_home(), std::env::var("HK_NO_SUBMIT").ok().as_deref())
+}
+
+/// Pure but for the file check: the kill switch from an env value and a harness home.
+pub fn submit_disabled_in(home: &std::path::Path, env: Option<&str>) -> Option<String> {
+    if env.map(|v| !v.is_empty() && v != "0").unwrap_or(false) {
+        return Some("HK_NO_SUBMIT is set".into());
+    }
+    let f = home.join("no_submit");
+    f.exists().then(|| format!("{} exists", f.display()))
+}
+
+/// Every submit path calls this right before talking to Kaggle (file submits, finals, the
+/// package job, probes). Refusals are recorded in events.jsonl.
+pub fn submit_guard(ws: &Ws, what: &str, gate: &str) -> Result<()> {
+    if let Some(why) = submit_disabled() {
+        event(ws, "submit_refused", json!({"what": what, "gate": gate, "why": why}))?;
+        println!("{what}: not submitted ({why})");
+        return Err(SubmitRefused(why).into());
+    }
+    Ok(())
+}
 
 fn submission_file(ws: &Ws, exp: &str) -> std::path::PathBuf {
     ws.jobs_dir().join(exp).join("full").join("out").join("submission.csv")
@@ -319,6 +435,24 @@ fn harness_submissions_today(ws: &Ws) -> Result<usize> {
     let rows: Vec<Gate> = store::read_jsonl(&ws.gates())?;
     let n_gates = rows.iter().filter(|g| g.kind == "submit" && g.status == GateStatus::Approved && g.ts.date_naive() == today).count();
     Ok(n_log.max(n_gates))
+}
+
+/// Automatic LB probes submitted today (submit gates approved `via: auto`).
+pub fn auto_probes_today(ws: &Ws) -> Result<usize> {
+    let today = now().date_naive();
+    let rows: Vec<Gate> = store::read_jsonl(&ws.gates())?;
+    let mut last: std::collections::BTreeMap<String, Gate> = Default::default();
+    for g in rows {
+        last.insert(g.id.clone(), g);
+    }
+    Ok(last.values().filter(|g| g.kind == "submit" && g.status == GateStatus::Approved && g.ts.date_naive() == today && g.data.get("via").and_then(|v| v.as_str()) == Some("auto")).count())
+}
+
+/// The per-day probe limit (`autonomy.max_probes_per_day`): Some(reason) when today's are used up.
+pub fn probe_limit_reached(ws: &Ws, comp: &Comp) -> Result<Option<String>> {
+    let Some(max) = comp.autonomy.max_probes_per_day else { return Ok(None) };
+    let n = auto_probes_today(ws)?;
+    Ok((n >= max as usize).then(|| format!("automatic probe limit: {n} of {max} today")))
 }
 
 /// Submissions Kaggle lists for today (counts ones made outside the harness too).
@@ -394,10 +528,13 @@ pub async fn auto_probe(ws: &Ws, exp: &str) -> Result<Probe> {
     let (summary, data) = submit_gate_data(ws, exp)?;
     let kg = Kaggle::new().ok();
     let used = used_today(ws, &comp, kg.as_ref()).await?;
-    let auto_ok = comp.autonomy.auto_lb_probe && budget_allows(comp.daily_submission_cap, comp.autonomy.submission_reserve, used, 1, true);
+    let limit = probe_limit_reached(ws, &comp)?;
+    let auto_ok = comp.autonomy.auto_lb_probe && limit.is_none() && budget_allows(comp.daily_submission_cap, comp.autonomy.submission_reserve, used, 1, true);
     if !auto_ok {
         let why = if !comp.autonomy.auto_lb_probe {
             "automatic LB probes are off".to_string()
+        } else if let Some(l) = limit {
+            l
         } else {
             format!("daily budget: {used} used of {} (reserve {})", comp.daily_submission_cap, comp.autonomy.submission_reserve)
         };
@@ -415,8 +552,13 @@ pub async fn auto_probe(ws: &Ws, exp: &str) -> Result<Probe> {
             decide(ws, &g, GateStatus::Approved, out)?;
             Ok(Probe::Submitted { gate: id, lb })
         }
+        Err(e) if is_refused(&e) => {
+            hand_to_user(ws, &id, &format!("{e:#}"))?;
+            Ok(Probe::Gate { gate: id, why: format!("{e:#}") })
+        }
         Err(e) => {
             event(ws, "submit_failed", json!({"gate": id, "via": "auto", "error": format!("{e:#}")}))?;
+            hand_to_user(ws, &id, &format!("automatic submit failed: {e:#}"))?;
             Ok(Probe::Gate { gate: id, why: format!("automatic submit failed: {e:#}") })
         }
     }
@@ -451,6 +593,7 @@ async fn do_submit(ws: &Ws, g: &Gate, via: &str) -> Result<Value> {
             bail!("LB probes are blocked until the bank is re-verified after a data change ({})", d.reason);
         }
     }
+    submit_guard(ws, &format!("LB probe {exp}"), &g.id)?;
     let kg = Kaggle::new()?;
     let used = used_today(ws, &comp, Some(&kg)).await?;
     if !budget_allows(comp.daily_submission_cap, reserve_for(&comp), used, 1, via == "auto") {
@@ -515,9 +658,10 @@ pub async fn auto_probe_objective(ws: &Ws) -> Result<Probe> {
         crate::objective::ProbeOutcome::Nothing(why) => bail!("{why}"),
     };
     let used = used_today(ws, &comp, Some(&kg)).await?;
-    let auto_ok = calibrated && comp.autonomy.auto_lb_probe && budget_allows(comp.daily_submission_cap, reserve_for(&comp), used, 1, true);
+    let limit = probe_limit_reached(ws, &comp)?;
+    let auto_ok = calibrated && comp.autonomy.auto_lb_probe && limit.is_none() && budget_allows(comp.daily_submission_cap, reserve_for(&comp), used, 1, true);
     if !auto_ok {
-        let why = if !calibrated { "the first probe is an LB calibration probe and needs your go-ahead".to_string() } else if !comp.autonomy.auto_lb_probe { "automatic LB probes are off".into() } else { format!("daily budget: {used} used of {} (reserve {})", comp.daily_submission_cap, reserve_for(&comp)) };
+        let why = if !calibrated { "the first probe is an LB calibration probe and needs your go-ahead".to_string() } else if !comp.autonomy.auto_lb_probe { "automatic LB probes are off".into() } else if let Some(l) = limit { l } else { format!("daily budget: {used} used of {} (reserve {})", comp.daily_submission_cap, reserve_for(&comp)) };
         return Ok(Probe::Gate { gate, why });
     }
     let g = gates(ws)?.get(&gate).cloned().context("gate vanished")?;
@@ -528,6 +672,7 @@ pub async fn auto_probe_objective(ws: &Ws) -> Result<Probe> {
             decide(ws, &g, GateStatus::Approved, out)?;
             Ok(Probe::Submitted { gate, lb })
         }
+        Err(e) if is_refused(&e) => Ok(Probe::Gate { gate, why: format!("{e:#}") }),
         Err(e) => {
             event(ws, "submit_failed", json!({"gate": gate, "via": "auto", "error": format!("{e:#}")}))?;
             Ok(Probe::Gate { gate, why: format!("automatic submit failed: {e:#}") })
@@ -540,18 +685,29 @@ pub async fn auto_probe_objective(ws: &Ws) -> Result<Probe> {
 pub async fn submit_finals(ws: &Ws, g: &Gate, via: &str) -> Result<Value> {
     let comp = load_comp(ws)?;
     let picks: Vec<String> = g.data.get("picks").and_then(|p| serde_json::from_value(p.clone()).ok()).context("final_pick gate without picks")?;
+    if now() >= crate::daemon::final_deadline(&comp).unwrap_or_else(|| now() + chrono::Duration::days(1)) {
+        bail!("the final deadline has passed: nothing is submitted");
+    }
     // Code competitions: the finals are code submissions that already scored; nothing to upload.
+    // Unscored picks are packaged now (your approval of this gate is the approval of those
+    // package submissions); select them on Kaggle once they scored.
     if comp.code.is_some() {
         let scored = crate::package::scored_exps(ws);
-        let missing: Vec<&String> = picks.iter().filter(|p| !scored.contains(p)).collect();
+        let missing: Vec<String> = picks.iter().filter(|p| !scored.contains(p)).cloned().collect();
         if !missing.is_empty() {
-            bail!("final picks must be scored code submissions; not scored yet: {}", missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
+            submit_guard(ws, "final picks (packages)", &g.id)?;
+            let started = crate::package::start_finals(ws, &comp, &missing, &g.id)?;
+            event(ws, "finals_packaging", json!({"picks": picks, "packaging": missing, "started": started, "gate": g.id}))?;
+            let body = format!("Packaging {} as code submissions (approved in {}). Once they score, tick {} as your finals at https://www.kaggle.com/competitions/{}/submissions.", missing.join(", "), g.id, picks.join(" and "), comp.competition);
+            notify_level(crate::slackfmt::Level::Ping, &format!("hk {}: final picks are being packaged", ws.slug), &body);
+            return Ok(json!({"picks": picks, "packaging": missing, "via": via, "user_must_select": true}));
         }
         let body = format!("ACTION NEEDED: open https://www.kaggle.com/competitions/{}/submissions and tick the code submissions of {} as your 2 finals (their messages start with \"hk <exp>\").", comp.competition, picks.join(" and "));
         event(ws, "finals_ready", json!({"picks": picks, "submitted": [], "via": via, "code": true}))?;
         notify_level(crate::slackfmt::Level::Ping, &format!("hk {}: select your final submissions on Kaggle", ws.slug), &body);
         return Ok(json!({"picks": picks, "submitted": [], "via": via, "user_must_select": true}));
     }
+    submit_guard(ws, "final picks", &g.id)?;
     let kg = Kaggle::new()?;
     let tag = |e: &str| format!("hk {} {e} final-pick", ws.slug);
     let subs = kg.submissions(&comp.competition).await.unwrap_or_default();
@@ -594,7 +750,7 @@ pub async fn entry_check(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<()> {
     match kg.submissions(&comp.competition).await {
         Ok(_) => {
             st.entry_ok = Some(now());
-            store::save_json(&ws.state_json(), &st)?;
+            crate::context::save_state(&ws, &st)?;
             event(ws, "entry_ok", json!({}))
         }
         Err(e) if crate::kjobs::is_not_entered(&format!("{e:#}")) => {
@@ -623,7 +779,7 @@ pub fn record_lb(ws: &Ws, exp: &str, holdout: Option<f64>, lb: f64) -> Result<()
             c.lb = Some(lb);
         }
     }
-    store::save_json(&ws.state_json(), &st)?;
+    crate::context::save_state(&ws, &st)?;
     event(ws, "lb_score", json!({"exp": exp, "holdout": holdout, "lb": lb}))?;
     fire(ws, &Happening::LbScore { exp: exp.into(), holdout, lb });
     println!("{exp}: LB {lb:.5}{}", holdout.map(|h| format!(" (holdout {h:.5})")).unwrap_or_default());
@@ -663,7 +819,7 @@ pub async fn frontier(ws: &Ws) -> Result<()> {
     let mut st = context::load_state(ws)?;
     st.frontier.top3_lb = top.get(2).or(top.last()).copied();
     st.frontier.updated = Some(now());
-    store::save_json(&ws.state_json(), &st)?;
+    crate::context::save_state(&ws, &st)?;
     event(ws, "frontier", json!({"top": top}))?;
     println!("frontier: top-3 LB {:?}", top);
     Ok(())
@@ -749,6 +905,10 @@ pub fn notify_level(level: crate::slackfmt::Level, title: &str, body: &str) {
     let Some(sound) = crate::api::notifyset::desktop_plan(level, title) else {
         return;
     };
+    // Tests never pop desktop notifications on the developer's screen.
+    if cfg!(test) {
+        return;
+    }
     let hint = if sound == hk_proto::NotifySound::Off { "--hint=boolean:suppress-sound:true" } else { "--hint=string:sound-name:message-new-instant" };
     let _ = std::process::Command::new("notify-send")
         .arg("--app-name=hk")
@@ -770,11 +930,39 @@ pub fn apply_plan_diff(ws: &Ws, g: &Gate, via: &str) -> Result<()> {
     Ok(())
 }
 
+/// G05: manual runs (`hk step|run|rerun|reconcile|strategist|audit|split`, `act.*`) refuse a
+/// paused competition unless forced.
+pub fn refuse_if_paused(ws: &Ws, force: bool) -> Result<()> {
+    if force {
+        return Ok(());
+    }
+    let st = context::load_state(ws)?;
+    if st.paused {
+        bail!("{} is paused ({}): resume it first, or pass --force / force: true", ws.slug, st.pause_reason.as_deref().unwrap_or("user"));
+    }
+    Ok(())
+}
+
+/// Pause or resume by the user (CLI, app, Slack). A user's pause is never undone by the login
+/// watcher (G04): the slug leaves `auth_paused.json` and the reason becomes "user".
 pub fn set_paused(ws: &Ws, paused: bool) -> Result<()> {
-    let mut st = context::load_state(ws)?;
-    st.paused = paused;
-    store::save_json(&ws.state_json(), &st)?;
-    event(ws, if paused { "paused" } else { "resumed" }, json!({}))
+    set_paused_for(ws, paused, "user")
+}
+
+/// Pause/resume with a reason ("user" | "auth" | "overage"). Only a "user" call clears an auth
+/// pause record; an "auth" resume is refused when the pause is not an auth pause.
+pub fn set_paused_for(ws: &Ws, paused: bool, reason: &str) -> Result<()> {
+    if !paused && reason != "user" {
+        let st = context::load_state(ws)?;
+        if st.paused && st.pause_reason.as_deref() != Some(reason) {
+            bail!("{} is paused for '{}', not '{reason}': only the user resumes it", ws.slug, st.pause_reason.as_deref().unwrap_or("user"));
+        }
+    }
+    context::set_pause(ws, paused, Some(reason))?;
+    if reason == "user" {
+        crate::serve::forget_auth_pause(ws);
+    }
+    event(ws, if paused { "paused" } else { "resumed" }, json!({"reason": reason}))
 }
 
 pub fn ideas_print(ws: &Ws, all: bool) -> Result<()> {

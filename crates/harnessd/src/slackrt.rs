@@ -139,9 +139,21 @@ impl Rt {
                 if !approve {
                     self.grace.lock().unwrap().cancel(slug, &gate);
                 }
-                let (me, slug, to) = (self.clone(), slug.to_string(), ReplyTo::Url(url, false));
+                // A tap on the `/hk gates` list (an ephemeral reply) replaces that list with a
+                // fresh one led by what happened, so a decided gate keeps no live buttons. A tap on
+                // a gate message is answered separately (the message itself is edited in place).
+                let from_list = p.pointer("/container/is_ephemeral").and_then(|b| b.as_bool()).unwrap_or(false);
+                let (me, slug, to) = (self.clone(), slug.to_string(), ReplyTo::Url(url, from_list));
                 self.spawn(Box::pin(async move {
-                    let out = slackcmd::decide(&me.client.home, &slug, &gate, approve, "via button").await;
+                    let mut out = slackcmd::decide(&me.client.home, &slug, &gate, approve, "via button").await;
+                    if from_list {
+                        let note = match (&out.reply, &out.receipt) {
+                            (Some(r), _) => r.text.clone(),
+                            (None, Some(m)) => m.head.clone(),
+                            (None, None) => format!("{} *{slug}* {gate} {}", if approve { ":white_check_mark:" } else { ":x:" }, if approve { "approved" } else { "rejected" }),
+                        };
+                        out.reply = Some(slackcmd::gates_with(&me.client.home, Some(&note)));
+                    }
                     me.deliver(out, to).await;
                 }));
                 None
@@ -206,8 +218,15 @@ impl Rt {
         if g.status != GateStatus::Open {
             return;
         }
+        // G09: an approval this path may not give (a kickoff with unconfirmed fields) is
+        // refused at once, with the reason posted, instead of after the undo window.
+        if approve && crate::ops::approval_precheck(&notify::ws_in(&self.client.home, &gm.slug), &g).is_err() {
+            self.decide_job(gm, approve);
+            return;
+        }
         if approve && slackfmt::irreversible(&g.kind) {
             if self.grace.lock().unwrap().add(&gm.slug, &gm.gate, &gm.ts, Instant::now()) {
+                let _ = crate::ops::event(&notify::ws_in(&self.client.home, &gm.slug), "decision_pending", serde_json::json!({"gate": gm.gate, "via": "via 👍"}));
                 let me = self.clone();
                 let until = chrono::Utc::now() + chrono::Duration::from_std(socket::GRACE).unwrap_or_default();
                 self.spawn(Box::pin(async move {
@@ -595,5 +614,26 @@ if [ -f "$D/$m.json" ]; then cat "$D/$m.json"; else echo '{"ok":true,"ts":"17000
         settle(&r).await;
         assert!(crate::context::load_state(&notify::ws_in(d, "titanic")).unwrap().paused);
         assert!(std::fs::read_to_string(d.join("stdin.log")).unwrap().contains("paused by you"));
+    }
+
+    /// A tap on the `/hk gates` list replaces that list: the decided gate and its buttons go,
+    /// a note says what happened, the other gates keep theirs.
+    #[tokio::test]
+    async fn list_buttons_refresh_the_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let r = rt(d);
+        let a = mk_gate(d, "ping");
+        let b = mk_gate(d, "ping");
+        let click = json!({"type": "block_actions", "user": {"id": "U1"}, "team": {"id": "T1"}, "api_app_id": "A1", "container": {"type": "message", "is_ephemeral": true}, "response_url": "https://hooks.slack.com/actions/list", "actions": [{"action_id": "gate_approve", "value": format!("titanic {}", a.gate)}]});
+        r.envelope(env("interactive", click, "L1")).await;
+        settle(&r).await;
+        assert_eq!(notify::gate_now(d, "titanic", &a.gate).unwrap().status, GateStatus::Approved);
+        let stdin = std::fs::read_to_string(d.join("stdin.log")).unwrap();
+        let text = stdin.lines().filter(|l| l.contains("replace_original")).last().unwrap().to_string();
+        assert!(text.contains("replace_original") && text.contains(":true,\\\"response_type"), "the list is replaced, not answered below: {text}");
+        assert!(text.contains(&format!("{} approved", a.gate)), "{text}");
+        assert!(!text.contains(&format!("Approve {}", a.gate)), "no live button for the decided gate: {text}");
+        assert!(text.contains(&format!("Approve {}", b.gate)), "the other gate keeps its buttons: {text}");
     }
 }

@@ -70,6 +70,38 @@ struct Out {
     outbox: Outbox,
     /// Gate pings waiting to settle: (when, slug, gate).
     delayed: Vec<(Instant, String, String)>,
+    /// Non-urgent posts held while the app is in use (G47).
+    away: Vec<slackout::Item>,
+}
+
+static AWAY_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Posts held for the away window (G47), for `app.presence`.
+pub fn away_held() -> usize {
+    AWAY_N.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// At most this many held posts; more are folded per competition into one (G36).
+const AWAY_CAP: usize = 100;
+
+/// Send with 3 tries (2 s, then 8 s apart); a message that still fails is logged and dropped.
+async fn send_retry(c: &Client, m: &Msg) {
+    let mut last = None;
+    for (i, wait) in [0u64, 2, 8].into_iter().enumerate() {
+        if wait > 0 {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+        }
+        match slackout::send(c, m).await {
+            Ok(_) => return,
+            Err(e) => {
+                eprintln!("[slack] send (try {}): {e:#}", i + 1);
+                last = Some(e);
+            }
+        }
+    }
+    if let Some(e) = last {
+        crate::serve::log("WARN", m.slug.as_deref(), &format!("slack message dropped after 3 tries: {e:#}"));
+    }
 }
 
 impl Out {
@@ -90,11 +122,31 @@ impl Out {
         for (slug, gate) in ready {
             post_gate(&c, &slug, &gate).await;
         }
+        // G47: while the app is in use, non-urgent posts wait for the away window.
+        let hold = crate::presence::holding();
         for m in self.outbox.take_due(chrono::Utc::now(), quiet, force) {
-            if let Err(e) = slackout::send(&c, &m).await {
-                eprintln!("[slack] send: {e:#}");
+            if hold && !force && !crate::presence::urgent(&m) {
+                self.away.push(slackout::Item { at: chrono::Utc::now(), msg: m });
+                continue;
+            }
+            send_retry(&c, &m).await;
+        }
+        if self.away.len() > AWAY_CAP {
+            self.away = slackout::fold(std::mem::take(&mut self.away));
+        }
+        if !self.away.is_empty() && (force || (!hold && !quiet)) {
+            let items = crate::presence::unread(std::mem::take(&mut self.away), crate::api::meta::seen_at);
+            if force {
+                if let Err(e) = slackout::spool(&c.home, &items) {
+                    eprintln!("[slack] spool: {e:#}");
+                }
+            } else {
+                for m in slackout::fold(items).into_iter().map(|i| i.msg) {
+                    send_retry(&c, &m).await;
+                }
             }
         }
+        AWAY_N.store(self.away.len(), std::sync::atomic::Ordering::SeqCst);
         if force && self.outbox.len() > 0 {
             if let Err(e) = slackout::spool(&c.home, &self.outbox.take_all()) {
                 eprintln!("[slack] spool: {e:#}");
@@ -145,7 +197,7 @@ async fn worker(mut rx: mpsc::UnboundedReceiver<WMsg>) {
                 }
             }
             _ = tick.tick() => {
-                if out.outbox.len() > 0 || !out.delayed.is_empty() || (slackout::has_held(&crate::paths::hk_home()) && !notify::quiet_now()) {
+                if out.outbox.len() > 0 || !out.delayed.is_empty() || !out.away.is_empty() || (slackout::has_held(&crate::paths::hk_home()) && !notify::quiet_now()) {
                     out.deliver(false).await;
                 }
             }

@@ -134,7 +134,11 @@ fn meters<'a>(app: &'a App, compact: bool) -> El<'a> {
     };
     let mut col = column![].spacing(8);
     match app.r.status(&Key::LimitsStatus) {
-        Status::Failed(e) => col = col.push(small(tk, format!("limits.status: {e}")).color(tk.red)),
+        st @ Status::Failed(..) => {
+            if let Some(l) = super::ledger_view::status_line(tk, st, "the worker scopes") {
+                col = col.push(l);
+            }
+        }
         _ if cur.is_none() => col = col.push(small(tk, "Reading the worker scopes…")),
         _ if list.is_empty() => {
             col = col.push(small(
@@ -1103,7 +1107,7 @@ fn research_payoff(app: &App) -> El<'_> {
     };
     match app.sx.store.r_report(&slug) {
         Some(rp) => crate::screens::ideas::payoff_view(app, rp),
-        None => small(tk, app.sx.store.error(&crate::screens::data::DKey::RReport(slug)).map(|e| format!("Could not read the payoff report: {e}")).unwrap_or_else(|| "Loading…".into())).into(),
+        None => crate::screens::read_line(app, &crate::screens::data::DKey::RReport(slug), "the payoff report", "Loading…"),
     }
 }
 

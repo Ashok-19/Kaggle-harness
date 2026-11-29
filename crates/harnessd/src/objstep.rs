@@ -179,9 +179,14 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: Strin
         };
         meta.usage.add(&wo.usage);
         if let Some(rl) = &wo.rate_limit {
-            let mut st = crate::context::load_state(ws)?;
-            st.last_rate = Some(rl.clone());
-            store::save_json(&ws.state_json(), &st)?;
+            crate::context::update_state(ws, |st| st.last_rate = Some(rl.clone()))?;
+        }
+        // G23: the usage limit (or an overage stop) ended the call: not the idea's fault. The
+        // error path requeues the idea without a ledger row; the governor waits for the reset.
+        if wo.usage_limited {
+            ops::event(ws, "worker_usage_limited", json!({"exp": exp, "overage": wo.overage, "subtype": wo.subtype}))?;
+            step::save_meta_pub(ws, meta)?;
+            anyhow::bail!("{exp}: stopped by the Claude usage limit ({}); the idea is requeued", wo.subtype);
         }
         if let Some(v) = &wo.init_violation {
             ops::event(ws, "init_violation", json!({"exp": exp, "violation": v}))?;
@@ -660,7 +665,7 @@ fn finish(ws: &Ws, comp: &Comp, meta: &ExpMeta, docs: &[VerifyDoc]) -> Result<(L
     } else {
         st.stall += 1;
     }
-    store::save_json(&ws.state_json(), &st)?;
+    crate::context::save_state(&ws, &st)?;
     let card = json!({
         "exp": exp, "idea": meta.idea, "idea_id": meta.idea_id, "parent": meta.parent, "task": task,
         "status": "scored", "overall_with_best": score, "overall_now": overall_now,

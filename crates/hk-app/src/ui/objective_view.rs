@@ -149,13 +149,13 @@ pub fn pane(app: &App) -> El<'_> {
                             tip(
                                 tk,
                                 button(
-                                    mono(tk, x.sha256.chars().take(10).collect::<String>())
+                                    mono(tk, crate::fmt::mid_hash(&x.sha256))
                                         .size(tk.label)
                                 )
                                 .padding(0)
                                 .style(theme::ghost(tk, false))
                                 .on_press(Msg::Copy(x.sha256.clone())),
-                                "Copy the sha256".into(),
+                                format!("{} · click to copy", x.sha256),
                                 iced::widget::tooltip::Position::Bottom
                             ),
                             num(tk, fmt::score(x.cost_score, prec))
@@ -274,7 +274,27 @@ pub fn pane(app: &App) -> El<'_> {
                     tk,
                     "Ingest",
                     can.then(|| r(RMsg::ObjOp(m::OBJECTIVE_INGEST, None)))
-                )
+                ),
+                tip(
+                    tk,
+                    secondary_btn(
+                        tk,
+                        "Collect",
+                        can.then(|| r(RMsg::ObjOp(m::OBJECTIVE_INGEST_COLLECT, None)))
+                    ),
+                    "Collect the ingest kernels that finished on Kaggle".into(),
+                    iced::widget::tooltip::Position::Top
+                ),
+                tip(
+                    tk,
+                    secondary_btn(
+                        tk,
+                        "Mirror data",
+                        can.then(|| r(RMsg::ObjOp(m::OBJECTIVE_MIRROR, None)))
+                    ),
+                    "Download the competition data again and check it for drift (reads only)".into(),
+                    iced::widget::tooltip::Position::Top
+                ),
             ]
             .spacing(8)
             .align_y(Alignment::Center),

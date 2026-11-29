@@ -1000,6 +1000,10 @@ impl Kaggle {
     }
 
     pub async fn submit(&self, competition: &str, file: &Path, message: &str) -> Result<()> {
+        // Last line of the kill switch (G10); ops::submit_guard records it first.
+        if let Some(why) = crate::ops::submit_disabled() {
+            return Err(crate::ops::SubmitRefused(why).into());
+        }
         // Kaggle rejects CreateSubmission (HTTP 400) for files not named like the expected
         // submission (seen live: a content-hash-named zip). Stage it as `submission.<ext>`.
         let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("csv");
@@ -1029,6 +1033,9 @@ impl Kaggle {
     /// Code competitions: submit a kernel version's output file (`-k user/slug -v N -f file`).
     /// Never `--wait`: the harness polls `competitions submissions` itself.
     pub async fn submit_code(&self, competition: &str, kref: &str, version: u32, file: &str, message: &str) -> Result<()> {
+        if let Some(why) = crate::ops::submit_disabled() {
+            return Err(crate::ops::SubmitRefused(why).into());
+        }
         let args = crate::package::submit_args(competition, kref, version, file, message);
         let argv: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         let out = self.exec_with(&argv, Duration::from_secs(300), Retry::SafeOnly).await?;

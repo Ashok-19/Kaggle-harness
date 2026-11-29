@@ -79,6 +79,30 @@ struct State {
     /// Bench autoscroll direction.
     dir: f32,
     rows_seen: usize,
+    /// The widths last drawn (numeric columns widened so no number is cut): hit tests use them.
+    drawn: std::cell::RefCell<Vec<f32>>,
+    /// The hovered cell (row index in view, column) and since when: a cut cell shows its full
+    /// text after the tooltip delay.
+    cell: Option<(usize, usize, std::time::Instant)>,
+}
+
+/// Rough advance widths (no shaping in the hot path): tabular digits, proportional text. The
+/// text estimate errs wide, so an ellipsis is never itself clipped.
+fn est_w(s: &str, size: f32, num: bool) -> f32 {
+    s.chars().count() as f32 * size * if num { 0.62 } else { 0.6 }
+}
+
+/// One line that fits `w`: the text, or a prefix and "…" (true: it was cut). Numbers are never
+/// cut (their column widens instead).
+pub fn fit_cell(s: &str, w: f32, size: f32) -> (String, bool) {
+    let avail = w - 2.0 * PAD;
+    if est_w(s, size, false) <= avail {
+        return (s.to_string(), false);
+    }
+    let per = size * 0.6;
+    let n = ((avail / per).floor() as usize).max(1);
+    let cut: String = s.chars().take(n.saturating_sub(1)).collect();
+    (format!("{}…", cut.trim_end()), true)
 }
 
 fn quad(r: &mut impl iced::advanced::Renderer, b: Rectangle, c: Color, radius: f32) {
@@ -96,6 +120,44 @@ fn quad(r: &mut impl iced::advanced::Renderer, b: Rectangle, c: Color, radius: f
 }
 
 impl LedgerTable<'_> {
+    /// The widths in use: the last drawn ones (numbers widened), else the view's.
+    fn widths(&self, st: &State) -> Vec<f32> {
+        let d = st.drawn.borrow();
+        if d.len() == self.view.columns.len() {
+            d.clone()
+        } else {
+            self.view.columns.iter().map(|k| self.view.width(k)).collect()
+        }
+    }
+
+    /// The column at x (from the table's left edge) and whether x is on its right edge.
+    fn hit(&self, st: &State, x: f32) -> Option<(usize, bool)> {
+        let mut left = 0.0;
+        for (i, w) in self.widths(st).into_iter().enumerate() {
+            if x >= left && x < left + w + 4.0 {
+                let edge = (x - (left + w)).abs() <= 4.0;
+                if x < left + w - 4.0 || edge {
+                    return Some((i, edge));
+                }
+            }
+            left += w;
+        }
+        None
+    }
+
+    /// The text of a body cell and whether it is cut at its column's width.
+    fn cell_text(&self, st: &State, row_i: usize, ci: usize) -> Option<(String, String, bool)> {
+        let key = self.view.columns.get(ci)?;
+        let row = &self.table.rows[*self.vis.get(row_i)? as usize];
+        let s = self.table.cell(row, key, self.prec, self.now);
+        if ledger::col(key).map(|c| c.kind) == Some(Kind::Num) {
+            return Some((s.clone(), s, false));
+        }
+        let w = self.widths(st).get(ci).copied().unwrap_or(80.0);
+        let (shown, cut) = fit_cell(&s, w, self.tk.small);
+        Some((s, shown, cut))
+    }
+
     fn content_h(&self) -> f32 {
         self.vis.len() as f32 * ROW_H
     }
@@ -104,8 +166,9 @@ impl LedgerTable<'_> {
         (self.content_h() - (b.height - HEAD_H)).max(0.0)
     }
 
-    fn max_x(&self, b: Rectangle) -> f32 {
-        (self.view.total_width() + 2.0 * PAD - (b.width - BAR)).max(0.0)
+    fn max_x(&self, b: Rectangle, st: &State) -> f32 {
+        let total: f32 = self.widths(st).iter().sum();
+        (total + 2.0 * PAD - (b.width - BAR)).max(0.0)
     }
 
     fn bar_rects(&self, b: Rectangle, y: f32) -> Option<(Rectangle, Rectangle)> {
@@ -201,7 +264,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for LedgerTable<'_> {
                 };
                 let (ox, oy) = (st.x, st.y);
                 st.y = (st.y + dy).clamp(0.0, self.max_y(b));
-                st.x = (st.x + dx).clamp(0.0, self.max_x(b));
+                st.x = (st.x + dx).clamp(0.0, self.max_x(b, st));
                 if (ox, oy) != (st.x, st.y) {
                     // The hovered row moves under a still cursor.
                     st.hover = cursor.position().and_then(|p| self.row_at(b, st, p));
@@ -234,8 +297,24 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for LedgerTable<'_> {
                     st.hover = h;
                     shell.request_redraw();
                 }
+                // The hovered cell: a cut one shows its full text after the tooltip delay (the
+                // app's TipArm wakes once; no frames meanwhile).
+                let c = h.and_then(|i| self.hit(st, position.x - b.x - PAD + st.x).map(|(ci, _)| (i, ci)));
+                if c != st.cell.map(|(i, ci, _)| (i, ci)) {
+                    let was = st.cell.is_some_and(|(i, ci, _)| self.cell_text(st, i, ci).is_some_and(|t| t.2));
+                    st.cell = c.map(|(i, ci)| (i, ci, std::time::Instant::now()));
+                    if let Some((i, ci)) = c {
+                        if self.cell_text(st, i, ci).is_some_and(|t| t.2) {
+                            shell.publish(Msg::TipArm);
+                        }
+                    }
+                    if was {
+                        shell.request_redraw();
+                    }
+                }
             }
             Event::Mouse(mouse::Event::CursorLeft) => {
+                st.cell = None;
                 if st.hover.take().is_some() {
                     shell.request_redraw();
                 }
@@ -261,10 +340,10 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for LedgerTable<'_> {
                 }
                 if p.y < b.y + HEAD_H {
                     let x = p.x - b.x - PAD + st.x;
-                    if let Some((ci, edge)) = self.view.hit_col(x) {
+                    if let Some((ci, edge)) = self.hit(st, x) {
                         let key = &self.view.columns[ci];
                         if edge {
-                            let w = self.view.width(key);
+                            let w = self.widths(st).get(ci).copied().unwrap_or_else(|| self.view.width(key));
                             st.resize = Some((ci, p.x, w, w));
                         } else {
                             shell.publish(Msg::R(RMsg::Sort(key.clone())));
@@ -334,7 +413,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for LedgerTable<'_> {
             return mouse::Interaction::default();
         };
         if p.y < b.y + HEAD_H {
-            return match self.view.hit_col(p.x - b.x - PAD + st.x) {
+            return match self.hit(st, p.x - b.x - PAD + st.x) {
                 Some((_, true)) => mouse::Interaction::ResizingHorizontally,
                 Some(_) => mouse::Interaction::Pointer,
                 None => mouse::Interaction::default(),
@@ -361,24 +440,35 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for LedgerTable<'_> {
         let b = layout.bounds();
         let tk = &self.tk;
         let y = st.y.min(self.max_y(b));
-        let x0 = b.x + PAD - st.x.min(self.max_x(b));
-        // Widths, with a live resize applied.
-        let widths: Vec<f32> = self
-            .view
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, k)| match st.resize {
-                Some((ci, _, _, w)) if ci == i => w,
-                _ => self.view.width(k),
-            })
-            .collect();
         let kinds: Vec<Kind> = self
             .view
             .columns
             .iter()
             .map(|k| ledger::col(k).map(|c| c.kind).unwrap_or(Kind::Text))
             .collect();
+        // Widths, with a live resize applied; a numeric column is at least as wide as the
+        // widest number in view (numbers are never cut).
+        let first_row = (y / ROW_H).floor() as usize;
+        let in_view = (((b.height - HEAD_H) / ROW_H).ceil() as usize + 1).min(self.vis.len().saturating_sub(first_row));
+        let widths: Vec<f32> = self
+            .view
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let w = match st.resize {
+                    Some((ci, _, _, w)) if ci == i => w,
+                    _ => self.view.width(k),
+                };
+                if kinds[i] != Kind::Num {
+                    return w;
+                }
+                let need = (first_row..first_row + in_view).map(|ri| est_w(&self.table.cell(&self.table.rows[self.vis[ri] as usize], k, self.prec, self.now), tk.small, true)).fold(0.0f32, f32::max);
+                w.max((need + 2.0 * PAD).ceil())
+            })
+            .collect();
+        *st.drawn.borrow_mut() = widths.clone();
+        let x0 = b.x + PAD - st.x.min(self.max_x(b, st));
         let size = Pixels(tk.small);
         let cell = |content: String, font: iced::Font, _w: f32, right: bool| Text {
             content,
@@ -423,7 +513,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for LedgerTable<'_> {
                     }
                     quad(
                         r,
-                        Rectangle::new(Point::new(body.x, ry + ROW_H - 1.0), Size::new(body.width, 1.0)),
+                        Rectangle::new(Point::new(body.x, ry + ROW_H - tk.hair), Size::new(body.width, tk.hair)),
                         tk.hairline,
                         0.0,
                     );
@@ -488,6 +578,8 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for LedgerTable<'_> {
                                 Point::new(c0, ry),
                                 Size::new((c1 - c0).max(0.0), ROW_H),
                             );
+                            // One line, cut with an ellipsis; the full value in the hover tip.
+                            let s = if right { s } else { fit_cell(&s, w, tk.small).0 };
                             let txt = cell(s, font, w, right);
                             r.fill_text(txt, pos, color, clip);
                         }
@@ -501,7 +593,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for LedgerTable<'_> {
                 quad(r, head, tk.bg, 0.0);
                 quad(
                     r,
-                    Rectangle::new(Point::new(b.x, b.y + HEAD_H - 1.0), Size::new(b.width, 1.0)),
+                    Rectangle::new(Point::new(b.x, b.y + HEAD_H - tk.hair), Size::new(b.width, tk.hair)),
                     tk.hairline,
                     0.0,
                 );
@@ -568,6 +660,43 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for LedgerTable<'_> {
                         3.0,
                     );
                 }
+                // The full text of a cut cell, after the tooltip delay (popover style).
+                if let Some((ri, ci, since)) = st.cell {
+                    if since.elapsed() >= hk_ui::tip::DELAY {
+                        if let Some((full, _, true)) = self.cell_text(st, ri, ci) {
+                            let left: f32 = widths.iter().take(ci).sum();
+                            let maxw = 480.0f32;
+                            let tw = est_w(&full, tk.small, false).min(maxw);
+                            let lines = (est_w(&full, tk.small, false) / maxw).ceil().max(1.0);
+                            let h = lines * tk.small * 1.4 + 10.0;
+                            let ry = b.y + HEAD_H + (ri as f32 + 1.0) * ROW_H - y + 4.0;
+                            let ry = if ry + h > b.y + b.height { ry - ROW_H - h - 8.0 } else { ry };
+                            let bx = (x0 + left).clamp(b.x, (b.x + b.width - tw - 20.0).max(b.x));
+                            let rect = Rectangle::new(Point::new(bx, ry), Size::new(tw + 18.0, h));
+                            r.fill_quad(
+                                Quad {
+                                    bounds: rect,
+                                    border: Border { radius: 8.0.into(), width: tk.hair, color: tk.popover_line },
+                                    shadow: iced::Shadow { color: tk.shadow, offset: iced::Vector::new(0.0, 8.0), blur_radius: 24.0 },
+                                    ..Quad::default()
+                                },
+                                tk.popover,
+                            );
+                            let t = Text {
+                                content: full,
+                                bounds: Size::new(tw + 2.0, h),
+                                size: Pixels(tk.small),
+                                line_height: text::LineHeight::Relative(1.4),
+                                font: tk.ui,
+                                align_x: text::Alignment::Left,
+                                align_y: alignment::Vertical::Top,
+                                shaping: text::Shaping::Advanced,
+                                wrapping: text::Wrapping::Word,
+                            };
+                            r.fill_text(t, Point::new(rect.x + 9.0, rect.y + 5.0), tk.text, rect);
+                        }
+                    }
+                }
                 if self.vis.is_empty() {
                     let t = Text {
                         content: if self.table.is_empty() {
@@ -593,6 +722,22 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for LedgerTable<'_> {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cells_cut_with_an_ellipsis() {
+        let (s, cut) = fit_cell("short", 120.0, 13.0);
+        assert_eq!((s.as_str(), cut), ("short", false));
+        let long = "target encoding of the cabin deck with five folds and a smoothing prior";
+        let (s, cut) = fit_cell(long, 120.0, 13.0);
+        assert!(cut && s.ends_with('…'), "{s}");
+        assert!(est_w(&s, 13.0, false) <= 120.0 - 2.0 * PAD + 13.0 * 0.6, "fits its column: {s}");
+        assert!(long.starts_with(s.trim_end_matches('…')));
     }
 }
 

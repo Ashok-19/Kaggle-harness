@@ -45,7 +45,7 @@ pub const COVERAGE: &[(&str, &str)] = &[
 ];
 
 /// Values on the approval screen the user always confirms.
-pub const ALWAYS_CONFIRM: &[&str] = &["metric", "direction", "cv", "external_data", "public_code", "auto_lb_probe", "submission_reserve", "gpu_hours_week", "target", "hidden_rows"];
+pub const ALWAYS_CONFIRM: &[&str] = &["metric", "direction", "cv", "external_data", "public_code", "auto_lb_probe", "max_probes_per_day", "submission_reserve", "gpu_hours_week", "target", "hidden_rows"];
 
 pub fn clip(s: &str, n: usize) -> String {
     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -427,6 +427,13 @@ async fn run_no_tool(ws: &Ws, role: &str, model: &str, effort: &str, system: &st
         hook_exe: crate::engine::hook_exe()?,
         limits: None,
     };
+    // G24: kickoff calls go through the usage governor like every other Claude call (the
+    // reading they produce is saved account-wide by the engine).
+    if let Some((secs, why)) = crate::usage::claude_wait() {
+        handle.abort();
+        let _ = std::fs::remove_file(&socket);
+        bail!("the usage governor holds Claude calls ({why}); the kickoff continues in about {} min (press Resume or wait for the service to retry)", secs.div_ceil(60));
+    }
     let _slot = crate::daemon::acquire_slot().await?;
     let r = crate::engine::run_worker(&spec).await;
     handle.abort();
@@ -1012,7 +1019,7 @@ pub fn comp_from_draft(d: &Draft) -> Result<Comp> {
         entry_deadline: date("entry_deadline"),
         merger_deadline: date("merger_deadline"),
         out_of_scope: c.get("no_gos").map(|f| vec![f.str()]).unwrap_or_default(),
-        autonomy: Autonomy { auto_lb_probe: c.get("auto_lb_probe").and_then(|f| f.value.as_bool()).unwrap_or(true), submission_reserve: num("submission_reserve", 1.0) as u32 },
+        autonomy: Autonomy { auto_lb_probe: c.get("auto_lb_probe").and_then(|f| f.value.as_bool()).unwrap_or(true), submission_reserve: num("submission_reserve", 1.0) as u32, max_probes_per_day: c.get("max_probes_per_day").and_then(|f| f.value.as_u64()).map(|n| n as u32) },
         public_code_policy: Some(policy),
         gpu_hours_week: num("gpu_hours_week", 0.0).max(0.0),
         cv: cv_from_contract(c),
@@ -1208,7 +1215,7 @@ fn finish_draft(d: &mut Draft, facts: &Facts) -> Result<()> {
         for (k, v) in dd.compiled.as_object().cloned().unwrap_or_default() {
             let key = match k.as_str() {
                 "public_code_policy" => "public_code",
-                "auto_lb_probe" | "submission_reserve" | "daily_submission_cap" | "external_data" => k.as_str(),
+                "auto_lb_probe" | "max_probes_per_day" | "submission_reserve" | "daily_submission_cap" | "external_data" => k.as_str(),
                 _ => continue,
             };
             d.contract.insert(key.to_string(), Field::new(v, Tag::Answer, format!("your direction D{}: \"{}\"", i + 1, clip(&dd.text, 60))));
@@ -1531,7 +1538,7 @@ pub fn load_draft(ws: &Ws) -> Result<Draft> {
 
 fn save_draft(ws: &Ws, d: &Draft) -> Result<()> {
     store::save_json(&draft_path(ws), d)?;
-    std::fs::write(toml_path(ws), render_toml(d))?;
+    store::write_atomic(&toml_path(ws), render_toml(d).as_bytes())?;
     Ok(())
 }
 
@@ -1635,6 +1642,18 @@ pub async fn start(comp_ref: &str, slug: Option<&str>, text: &str, max_rounds: O
     let slug = slug.map(String::from).unwrap_or_else(|| onboard::ws_slug_for(&comp));
     let ws = ws_for(&slug)?;
     let st = match load_state(&ws)? {
+        Some(st) if st.stage == Stage::Rejected => {
+            if st.competition != comp {
+                bail!("workspace '{slug}' is a kickoff of '{}', not '{comp}'", st.competition);
+            }
+            // Start again after a reject: the old interview and draft are archived, the
+            // onboarding facts and pages stay (onboarding resumes from them at no cost).
+            archive_rejected(&ws)?;
+            let mut st = new_state(&slug, &comp, text, max_rounds);
+            save_state(&ws, &mut st)?;
+            log_transcript(&ws, json!({"kind": "user_text", "text": st.user_text, "restart_after_reject": true}))?;
+            st
+        }
         Some(st) => {
             if st.competition != comp {
                 bail!("workspace '{slug}' is a kickoff of '{}', not '{comp}'", st.competition);
@@ -1672,6 +1691,44 @@ pub async fn start(comp_ref: &str, slug: Option<&str>, text: &str, max_rounds: O
         }
     };
     drive(&ws, st, wait).await
+}
+
+fn new_state(slug: &str, comp: &str, text: &str, max_rounds: Option<u32>) -> KState {
+    KState {
+        slug: slug.to_string(),
+        competition: comp.to_string(),
+        user_text: text.trim().to_string(),
+        stage: Stage::Onboarding,
+        round: 0,
+        max_rounds: max_rounds.unwrap_or(MAX_ROUNDS).clamp(1, MAX_ROUNDS),
+        questions: vec![],
+        answers: vec![],
+        candidates: vec![],
+        coverage: BTreeMap::new(),
+        converged: false,
+        go: false,
+        stop_reason: None,
+        gate: None,
+        usage: BTreeMap::new(),
+        notes: vec![],
+        error: None,
+        updated: now(),
+    }
+}
+
+/// Move a rejected kickoff's interview files to `kickoff/rejected-<ts>/` (kept for the record).
+/// facts.json, pages and progress stay where onboarding reads them.
+fn archive_rejected(ws: &Ws) -> Result<()> {
+    let d = dir(ws);
+    let to = d.join(format!("rejected-{}", now().format("%Y%m%dT%H%M%S")));
+    paths::ensure_dir(&to)?;
+    for f in ["state.json", "draft.json", "kickoff.toml", "transcript.jsonl", "confirmed.json", "usage.jsonl"] {
+        let from = d.join(f);
+        if from.exists() {
+            std::fs::rename(&from, to.join(f))?;
+        }
+    }
+    Ok(())
 }
 
 async fn drive(ws: &Ws, st: KState, wait: bool) -> Result<KState> {
@@ -1776,9 +1833,52 @@ pub fn draft_view(d: &Draft) -> hk_proto::KickoffDraft {
     }
 }
 
-/// The contract keys the user ticks before approving.
+/// The contract keys the user ticks before approving. A daily submission cap the page scan
+/// didn't find (G11: the harness default), or one a direction lowered, is one of them.
 pub fn must_confirm(d: &Draft) -> Vec<String> {
-    d.contract.keys().filter(|k| ALWAYS_CONFIRM.contains(&k.as_str())).cloned().collect()
+    d.contract
+        .iter()
+        .filter(|(k, f)| ALWAYS_CONFIRM.contains(&k.as_str()) || (k.as_str() == "daily_submission_cap" && matches!(f.tag, Tag::Default | Tag::Answer)))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+fn confirmation_path(ws: &Ws) -> PathBuf {
+    dir(ws).join("confirmed.json")
+}
+
+/// The must-confirm values as they stand (key → value), hashed so a later edit voids an old
+/// confirmation.
+fn confirm_digest(d: &Draft) -> String {
+    let m: BTreeMap<String, Value> = must_confirm(d).into_iter().filter_map(|k| d.contract.get(&k).map(|f| (k, f.value.clone()))).collect();
+    store::sha256_hex(serde_json::to_string(&m).unwrap_or_default().as_bytes())
+}
+
+/// The user confirmed every must-confirm field of this draft (the app's form, or `hk new`
+/// which shows them). Stored so every approval path can check it (G09).
+pub fn record_confirmation(ws: &Ws, d: &Draft, keys: &[String], via: &str) -> Result<()> {
+    let missing: Vec<String> = must_confirm(d).into_iter().filter(|k| !keys.contains(k)).collect();
+    if !missing.is_empty() {
+        bail!("confirm these values first: {}", missing.join(", "));
+    }
+    store::save_json(&confirmation_path(ws), &json!({"ts": now(), "via": via, "keys": keys, "digest": confirm_digest(d)}))
+}
+
+/// G09: a kickoff gate may be approved (on any path: app, Slack, `hk gate approve`) only if
+/// the current draft's must-confirm fields were confirmed through the app's form or `hk new`.
+pub fn confirmation_ok(ws: &Ws) -> Result<()> {
+    let d = load_draft(ws)?;
+    let c: Option<Value> = store::load_json(&confirmation_path(ws)).ok();
+    let ok = c.as_ref().and_then(|c| c["digest"].as_str()).map(|x| x == confirm_digest(&d)).unwrap_or(false);
+    if !ok {
+        let keys = must_confirm(&d);
+        bail!(
+            "the kickoff of {} can only be approved where its must-confirm fields are shown: open the app's kickoff screen (or run `hk new`) and confirm {}",
+            ws.slug,
+            keys.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// Does the kickoff wait on the user (answers, joining on Kaggle, approval, an error)?
@@ -1813,6 +1913,7 @@ pub fn prepare_approve(slug: &str, params: &Value) -> Result<String> {
         if !missing.is_empty() {
             bail!("confirm these values first: {}", missing.join(", "));
         }
+        record_confirmation(&ws, &d, &c, params.get("via").and_then(|v| v.as_str()).unwrap_or("app"))?;
     }
     if !d.blockers.is_empty() {
         bail!("the kickoff draft is blocked: {}", d.blockers.join("; "));
@@ -1846,17 +1947,14 @@ pub async fn apply_approval(ws: &Ws) -> Result<String> {
     if !d.blockers.is_empty() {
         bail!("the kickoff draft is blocked: {}", d.blockers.join("; "));
     }
-    let mut comp = crate::ops::load_comp(ws)?;
+    let comp = crate::ops::load_comp(ws)?;
     let scorer_exact = comp.scorer == ScorerType::ExactObjective;
     if scorer_exact && comp.objective.is_none() {
         let (_, ev, mk) = onboard::EXACT_OBJECTIVE.iter().find(|(c, _, _)| *c == comp.competition).context("no built-in evaluator for this competition")?;
         let kg = crate::kjobs::Kaggle::new().ok();
         let ob = crate::objective::Onboard { evaluator: ev.to_string(), metric_kernel: Some(mk.to_string()), mirror_from: None, no_mirror: false, build_lanes: None };
         crate::objective::onboard(ws, kg.as_ref(), &ob).await?;
-        comp = crate::ops::load_comp(ws)?;
     }
-    comp.approved = true;
-    store::save_json(&ws.comp_json(), &comp)?;
     // Directions (idempotent: a crash halfway does not duplicate them).
     let already = crate::directions::list(ws)?.iter().any(|x| x.source == "kickoff");
     let mut lines = vec![];
@@ -1886,14 +1984,58 @@ pub async fn apply_approval(ws: &Ws) -> Result<String> {
         s.last_strategist = Some(now());
         s.last_proposals = n_seed;
     }
-    store::save_json(&ws.state_json(), &s)?;
-    if let Some(mut st) = load_state(ws)? {
-        st.stage = Stage::Approved;
-        save_state(ws, &mut st)?;
-    }
+    crate::context::save_state(&ws, &s)?;
     log_transcript(ws, json!({"kind": "approved", "applied": lines}))?;
     crate::ops::event(ws, "kickoff_approved", json!({"directions": d.directions.len(), "seed_ideas": n_seed}))?;
     Ok(lines.join("\n"))
+}
+
+/// The last step of a kickoff approval (G33): the contract is approved and the loop may start.
+pub fn mark_approved(ws: &Ws) -> Result<()> {
+    let mut comp = crate::ops::load_comp(ws)?;
+    if !comp.approved {
+        comp.approved = true;
+        store::save_json(&ws.comp_json(), &comp)?;
+    }
+    if let Some(mut st) = load_state(ws)? {
+        if st.stage != Stage::Approved {
+            st.stage = Stage::Approved;
+            save_state(ws, &mut st)?;
+        }
+    }
+    Ok(())
+}
+
+/// At service start (G26, G33): finish an approval a crash interrupted, and resume kickoffs
+/// left in a working stage (a round or the draft was being generated). Returns what it did.
+pub fn recover(ws: &Ws, resume: bool) -> Result<Option<&'static str>> {
+    let Some(st) = load_state(ws)? else { return Ok(None) };
+    let gate_approved = st.gate.as_ref().and_then(|g| crate::ops::gates(ws).ok()?.get(g).cloned()).map(|g| g.status == GateStatus::Approved).unwrap_or(false);
+    if gate_approved && st.stage != Stage::Approved {
+        mark_approved(ws)?;
+        return Ok(Some("approval finished"));
+    }
+    if !resume || is_running(&ws.slug) || resume_kind(&st).is_none() {
+        return Ok(None);
+    }
+    let w = ws.clone();
+    tokio::spawn(async move {
+        if let Err(e) = advance(&w).await {
+            push(&w, "kickoff.progress", json!({"key": "error", "line": format!("{e:#}")}));
+        }
+    });
+    Ok(Some("resumed"))
+}
+
+/// A kickoff in a working stage nobody is driving (pure): onboarding, an interview round with no
+/// questions yet, or the draft.
+pub fn resume_kind(st: &KState) -> Option<&'static str> {
+    match st.stage {
+        Stage::Onboarding => Some("onboarding"),
+        Stage::Interview if st.questions.is_empty() => Some("interview round"),
+        Stage::Drafting => Some("draft"),
+        _ => None,
+    }
 }
 
 /// GPU hours a week the user gave this competition at kickoff (None = no kickoff).
@@ -2159,15 +2301,18 @@ pub async fn cli_new(target: &str, slug: Option<String>, text: Option<String>, s
                 println!("\n{}", render_screen(&d, &st));
                 if let Some(s) = &script {
                     if s.approve {
+                        // The screen above showed every must-confirm field; the script approves.
+                        record_confirmation(&ws, &d, &must_confirm(&d), "hk new (script)")?;
                         st = approve(&slug).await?;
                         continue;
                     }
                     println!("approval pending (scripted run: not approved). Edit {} and approve with `hk new {comp} --slug {slug}` or `hk gate approve {slug} {}`.", toml_path(&ws).display(), st.gate.clone().unwrap_or_default());
                     return Ok(());
                 }
-                println!("[y] approve  [n] reject  [e] edit kickoff.toml");
+                println!("[y] approve (confirms the fields marked must-confirm: {})  [n] reject  [e] edit kickoff.toml", must_confirm(&d).join(", "));
                 match read_line().trim() {
                     "y" => {
+                        record_confirmation(&ws, &d, &must_confirm(&d), "hk new")?;
                         st = approve(&slug).await?;
                     }
                     "n" => {
@@ -2577,11 +2722,37 @@ mod tests {
         // Approval with ticks must cover every must-confirm field.
         let e = rpc("kickoff.approve", json!({"slug": slug, "confirmed": ["metric"]})).await.unwrap_err();
         assert!(format!("{e:#}").contains("confirm these values first"), "{e:#}");
+        // G09: no other path approves a kickoff whose must-confirm fields were never confirmed:
+        // `hk gate approve` / Slack (both end in ops::gate_decide), and `kickoff.approve` without
+        // `confirmed`. The refusal is recorded.
+        let e = crate::ops::gate_decide(&ws, &gate, true).await.unwrap_err();
+        assert!(format!("{e:#}").contains("must-confirm"), "{e:#}");
+        assert!(rpc("kickoff.approve", json!({"slug": slug})).await.is_err());
+        assert!(!crate::ops::load_comp(&ws).unwrap().approved);
+        assert_eq!(crate::ops::gates(&ws).unwrap()[&gate].status, GateStatus::Open);
+        assert!(crate::store::read_jsonl::<crate::model::Event>(&ws.events()).unwrap().iter().any(|e| e.kind == "approval_refused"));
+        // A confirmation is for the values confirmed: an edit afterwards voids it.
+        record_confirmation(&ws, &load_draft(&ws).unwrap(), &mc, "test").unwrap();
+        assert!(confirmation_ok(&ws).is_ok());
+        let mut dr2: hk_proto::KickoffDraft = serde_json::from_value(rpc("kickoff.state", json!({"slug": slug})).await.unwrap()["draft"].clone()).unwrap();
+        let before = dr2.fields.iter().find(|f| f.key == "submission_reserve").unwrap().value.clone();
+        for f in dr2.fields.iter_mut().filter(|f| f.key == "submission_reserve") {
+            f.value = json!(2);
+        }
+        rpc("kickoff.edit", json!({"slug": slug, "draft": dr2})).await.unwrap();
+        assert!(confirmation_ok(&ws).is_err(), "submission_reserve changed after it was confirmed");
+        for f in dr2.fields.iter_mut().filter(|f| f.key == "submission_reserve") {
+            f.value = before.clone();
+        }
+        rpc("kickoff.edit", json!({"slug": slug, "draft": dr2})).await.unwrap();
         // Approve through the app's API: held for the undo window like any irreversible gate.
         use crate::serve::tests::{idle_runner, test_cfg, FakeClock};
         let sup = crate::serve::Supervisor::new(test_cfg(home.path()), idle_runner(Default::default()), std::sync::Arc::new(|_: &str, _: &str| {}), FakeClock::new());
         let window = std::time::Duration::from_millis(200);
         let api = crate::api::Api::new(sup, crate::api::Mode::Live, crate::api::ApiCfg { undo_window: window, kaggle_dir: home.path().join("kaggle"), ring: 64, queue: 8, tail: false, tail_every: window, signal: std::sync::Arc::new(|_: &str| Err("none".to_string())) });
+        let _ = std::fs::remove_file(dir(&ws).join("confirmed.json"));
+        let e = api.dispatch("gate.approve", json!({"slug": slug, "id": gate})).await.unwrap_err();
+        assert!(format!("{e:?}").contains("must-confirm"), "the app's plain gate.approve is refused too: {e:?}");
         let v = api.dispatch("kickoff.approve", json!({"slug": slug, "confirmed": mc})).await.unwrap();
         assert_eq!(v["deferred"], json!(true), "{v}");
         assert_eq!(v["stage"], "draft", "nothing happens inside the window");
@@ -2656,6 +2827,31 @@ mod tests {
         st.stage = Stage::Onboarding;
         let v = state_view(&ws, &st);
         assert_eq!(v["progress"].as_array().unwrap().len(), 3, "kickoff.get carries them after a restart");
+    }
+
+    /// Starting again after a reject begins a fresh kickoff: the old interview and draft are
+    /// archived, the onboarding facts stay.
+    #[tokio::test]
+    async fn restart_after_reject() {
+        let home = tempfile::tempdir().unwrap();
+        let slug = "tk-again";
+        let ws = seed_ws(home.path(), slug);
+        let mut st = kstate("old goals");
+        st.slug = slug.into();
+        st.stage = Stage::Rejected;
+        save_state(&ws, &mut st).unwrap();
+        std::fs::write(dir(&ws).join("draft.json"), "{}").unwrap();
+        mock(|_, _| "not json".to_string());
+        let st = start("titanic", Some(slug), "new goals", None, false).await.unwrap();
+        assert_ne!(st.stage, Stage::Rejected, "a fresh kickoff, not the rejected one");
+        assert_eq!(st.user_text, "new goals");
+        assert!(onboard::load_facts(&ws).unwrap().is_some(), "the onboarding facts stay");
+        let archived: Vec<_> = std::fs::read_dir(dir(&ws)).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("rejected-")).collect();
+        assert_eq!(archived.len(), 1);
+        assert!(archived[0].path().join("draft.json").exists() && archived[0].path().join("state.json").exists());
+        // A kickoff that is still going is resumed, not restarted.
+        let again = start("titanic", Some(slug), "other goals", None, false).await.unwrap();
+        assert_eq!(again.user_text, "new goals");
     }
 
     #[tokio::test]

@@ -111,6 +111,9 @@ pub struct Tokens {
     pub mono_size: f32,
     /// Competition row pitch (44 by default; density presets change it).
     pub row: f32,
+    /// One device pixel in logical units (1 / zoom): hairlines and 1 px borders stay one
+    /// pixel thick at every zoom instead of snapping to 2.
+    pub hair: f32,
     pub radius: f32,
 }
 
@@ -122,6 +125,17 @@ fn hex(s: &str) -> Color {
 /// `c` at alpha `a`.
 pub fn alpha(c: Color, a: f32) -> Color {
     Color { a, ..c }
+}
+
+/// The modal scrim: black that dims what is under it by `perceived` (0.40 = "40 % black" as a
+/// CSS/sRGB blend would show it).
+///
+/// iced's wgpu renderer blends on an sRGB surface, i.e. in linear light, so a plain
+/// `alpha(BLACK, 0.4)` only takes white to 83 % sRGB instead of 60 %: the old 0.35/0.55
+/// scrims barely showed. Darkening by black is multiplicative (`out = (1 − a)·in` in linear),
+/// and sRGB ≈ linear^(1/2.2), so a linear alpha of `1 − (1 − p)^2.2` reads as `p` in sRGB.
+pub fn scrim(perceived: f32) -> Color {
+    Color { a: 1.0 - (1.0 - perceived.clamp(0.0, 1.0)).powf(2.2), ..Color::BLACK }
 }
 
 /// `Font::with_name` needs `&'static str`: each family name is leaked once.
@@ -185,7 +199,7 @@ impl Tokens {
             on_accent: hex("#191919"),
             sel: alpha(link, 0.30),
             focus: alpha(accent, 0.70),
-            scrim: Color { a: 0.55, ..Color::BLACK },
+            scrim: scrim(0.40),
             shadow: Color { a: 0.35, ..Color::BLACK },
             ui: Font::with_name(UI_FONT),
             mono: Font::with_name(MONO_FONT),
@@ -199,6 +213,7 @@ impl Tokens {
             metric: 20.0,
             mono_size: 13.0,
             row: 44.0,
+            hair: 1.0,
             radius: 12.0,
         }
     }
@@ -235,7 +250,7 @@ impl Tokens {
             on_accent: hex("#ffffff"),
             sel: alpha(link, 0.25),
             focus: alpha(accent, 0.70),
-            scrim: Color { a: 0.35, ..Color::BLACK },
+            scrim: scrim(0.20),
             shadow: Color { a: 0.12, ..Color::BLACK },
             ..Tokens::dark()
         }
@@ -275,6 +290,8 @@ impl Tokens {
         t.title = b + 6.0;
         t.mono_size = a.mono_size as f32;
         t.row = s.row_height();
+        t.hair = 1.0 / s.zoom().max(0.5);
+        set_zoom(s.zoom());
         let dir = if s.themes_dir.is_empty() { crate::paths::themes_dir() } else { std::path::PathBuf::from(&s.themes_dir) };
         if let Ok(text) = std::fs::read_to_string(dir.join(format!("{}.toml", a.theme))) {
             t.apply_overrides(&text);
@@ -381,6 +398,23 @@ impl Tokens {
     }
 }
 
+static ZOOM_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000); // 1.0
+
+/// The app's zoom, for sizes that must land on whole device pixels (icons).
+pub fn zoom() -> f32 {
+    f32::from_bits(ZOOM_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn set_zoom(z: f32) {
+    ZOOM_BITS.store(z.clamp(0.5, 4.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `v` logical pixels rounded so that `v × zoom` is a whole number of device pixels.
+pub fn device_round(v: f32) -> f32 {
+    let z = zoom();
+    (v * z).round() / z
+}
+
 /// WCAG relative luminance contrast ratio.
 pub fn contrast(a: Color, b: Color) -> f32 {
     fn lum(c: Color) -> f32 {
@@ -403,8 +437,8 @@ pub fn panel(bgc: Color, border_c: Color, radius: f32) -> impl Fn(&Theme) -> con
 
 /// A flat card: hairline border, radius 12, no fill.
 pub fn card(t: &Tokens) -> impl Fn(&Theme) -> container::Style {
-    let h = t.hairline;
-    move |_| container::Style { border: Border { color: h, width: 1.0, radius: radius::CARD.into() }, ..Default::default() }
+    let (h, w) = (t.hairline, t.hair);
+    move |_| container::Style { border: Border { color: h, width: w, radius: radius::CARD.into() }, ..Default::default() }
 }
 
 /// A callout: hairline-like border in `c` at 40 %, no fill (warnings, blocking states).
@@ -414,11 +448,11 @@ pub fn callout(c: Color) -> impl Fn(&Theme) -> container::Style {
 
 /// The one elevation: menus, palette, dialogs, toasts, tooltips.
 pub fn floating(t: &Tokens) -> impl Fn(&Theme) -> container::Style {
-    let (b, h, sh, fg) = (t.popover, t.popover_line, t.shadow, t.text);
+    let (b, h, sh, fg, w) = (t.popover, t.popover_line, t.shadow, t.text, t.hair);
     move |_| container::Style {
         background: Some(Background::Color(b)),
         text_color: Some(fg),
-        border: Border { color: h, width: 1.0, radius: radius::CARD.into() },
+        border: Border { color: h, width: w, radius: radius::CARD.into() },
         shadow: Shadow { color: sh, offset: iced::Vector::new(0.0, 8.0), blur_radius: 24.0 },
         ..Default::default()
     }
@@ -481,7 +515,7 @@ pub fn primary(t: &Tokens) -> impl Fn(&Theme, button::Status) -> button::Style {
 
 /// The ghost secondary button: a strong-line outline, hover fill.
 pub fn secondary(t: &Tokens) -> impl Fn(&Theme, button::Status) -> button::Style {
-    let (h, p, text, b) = (t.hover, t.selected, t.text, t.line_strong);
+    let (h, p, text, b, w) = (t.hover, t.selected, t.text, t.line_strong, t.hair);
     move |_, st| {
         let (bgc, fg, bc) = match st {
             button::Status::Disabled => (None, alpha(text, 0.4), alpha(b, 0.4)),
@@ -489,7 +523,7 @@ pub fn secondary(t: &Tokens) -> impl Fn(&Theme, button::Status) -> button::Style
             button::Status::Pressed => (Some(p), text, b),
             _ => (None, text, b),
         };
-        button::Style { background: bgc.map(Background::Color), text_color: fg, border: Border { color: bc, width: 1.0, radius: radius::BTN.into() }, ..Default::default() }
+        button::Style { background: bgc.map(Background::Color), text_color: fg, border: Border { color: bc, width: w, radius: radius::BTN.into() }, ..Default::default() }
     }
 }
 
@@ -533,13 +567,13 @@ pub fn send(t: &Tokens) -> impl Fn(&Theme, button::Status) -> button::Style {
 pub fn seg_track(t: &Tokens) -> impl Fn(&Theme) -> container::Style {
     let s = t.sidebar;
     let h = t.hairline;
-    let dark = t.dark;
-    move |_| container::Style { background: Some(Background::Color(s)), border: Border { color: if dark { Color::TRANSPARENT } else { h }, width: 1.0, radius: radius::BTN.into() }, ..Default::default() }
+    let (dark, w) = (t.dark, t.hair);
+    move |_| container::Style { background: Some(Background::Color(s)), border: Border { color: if dark { Color::TRANSPARENT } else { h }, width: w, radius: radius::BTN.into() }, ..Default::default() }
 }
 
 /// A segment: the selected one is lifted (bg.main in light, selected in dark).
 pub fn seg_item(t: &Tokens, on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    let (text, hover, lift, line, dark) = (t.text, t.hover, if t.dark { t.selected } else { t.bg }, t.hairline, t.dark);
+    let (text, hover, lift, line, dark, w) = (t.text, t.hover, if t.dark { t.selected } else { t.bg }, t.hairline, t.dark, t.hair);
     move |_, st| {
         let bgc = if on {
             Some(lift)
@@ -548,7 +582,7 @@ pub fn seg_item(t: &Tokens, on: bool) -> impl Fn(&Theme, button::Status) -> butt
         } else {
             None
         };
-        let border = Border { color: if on && !dark { line } else { Color::TRANSPARENT }, width: 1.0, radius: radius::SMALL.into() };
+        let border = Border { color: if on && !dark { line } else { Color::TRANSPARENT }, width: w, radius: radius::SMALL.into() };
         button::Style { background: bgc.map(Background::Color), text_color: text, border, ..Default::default() }
     }
 }
@@ -556,13 +590,13 @@ pub fn seg_item(t: &Tokens, on: bool) -> impl Fn(&Theme, button::Status) -> butt
 /// Text fields: field fill, no border; a strong line while focused (no accent: the ring is
 /// for keyboard focus of rows and buttons).
 pub fn input(t: &Tokens) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
-    let (c, b, text, faint, sel) = (t.composer, t.line_strong, t.text, t.faint, t.sel);
+    let (c, b, text, faint, sel, w) = (t.composer, t.line_strong, t.text, t.faint, t.sel, t.hair);
     move |_, st| {
         let focused = matches!(st, text_input::Status::Focused { .. });
         let disabled = matches!(st, text_input::Status::Disabled);
         text_input::Style {
             background: Background::Color(if disabled { alpha(c, 0.4) } else { c }),
-            border: Border { color: if focused { b } else { Color::TRANSPARENT }, width: 1.0, radius: radius::BTN.into() },
+            border: Border { color: if focused { b } else { Color::TRANSPARENT }, width: w, radius: radius::BTN.into() },
             icon: faint,
             placeholder: faint,
             value: if disabled { alpha(text, 0.4) } else { text },
@@ -612,6 +646,22 @@ pub fn scrollbar() -> scrollable::Scrollbar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scrim dims white to ~80 % (light) / ~60 % (dark) once blended in linear light, the
+    /// way the wgpu renderer does it on an sRGB surface.
+    #[test]
+    fn scrim_is_perceptual() {
+        let to_lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        let to_srgb = |v: f32| if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+        let over_white = |c: Color| to_srgb((1.0 - c.a) * to_lin(1.0));
+        let (d, l) = (Tokens::dark().scrim, Tokens::light().scrim);
+        assert!((over_white(d) - 0.60).abs() < 0.03, "dark {}", over_white(d));
+        assert!((over_white(l) - 0.80).abs() < 0.03, "light {}", over_white(l));
+        // Mid grey too (the dark surfaces are near the knee of the curve).
+        let g = 0.5;
+        let dimmed = to_srgb((1.0 - d.a) * to_lin(g));
+        assert!((dimmed / g - 0.60).abs() < 0.05, "{dimmed}");
+    }
 
     #[test]
     fn contrast_checked() {

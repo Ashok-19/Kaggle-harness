@@ -1,0 +1,18 @@
+wait connection == connected timeout=60
+log "S19 slack test + two submit gates"
+nav setup
+sleep 2s
+press slack.test
+sleep 5s
+dump s19-test
+select spaceship-titanic
+sleep 3s
+type composer "/submit e0015"
+press composer.send
+sleep 4s
+type composer "/submit e0016"
+press composer.send
+wait gates_open >= 2 timeout=60
+sleep 8s
+dump s19-gates
+exit

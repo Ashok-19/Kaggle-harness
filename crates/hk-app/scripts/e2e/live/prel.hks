@@ -1,0 +1,10 @@
+wait connection == connected timeout=60
+wait service.held == true timeout=30
+press release
+sleep 2s
+wait confirm exists timeout=10
+dump rel-confirm
+confirm
+wait service.held == false timeout=30
+dump rel-done
+exit

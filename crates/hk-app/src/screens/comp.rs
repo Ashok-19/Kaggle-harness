@@ -63,7 +63,24 @@ pub fn stage_vm(app: &App, slug: &str) -> Option<cm::StageVm> {
 }
 
 /// Send one composer / Actions-menu call.
+/// Manual runs on a paused competition (`ActParams.force`): asked first, then sent with
+/// `force: true` (and `confirm`, since the user has just confirmed the spend).
+const FORCEABLE: [&str; 6] = [m::ACT_STEP, m::ACT_RERUN, m::ACT_STRATEGIST, m::ACT_AUDIT, m::ACT_RECONCILE, m::ACT_SPLIT];
+
 pub fn send_call(app: &mut App, slug: &str, call: cm::Call) {
+    let mut call = call;
+    if FORCEABLE.contains(&call.method) && app.vm.comp(slug).is_some_and(|c| c.activity == "paused") && call.params.get("force").is_none() {
+        call.params["force"] = json!(true);
+        let on_ok = OnOk::Toast(format!("{}: done", call.label));
+        app.confirm = Some(crate::app::Confirm {
+            summary: format!("{slug} is paused. Run “{}” anyway? It spends Claude usage and Kaggle quota; the competition stays paused.", call.label),
+            rows: crate::app::diff_rows(&json!({"paused": true, "run": null}), &json!({"paused": true, "run": call.method})),
+            method: call.method.into(),
+            params: call.params,
+            pending: crate::app::Pending { label: call.label, on_ok },
+        });
+        return;
+    }
     let keys = match call.method {
         m::IDEA_WITHDRAW => vec![DKey::Ideas(slug.into())],
         m::DIRECTIONS_ADD => vec![DKey::Directions(slug.into()), DKey::Tombstones(slug.into())],
@@ -128,6 +145,17 @@ pub fn update(app: &mut App, msg: CMsg) -> Task<Msg> {
         }
         CMsg::Focus => app.sx.comp.focus = !app.sx.comp.focus,
         CMsg::Bottom => app.transcript.jump_to_bottom(),
+        CMsg::PickRun(label) => {
+            if let Some(s) = &slug {
+                let opts = run_picker_options(app, s);
+                if let Some((_, pick)) = opts.into_iter().find(|o| o.0 == label) {
+                    if pick != app.sx.comp.pick {
+                        app.sx.comp.pick = pick.clone();
+                        app.send(crate::backend::Cmd::WatchRun(pick));
+                    }
+                }
+            }
+        }
         CMsg::Compose(t) => {
             if let Some(s) = &slug {
                 app.sx.comp.note = None;
@@ -381,6 +409,16 @@ fn header<'a>(app: &'a App, cs: &'a hk_proto::CompSummary) -> El<'a> {
         }
     }
     parts.push(plural(cs.experiments as usize, "experiment", "experiments"));
+    if cs.activity == "paused" {
+        parts.push(match cs.pause_reason.as_deref() {
+            Some("user") | None => "Paused by you".to_string(),
+            Some(r) => format!("Paused · {r}"),
+        });
+    }
+    // A gate waiting more than a day (G38).
+    if let Some(age) = cs.oldest_gate.as_deref().and_then(|t| fmt::secs_until(t, app.now)).map(|s| -s).filter(|a| *a > 86400) {
+        parts.push(format!("oldest gate waiting {}", fmt::span(age)));
+    }
     if let Some(a) = app.vm.activity.get(&cs.slug).filter(|a| !a.live && !a.ts.is_empty()) {
         parts.push(format!("last activity {}", fmt::ago(&a.ts, app.now)));
     }
@@ -388,8 +426,16 @@ fn header<'a>(app: &'a App, cs: &'a hk_proto::CompSummary) -> El<'a> {
         Some(ch) => tip(tk, button(meta(tk, parts.join(" · "))).padding(0).style(theme::link_btn(tk)).on_press(Msg::Copy(format!("{} · {} · {}", ch.exp, cs.name, ch.holdout))), format!("Champion holdout {} · click to copy", ch.holdout), iced::widget::tooltip::Position::Bottom),
         None => meta(tk, parts.join(" · ")).into(),
     };
-    let mut r = row![container(line).width(Length::Fill).clip(true)].spacing(2).align_y(Alignment::Center);
-    // Find, the view menu, copy, F8.
+    // A narrow column (a side pane, a high zoom): the line gets its own row under the tools
+    // instead of being clipped away.
+    let narrow = crate::ui::shell::main_width(app) < 1000.0;
+    let (mut r, below) = if narrow { (row![spacer()].spacing(2).align_y(Alignment::Center), Some(line)) } else { (row![container(line).width(Length::Fill).clip(true)].spacing(2).align_y(Alignment::Center), None) };
+    // The run picker (live or a past run, read-only), find, the view menu, copy, F8.
+    let opts = run_picker_options(app, &cs.slug);
+    let cur = cm::run_label(&opts, &app.sx.comp.pick);
+    let pinned = app.sx.comp.pick != crate::backend::RunPick::Live;
+    let picker_tip = if pinned { format!("Showing {} (read-only) · pick Live to follow the running work", app.sx.comp.run.as_deref().unwrap_or("a past run")) } else { "Transcript: the live run, or a past experiment or role run (read-only)".to_string() };
+    r = r.push(tip(tk, crate::ui::dropdown(tk, opts.into_iter().map(|o| o.0).collect(), Some(cur), "Live", 176, |l| c(CMsg::PickRun(l))), picker_tip, iced::widget::tooltip::Position::Bottom));
     if app.sx.comp.find_open {
         let status = match app.sx.comp.find {
             Some((_, 0)) => "No match".to_string(),
@@ -409,10 +455,20 @@ fn header<'a>(app: &'a App, cs: &'a hk_proto::CompSummary) -> El<'a> {
     let verbose = app.sx.comp.tools_open;
     r = r.push(tip(tk, button(container(row![text(if verbose { "Verbose" } else { "Normal" }).font(medium(tk.ui)).size(tk.small).color(tk.muted), icon_c(Icon::ChevronDown, 12.0, tk.muted)].spacing(4).align_y(Alignment::Center)).center_y(Length::Fill)).height(28).padding([0, 8]).style(theme::ghost(tk, app.sx.comp.view_menu)).on_press(c(CMsg::ViewMenu(!app.sx.comp.view_menu))), "View: tool detail, what to show, recent results".into(), iced::widget::tooltip::Position::Bottom));
     let mut col = column![r].spacing(2);
+    if let Some(l) = below {
+        col = col.push(container(l).width(Length::Fill).clip(true));
+    }
     if !cs.since.line.is_empty() {
         col = col.push(tip(tk, meta(tk, format!("Since you last looked: {}", cs.since.line)), cs.since.seen_at.as_deref().map(|s| format!("Last looked {} · {}", fmt::ago(s, app.now), fmt::utc(s))).unwrap_or_else(|| "Since you last opened it".into()), iced::widget::tooltip::Position::Bottom));
     }
     col.into()
+}
+
+/// The run picker's options from what the app already has: the runs list (`runs.list`) and
+/// the ledger's recent results.
+fn run_picker_options(app: &App, slug: &str) -> Vec<(String, crate::backend::RunPick)> {
+    let exps: Vec<String> = cm::recent_results(app.sx.store.log(&DKey::Log(slug.into())), 200).into_iter().map(|r| r.0).filter(|e| !e.is_empty()).collect();
+    cm::run_options(app.sx.store.runs(slug), &exps)
 }
 
 /// The view menu: Normal / Verbose, what to show, focus, recent results (opens their detail).
@@ -469,7 +525,8 @@ fn stage_card<'a>(app: &'a App, slug: &str, st: &cm::StageVm) -> El<'a> {
             St::Pending => (Icon::CircleDashed, tk.faint, tk.muted),
         };
         let name_t = text(fmt::cap(name)).font(if st.steps[i] == St::Running { medium(tk.ui) } else { tk.ui }).size(tk.small).color(fg);
-        steps = steps.push(row![icon_c(ic, 14.0, col), name_t].spacing(6).align_y(Alignment::Center));
+        let glyph: El<'_> = if st.steps[i] == St::Running { crate::ui::spinner(app, 14.0, col) } else { icon_c(ic, 14.0, col).into() };
+        steps = steps.push(row![glyph, name_t].spacing(6).align_y(Alignment::Center));
     }
     let open = (!st.exp.is_empty()).then(|| c(CMsg::OpenExp(slug.into(), st.exp.clone())));
     let mut body = column![row![steps, spacer(), text_btn(tk, "Detail ›", open)].align_y(Alignment::Center)].spacing(4);
@@ -523,7 +580,7 @@ fn workers<'a>(app: &'a App, slug: &str) -> Option<El<'a>> {
         let shown = app.sx.comp.run.as_deref() == Some(run.run.as_str());
         // How long it has run (from its first transcript line), and the last sign of life.
         let age = run.started.as_deref().and_then(|t| fmt::secs_until(t, app.now)).map(|s| fmt::span(-s)).unwrap_or_default();
-        let mut w = row![icon_c(Icon::Loader, 14.0, tk.accent), small(tk, format!("{} · {}{}", fmt::cap(&run.role), run.run, if shown { " · in the transcript" } else { "" })).color(tk.text2)].spacing(8).align_y(Alignment::Center);
+        let mut w = row![crate::ui::spinner(app, 14.0, tk.accent), small(tk, format!("{} · {}{}", fmt::cap(&run.role), run.run, if shown { " · in the transcript" } else { "" })).color(tk.text2)].spacing(8).align_y(Alignment::Center);
         if !age.is_empty() {
             w = w.push(tip(tk, num(tk, age).size(tk.small).color(tk.muted), format!("Running since {}; last output {}", run.started.as_deref().map(|t| fmt::clock(t, app.settings.general.clock == "12h")).unwrap_or_default(), fmt::ago(&run.modified, app.now)), iced::widget::tooltip::Position::Bottom));
         }
@@ -533,7 +590,7 @@ fn workers<'a>(app: &'a App, slug: &str) -> Option<El<'a>> {
         col = col.push(w);
     }
     for o in ops {
-        col = col.push(row![icon_c(Icon::Loader, 14.0, tk.accent), small(tk, format!("{} · {}", o.method, o.progress.last().cloned().unwrap_or_default())).color(tk.text2), text_btn(tk, "Stop", app.vm.can_write().then(|| c(CMsg::StopOp(o.op_id.clone()))))].spacing(8).align_y(Alignment::Center));
+        col = col.push(row![crate::ui::spinner(app, 14.0, tk.accent), small(tk, format!("{} · {}", o.method, o.progress.last().cloned().unwrap_or_default())).color(tk.text2), text_btn(tk, "Stop", app.vm.can_write().then(|| c(CMsg::StopOp(o.op_id.clone()))))].spacing(8).align_y(Alignment::Center));
     }
     Some(container(col).padding(pad(0.0, 0.0, 0.0, 4.0)).into())
 }

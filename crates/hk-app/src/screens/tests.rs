@@ -555,3 +555,408 @@ fn worker_stop_research_and_order() {
     assert_eq!(p["expect_rev"], "or1");
     assert_eq!(p["slugs"].as_array().unwrap().len(), 2);
 }
+
+/// The recipe hashes of a subscription (how iced identifies a running subscription).
+fn recipe_hashes(s: iced::Subscription<Msg>) -> Vec<u64> {
+    use iced::advanced::subscription::{into_recipes, Hasher};
+    use std::hash::Hasher as _;
+    into_recipes(s)
+        .iter()
+        .map(|r| {
+            let mut h = Hasher::default();
+            r.hash(&mut h);
+            h.finish()
+        })
+        .collect()
+}
+
+/// Motion: `window::frames()` is subscribed only while a pane or chevron animates, never at
+/// rest and never with reduce-motion on. The spinner clock runs only while a spinner is drawn.
+#[test]
+fn frames_subscription_only_while_animating() {
+    let mut t = T::new();
+    let frames = recipe_hashes(crate::app::frames_sub())[0];
+    let spin = recipe_hashes(crate::app::spin_sub())[0];
+    let subscribed = |t: &T| recipe_hashes(t.app.subscription()).contains(&frames);
+    let _ = t.app.update(Msg::Set("appearance.reduce_motion", "off".into()));
+    assert!(t.app.motion_on());
+    assert!(!t.app.motion.active());
+    assert!(!subscribed(&t), "nothing animates: no frames");
+    assert!(!recipe_hashes(t.app.subscription()).contains(&spin), "no spinner drawn: no spin clock");
+
+    // A sidebar group's chevron turns: frames until 150 ms have passed, then none.
+    let _ = t.app.update(Msg::ToggleGroup("Competitions".into()));
+    assert!(t.app.motion.active());
+    assert!(subscribed(&t), "frames while the chevron turns");
+    t.app.motion.frame(std::time::Instant::now() + std::time::Duration::from_millis(200));
+    assert!(!subscribed(&t), "done: the subscription ends");
+
+    // The right pane slides in and out the same way; closing keeps it drawn until it is out.
+    let _ = t.app.update(Msg::TogglePane(crate::app::Pane::Ledger));
+    assert!(subscribed(&t));
+    t.app.motion.frame(std::time::Instant::now() + std::time::Duration::from_millis(200));
+    assert!(!subscribed(&t));
+    let _ = t.app.update(Msg::PaneClose);
+    assert_eq!(t.app.motion.closing_pane, Some(crate::app::Pane::Ledger));
+    assert!(subscribed(&t));
+    t.app.motion.frame(std::time::Instant::now() + std::time::Duration::from_millis(200));
+    assert!(!subscribed(&t) && t.app.motion.closing_pane.is_none());
+
+    // Reduce-motion: the same changes are instant, with no frames at all.
+    let _ = t.app.update(Msg::Set("appearance.reduce_motion", "on".into()));
+    assert!(!t.app.motion_on());
+    let _ = t.app.update(Msg::ToggleGroup("Competitions".into()));
+    let _ = t.app.update(Msg::TogglePane(crate::app::Pane::Ledger));
+    let _ = t.app.update(Msg::Act("sidebar.toggle".into()));
+    assert!(!t.app.motion.active() && !subscribed(&t));
+
+    // The spinner clock: only while the last view drew a spinner, and motion is allowed.
+    t.app.spin_seen.set(true);
+    assert!(!recipe_hashes(t.app.subscription()).contains(&spin), "reduce-motion: a static icon");
+    let _ = t.app.update(Msg::Set("appearance.reduce_motion", "off".into()));
+    t.app.spin_seen.set(true);
+    assert!(recipe_hashes(t.app.subscription()).contains(&spin));
+    assert!(!subscribed(&t), "the spinner never uses window::frames()");
+}
+
+/// The run picker: built from runs.list, a pick sends the backend a `WatchRun` with the
+/// selector; a new competition goes back to Live.
+#[test]
+fn transcript_run_picker() {
+    use crate::backend::RunPick;
+    let mut t = T::new();
+    t.set_vm(|vm| vm.comps = vec![comp("titanic"), comp("quantum")]);
+    t.app.go(Route::Comp("titanic".into()), true);
+    let mut watch_runs = vec![];
+    let mut runs_req = None;
+    while let Ok(c) = t.rx.try_recv() {
+        match c {
+            Cmd::Call { req, method, .. } if method == m::RUNS_LIST => runs_req = Some(req),
+            Cmd::WatchRun(p) => watch_runs.push(p),
+            _ => {}
+        }
+    }
+    assert!(watch_runs.is_empty());
+    let runs = json!({"runs": [
+        {"run": "e0004/r0", "role": "experimenter", "exp": "e0004", "bytes": 100, "modified": "2026-11-28T06:30:00Z", "live": false, "started": "2026-11-28T06:00:00Z"},
+        {"run": "strategist-20261128-090000", "role": "strategist", "bytes": 100, "modified": "2026-11-28T09:10:00Z", "live": false, "started": "2026-11-28T09:00:00Z"}
+    ]});
+    t.answer(runs_req.expect("runs.list for the worker strip"), m::RUNS_LIST, Ok(runs));
+    t.s(SMsg::C(CMsg::PickRun("Strategist · latest run".into())));
+    assert_eq!(t.app.sx.comp.pick, RunPick::Role("strategist".into()));
+    t.s(SMsg::C(CMsg::PickRun("e0004 · worker".into())));
+    t.s(SMsg::C(CMsg::PickRun("not an option".into())));
+    let picks: Vec<RunPick> = std::iter::from_fn(|| t.rx.try_recv().ok()).filter_map(|c| if let Cmd::WatchRun(p) = c { Some(p) } else { None }).collect();
+    assert_eq!(picks, [RunPick::Role("strategist".into()), RunPick::Exp("e0004".into())]);
+    t.app.go(Route::Comp("quantum".into()), true);
+    assert_eq!(t.app.sx.comp.pick, RunPick::Live);
+}
+
+/// A deadline days away needs no minute clock (an idle minute draws no frame); inside the
+/// last day it ticks each minute.
+#[test]
+fn deadline_clock_is_hourly_until_the_last_day() {
+    let mut t = T::new();
+    let at = |secs: i64| (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339();
+    t.set_vm(|vm| vm.comps = vec![p::CompSummary { deadline: Some(at(30 * 86400)), ..comp("q") }]);
+    assert_eq!(t.app.tick_every(), Some(std::time::Duration::from_secs(3600)));
+    t.set_vm(|vm| vm.comps = vec![p::CompSummary { deadline: Some(at(5 * 3600)), ..comp("q") }]);
+    assert_eq!(t.app.tick_every(), Some(std::time::Duration::from_secs(60)));
+    t.set_vm(|vm| vm.comps = vec![comp("q")]);
+    assert_eq!(t.app.tick_every(), None);
+}
+
+// ---------- readiness gaps (G15, G27, G40–G45, G51) ----------
+
+fn settings_view_json() -> Value {
+    json!({"slug": "titanic", "rev": "c1", "allowed_sources": [],
+        "settings": {"target": "top 10%", "daily_submission_cap": 10, "submission_reserve": 1, "auto_lb_probe": false, "public_code_policy": "ideas_only", "workspace_cap_gb": 20.0,
+            "roles": {"experimenter": {"model": "sonnet", "effort": "high", "max_turns": 60}, "strategist": {"model": "opus", "effort": "high", "max_turns": 30}, "auditor": {"model": "sonnet", "effort": "medium", "max_turns": 20}}}})
+}
+
+fn refused(msg: &str) -> Result<Value, RpcError> {
+    Err(RpcError { code: codes::NOT_ALLOWED, message: msg.into(), data: None })
+}
+
+impl T {
+    /// Answer every call so far the way the read-only mock would: reads from fixtures, writes
+    /// refused (meta writes, such as notes, accepted).
+    fn mock_answers(&mut self) -> Vec<String> {
+        let mut seen = vec![];
+        for (req, method, _) in self.calls() {
+            let r = match method.as_str() {
+                m::COMP_SETTINGS_GET => Ok(settings_view_json()),
+                m::COMP_NOTES_GET => Ok(json!({"slug": "titanic", "notes": "first note", "rev": "m1"})),
+                m::COMP_NOTES_SET | m::COMP_SEEN => Ok(json!({"slug": "titanic", "meta": {}, "rev": "m2"})),
+                x if hk_proto::methods::class_of(x).is_some_and(|c| c != hk_proto::methods::MethodClass::Read) => refused("the mock server is read-only"),
+                _ => Ok(json!({})),
+            };
+            self.answer(req, &method, r);
+            seen.push(method);
+        }
+        seen
+    }
+
+    /// Run a script to its end, answering like the mock between polls (60 ms apart).
+    fn run_script(&mut self, text: &str) -> (Result<(), String>, Vec<String>) {
+        let steps = crate::e2e::parse_script(text).unwrap();
+        let mut r = crate::e2e::Runner::new(steps, None, std::env::temp_dir());
+        let t0 = std::time::Instant::now();
+        let mut seen = vec![];
+        for i in 0..400u64 {
+            let _ = r.poll(&mut self.app, t0 + std::time::Duration::from_millis(60 * i));
+            seen.extend(self.mock_answers());
+            if let Some(res) = &r.result {
+                return (res.clone(), seen);
+            }
+        }
+        (Err("did not finish".into()), seen)
+    }
+}
+
+#[test]
+fn e2e_script_drives_the_settings_editor_and_sees_writes_refused() {
+    let mut t = T::new();
+    t.set_vm(|vm| {
+        vm.service.mock = true;
+        vm.comps = vec![comp("titanic")];
+    });
+    t.calls();
+    let script = r#"
+wait connection == connected
+select titanic
+press settings.open
+wait data.CompSettings:titanic == ready
+assert pane == records
+assert tab == Settings
+type settings:auto_lb_probe true
+press settings.save
+# the app's own confirmation, in numbers
+wait confirm ~= "up to 9 probes a day without asking"
+confirm
+wait errors ~= "read-only"
+type notes "remember: no external data"
+press notes.save
+wait toasts ~= "notes saved"
+press pause titanic
+wait last_error ~= "Pause titanic"
+"#;
+    let (res, seen) = t.run_script(script);
+    assert_eq!(res, Ok(()), "calls: {seen:?}");
+    assert!(seen.contains(&m::COMP_SETTINGS_SET.to_string()));
+    assert!(seen.contains(&m::COMP_NOTES_SET.to_string()));
+    assert!(seen.contains(&m::COMP_PAUSE.to_string()));
+}
+
+#[test]
+fn e2e_failed_wait_stops_the_run() {
+    let mut t = T::new();
+    let (res, _) = t.run_script("nav inbox\nwait route == overview timeout=1\nnav compute\n");
+    let e = res.unwrap_err();
+    assert!(e.starts_with("line 2:") && e.contains("timed out") && e.contains("it is inbox"), "{e}");
+    assert_eq!(t.app.route, Route::Inbox, "nothing after the failed step ran");
+    // An action that cannot run (no such competition) fails too.
+    let (res, _) = t.run_script("select nowhere\n");
+    assert!(res.unwrap_err().contains("no competition 'nowhere'"));
+}
+
+#[test]
+fn e2e_state_snapshot() {
+    let mut t = T::new();
+    t.set_vm(|vm| {
+        vm.comps = vec![comp("titanic")];
+        vm.gates = vec![p::GateView { slug: "titanic".into(), id: "g001".into(), kind: "submit".into(), status: "open".into(), ..Default::default() }];
+    });
+    t.app.toast("Pause titanic: the mock server is read-only", crate::app::Tone::Err);
+    let st = crate::e2e::state(&t.app);
+    assert_eq!(st["connection"], "connected");
+    assert_eq!(st["service"]["state"], "running");
+    assert_eq!(st["gates_open"], 1);
+    assert_eq!(st["gates"][0]["kind"], "submit");
+    assert_eq!(st["comps"]["titanic"]["activity"], "active");
+    assert_eq!(st["last_error"], "Pause titanic: the mock server is read-only");
+    assert_eq!(st["unit"], "hk.service");
+    assert!(st["confirm"].is_null());
+}
+
+#[test]
+fn settings_save_sends_changed_fields_with_the_revision() {
+    let mut t = T::new();
+    t.set_vm(|vm| vm.comps = vec![comp("titanic")]);
+    t.app.go(Route::Comp("titanic".into()), true);
+    t.calls();
+    let _ = t.app.update(Msg::R(crate::data::RMsg::CsOpen("titanic".into())));
+    let (req, _) = t.only(m::COMP_SETTINGS_GET);
+    t.answer(req, m::COMP_SETTINGS_GET, Ok(settings_view_json()));
+    t.calls();
+    let ed = |t: &mut T, k: &str, v: &str| {
+        let _ = t.app.update(Msg::R(crate::data::RMsg::CsEdit(k.into(), v.into())));
+    };
+    ed(&mut t, "daily_submission_cap", "5");
+    ed(&mut t, "experimenter.effort", "high");
+    let _ = t.app.update(Msg::R(crate::data::RMsg::CsSave));
+    let (req, params) = t.only(m::COMP_SETTINGS_SET);
+    assert_eq!(params["settings"], json!({"daily_submission_cap": 5}), "unchanged fields are not sent");
+    assert_eq!(params["expect_rev"], "c1");
+    assert!(params.get("confirm").is_none(), "lowering a cap asks nothing");
+    t.answer(req, m::COMP_SETTINGS_SET, Ok(settings_view_json()));
+    assert!(t.toast_has("settings saved"));
+    assert!(t.app.r.cs_edit.get("titanic").is_none(), "the form starts over from the saved values");
+    // A raise the service wants confirmed: the shared confirmation dialog, then confirm: true.
+    t.calls();
+    ed(&mut t, "strategist.effort", "max");
+    let _ = t.app.update(Msg::R(crate::data::RMsg::CsSave));
+    let (req, _) = t.only(m::COMP_SETTINGS_SET);
+    t.answer(req, m::COMP_SETTINGS_SET, Err(RpcError { code: codes::NEEDS_CONFIRMATION, message: "Raise titanic".into(), data: Some(json!({"summary": "Raise titanic: strategist opus/high/30 → opus/max/30?", "before": {}, "after": {}})) }));
+    assert!(t.app.confirm.as_ref().is_some_and(|c| c.summary.contains("strategist")));
+    let _ = t.app.update(Msg::Confirm(true));
+    let (_, params) = t.only(m::COMP_SETTINGS_SET);
+    assert_eq!(params["confirm"], true);
+    // Probes on: the app asks first, in numbers, before anything is sent.
+    t.calls();
+    ed(&mut t, "auto_lb_probe", "true");
+    ed(&mut t, "submission_reserve", "3");
+    let _ = t.app.update(Msg::R(crate::data::RMsg::CsSave));
+    assert!(t.calls().iter().all(|c| c.1 != m::COMP_SETTINGS_SET), "nothing sent before the confirmation");
+    let c = t.app.confirm.clone().expect("a confirmation");
+    assert!(c.summary.contains("up to 7 probes a day without asking"), "{}", c.summary);
+    assert!(c.rows.iter().any(|r| r.0 == "auto_lb_probe" && r.1 == "false" && r.2 == "true"));
+    let _ = t.app.update(Msg::Confirm(false));
+    assert!(t.calls().is_empty(), "cancel sends nothing");
+    // A bad value never leaves the app.
+    ed(&mut t, "daily_submission_cap", "0");
+    let _ = t.app.update(Msg::R(crate::data::RMsg::CsSave));
+    assert!(t.calls().is_empty());
+    assert!(t.toast_has("1–100"));
+}
+
+#[test]
+fn reconnect_retries_failed_reads_and_a_new_service_rereads_caches() {
+    use crate::data::Key;
+    let mut t = T::new();
+    t.set_vm(|vm| vm.comps = vec![comp("titanic")]);
+    t.app.go(Route::Comp("titanic".into()), true);
+    let _ = t.app.update(Msg::TogglePane(crate::app::Pane::Records));
+    let _ = t.app.update(Msg::R(crate::data::RMsg::Tab(crate::data::Tab::Digest)));
+    let cs = t.calls();
+    let (req, _, _) = cs.iter().find(|c| c.1 == m::DIGEST_GET).cloned().expect("the digest is read");
+    t.answer(req, m::DIGEST_GET, Err(RpcError::local("not connected to the service")));
+    assert!(matches!(t.app.r.status(&Key::Digest("titanic".into())), crate::data::Status::Failed(..)));
+    // Shown again while still down: not retried (want_once).
+    t.app.r_show();
+    assert!(t.calls().iter().all(|c| c.1 != m::DIGEST_GET));
+    // The connection comes back (same service process): the failed read is tried again.
+    t.set_vm(|vm| vm.conn = Conn::Down);
+    t.set_vm(|vm| vm.conn = Conn::Connected);
+    let cs = t.calls();
+    let (req, _, _) = cs.iter().find(|c| c.1 == m::DIGEST_GET).cloned().expect("retried after the reconnect");
+    t.answer(req, m::DIGEST_GET, Ok(json!({"slug": "titanic", "markdown": "*digest*"})));
+    assert!(matches!(t.app.r.status(&Key::Digest("titanic".into())), crate::data::Status::Ready(_)));
+    // Same pid: cached data is not read again.
+    t.set_vm(|vm| vm.conn = Conn::Down);
+    t.set_vm(|vm| vm.conn = Conn::Connected);
+    assert!(t.calls().iter().all(|c| c.1 != m::DIGEST_GET));
+    // A new service process (another hello.pid): the caches on screen are read again.
+    t.set_vm(|vm| vm.conn = Conn::Down);
+    t.set_vm(|vm| {
+        vm.conn = Conn::Connected;
+        vm.service.pid = Some(99);
+    });
+    assert!(t.calls().iter().any(|c| c.1 == m::DIGEST_GET), "a new service re-reads what is shown");
+    assert!(matches!(t.app.r.status(&Key::Digest("titanic".into())), crate::data::Status::Ready(_)), "the old data stays until then");
+}
+
+#[test]
+fn service_menu_hold_doctor_rescan_ops_and_drain() {
+    let mut t = T::new();
+    t.calls();
+    let _ = t.app.update(Msg::Hold);
+    let (req, _) = t.only(m::SERVICE_HOLD);
+    t.answer(req, m::SERVICE_HOLD, Ok(json!({"held": true})));
+    assert!(t.app.toasts.last().is_some_and(|x| x.undo.is_some() && x.text.contains("Dispatch held")), "hold lowers autonomy: undo, no confirm");
+    let _ = t.app.update(Msg::Rescan);
+    t.only(m::COMP_RESCAN);
+    // doctor.run is a long op: its result opens in the report dialog.
+    let _ = t.app.update(Msg::Doctor);
+    let (req, _) = t.only(m::DOCTOR_RUN);
+    t.answer(req, m::DOCTOR_RUN, Ok(json!({"op_id": "op-7"})));
+    let _ = t.app.update(Msg::Backend(Update::Notices(vec![crate::model::Notice::OpDone { op_id: "op-7".into(), method: m::DOCTOR_RUN.into(), ok: true, text: "done".into(), result: Some(json!({"text": "ok  bwrap\nwarn gh: not logged in", "ok": true, "checks": []})) }])));
+    assert_eq!(t.app.report.as_ref().map(|r| r.1.as_str()), Some("ok  bwrap\nwarn gh: not logged in"));
+    // A running op from op.list can be cancelled.
+    let _ = t.app.update(Msg::OpCancel("op-1".into()));
+    let (_, params) = t.only(m::OP_CANCEL);
+    assert_eq!(params["op_id"], "op-1");
+    // Drain and stop: a panel with progress; a failure keeps the unit running.
+    use crate::backend::DrainUpdate;
+    let _ = t.app.update(Msg::Backend(Update::Drain(DrainUpdate::Started)));
+    assert!(t.app.drain.as_ref().is_some_and(|d| d.error.is_none()));
+    assert!(t.app.tick_every().is_some(), "the elapsed time ticks while draining");
+    let _ = t.app.update(Msg::Backend(Update::Drain(DrainUpdate::Failed("timed out".into()))));
+    assert_eq!(t.app.drain.as_ref().and_then(|d| d.error.clone()).as_deref(), Some("timed out"));
+    let _ = t.app.update(Msg::Backend(Update::ServiceDone { action: crate::service::Action::Stop, result: Ok("stopped".into()) }));
+    assert!(t.app.drain.is_none(), "stopped anyway: the panel closes");
+}
+
+#[test]
+fn kickoff_gate_opens_the_form_and_paused_runs_ask_to_force() {
+    let mut t = T::new();
+    t.set_vm(|vm| {
+        let mut c = comp("titanic");
+        c.activity = "paused".into();
+        vm.comps = vec![c, comp("s5")];
+        vm.gates = vec![p::GateView { slug: "s5".into(), id: "g001".into(), kind: "kickoff".into(), status: "open".into(), ..Default::default() }];
+    });
+    t.calls();
+    // Approving a kickoff gate from the inbox goes to the approval form, never gate.approve.
+    t.s(SMsg::G(GMsg::Decide("s5".into(), "g001".into(), true)));
+    assert!(t.calls().iter().all(|c| c.1 != m::GATE_APPROVE));
+    assert_eq!(t.app.route, Route::Kickoff);
+    assert_eq!(t.app.sx.kick.sel.as_deref(), Some("s5"));
+    // A manual run on a paused competition: a confirmation, then force: true.
+    t.app.go(Route::Comp("titanic".into()), true);
+    t.calls();
+    t.s(SMsg::C(CMsg::Act("reconcile".into(), String::new())));
+    assert!(t.calls().iter().all(|c| c.1 != m::ACT_RECONCILE), "asked first");
+    assert!(t.app.confirm.as_ref().is_some_and(|c| c.summary.contains("titanic is paused")));
+    let _ = t.app.update(Msg::Confirm(true));
+    let (_, params) = t.only(m::ACT_RECONCILE);
+    assert_eq!(params["force"], true);
+    assert_eq!(params["confirm"], true);
+}
+
+#[test]
+fn stale_build_presence_and_overage() {
+    let mut s = crate::model::ServiceVm::default();
+    assert!(!s.stale_build());
+    s.build = Some("abc123 2026-11-29T00:00:00Z".into());
+    s.installed_build = Some("abc123 2026-11-29T00:00:00Z\n".into());
+    assert!(!s.stale_build());
+    s.installed_build = Some("def456 2026-11-30T00:00:00Z".into());
+    assert!(s.stale_build());
+    let mut t = T::new();
+    t.set_vm(|vm| vm.usage = Some(p::UsageView { overage_stop: Some("2026-11-29T00:00:00Z".into()), rev: "u1".into(), ..Default::default() }));
+    t.calls();
+    let _ = t.app.update(Msg::ClearOverage);
+    assert!(t.calls().is_empty(), "asked first");
+    let _ = t.app.update(Msg::Confirm(true));
+    let (_, params) = t.only(m::USAGE_SET);
+    assert_eq!(params["clear_overage"], true);
+    assert_eq!(params["expect_rev"], "u1");
+    // Focus changes report presence (the backend repeats it every 60 s while focused).
+    let _ = t.app.update(Msg::Focus(false));
+    let mut saw = false;
+    while let Ok(c) = t.rx.try_recv() {
+        saw |= matches!(c, Cmd::Presence(false));
+    }
+    assert!(saw);
+}
+
+#[test]
+fn coverage_labels_are_words() {
+    use super::kickoff::coverage_label;
+    assert_eq!(coverage_label("cv"), "CV");
+    assert_eq!(coverage_label("gpu_budget"), "GPU budget");
+    assert_eq!(coverage_label("no_gos"), "No-gos");
+    assert_eq!(coverage_label("hidden_test"), "Hidden test");
+    assert_eq!(coverage_label("public_code"), "Public code");
+}

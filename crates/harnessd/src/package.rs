@@ -285,6 +285,9 @@ pub struct CodeState {
     /// Harshness of the messy-input rehearsal per exp (raised after an exception).
     #[serde(default)]
     pub harsh: BTreeMap<String, u32>,
+    /// Final picks to package after the user approved the final-pick gate: (exp, gate id).
+    #[serde(default)]
+    pub finals_queue: Vec<(String, String)>,
 }
 
 fn one() -> f64 {
@@ -293,7 +296,7 @@ fn one() -> f64 {
 
 impl Default for CodeState {
     fn default() -> Self {
-        CodeState { runtime_scale: 1.0, packages: BTreeMap::new(), pending: None, harsh: BTreeMap::new() }
+        CodeState { runtime_scale: 1.0, packages: BTreeMap::new(), pending: None, harsh: BTreeMap::new(), finals_queue: vec![] }
     }
 }
 
@@ -406,6 +409,12 @@ pub struct PkgJob {
     #[serde(default)]
     pub gpu_reserved: bool,
     pub started: Option<chrono::DateTime<chrono::Utc>>,
+    /// The `submit` gate this package waits on (G03), or the approved final-pick gate.
+    #[serde(default)]
+    pub submit_gate: Option<String>,
+    /// The user approved the submission (a submit gate or the final-pick gate).
+    #[serde(default)]
+    pub approved: bool,
 }
 
 pub fn job_path(ws: &Ws, exp: &str) -> PathBuf {
@@ -421,14 +430,14 @@ fn save_job(ws: &Ws, j: &PkgJob) -> Result<()> {
     store::save_json(&job_path(ws, &j.exp), j)
 }
 
-/// Package jobs not yet done or failed.
+/// Package jobs not yet done, failed, rejected or refused.
 pub fn active(ws: &Ws) -> Result<Vec<PkgJob>> {
     let mut v = vec![];
     let Ok(rd) = std::fs::read_dir(ws.jobs_dir()) else { return Ok(v) };
     for e in rd.flatten() {
         let p = e.path().join("package.json");
         if let Ok(j) = store::load_json::<PkgJob>(&p) {
-            if !matches!(j.stage.as_str(), "done" | "failed") {
+            if !matches!(j.stage.as_str(), "done" | "failed" | "rejected" | "refused") {
                 v.push(j);
             }
         }
@@ -535,6 +544,92 @@ pub fn start(ws: &Ws, comp: &Comp, exp: &str, via: &str) -> Result<PkgJob> {
     Ok(job)
 }
 
+/// The user approved a package's `submit` gate (ops::gate_decide): the job may submit.
+pub fn approve_gate(ws: &Ws, g: &Gate) -> Result<()> {
+    let exp = g.data["exp"].as_str().context("package gate without exp")?;
+    let mut job = load_job(ws, exp)?;
+    if job.submit_gate.as_deref() != Some(g.id.as_str()) {
+        bail!("package job of {exp} waits on {:?}, not {}", job.submit_gate, g.id);
+    }
+    job.approved = true;
+    job.via = "user".into();
+    save_job(ws, &job)
+}
+
+/// A package's `submit` gate was rejected: the job ends (no submission).
+pub fn reject_gate(ws: &Ws, g: &Gate) -> Result<()> {
+    let Some(exp) = g.data["exp"].as_str() else { return Ok(()) };
+    let Ok(mut job) = load_job(ws, exp) else { return Ok(()) };
+    if job.submit_gate.as_deref() == Some(g.id.as_str()) && job.stage == "await_gate" {
+        job.stage = "rejected".into();
+        save_job(ws, &job)?;
+        ops::event(ws, "package_rejected", json!({"exp": exp, "gate": g.id}))?;
+    }
+    Ok(())
+}
+
+/// The final-pick gate was approved with unscored picks (G02/G03): package them one at a time,
+/// each pre-approved by that gate. Returns the job started now, if any.
+pub fn start_finals(ws: &Ws, comp: &Comp, picks: &[String], gate: &str) -> Result<Option<String>> {
+    let mut st = load_state(ws);
+    for p in picks {
+        if !st.finals_queue.iter().any(|(e, _)| e == p) {
+            st.finals_queue.push((p.clone(), gate.to_string()));
+        }
+    }
+    save_state(ws, &st)?;
+    next_final(ws, comp)
+}
+
+/// Start the next queued final pick when the harness lane is free.
+fn next_final(ws: &Ws, comp: &Comp) -> Result<Option<String>> {
+    if !active(ws)?.is_empty() {
+        return Ok(None);
+    }
+    let mut st = load_state(ws);
+    let Some((exp, gate)) = st.finals_queue.first().cloned() else { return Ok(None) };
+    st.finals_queue.remove(0);
+    save_state(ws, &st)?;
+    let _ = std::fs::remove_file(job_path(ws, &exp));
+    let mut job = start(ws, comp, &exp, "final_user")?;
+    job.submit_gate = Some(gate);
+    job.approved = true;
+    save_job(ws, &job)?;
+    Ok(Some(exp))
+}
+
+/// What the package job may do at its submit stage (G03). Pure.
+#[derive(Debug, PartialEq)]
+pub enum SubmitAuth {
+    /// Approved (by the user's gate, or the final-pick gate): submit within the full cap.
+    User,
+    /// An automatic LB probe within the auto-probe budget: self-approve like a file probe.
+    Auto,
+    /// Open a `submit` gate and wait.
+    NeedsGate(String),
+}
+
+/// `probes_today`: automatic probes already submitted today (for `max_probes_per_day`).
+pub fn submit_auth(job: &PkgJob, comp: &Comp, used: usize, reserve: u32, probes_today: usize) -> SubmitAuth {
+    if job.approved {
+        return SubmitAuth::User;
+    }
+    let probe_limit = comp.autonomy.max_probes_per_day.filter(|&m| probes_today >= m as usize);
+    if job.via == "auto" && comp.autonomy.auto_lb_probe && probe_limit.is_none() && ops::budget_allows(comp.daily_submission_cap, reserve, used, 1, true) {
+        return SubmitAuth::Auto;
+    }
+    let why = if job.via != "auto" {
+        "a package submission needs your approval".to_string()
+    } else if !comp.autonomy.auto_lb_probe {
+        "automatic LB probes are off".to_string()
+    } else if let Some(m) = probe_limit {
+        format!("automatic probe limit: {probes_today} of {m} today")
+    } else {
+        format!("daily budget: {used} used of {} (reserve {reserve})", comp.daily_submission_cap)
+    };
+    SubmitAuth::NeedsGate(why)
+}
+
 fn pkg_slug(ws: &Ws, exp: &str) -> String {
     format!("hk-{}-{exp}-p", short_slug(&ws.slug))
 }
@@ -561,6 +656,9 @@ fn wheels_hash(reqs: &[String]) -> String {
 /// One step of the active package job (non-blocking). Returns a line for the log when something
 /// happened.
 pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>> {
+    if let Some(e) = next_final(ws, comp)? {
+        return Ok(Some(format!("package {e}: final pick packaging started")));
+    }
     let Some(mut job) = active(ws)?.into_iter().next() else { return Ok(None) };
     let code = comp.code.clone().context("not a code competition")?;
     match job.stage.as_str() {
@@ -696,10 +794,42 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>
             ops::event(ws, "package_rehearsal", json!({"exp": job.exp, "ok": job.stage == "submit", "gate": job.gate, "projected_s": job.projected_s}))?;
             Ok(Some(format!("package {}: rehearsal {}", job.exp, if job.stage == "submit" { "passed".to_string() } else { job.failure.clone().unwrap_or_default() })))
         }
+        "await_gate" => {
+            // Waiting for the user's decision on the package's submit gate.
+            let Some(gid) = job.submit_gate.clone() else {
+                job.stage = "submit".into();
+                save_job(ws, &job)?;
+                return Ok(None);
+            };
+            match ops::gates(ws)?.get(&gid).map(|g| g.status) {
+                Some(GateStatus::Approved) => {
+                    job.approved = true;
+                    job.via = "user".into();
+                    job.stage = "submit".into();
+                    save_job(ws, &job)?;
+                    Ok(Some(format!("package {}: {gid} approved", job.exp)))
+                }
+                Some(GateStatus::Rejected) | None => {
+                    job.stage = "rejected".into();
+                    save_job(ws, &job)?;
+                    Ok(Some(format!("package {}: {gid} rejected; not submitted", job.exp)))
+                }
+                Some(GateStatus::Open) => {
+                    if job.approved {
+                        job.stage = "submit".into();
+                        save_job(ws, &job)?;
+                    }
+                    Ok(None)
+                }
+            }
+        }
         "submit" => {
-            // Dev safety: never submit while HK_NO_SUBMIT is set (rehearsals on non-code comps).
-            if std::env::var("HK_NO_SUBMIT").map(|v| !v.is_empty()).unwrap_or(false) {
-                return Ok(Some(format!("package {}: rehearsal passed; HK_NO_SUBMIT is set, not submitting", job.exp)));
+            // G10: the kill switch, recorded (the job ends as "refused", not "failed").
+            if let Err(e) = ops::submit_guard(ws, &format!("package {}", job.exp), job.submit_gate.as_deref().unwrap_or("package")) {
+                job.stage = "refused".into();
+                job.message = Some(format!("{e:#}"));
+                save_job(ws, &job)?;
+                return Ok(Some(format!("package {}: rehearsal passed; {e:#}", job.exp)));
             }
             let sha = job.package_sha.clone().context("no package hash")?;
             let mut st = load_state(ws);
@@ -718,7 +848,25 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>
             if crate::daemon::final_deadline(comp).map(|d| d - now() <= chrono::Duration::hours(48)).unwrap_or(false) {
                 reserve = reserve.max(2);
             }
-            let automatic = job.via != "user";
+            // G03: the same policy as file submissions. An automatic LB probe within the auto
+            // budget self-approves (gate `via: auto`); anything else waits for a submit gate.
+            let gate = match submit_auth(&job, comp, used, reserve, ops::auto_probes_today(ws).unwrap_or(0)) {
+                SubmitAuth::User => job.submit_gate.clone().unwrap_or_else(|| "package".into()),
+                SubmitAuth::Auto => {
+                    let id = ops::open_gate(ws, "submit", &format!("LB probe (code) {} [auto]", job.exp), json!({"kind": "package", "exp": job.exp, "sha256": sha, "via": "auto", "kref": job.kref, "version": job.version}))?;
+                    job.submit_gate = Some(id.clone());
+                    id
+                }
+                SubmitAuth::NeedsGate(why) => {
+                    let id = ops::open_gate(ws, "submit", &format!("Code submission {} (package {})", job.exp, &sha[..12]), json!({"kind": "package", "exp": job.exp, "sha256": sha, "kref": job.kref, "version": job.version, "projected_s": job.projected_s, "why": why}))?;
+                    job.submit_gate = Some(id.clone());
+                    job.stage = "await_gate".into();
+                    save_job(ws, &job)?;
+                    ops::notify_level(crate::slackfmt::Level::Thread, &format!("hk {}: code submission of {} waits for you ({id})", ws.slug, job.exp), &why);
+                    return Ok(Some(format!("package {}: {why}; gate {id}", job.exp)));
+                }
+            };
+            let automatic = !job.approved;
             if !ops::budget_allows(comp.daily_submission_cap, reserve, used, 1, automatic) {
                 return Ok(Some(format!("package {}: daily submission budget used ({used} of {}, reserve {reserve}); waiting", job.exp, comp.daily_submission_cap)));
             }
@@ -726,7 +874,12 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>
             let version = job.version.context("the package kernel's version is unknown (push output had none)")?;
             let msg = format!("hk {} {}", job.exp, &sha[..12]);
             kg.submit_code(&comp.competition, &kref, version, &code.output_file, &msg).await?;
-            ops::log_submission(ws, &job.exp, "package", &job.via, &msg)?;
+            ops::log_submission(ws, &job.exp, &gate, &job.via, &msg)?;
+            if !job.approved {
+                if let Some(g) = ops::gates(ws)?.get(&gate).cloned().filter(|g| g.status == GateStatus::Open) {
+                    ops::decide(ws, &g, GateStatus::Approved, json!({"kind": "package", "exp": job.exp, "via": "auto", "message": msg}))?;
+                }
+            }
             let r = st.packages.entry(sha.clone()).or_insert_with(|| PkgRec { exp: job.exp.clone(), ..Default::default() });
             r.submitted += 1;
             r.projected_s = job.projected_s;
@@ -931,6 +1084,9 @@ esac
         assert_eq!(meta["enable_internet"], false);
         assert_eq!(pushed.len(), 1);
         assert!(load_state(&ws).pending.is_some(), "one pending code submission");
+        // G03: the automatic probe (within the auto budget) self-approved its own submit gate.
+        let g = crate::ops::gates(&ws).unwrap().into_values().find(|g| g.data["kind"] == "package").unwrap();
+        assert_eq!((g.status, g.data["via"].as_str()), (GateStatus::Approved, Some("auto")), "{g:?}");
         // Still pending: nothing changes; a second package can't be submitted meanwhile.
         assert!(advance(&ws, &comp, &kg).await.unwrap().is_none());
         // Kaggle: Notebook Threw Exception → harsher rehearsal (a new package), then a tombstone.
@@ -964,13 +1120,37 @@ esac
         start(&ws, &comp, "e0001", "user").unwrap();
         std::fs::write(fx.join("status"), "SubmissionStatus.COMPLETE").unwrap();
         std::fs::write(fx.join("err"), "").unwrap();
-        for _ in 0..4 {
+        // G03: anything but an automatic probe within budget waits for a submit gate.
+        for _ in 0..3 {
+            advance(&ws, &comp, &kg).await.unwrap();
+        }
+        let jw = load_job(&ws, "e0001").unwrap();
+        assert_eq!(jw.stage, "await_gate");
+        let gid = jw.submit_gate.clone().unwrap();
+        assert_eq!(std::fs::read_to_string(fx.join("submits")).unwrap().lines().count(), 2, "nothing submitted before the approval");
+        assert!(advance(&ws, &comp, &kg).await.unwrap().is_none(), "still waiting");
+        crate::ops::gate_decide(&ws, &gid, true).await.unwrap();
+        for _ in 0..3 {
             advance(&ws, &comp, &kg).await.unwrap();
         }
         let j3 = load_job(&ws, "e0001").unwrap();
         assert_eq!((j3.stage.as_str(), j3.lb), ("done", Some(0.79)));
         assert_eq!(scored_exps(&ws), vec!["e0001".to_string()]);
         assert_eq!(std::fs::read_to_string(fx.join("submits")).unwrap().lines().count(), 3, "every failure used a daily submission");
+        // G10: the kill switch holds in the package job too: recorded, the job ends "refused"
+        // (not "failed"), nothing reaches Kaggle.
+        let mut j4 = j3.clone();
+        j4.stage = "submit".into();
+        j4.package_sha = Some("f".repeat(64));
+        j4.approved = true;
+        save_job(&ws, &j4).unwrap();
+        crate::ops::NO_SUBMIT_TEST.with(|c| c.set(true));
+        let l = advance(&ws, &comp, &kg).await.unwrap().unwrap();
+        crate::ops::NO_SUBMIT_TEST.with(|c| c.set(false));
+        assert!(l.contains("HK_NO_SUBMIT"), "{l}");
+        assert_eq!(load_job(&ws, "e0001").unwrap().stage, "refused");
+        assert_eq!(std::fs::read_to_string(fx.join("submits")).unwrap().lines().count(), 3);
+        assert!(crate::events::read_all::<crate::model::Event>(&ws).iter().any(|e| e.kind == "submit_refused"));
     }
 
     #[test]

@@ -1,0 +1,34 @@
+wait connection == connected timeout=60
+nav kickoff
+press kickoff.select spaceship-titanic
+wait kickoff.stage == draft timeout=60
+sleep 4s
+shot s8-draft
+log "S8 approve without ticks"
+press kickoff.approve
+sleep 2s
+dump s8-noticks
+assert kickoff.stage == draft
+log "S8 tick all, approve, undo"
+press kickoff.tickall
+press kickoff.approve
+wait toasts ~= "applies in 60 s" timeout=60
+dump s8-held
+shot s8-held
+sleep 5s
+press undo
+sleep 5s
+dump s8-undone
+assert kickoff.stage == draft
+log "S8 approve again and let it apply"
+press kickoff.tickall
+press kickoff.approve
+wait toasts ~= "applies in 60 s" timeout=60
+sleep 75s
+wait kickoff.stage == approved timeout=180
+dump s8-approved
+nav comp:spaceship-titanic
+sleep 20s
+shot s9-start
+dump s9-start
+exit

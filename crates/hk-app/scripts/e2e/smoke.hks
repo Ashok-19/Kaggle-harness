@@ -1,0 +1,76 @@
+# The e2e hook's smoke script (crates/hk-app/scripts/e2e/smoke.sh runs it against
+# `hk mock-serve` on the recorded Titanic fixture). The mock is read-only: every write must
+# come back refused, and app metadata (notes) must be accepted.
+
+wait connection == connected timeout=30
+assert service.mock == true
+assert unit == hk.service
+wait comps.titanic exists timeout=30
+
+# The competition and its settings editor (G15).
+select titanic
+assert route == comp:titanic
+press settings.open titanic
+wait data.CompSettings:titanic == ready
+assert pane == records
+assert tab == Settings
+press toast.close
+sleep 500ms
+shot 131-comp-settings-editor
+type settings:daily_submission_cap 4
+type settings:strategist.effort max
+press toast.close
+sleep 300ms
+shot 132-comp-settings-edited
+press settings.save
+wait errors ~= "the mock server is read-only"
+press toast.close
+wait toasts.len == 0
+
+# Probes on: the app's own confirmation says how many submissions that allows.
+type settings:auto_lb_probe true
+press settings.save
+wait confirm ~= "probes a day without asking"
+sleep 300ms
+shot 133-comp-settings-probe-confirm
+confirm
+wait errors ~= "read-only"
+press settings.reset
+press toast.close
+
+# Notes are app metadata: the mock accepts them (a write path that works).
+wait data.Notes:titanic == ready
+type notes "e2e smoke: remember the WCG residual set"
+press notes.save
+wait toasts ~= "notes saved"
+
+# Writes and dispatches are refused by the mock, and the app says so.
+press pause titanic
+wait last_error ~= "Pause titanic"
+press hold
+wait last_error ~= "Hold dispatch"
+press doctor
+wait last_error ~= "Service checks"
+press toast.close
+gate approve titanic
+wait toasts ~= "mock"
+# Service control is off for a custom socket.
+press service stop
+wait last_error ~= "service control is off"
+# A read: the service rescans (the mock answers it).
+press rescan
+wait toasts ~= "Rescanning"
+
+# The service menu: a long op the replay started (as op.list would show one already
+# running), with Cancel, and the new items.
+press toast.close
+wait ops_running >= 1 timeout=30
+press menu service
+sleep 500ms
+shot 134-service-menu-ops
+press menu none
+press op.cancel all
+wait last_error ~= "Cancel"
+nav inbox
+assert route == inbox
+dump final

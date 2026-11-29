@@ -339,6 +339,158 @@ fn ts(s: i64) -> DateTime<Utc> {
     Utc.timestamp_opt(s, 0).unwrap()
 }
 
+
+// ---------- account-wide reading (G22, G24) ----------
+
+/// The newest rate-limit reading of any Claude call the harness made (workers, lanes, kickoff,
+/// research): the allowance is per account, so pacing reads this, not a workspace's own reading.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Reading {
+    pub ts: DateTime<Utc>,
+    pub rate: crate::model::RateLimit,
+    #[serde(default)]
+    pub source: String,
+}
+
+pub fn reading_path() -> PathBuf {
+    paths::hk_home().join("usage_reading.json")
+}
+
+/// Store a reading; the newest `ts` wins (several workers report concurrently).
+pub fn save_reading(rl: &crate::model::RateLimit, source: &str) -> Result<()> {
+    save_reading_at(rl, source, Utc::now())
+}
+
+pub fn save_reading_at(rl: &crate::model::RateLimit, source: &str, ts: DateTime<Utc>) -> Result<()> {
+    save_reading_in(&paths::hk_home(), rl, source, ts)
+}
+
+pub fn save_reading_in(home: &std::path::Path, rl: &crate::model::RateLimit, source: &str, ts: DateTime<Utc>) -> Result<()> {
+    let p = home.join("usage_reading.json");
+    paths::ensure_dir(home)?;
+    let _l = store::lock_exclusive(&p)?;
+    if let Some(old) = load_reading_in(home) {
+        if old.ts > ts {
+            return Ok(());
+        }
+    }
+    store::save_json(&p, &Reading { ts, rate: rl.clone(), source: source.into() })
+}
+
+pub fn load_reading() -> Option<Reading> {
+    store::load_json(&reading_path()).ok()
+}
+
+pub fn load_reading_in(home: &std::path::Path) -> Option<Reading> {
+    store::load_json(&home.join("usage_reading.json")).ok()
+}
+
+/// Did a reading say the usage limit is reached (requests rejected)?
+pub fn limit_reached(rl: &crate::model::RateLimit) -> bool {
+    rl.status == "rejected"
+}
+
+/// The CLI's own words when the plan limit stops a call (result text or stderr).
+pub fn limit_text(text: &str) -> bool {
+    let t = text.to_lowercase();
+    ["usage limit reached", "claude ai usage limit", "5-hour limit reached", "weekly limit reached", "limit will reset", "you've hit your limit", "you have hit your limit", "rate_limit_error"]
+        .iter()
+        .any(|m| t.contains(m))
+}
+
+/// The governor in one place (G22/G24/G07): Some((seconds, why)) when no new Claude call may
+/// start. Reads the account-wide reading (or `fallback`, a workspace's older one), the overage
+/// stop and the usage config. Capped at 30 min so callers re-check.
+pub fn governor_wait(fallback: Option<&crate::model::RateLimit>, now: DateTime<Utc>) -> Option<(u64, String)> {
+    governor_wait_in(&paths::hk_home(), fallback, now)
+}
+
+pub fn governor_wait_in(home: &std::path::Path, fallback: Option<&crate::model::RateLimit>, now: DateTime<Utc>) -> Option<(u64, String)> {
+    if let Some(o) = overage_stopped_in(home) {
+        return Some((1800, format!("dispatch stopped: extra usage (overage) was in use at {} — clear it with `hk usage clear-overage` once billing is off", o.get("ts").and_then(|t| t.as_str()).unwrap_or("?"))));
+    }
+    let rl = load_reading_in(home).map(|r| r.rate).or_else(|| fallback.cloned())?;
+    if limit_reached(&rl) {
+        let now_s = now.timestamp();
+        let reset = [rl.resets_at, rl.seven_day_resets_at].into_iter().flatten().filter(|r| *r > now_s).min();
+        if let Some(r) = reset {
+            return Some(((r - now_s).clamp(MIN_WAIT, 1800) as u64, "the Claude usage limit is reached; waiting for the reset".into()));
+        }
+    }
+    let cfg: UsageCfg = store::load_json(&home.join("usage.json")).ok().filter(|c| validate(c).is_ok()).unwrap_or_default();
+    match decide(&Windows::from_rate_limit(&rl), now, &cfg) {
+        Decision::Go => None,
+        Decision::Wait { seconds, why } => Some((seconds.min(1800), why)),
+    }
+}
+
+/// `governor_wait` now, account-wide only.
+pub fn claude_wait() -> Option<(u64, String)> {
+    governor_wait(None, Utc::now())
+}
+
+// ---------- overage: zero extra spend is a code rule (G07) ----------
+
+/// Does this `rate_limit_event` say extra usage (overage) is being billed? `isUsingOverage`, or a
+/// rejected plan window with the overage status letting the call through.
+pub fn overage_billing(ev: &Value) -> bool {
+    let info = ev.get("rate_limit_info").unwrap_or(ev);
+    if info.get("isUsingOverage").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return true;
+    }
+    let status = info.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    let over = info.get("overageStatus").and_then(|v| v.as_str()).unwrap_or("");
+    status == "rejected" && matches!(over, "allowed" | "allowed_warning")
+}
+
+pub fn overage_stopped() -> Option<Value> {
+    overage_stopped_in(&paths::hk_home())
+}
+
+pub fn overage_stopped_in(home: &std::path::Path) -> Option<Value> {
+    store::load_json(&home.join("overage_stop.json")).ok()
+}
+
+/// Stop all dispatch: written once, kept until the user clears it. Returns true when it is new.
+pub fn overage_stop(source: &str, ev: &Value) -> bool {
+    let new = overage_stop_in(&paths::hk_home(), source, ev);
+    if new {
+        notify_overage(source);
+    }
+    new
+}
+
+/// Record the stop in `home` (overage_stop.json and usage_events.jsonl). True when new.
+pub fn overage_stop_in(home: &std::path::Path, source: &str, ev: &Value) -> bool {
+    if overage_stopped_in(home).is_some() {
+        return false;
+    }
+    let info = ev.get("rate_limit_info").cloned().unwrap_or_else(|| ev.clone());
+    let rec = serde_json::json!({"ts": Utc::now(), "source": source, "rate_limit_info": info});
+    let _ = paths::ensure_dir(home);
+    let _ = store::save_json(&home.join("overage_stop.json"), &rec);
+    let _ = store::append_jsonl(&home.join("usage_events.jsonl"), &serde_json::json!({"ts": Utc::now(), "kind": "overage_stop", "data": rec}));
+    true
+}
+
+fn notify_overage(source: &str) {
+    crate::ops::notify_level(
+        crate::slackfmt::Level::Ping,
+        "hk: STOPPED — extra usage (overage) is being billed",
+        &format!("A Claude call ({source}) ran on extra usage. Every dispatch is stopped and the worker was killed. Turn extra usage off in your Claude account, then run `hk usage clear-overage`."),
+    );
+}
+
+pub fn clear_overage_stop() -> Result<bool> {
+    let p = paths::hk_home().join("overage_stop.json");
+    if !p.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_file(&p)?;
+    store::append_jsonl(&paths::hk_home().join("usage_events.jsonl"), &serde_json::json!({"ts": Utc::now(), "kind": "overage_cleared", "data": {}}))?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

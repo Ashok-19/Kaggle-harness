@@ -1,0 +1,14 @@
+wait connection == connected timeout=60
+log "S16 drain and stop"
+press service drain
+sleep 3s
+dump s16-draining
+shot s16-draining
+wait connection == down timeout=1200
+dump s16-stopped
+log "S16 start paused"
+press service start-paused
+wait connection == connected timeout=120
+wait service.held == true timeout=30
+dump s16-held
+exit

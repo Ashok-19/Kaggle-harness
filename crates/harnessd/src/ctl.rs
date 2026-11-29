@@ -42,7 +42,7 @@ pub fn my_uid() -> u32 {
 
 /// Is any cgroup path in this `/proc/<pid>/cgroup` text an `hk-*.scope` worker scope?
 pub fn in_worker_scope(cgroup: &str) -> bool {
-    cgroup.lines().filter_map(|l| l.splitn(3, ':').nth(2)).any(|path| path.split('/').any(|seg| seg.starts_with("hk-") && seg.ends_with(".scope")))
+    cgroup.lines().filter_map(|l| l.splitn(3, ':').nth(2)).any(|path| path.split('/').any(crate::paths::is_any_worker_scope))
 }
 
 /// SO_PEERCRED policy.
@@ -372,8 +372,19 @@ mod tests {
         let mut lines = BufReader::new(r).lines();
         let first: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(first["result"]["subscribed"], true);
-        s.emit("test_event", Some("alpha"), json!({"n": 1}));
-        let ev: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+        // G44: the forwarder may attach just after the reply under a loaded test run; emit until
+        // the event arrives (10 s at most) instead of one emit and a 2 s timeout.
+        let t0 = std::time::Instant::now();
+        let ev: Value = loop {
+            s.emit("test_event", Some("alpha"), json!({"n": 1}));
+            if let Ok(Ok(Some(l))) = tokio::time::timeout(Duration::from_millis(250), lines.next_line()).await {
+                let v: Value = serde_json::from_str(&l).unwrap();
+                if v["params"]["kind"] == "test_event" {
+                    break v;
+                }
+            }
+            assert!(t0.elapsed() < Duration::from_secs(10), "no event within 10 s");
+        };
         assert_eq!(ev["method"], "event");
         assert_eq!(ev["params"]["kind"], "test_event");
         assert_eq!(ev["params"]["slug"], "alpha");

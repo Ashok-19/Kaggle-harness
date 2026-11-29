@@ -87,7 +87,11 @@ fn events_and_stream_round_trip() {
 #[test]
 fn service_types_round_trip() {
     rt(HelloParams { proto: PROTO, version: "0.1.0".into(), exe: Some("/x/hk".into()), client: Some("app".into()) });
-    rt(Hello { proto: PROTO, version: "0.1.0".into(), exe: None, pid: 1, same_build: true, mode: ServiceMode::Mock, held: true, capabilities: vec!["status".into()] });
+    rt(Hello { proto: PROTO, version: "0.1.0".into(), exe: None, pid: 1, same_build: true, mode: ServiceMode::Mock, held: true, capabilities: vec!["status".into()], build: Some("abc123 2026-11-29T00:00:00Z".into()), instance: Some("e2e".into()), home: None });
+    rt(PresenceParams { focused: true });
+    rt(Presence { holding: true, held: 2, last_focused: Some("2026-11-29T00:00:00Z".into()), away_only: true });
+    rt(LogsTailParams { lines: Some(10), grep: None });
+    rt(LogsTail { path: "/h/logs/hk.log".into(), lines: vec!["x".into()] });
     rt(ServiceStatus { version: "0.1.0".into(), pid: 4, loops: vec![LoopStatus { slug: "t".into(), state: "running".into(), ..Default::default() }], doctor: vec![DoctorCheck { name: "bwrap".into(), level: "warn".into(), detail: "x".into() }], ..Default::default() });
     rt(DrainParams { grace_s: Some(5), cancel: false });
     rt(DoctorParams { repin: true, long: LongOpts { wait: true } });
@@ -127,6 +131,8 @@ fn comp_types_round_trip() {
         meta: meta.clone(),
         since: SinceSeen { seen_at: None, runs: 3, cv_delta: Some(0.0041), gates_waiting: 1, errors: 0, line: "3 runs · +0.0041 CV · 1 gate waiting".into() },
         rev: "r".into(),
+        oldest_gate: Some("2026-11-28T00:00:00Z".into()),
+        pause_reason: Some("user".into()),
     };
     rt(s.clone());
     rt(CompListParams { include_archived: true });
@@ -255,15 +261,20 @@ fn transcript_and_log_types_round_trip() {
 
 #[test]
 fn action_kaggle_git_types_round_trip() {
-    rt(ActParams { slug: "t".into(), idea: Some("baseline".into()), exp: None, parent: Some("e1".into()), task: None, reason: None, diverge: true, m: m(), long: LongOpts { wait: true } });
+    rt(ActParams { slug: "t".into(), idea: Some("baseline".into()), exp: None, parent: Some("e1".into()), task: None, reason: None, diverge: true, force: false, m: m(), long: LongOpts { wait: true } });
     rt(JobsParams { slug: "t".into(), exp: None, limit: Some(20) });
     rt(JobsList { jobs: vec![json!({"kind": "full"})], pending: vec![] });
     rt(CompOrderSetParams { slugs: vec!["a".into(), "b".into()], m: m() });
     rt(CompOrder { slugs: vec!["a".into()], rev: "r".into() });
-    rt(NotifySettings { desktop: DesktopNotify::PingsPosts, sound: NotifySound::Soft, quiet: Some("22:00-07:00".into()), rev: "r".into() });
+    rt(NotifySettings { desktop: DesktopNotify::PingsPosts, sound: NotifySound::Soft, quiet: Some("22:00-07:00".into()), rev: "r".into(), away_only: true });
     assert_eq!(serde_json::to_value(DesktopNotify::PingsPosts).unwrap(), json!("pings+posts"));
     assert_eq!(serde_json::from_value::<NotifySound>(json!("off")).unwrap(), NotifySound::Off);
-    rt(NotifySettingsSetParams { desktop: Some(DesktopNotify::Off), sound: None, quiet: Some("none".into()), m: m() });
+    rt(NotifySettingsSetParams { desktop: Some(DesktopNotify::Off), sound: None, quiet: Some("none".into()), away_only: Some(false), m: m() });
+    // Old peers: fields added later default (G13, G47).
+    let h: Hello = serde_json::from_str(r#"{"proto":1,"version":"0.1.0","pid":1,"same_build":true}"#).unwrap();
+    assert!(h.build.is_none() && h.instance.is_none());
+    let n: NotifySettings = serde_json::from_str(r#"{"desktop":"pings","sound":"soft","rev":"r"}"#).unwrap();
+    assert!(n.away_only);
     assert_eq!(class_of(methods::QUOTA_GET), Some(MethodClass::Read));
     assert_eq!(class_of(methods::COMP_ORDER_SET), Some(MethodClass::Write));
     rt(Quota { quota: json!({"gpu": 30}), sessions: json!(null) });
@@ -287,8 +298,8 @@ fn limits_usage_types_round_trip() {
     rt(OverrideParams { profile: None, limits: Some(patch.clone()), expires_at: None, for_s: Some(7200), clear: false, m: m() });
     rt(BatteryParams { limits: Some(patch), off: false, derived: false, m: m() });
     rt(LimitsStatus { scopes: vec![ScopeUsage { unit: "hk-x.scope".into(), cpu_s: 1.0, memory_gb: 0.5, procs: 3 }] });
-    rt(UsageView { cfg: UsageCfg { seven_day_share: 0.65, five_hour_cap: 0.8, floor: 0.03, windows: vec![] }, reading: Some(UsageReading { status: "allowed".into(), five_hour: Some(0.2), seven_day: Some(0.4), resets_at: Some(1), seven_day_resets_at: None }), decision: Some("go".into()), rev: "r".into() });
-    rt(UsageSetParams { seven_day_share: Some(0.7), five_hour_cap: None, m: m() });
+    rt(UsageView { cfg: UsageCfg { seven_day_share: 0.65, five_hour_cap: 0.8, floor: 0.03, windows: vec![] }, reading: Some(UsageReading { status: "allowed".into(), five_hour: Some(0.2), seven_day: Some(0.4), resets_at: Some(1), seven_day_resets_at: None }), decision: Some("go".into()), rev: "r".into(), reading_ts: Some("2026-11-29T00:00:00Z".into()), overage_stop: None });
+    rt(UsageSetParams { seven_day_share: Some(0.7), five_hour_cap: None, clear_overage: true, m: m() });
     rt(TokensParams { slug: "t".into(), save_baseline: true, check: true });
     rt(TokensReport { report: json!({}), text: "t".into(), baseline_saved: false, regressions: Some(vec![]) });
 }

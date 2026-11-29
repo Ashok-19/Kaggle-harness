@@ -31,6 +31,7 @@ fn settings_of(c: &Comp) -> p::CompSettings {
         daily_submission_cap: Some(c.daily_submission_cap),
         submission_reserve: Some(c.autonomy.submission_reserve),
         auto_lb_probe: Some(c.autonomy.auto_lb_probe),
+        max_probes_per_day: c.autonomy.max_probes_per_day,
         public_code_policy: policy_s(c.public_code_policy),
         workspace_cap_gb: Some(c.workspace_cap_gb),
         deadline: c.deadline.clone(),
@@ -69,6 +70,11 @@ pub fn settings_raises(old: &Comp, new: &Comp) -> Vec<String> {
     let mut v = vec![];
     if new.autonomy.auto_lb_probe && !old.autonomy.auto_lb_probe {
         v.push("automatic LB probes on".to_string());
+    }
+    let probes = |c: &Comp| c.autonomy.max_probes_per_day.unwrap_or(u32::MAX);
+    if new.autonomy.auto_lb_probe && probes(new) > probes(old) {
+        let s = |c: &Comp| c.autonomy.max_probes_per_day.map(|m| m.to_string()).unwrap_or_else(|| "no limit".into());
+        v.push(format!("automatic probe limit {} → {}", s(old), s(new)));
     }
     if new.autonomy.submission_reserve < old.autonomy.submission_reserve {
         v.push(format!("submission reserve {} → {}", old.autonomy.submission_reserve, new.autonomy.submission_reserve));
@@ -111,6 +117,9 @@ pub async fn settings_set(api: &Arc<Api>, pp: p::SettingsSetParams) -> R<p::Sett
     }
     if let Some(v) = s.auto_lb_probe {
         c.autonomy.auto_lb_probe = v;
+    }
+    if let Some(v) = s.max_probes_per_day {
+        c.autonomy.max_probes_per_day = (v > 0).then_some(v);
     }
     if let Some(v) = &s.public_code_policy {
         c.public_code_policy = Some(match v.replace('-', "_").as_str() {
@@ -400,15 +409,26 @@ fn latest_rate(api: &Api) -> Option<crate::model::RateLimit> {
 
 pub fn usage_get(api: &Arc<Api>) -> R<p::UsageView> {
     let cfg = load_usage(&api.home)?;
-    let rl = latest_rate(api);
+    // The account-wide reading (G22) wins over a workspace's own.
+    let acct = crate::usage::load_reading_in(&api.home);
+    let rl = acct.as_ref().map(|r| r.rate.clone()).or_else(|| latest_rate(api));
     let decision = rl.as_ref().map(|rl| crate::usage::describe(&crate::usage::Windows::from_rate_limit(rl), &cfg, chrono::Utc::now()));
-    Ok(p::UsageView { cfg: conv(&cfg)?, reading: rl.as_ref().map(conv).transpose()?, decision, rev: super::rev_file(&usage_path(&api.home)) })
+    let overage_stop = crate::store::load_json::<Value>(&api.home.join("overage_stop.json")).ok().map(|v| v["ts"].as_str().unwrap_or("?").to_string());
+    Ok(p::UsageView { cfg: conv(&cfg)?, reading: rl.as_ref().map(conv).transpose()?, decision, rev: super::rev_file(&usage_path(&api.home)), reading_ts: acct.map(|r| super::ts_s(&r.ts)), overage_stop })
 }
 
 pub async fn usage_set(api: &Arc<Api>, pp: p::UsageSetParams) -> R<p::UsageView> {
     let _l = api.cfg_lock.lock().await;
     check_rev(&pp.m, &super::rev_file(&usage_path(&api.home)))?;
     let old = load_usage(&api.home)?;
+    if pp.clear_overage {
+        let f = api.home.join("overage_stop.json");
+        if f.exists() {
+            std::fs::remove_file(&f).map_err(|e| ApiErr::from(anyhow::Error::from(e)))?;
+            let _ = crate::store::append_jsonl(&api.home.join("usage_events.jsonl"), &json!({"ts": chrono::Utc::now(), "kind": "overage_cleared", "data": {"via": "app"}}));
+            api.sup.poke();
+        }
+    }
     let mut c = old.clone();
     if let Some(v) = pp.seven_day_share {
         c.seven_day_share = v;
@@ -428,6 +448,9 @@ pub async fn usage_set(api: &Arc<Api>, pp: p::UsageSetParams) -> R<p::UsageView>
     crate::paths::ensure_dir(&api.home).map_err(ApiErr::from)?;
     crate::store::save_json(&usage_path(&api.home), &c).map_err(ApiErr::from)?;
     api.publish(topics::USAGE, kinds::USAGE_CHANGED, None, json!({"seven_day_share": c.seven_day_share, "five_hour_cap": c.five_hour_cap}));
+    // A loop waiting on the governor sleeps up to 10 min between checks: re-check now, so a
+    // raised share (or a cleared overage stop) takes effect at once.
+    api.sup.wake_all();
     usage_get(api)
 }
 

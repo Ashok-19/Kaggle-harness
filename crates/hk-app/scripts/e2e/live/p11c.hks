@@ -1,0 +1,14 @@
+wait connection == connected timeout=60
+nav inbox
+sleep 3s
+log "S11c approve the submit gate and let it apply"
+gate approve spaceship-titanic g003
+wait toasts ~= "applies in 60 s" timeout=30
+sleep 70s
+wait gates.0.status != open timeout=180
+sleep 30s
+dump s11c-applied
+select spaceship-titanic
+sleep 3s
+shot s11c-comp
+exit

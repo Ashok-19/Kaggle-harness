@@ -1,0 +1,18 @@
+wait connection == connected timeout=60
+nav kickoff
+press kickoff.select spaceship-titanic
+wait kickoff.stage == interview timeout=60
+log "S7 accept round 1"
+press kickoff.accept
+wait kickoff.running == true timeout=120
+log "ready-for-kill"
+sleep 20s
+wait connection == connected timeout=180
+log "reconnected after crash"
+dump s6b-reconnected
+shot s6b-after-crash
+wait kickoff.round >= 2 timeout=1500
+wait kickoff.running == false timeout=1500
+dump s7-round2
+shot s7-round2
+exit

@@ -110,7 +110,7 @@ fn card<'a>(app: &'a App, c: &'a hk_proto::CompSummary) -> El<'a> {
         meta_s.push_str(&format!(" · {idle}"));
     }
     let head = row![
-        tip(tk, super::shell::status_icon(tk, dot), dot.label().to_string(), iced::widget::tooltip::Position::Bottom),
+        tip(tk, super::shell::status_icon(app, dot), dot.label().to_string(), iced::widget::tooltip::Position::Bottom),
         section(tk, c.name.clone()),
         small(tk, format!("· {}", fmt::cap(&c.phase))),
         spacer(),
@@ -167,7 +167,12 @@ pub fn view(app: &App) -> El<'_> {
     } else {
         let running = app.vm.comps.iter().filter(|c| c.running).count();
         let sub = format!("{} · {} running · {} waiting", plural(comps.len(), "competition", "competitions"), running, plural(app.vm.total_open_gates(), "gate", "gates"));
-        let mut col = column![column![heading(tk, "Overview"), small(tk, sub)].spacing(4), vgap(12.0), hairline(tk)].spacing(0);
+        let mut col = column![column![heading(tk, "Overview"), small(tk, sub)].spacing(4), vgap(12.0)].spacing(0);
+        if let Some(c) = overage_callout(app) {
+            col = col.push(c);
+            col = col.push(vgap(12.0));
+        }
+        col = col.push(hairline(tk));
         for c in comps {
             col = col.push(card(app, c));
             col = col.push(hairline(tk));

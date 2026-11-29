@@ -23,6 +23,22 @@ pub struct MetaStore {
 /// slug → (muted, snooze_until) for the notification path (no file reads there).
 static QUIET: RwLock<BTreeMap<String, (bool, Option<chrono::DateTime<chrono::Utc>>)>> = RwLock::new(BTreeMap::new());
 
+/// slug → when the app last marked the competition seen (`comp.seen`), for held Slack posts.
+static SEEN: RwLock<BTreeMap<String, chrono::DateTime<chrono::Utc>>> = RwLock::new(BTreeMap::new());
+
+pub fn seen_at(slug: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    SEEN.read().unwrap_or_else(|e| e.into_inner()).get(slug).copied()
+}
+
+fn publish_seen(d: &BTreeMap<String, p::CompMeta>) {
+    let mut g = SEEN.write().unwrap_or_else(|e| e.into_inner());
+    for (s, mt) in d {
+        if let Some(t) = mt.last_seen.as_ref().and_then(|l| chrono::DateTime::parse_from_rfc3339(&l.ts).ok()) {
+            g.insert(s.clone(), t.with_timezone(&chrono::Utc));
+        }
+    }
+}
+
 pub fn quiet_now(slug: &str) -> bool {
     let g = QUIET.read().unwrap_or_else(|e| e.into_inner());
     match g.get(slug) {
@@ -44,6 +60,9 @@ impl MetaStore {
         let path = home.join("app").join("meta.json");
         let f: File = crate::store::load_json(&path).unwrap_or_default();
         publish_quiet(&f.comps);
+        if persist {
+            publish_seen(&f.comps);
+        }
         MetaStore { path, persist, data: Mutex::new(f.comps) }
     }
 
@@ -67,6 +86,7 @@ impl MetaStore {
         if self.persist {
             crate::paths::ensure_dir(self.path.parent().unwrap()).map_err(ApiErr::from)?;
             crate::store::save_json(&self.path, &File { comps: d.clone() }).map_err(ApiErr::from)?;
+            publish_seen(&d);
         }
         publish_quiet(&d);
         Ok(out)

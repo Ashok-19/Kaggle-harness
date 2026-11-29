@@ -1,0 +1,19 @@
+wait connection == connected timeout=60
+log "S1b py setup (service up)"
+press py.setup
+wait toasts ~= "Python 3.13" timeout=900
+dump s1b-py
+log "S5 kickoff start"
+nav kickoff
+press kickoff.select new
+type kickoff.url "https://www.kaggle.com/competitions/spaceship-titanic"
+type kickoff.goals "Dev test of the harness. Aim for the top 10%.\nCPU only, 0 GPU hours a week.\nNo external data.\nAutomatic LB probes on, at most 1 a day.\nPublic notebooks are ideas only."
+shot s5-composer
+press kickoff.start
+wait kickoff.sel exists timeout=60
+dump s5-started
+wait kickoff.stage == interview timeout=1500
+wait kickoff.running == false timeout=900
+dump s7-round1
+shot s7-round1
+exit

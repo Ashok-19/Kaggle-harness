@@ -229,7 +229,7 @@ fn board(app: &App, slug: &str, stacked: bool) -> El<'static> {
     .spacing(8)
     .align_y(Alignment::Center);
     let Some(ideas) = app.sx.store.ideas(slug) else {
-        return column![add, small(tk, app.sx.store.error(&DKey::Ideas(slug.into())).map(|e| format!("Could not read the ideas: {e}")).unwrap_or_else(|| "Loading ideas…".into()))].spacing(12).into();
+        return column![add, super::read_line(app, &DKey::Ideas(slug.into()), "the ideas", "Loading ideas…")].spacing(12).into();
     };
     let srcs = ["user", "strategist", "research", "auditor", "worker", "harness"];
     let mut filt: Vec<String> = vec!["All sources".into()];
@@ -316,7 +316,7 @@ fn directions(app: &App, slug: &str) -> El<'static> {
     ]
     .spacing(6);
     let Some(list) = app.sx.store.directions(slug) else {
-        return column![add, small(tk, app.sx.store.error(&DKey::Directions(slug.into())).map(|e| format!("Could not read the directions: {e}")).unwrap_or_else(|| "Loading directions…".into()))].spacing(12).into();
+        return column![add, super::read_line(app, &DKey::Directions(slug.into()), "the directions", "Loading directions…")].spacing(12).into();
     };
     let active: Vec<&p::Direction> = list.directions.iter().filter(|d| d.status == "active").collect();
     let retired: Vec<&p::Direction> = list.directions.iter().filter(|d| d.status != "active").collect();
@@ -373,7 +373,7 @@ fn tombstones(app: &App, slug: &str) -> El<'static> {
     let tk = &app.tk;
     let list = app.sx.store.tombstones(slug);
     if list.is_empty() {
-        return small(tk, app.sx.store.error(&DKey::Tombstones(slug.into())).map(|e| format!("Could not read the tombstones: {e}")).unwrap_or_else(|| "No tombstones: nothing has been ruled out yet.".into())).into();
+        return super::read_line(app, &DKey::Tombstones(slug.into()), "the tombstones", "No tombstones: nothing has been ruled out yet.");
     }
     let mut col = column![small(tk, "Claims ruled out by evidence (or by your avoid directions). Ideas that match one are refused at the idea gate unless they name what changed.")].spacing(8);
     let mut v: Vec<&p::Tombstone> = list.iter().collect();
@@ -409,7 +409,7 @@ fn research(app: &App, slug: &str) -> El<'static> {
             head = head.push(tip(tk, secondary_btn(tk, if q.enabled { "Turn off" } else { "Turn on…" }, can.then(|| i(IMsg::RToggle(!q.enabled)))), why.into(), iced::widget::tooltip::Position::Left));
         }
         None => {
-            head = head.push(small(tk, app.sx.store.error(&DKey::RQuestions(slug.into())).map(|e| format!("Could not read the lane: {e}")).unwrap_or_else(|| "Loading…".into())));
+            head = head.push(super::read_line(app, &DKey::RQuestions(slug.into()), "the lane", "Loading…"));
         }
     }
     // Ask: the user's own question, with a decision hook (the strategist's caps apply).
@@ -465,7 +465,8 @@ fn research(app: &App, slug: &str) -> El<'static> {
 
 fn loading(app: &App, k: DKey, what: &str) -> El<'static> {
     let tk = &app.tk;
-    small(tk, app.sx.store.error(&k).map(|e| format!("Could not read the {what}: {e}")).unwrap_or_else(|| "Loading…".into())).into()
+    let _ = tk;
+    super::read_line(app, &k, &format!("the {what}"), "Loading…")
 }
 
 fn r_questions(app: &App, slug: &str) -> El<'static> {

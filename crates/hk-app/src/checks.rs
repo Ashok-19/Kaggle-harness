@@ -59,9 +59,62 @@ fn tail(s: &str, n: usize) -> String {
 
 /// `claude auth status --json` → loggedIn.
 pub fn parse_claude_auth(text: &str) -> Option<bool> {
+    claude_auth(text).map(|a| a.logged_in)
+}
+
+/// What `claude auth status --json` says (G18).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClaudeAuth {
+    pub logged_in: bool,
+    /// "claude.ai" for a subscription login; anything else (console, an API key) bills the API.
+    pub auth_method: String,
+    /// "max", "pro", …
+    pub subscription: String,
+    /// "firstParty", or bedrock / vertex.
+    pub api_provider: String,
+}
+
+pub fn claude_auth(text: &str) -> Option<ClaudeAuth> {
     let start = text.find('{')?;
     let v: serde_json::Value = serde_json::from_str(text[start..].trim()).ok()?;
-    v.get("loggedIn").and_then(|b| b.as_bool())
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    Some(ClaudeAuth { logged_in: v.get("loggedIn")?.as_bool()?, auth_method: s("authMethod"), subscription: s("subscriptionType"), api_provider: s("apiProvider") })
+}
+
+/// The Claude row: logged in through claude.ai with a subscription passes; an API key in the
+/// environment, another login method or another provider warns (the engine refuses a worker
+/// whose `apiKeySource` is not none, so this says it early).
+pub fn claude_result(a: &ClaudeAuth, api_key_env: Option<&str>) -> (Level, String) {
+    if !a.logged_in {
+        return (Level::Fail, "not logged in".into());
+    }
+    let mut d = format!("logged in · {}", if a.auth_method.is_empty() { "unknown method" } else { &a.auth_method });
+    if !a.subscription.is_empty() {
+        d.push_str(&format!(" · {} subscription", cap1(&a.subscription)));
+    }
+    if let Some(var) = api_key_env {
+        return (Level::Warn, format!("{d} · {var} is set: an API key would be used and billed (the harness refuses such workers)"));
+    }
+    if !a.auth_method.is_empty() && a.auth_method != "claude.ai" {
+        return (Level::Warn, format!("{d} · not a claude.ai login: usage would be billed to the API (log in with your subscription)"));
+    }
+    if !a.api_provider.is_empty() && a.api_provider != "firstParty" {
+        return (Level::Warn, format!("{d} · provider {}: not the subscription", a.api_provider));
+    }
+    (Level::Ok, d)
+}
+
+fn cap1(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+/// An API key the `claude` CLI would pick up from this environment.
+fn api_key_env() -> Option<&'static str> {
+    ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"].into_iter().find(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
 }
 
 pub async fn run_check(c: Check) -> CheckResult {
@@ -69,9 +122,11 @@ pub async fn run_check(c: Check) -> CheckResult {
     match c {
         Check::ClaudeLogin => {
             let (_, out) = run(Path::new("claude"), &["auth", "status", "--json"], t).await;
-            match parse_claude_auth(&out) {
-                Some(true) => res(c, Level::Ok, "logged in"),
-                Some(false) => res(c, Level::Fail, "not logged in"),
+            match claude_auth(&out) {
+                Some(a) => {
+                    let (l, d) = claude_result(&a, api_key_env());
+                    res(c, l, d)
+                }
                 None => res(c, Level::Fail, format!("claude auth status: {}", tail(&out, 160))),
             }
         }
@@ -101,7 +156,7 @@ pub async fn run_check(c: Check) -> CheckResult {
             }
         }
         Check::Python => {
-            let (ok, out) = run(&crate::paths::hk_bin(), &["py", "show"], t).await;
+            let (ok, out) = run(&crate::paths::hk_bin(), &crate::service::hk_args_pub(&["py", "show"]), t).await;
             match out.lines().find_map(|l| l.strip_prefix("HK_PY = ")) {
                 Some(p) if ok => res(c, Level::Ok, p.trim().to_string()),
                 _ => res(c, Level::Warn, "no CPython 3.13 set up (needed only for exact-objective competitions)"),
@@ -119,5 +174,18 @@ mod tests {
         assert_eq!(parse_claude_auth("{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}"), Some(true));
         assert_eq!(parse_claude_auth("warning\n{\"loggedIn\": false}"), Some(false));
         assert_eq!(parse_claude_auth("command not found"), None);
+    }
+
+    #[test]
+    fn claude_auth_method_and_subscription() {
+        let a = claude_auth(r#"{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"}"#).unwrap();
+        assert_eq!(claude_result(&a, None), (Level::Ok, "logged in · claude.ai · Max subscription".into()));
+        let (l, d) = claude_result(&a, Some("ANTHROPIC_API_KEY"));
+        assert_eq!(l, Level::Warn);
+        assert!(d.contains("ANTHROPIC_API_KEY is set"));
+        let console = claude_auth(r#"{"loggedIn": true, "authMethod": "console"}"#).unwrap();
+        assert_eq!(claude_result(&console, None).0, Level::Warn);
+        let out = claude_auth(r#"{"loggedIn": false}"#).unwrap();
+        assert_eq!(claude_result(&out, None).0, Level::Fail);
     }
 }

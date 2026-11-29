@@ -183,6 +183,67 @@ pub fn next_morning(now: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+// ---------- middle truncation (paths and hashes; numbers never) ----------
+
+fn is_number(s: &str) -> bool {
+    let t = s.trim().trim_start_matches(['+', '-', '\u{2212}', '±', '$']).trim_end_matches(['%', 's', 'h']).replace([',', '_'], "");
+    !t.is_empty() && t.parse::<f64>().is_ok()
+}
+
+/// Cut the middle of `s` to at most `max` characters: "abcdefghij" → "abcd…hij". Numbers
+/// are never cut.
+pub fn mid(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max || max < 3 || is_number(s) {
+        return s.to_string();
+    }
+    let keep = max - 1;
+    let tail = keep / 2;
+    let head = keep - tail;
+    let c: Vec<char> = s.chars().collect();
+    format!("{}…{}", c[..head].iter().collect::<String>(), c[n - tail..].iter().collect::<String>())
+}
+
+/// A path cut in the middle at its separators: "crates/hk-ui/src/widget.rs" →
+/// "crates/…/widget.rs" (the first component, as many trailing ones as fit). Falls back to
+/// [`mid`] when even the first and last components do not fit.
+pub fn mid_path(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let parts: Vec<&str> = s.split('/').collect();
+    if parts.len() < 3 {
+        return mid(s, max);
+    }
+    let len = |v: &[&str]| v.iter().map(|p| p.chars().count()).sum::<usize>() + v.len();
+    let mut tail: Vec<&str> = vec![parts[parts.len() - 1]];
+    for p in parts[1..parts.len() - 1].iter().rev() {
+        let mut t = vec![*p];
+        t.extend(tail.iter().copied());
+        if parts[0].chars().count() + 2 + len(&t) > max {
+            break;
+        }
+        tail = t;
+    }
+    let out = format!("{}/…/{}", parts[0], tail.join("/"));
+    if out.chars().count() > max {
+        mid(s, max)
+    } else {
+        out
+    }
+}
+
+/// A hash shortened to its first 5 and last 4 characters: "7454f…dfc0" (10 chars or fewer
+/// stay whole).
+pub fn mid_hash(s: &str) -> String {
+    let n = s.chars().count();
+    if n <= 10 {
+        return s.to_string();
+    }
+    let c: Vec<char> = s.chars().collect();
+    format!("{}…{}", c[..5].iter().collect::<String>(), c[n - 4..].iter().collect::<String>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,5 +310,20 @@ mod tests {
         let now = Utc::now();
         let m = parse_ts(&next_morning(now)).unwrap();
         assert!(m > now && m - now <= chrono::Duration::hours(25));
+    }
+    #[test]
+    fn middle_truncation() {
+        assert_eq!(mid_path("crates/hk-ui/src/widget.rs", 18), "crates/…/widget.rs");
+        assert_eq!(mid_path("crates/hk-ui/src/widget.rs", 22), "crates/…/src/widget.rs");
+        assert_eq!(mid_path("crates/hk-ui/src/widget.rs", 40), "crates/hk-ui/src/widget.rs");
+        assert_eq!(mid_path("/home/me/.config/hk/app.toml", 20), "/…/hk/app.toml");
+        assert_eq!(mid_hash("7454f0c1a2b3c4d5e6f7a8b9c0d1e2f3a4b5dfc0"), "7454f…dfc0");
+        assert_eq!(mid_hash("7454f0c1"), "7454f0c1");
+        assert_eq!(mid("abcdefghijkl", 8), "abcd…jkl");
+        assert_eq!(mid("abcdefghijkl", 8).chars().count(), 8);
+        // Numbers are never cut.
+        for n in ["0.843612345678901", "\u{2212}0.00412345678", "123456789012345", "+12.5%"] {
+            assert_eq!(mid(n, 6), n);
+        }
     }
 }

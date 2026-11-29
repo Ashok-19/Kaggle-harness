@@ -525,6 +525,8 @@ impl Client {
     /// Put an open gate message back as it was (the 👍 was removed in time).
     pub async fn gate_restore(&self, gm: &GateMsg) -> Result<()> {
         let Some(g) = gate_now(&self.home, &gm.slug, &gm.gate) else { return Ok(()) };
+        // The pending 👍 was withdrawn: not a lost approval after a restart (G34).
+        let _ = crate::ops::event(&self.ws(&gm.slug), "decision_cancelled", serde_json::json!({"gate": gm.gate}));
         let c = slackfmt::Ctx::load(&self.ws(&gm.slug));
         self.update(&gm.ts, &slackfmt::gate_msg(&c, &g)).await
     }

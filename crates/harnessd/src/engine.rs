@@ -80,6 +80,11 @@ pub struct WorkerOutcome {
     pub last_context_tokens: u64,
     /// When the worker process ended (for the resume-vs-restart decision).
     pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The Claude usage limit stopped this call (G23): a rejected rate-limit event, the CLI's
+    /// limit message, an overage stop, or dispatch already stopped. Not the worker's fault.
+    pub usage_limited: bool,
+    /// The call ran on extra usage (overage) and was killed (G07).
+    pub overage: bool,
 }
 
 /// Env vars copied from the hk process into the jail (if set). Everything else is dropped,
@@ -668,19 +673,31 @@ async fn watchdog(
     tick.tick().await;
     loop {
         tick.tick().await;
-        // 1. Time-of-day profile switch, applied live.
+        // 1. Time-of-day profile switch, applied live. Memory is lowered only down to the
+        //    worker's current use plus a margin, then further each tick as it shrinks (G29).
         if let Ok(cfg) = limits::load() {
-            let (name, l) = limits::active_now(&cfg);
-            if l != lim {
-                match limits::apply_live(&unit, &l).await {
-                    Ok(()) => note(&log, &format!("profile '{profile}' -> '{name}': {}", limits::describe(&l))),
-                    Err(e) => note(&log, &format!("live update to '{name}' failed: {e:#}")),
+            let (name, want) = limits::active_now(&cfg);
+            if want != lim {
+                let cur = match limits::scope_cgroup(&unit).await {
+                    Some(cg) => limits::mem_current(&cg),
+                    None => None,
+                };
+                let mut l = want.clone();
+                l.memory_gb = limits::soft_mem_gb(want.memory_gb, lim.memory_gb, cur);
+                if l != lim {
+                    match limits::apply_live(&unit, &l).await {
+                        Ok(()) => {
+                            let soft = if l.memory_gb > want.memory_gb { format!(" (memory held at {:.2} GB until the worker shrinks to the profile's {:.2} GB)", l.memory_gb, want.memory_gb) } else { String::new() };
+                            note(&log, &format!("profile '{profile}' -> '{name}': {}{soft}", limits::describe(&l)))
+                        }
+                        Err(e) => note(&log, &format!("live update to '{name}' failed: {e:#}")),
+                    }
+                    if lim.gpu && !l.gpu {
+                        note(&log, "GPU now disallowed: GPU processes will be killed");
+                    }
+                    profile = name;
+                    lim = l;
                 }
-                if lim.gpu && !l.gpu {
-                    note(&log, "GPU now disallowed: GPU processes will be killed");
-                }
-                profile = name;
-                lim = l;
             }
         }
         let Some(cg) = limits::scope_cgroup(&unit).await else { continue };
@@ -725,6 +742,31 @@ async fn kill_tree(child: &mut Child) {
 }
 
 pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
+    // Zero extra spend (G07): once an overage stop is recorded, no Claude call starts.
+    if let Some(o) = crate::usage::overage_stopped() {
+        return Ok(WorkerOutcome {
+            session_id: spec.resume.clone().unwrap_or_default(),
+            is_error: true,
+            subtype: "usage_stop".into(),
+            result_text: format!("dispatch is stopped: extra usage (overage) was in use ({})", o.get("ts").and_then(|t| t.as_str()).unwrap_or("?")),
+            usage_limited: true,
+            transcript: spec.run_dir.join("transcript.jsonl"),
+            ..Default::default()
+        });
+    }
+    let r = run_worker_inner(spec).await;
+    if let Ok(o) = &r {
+        // Every reading feeds the account-wide governor (lanes, kickoff, research included).
+        if let Some(rl) = &o.rate_limit {
+            if let Err(e) = crate::usage::save_reading(rl, &spec.role) {
+                eprintln!("usage reading not saved: {e:#}");
+            }
+        }
+    }
+    r
+}
+
+async fn run_worker_inner(spec: &WorkerSpec) -> Result<WorkerOutcome> {
     // Local compute limits: resolve the profile now, run inside a limited cgroup scope.
     let mut spec_l = spec.clone();
     let cfg = crate::limits::load()?;
@@ -862,7 +904,16 @@ pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
             }
             (Some("rate_limit_event"), _) => {
                 if let Some(rl) = parse_rate_limit(&ev) {
+                    if crate::usage::limit_reached(&rl) {
+                        out.usage_limited = true;
+                    }
                     out.rate_limit = Some(rl);
+                }
+                if crate::usage::overage_billing(&ev) {
+                    crate::usage::overage_stop(&spec.role, &ev);
+                    out.overage = true;
+                    out.usage_limited = true;
+                    break;
                 }
             }
             (Some("result"), _) => {
@@ -875,7 +926,7 @@ pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
     }
 
     let limit_hit = limit_kill.lock().unwrap().clone();
-    if violation.is_some() || timed_out || limit_hit.is_some() || ceiling_hit.is_some() {
+    if violation.is_some() || timed_out || limit_hit.is_some() || ceiling_hit.is_some() || out.overage {
         kill_tree(&mut child).await;
     } else {
         match tokio::time::timeout_at(
@@ -899,7 +950,14 @@ pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
     watchdog.abort();
     crate::limits::stop(&unit).await;
     out.ended_at = Some(chrono::Utc::now());
-    if let Some(t) = ceiling_hit {
+    if out.is_error && (crate::usage::limit_text(&out.result_text) || crate::usage::limit_text(&stderr_tail)) {
+        out.usage_limited = true;
+    }
+    if out.overage {
+        out.is_error = true;
+        out.subtype = "overage".into();
+        out.result_text = "killed: the call ran on extra usage (overage); every dispatch is stopped".into();
+    } else if let Some(t) = ceiling_hit {
         out.is_error = true;
         out.subtype = "context_ceiling".into();
         out.result_text = format!("stopped at the context ceiling ({t} tokens); the harness restarts from a checkpoint");

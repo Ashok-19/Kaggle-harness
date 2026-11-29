@@ -190,7 +190,7 @@ pub fn derived(ws: &Ws, exp: &str) -> Vec<p::ExpStage> {
         ($($a:expr),*) => { out.push(mk($($a),*)) };
     }
     let read = |p: PathBuf| -> Vec<Value> { store::read_jsonl::<Value>(&p).unwrap_or_default() };
-    for e in read(ws.events()) {
+    for e in crate::events::read_all::<Value>(ws) {
         if e["data"]["exp"].as_str() != Some(exp) {
             continue;
         }

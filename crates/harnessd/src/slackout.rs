@@ -32,13 +32,49 @@ pub struct Outbox {
     items: Vec<Item>,
 }
 
+/// The outbox holds at most this many messages (quiet hours can be long); beyond it the
+/// non-ping messages of each competition fold into one (G36).
+pub const OUTBOX_CAP: usize = 200;
+
+/// Fold the non-ping messages of each (competition, level) into one merged message; pings stay
+/// as they are. Pure.
+pub fn fold(items: Vec<Item>) -> Vec<Item> {
+    let mut groups: BTreeMap<(Option<String>, Level), Vec<Item>> = BTreeMap::new();
+    let mut out = vec![];
+    for it in items {
+        if it.msg.level == Level::Ping {
+            out.push(it);
+        } else {
+            groups.entry((it.msg.slug.clone(), it.msg.level)).or_default().push(it);
+        }
+    }
+    for (_, g) in groups {
+        let at = g.iter().map(|i| i.at).min().unwrap_or_else(Utc::now);
+        let n = g.len();
+        if let Some(mut m) = slackfmt::merge(g.into_iter().map(|i| i.msg).collect()) {
+            if n > 1 && m.context.is_none() {
+                m.context = Some(format!("{n} updates folded"));
+            }
+            out.push(Item { at, msg: m });
+        }
+    }
+    out.sort_by_key(|i| i.at);
+    out
+}
+
 impl Outbox {
     pub fn push(&mut self, msg: Msg, at: DateTime<Utc>) {
         self.items.push(Item { at, msg });
+        if self.items.len() > OUTBOX_CAP {
+            self.items = fold(std::mem::take(&mut self.items));
+        }
     }
 
     pub fn extend(&mut self, items: Vec<Item>) {
         self.items.extend(items);
+        if self.items.len() > OUTBOX_CAP {
+            self.items = fold(std::mem::take(&mut self.items));
+        }
     }
 
     pub fn len(&self) -> usize {

@@ -84,7 +84,7 @@ pub fn systemd_sigint() -> Signaller {
 /// The scope unit a run was started in (`limits.txt`: `unit <name>`).
 fn unit_of(run_dir: &std::path::Path) -> Option<String> {
     let t = std::fs::read_to_string(run_dir.join("limits.txt")).ok()?;
-    t.lines().find_map(|l| l.strip_prefix("unit ")).map(|u| u.trim().to_string()).filter(|u| u.starts_with("hk-") && u.ends_with(".scope") && u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+    t.lines().find_map(|l| l.strip_prefix("unit ")).map(|u| u.trim().to_string()).filter(|u| crate::paths::is_any_worker_scope(u) && u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
 }
 
 /// The newest live run (no `result` line yet) among `runs`, with its unit.
@@ -174,7 +174,7 @@ pub fn plan_history(api: &Arc<Api>, s: p::Slug) -> R<p::PlanHistory> {
     let ws = api.ws(&s.slug)?;
     let gates = crate::ops::gates(&ws).map_err(ApiErr::from)?;
     let via = super::gates::attributions(&ws);
-    let events: Vec<Event> = crate::store::read_jsonl(&ws.events()).unwrap_or_default();
+    let events: Vec<Event> = crate::events::read_all(&ws);
     let mut vs: Vec<p::PlanVersion> = vec![];
     let push = |vs: &mut Vec<p::PlanVersion>, mut v: p::PlanVersion| {
         v.changes = changes(vs.last().map(|x| &x.plan), &v.plan);
@@ -492,7 +492,7 @@ pub fn cv_status(api: &Arc<Api>, s: p::Slug) -> R<p::CvStatus> {
     let counts = crate::cv::exp_epochs(&ws).unwrap_or_default();
     let n_in = |e: u32| counts.values().filter(|x| **x == e).count() as u32;
     let mut epochs: BTreeMap<u32, p::CvEpoch> = BTreeMap::new();
-    let events: Vec<Event> = crate::store::read_jsonl(&ws.events()).unwrap_or_default();
+    let events: Vec<Event> = crate::events::read_all(&ws);
     for e in events.iter().filter(|e| e.kind == "split_done") {
         let n = e.data["epoch"].as_u64().unwrap_or(0) as u32;
         epochs.insert(n, p::CvEpoch { epoch: n, split_sha: e.data["sha"].as_str().map(String::from), scheme: e.data["scheme"].as_str().map(String::from), ts: Some(t_s(&e.ts)), holdout_rows: e.data["holdout"].as_u64(), experiments: n_in(n), current: false });

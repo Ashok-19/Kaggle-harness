@@ -17,7 +17,8 @@ fn step<'a>(tk: &Tokens, n: &'a str, title: &'a str, sub: &'a str, body: El<'a>)
 }
 
 /// A check's result as an icon.
-fn level_glyph(tk: &Tokens, l: Option<Level>) -> El<'static> {
+fn level_glyph(app: &App, l: Option<Level>) -> El<'static> {
+    let tk = &app.tk;
     let (i, c, t) = match l {
         Some(Level::Ok) => (Icon::CircleCheck, tk.good, "Passed"),
         Some(Level::Warn) => (Icon::Alert, tk.warn, "Warning"),
@@ -25,14 +26,15 @@ fn level_glyph(tk: &Tokens, l: Option<Level>) -> El<'static> {
         Some(Level::Running) => (Icon::Loader, tk.accent, "Checking"),
         None => (Icon::CircleDashed, tk.faint, "Not checked"),
     };
-    tip(tk, container(icon_c(i, 16.0, c)).width(22), t.into(), iced::widget::tooltip::Position::Right)
+    let g: El<'static> = if l == Some(Level::Running) { spinner(app, 16.0, c) } else { icon_c(i, 16.0, c).into() };
+    tip(tk, container(g).width(22), t.into(), iced::widget::tooltip::Position::Right)
 }
 
 fn check_row<'a>(app: &'a App, c: Check, extra: Option<El<'a>>) -> El<'a> {
     let tk = &app.tk;
     let r = app.wizard.checks.get(&c);
     let detail = r.map(|r| r.detail.clone()).unwrap_or_else(|| "not checked".into());
-    let mut line = row![level_glyph(tk, r.map(|r| r.level)), column![txt(tk, c.label()), small(tk, crate::fmt::cap(&detail))].spacing(1).width(Length::Fill)].spacing(10).align_y(Alignment::Center);
+    let mut line = row![level_glyph(app, r.map(|r| r.level)), column![txt(tk, c.label()), small(tk, crate::fmt::cap(&detail))].spacing(1).width(Length::Fill)].spacing(10).align_y(Alignment::Center);
     if let Some(e) = extra {
         line = line.push(e);
     }
@@ -69,7 +71,7 @@ pub fn view<'a>(app: &'a App) -> El<'a> {
             svc = svc.push(if matches!(a, Action::Install | Action::Start) { primary_btn(tk, a.label(), Some(Msg::Service(a))) } else { secondary_btn(tk, a.label(), Some(Msg::Service(a))) });
         }
     }
-    let svc = column![svc, small(tk, "`hk service install` writes the systemd user unit and never enables it: nothing starts at login.")].spacing(6);
+    let svc = column![svc, small(tk, format!("`hk service install` writes the systemd user unit ({}) and never enables it: nothing starts at login.", crate::service::unit()))].spacing(6);
 
     // 2. Checks.
     let kaggle_info: El<'_> = match vm.secrets.as_ref().map(|x| &x.kaggle) {
@@ -84,7 +86,7 @@ pub fn view<'a>(app: &'a App) -> El<'a> {
         check_row(app, Check::Bwrap, None),
         check_row(app, Check::Python, Some(secondary_btn(tk, if py_ok { "Reinstall" } else { "Set up" }, dispatch.then_some(Msg::PySetup)))),
         row![
-            level_glyph(tk, app.wizard.limits.as_ref().map(|l| if l.starts_with("passed") { Level::Ok } else if l.starts_with("running") { Level::Running } else { Level::Fail })),
+            level_glyph(app, app.wizard.limits.as_ref().map(|l| if l.starts_with("passed") { Level::Ok } else if l.starts_with("running") { Level::Running } else { Level::Fail })),
             column![txt(tk, "Limits test").size(tk.size), small(tk, app.wizard.limits.clone().unwrap_or_else(|| "Starts a tiny systemd canary under the active limits profile".into()))].spacing(1).width(Length::Fill),
             secondary_btn(tk, "Run test", dispatch.then_some(Msg::LimitsTest)),
         ]
@@ -109,6 +111,9 @@ pub fn view<'a>(app: &'a App) -> El<'a> {
     let slack_cfg = sec.map(|x| &x.slack);
     let channel_ph = slack_cfg.map(|c| c.channel.clone()).filter(|c| !c.is_empty()).unwrap_or_else(|| "channel id (C0123…)".into());
     let user_ph = slack_cfg.map(|c| c.user.clone()).filter(|c| !c.is_empty()).unwrap_or_else(|| "your user id (U0123…)".into());
+    let team_ph = slack_cfg.and_then(|c| c.team_id.clone()).filter(|c| !c.is_empty()).unwrap_or_else(|| "team id (T0123…)".into());
+    let appid_ph = slack_cfg.and_then(|c| c.app_id.clone()).filter(|c| !c.is_empty()).unwrap_or_else(|| "app id (A0123…)".into());
+    let digest_ph = slack_cfg.map(|c| c.digest_time.clone()).filter(|c| !c.is_empty()).unwrap_or_else(|| "08:00".into());
     let slack = column![
         row![small(tk, "1. Create the app from the manifest, 2. install it to your workspace, 3. paste both tokens.").width(Length::Fill), secondary_btn(tk, "Copy manifest", connected.then_some(Msg::CopyManifest))].spacing(10).align_y(Alignment::Center),
         token("Bot token", "bot", &app.wizard.slack_bot, sec.map(|x| &x.slack_bot), "xoxb-…"),
@@ -117,7 +122,23 @@ pub fn view<'a>(app: &'a App) -> El<'a> {
             column![txt(tk, "Channel and user").size(tk.size), small(tk, if slack_cfg.map(|c| c.configured).unwrap_or(false) { "Configured" } else { "Where pings go, and who to mention" })].spacing(1).width(220),
             text_input(&channel_ph, &app.wizard.slack_channel).on_input_maybe(writable.then_some(|v| Msg::SlackEdit("channel", v))).font(tk.mono).size(tk.size).padding([6, 8]).style(theme::input(tk)),
             text_input(&user_ph, &app.wizard.slack_user).on_input_maybe(writable.then_some(|v| Msg::SlackEdit("user", v))).font(tk.mono).size(tk.size).padding([6, 8]).style(theme::input(tk)),
-            secondary_btn(tk, "Save", (writable && !(app.wizard.slack_channel.is_empty() && app.wizard.slack_user.is_empty())).then_some(Msg::SlackSave("cfg"))),
+            secondary_btn(tk, "Save", (writable && !(app.wizard.slack_channel.trim().is_empty() && app.wizard.slack_user.trim().is_empty())).then_some(Msg::SlackSave("cfg"))),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+        row![
+            column![txt(tk, "Team and app id").size(tk.size), small(tk, "Slash commands are accepted only from these")].spacing(1).width(220),
+            text_input(&team_ph, &app.wizard.slack_team).on_input_maybe(writable.then_some(|v| Msg::SlackEdit("team", v))).on_submit(Msg::SlackSave("ids")).font(tk.mono).size(tk.size).padding([6, 8]).style(theme::input(tk)),
+            text_input(&appid_ph, &app.wizard.slack_app_id).on_input_maybe(writable.then_some(|v| Msg::SlackEdit("app_id", v))).on_submit(Msg::SlackSave("ids")).font(tk.mono).size(tk.size).padding([6, 8]).style(theme::input(tk)),
+            secondary_btn(tk, "Save", (writable && !(app.wizard.slack_team.trim().is_empty() && app.wizard.slack_app_id.trim().is_empty())).then_some(Msg::SlackSave("ids"))),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+        row![
+            column![txt(tk, "Daily digest").size(tk.size), small(tk, "Local time the digest is posted (HH:MM)")].spacing(1).width(220),
+            text_input(&digest_ph, &app.wizard.slack_digest).on_input_maybe(writable.then_some(|v| Msg::SlackEdit("digest", v))).on_submit(Msg::SlackSave("digest")).font(tk.num_font).size(tk.size).padding([6, 8]).width(120).style(theme::input(tk)),
+            spacer(),
+            secondary_btn(tk, "Save", (writable && !app.wizard.slack_digest.trim().is_empty()).then_some(Msg::SlackSave("digest"))),
         ]
         .spacing(10)
         .align_y(Alignment::Center),

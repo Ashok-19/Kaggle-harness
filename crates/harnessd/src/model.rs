@@ -4,6 +4,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Schema of state.json and comp.json written by this build (G37). A file with a newer schema
+/// came from a newer build: this one refuses it instead of silently dropping fields.
+pub const STATE_SCHEMA: u32 = 1;
+pub const COMP_SCHEMA: u32 = 1;
+
 pub fn now() -> DateTime<Utc> {
     Utc::now()
 }
@@ -86,6 +91,9 @@ impl Default for Roles {
 /// Machine-readable objective contract. `mission.md` is its human-readable twin.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Comp {
+    /// comp.json schema (G37).
+    #[serde(default)]
+    pub schema: u32,
     pub slug: String,
     /// Kaggle competition ref, e.g. "titanic".
     pub competition: String,
@@ -248,6 +256,7 @@ fn default_cap_gb() -> f64 {
 impl Default for Comp {
     fn default() -> Self {
         Comp {
+            schema: COMP_SCHEMA,
             slug: String::new(),
             competition: String::new(),
             metric: String::new(),
@@ -302,6 +311,9 @@ pub struct Autonomy {
     /// Daily submissions the harness never uses on its own.
     #[serde(default = "one")]
     pub submission_reserve: u32,
+    /// At most this many automatic LB probes a day (on top of cap - reserve). None = no extra limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_probes_per_day: Option<u32>,
 }
 
 fn yes() -> bool {
@@ -313,7 +325,7 @@ fn one() -> u32 {
 
 impl Default for Autonomy {
     fn default() -> Self {
-        Autonomy { auto_lb_probe: true, submission_reserve: 1 }
+        Autonomy { auto_lb_probe: true, submission_reserve: 1, max_probes_per_day: None }
     }
 }
 
@@ -372,6 +384,19 @@ pub struct State {
     pub transfer: Vec<TransferPoint>,
     #[serde(default)]
     pub paused: bool,
+    /// Why it is paused: "user" (or None: an old manual pause), "auth" (the login watcher may
+    /// resume it), "overage". Written only by `context::set_pause`.
+    #[serde(default)]
+    pub pause_reason: Option<String>,
+    /// state.json schema (G37); a newer one than this build knows refuses to load.
+    #[serde(default)]
+    pub schema: u32,
+    /// Last governor-pause notification (one per 6 h, not one per tick).
+    #[serde(default)]
+    pub last_governor_notify: Option<DateTime<Utc>>,
+    /// Final-pick escalation pings already sent (G02).
+    #[serde(default)]
+    pub final_pings: Vec<DateTime<Utc>>,
     // ---- S2 loop bookkeeping ----
     /// Champion before the latest promotion (restored if an audit fails it).
     #[serde(default)]

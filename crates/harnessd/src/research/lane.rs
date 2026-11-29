@@ -191,9 +191,21 @@ pub fn contract(p: &Produced, trigger: &str) -> &'static str {
     }
 }
 
+/// A question that keeps being interrupted (the CLI crashing every time) is closed after this
+/// many runs in all.
+pub const MAX_RUNS: u32 = 4;
+
 /// Apply the contract result to the question: answered, or one more empty (two close it).
+/// `interrupted` (the service stopped, the usage limit, the CLI died) counts as neither: the
+/// question stays open and is asked again.
 pub fn settle(q: &mut Question, outcome: &str, ideas: &[String]) {
     q.runs += 1;
+    if outcome == "interrupted" {
+        if q.runs >= MAX_RUNS {
+            q.status = "closed".into();
+        }
+        return;
+    }
     if outcome == "research_empty" {
         q.empties += 1;
         if q.empties >= EMPTIES_TO_CLOSE {
@@ -256,7 +268,13 @@ pub async fn run_researcher(ws: &Ws, comp: &Comp, q: &Question) -> Result<RunRec
         hook_exe: engine::hook_exe()?,
         limits: None,
     };
-    let before = context::load_state(ws)?.last_rate;
+    // G24: the account-wide governor first (overage stop, pacing, a reached limit).
+    if let Some((_, why)) = crate::usage::claude_wait() {
+        handle.abort();
+        let _ = std::fs::remove_file(&socket);
+        anyhow::bail!("research waits for the usage governor: {why}");
+    }
+    let before = crate::usage::load_reading().map(|r| r.rate).or(context::load_state(ws)?.last_rate);
     let res = {
         let _slot = crate::daemon::acquire_slot().await?;
         println!("{}  researcher: {} ({} / {}) {}", crate::serve::tag(), q.id, spec.model, spec.effort, super::guards::cut(&q.question, 80));
@@ -266,9 +284,7 @@ pub async fn run_researcher(ws: &Ws, comp: &Comp, q: &Question) -> Result<RunRec
     let _ = std::fs::remove_file(&socket);
     let outcome = res?;
     if let Some(rl) = &outcome.rate_limit {
-        let mut st = context::load_state(ws)?;
-        st.last_rate = Some(rl.clone());
-        store::save_json(&ws.state_json(), &st)?;
+        crate::context::update_state(ws, |st| st.last_rate = Some(rl.clone()))?;
     }
     if let Some(v) = &outcome.init_violation {
         ops::event(ws, "init_violation", json!({"role": "researcher", "violation": v}))?;
@@ -278,7 +294,10 @@ pub async fn run_researcher(ws: &Ws, comp: &Comp, q: &Question) -> Result<RunRec
         ideas: ctx.proposed.lock().unwrap().clone(),
         records: ctx.research.lock().unwrap().clone(),
     };
-    let result = contract(&produced, &q.trigger);
+    // A run that never finished (killed by a stop or upgrade, the usage limit, the CLI dying)
+    // and produced nothing is interrupted, not empty: two empties would close the question.
+    let interrupted = (outcome.subtype == "no_result" || outcome.usage_limited) && produced.ideas.is_empty() && produced.records.is_empty();
+    let result = if interrupted { "interrupted" } else { contract(&produced, &q.trigger) };
     let (frac, est) = run_fraction(before.as_ref(), outcome.rate_limit.as_ref());
     let rec = RunRec {
         ts: now(),
@@ -304,7 +323,7 @@ pub async fn run_researcher(ws: &Ws, comp: &Comp, q: &Question) -> Result<RunRec
         ls.day = today;
         ls.runs_today = 0;
     }
-    if q.trigger != "sweep" {
+    if q.trigger != "sweep" && result != "interrupted" {
         ls.runs_today += 1;
     }
     save(ws, &ls)?;
@@ -321,6 +340,9 @@ pub fn can_run(ws: &Ws, phase: &str, trigger: &str) -> std::result::Result<(), S
     let ls = load(ws);
     if !ls.enabled {
         return Err("the research lane is off for this competition (`hk research on`)".into());
+    }
+    if let Some((_, why)) = crate::usage::claude_wait() {
+        return Err(format!("usage governor: {why}"));
     }
     let today = now().date_naive().to_string();
     let runs = if ls.day == today { ls.runs_today } else { 0 };
@@ -361,7 +383,8 @@ pub async fn tick(ws: &Ws, comp: &Comp, phase: &str) -> Result<bool> {
         run_researcher(ws, comp, &q).await?;
         return Ok(true);
     }
-    let open: Vec<Question> = memory::open_questions(ws).into_iter().filter(|q| matches!(q.trigger.as_str(), "ask" | "trap")).collect();
+    // An onboarding question cut short (interrupted) is asked again here.
+    let open: Vec<Question> = memory::open_questions(ws).into_iter().filter(|q| matches!(q.trigger.as_str(), "ask" | "trap" | "onboarding")).collect();
     if let Some(q) = open.into_iter().next() {
         if let Err(why) = can_run(ws, phase, &q.trigger) {
             let _ = why;
@@ -642,6 +665,14 @@ mod tests {
         let mut q3 = Question { id: "q0003".into(), trigger: "onboarding".into(), status: "open".into(), ..Default::default() };
         settle(&mut q3, "research_empty", &[]);
         assert_eq!(q3.status, "closed");
+        // Interrupted runs neither answer nor count as empty; too many close the question.
+        let mut q4 = Question { id: "q0004".into(), trigger: "onboarding".into(), status: "open".into(), ..Default::default() };
+        settle(&mut q4, "interrupted", &[]);
+        assert_eq!((q4.status.as_str(), q4.empties), ("open", 0), "an onboarding run cut short is asked again");
+        for _ in 1..MAX_RUNS {
+            settle(&mut q4, "interrupted", &[]);
+        }
+        assert_eq!(q4.status, "closed");
     }
 
     #[test]

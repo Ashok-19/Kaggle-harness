@@ -72,7 +72,7 @@ pub fn check_caps(active: &[UserDirection], text: &str, replacing: Option<&str>)
 }
 
 /// Keys a constraint may compile to. Anything else is not enforceable per competition.
-pub const COMPILE_KEYS: &[&str] = &["auto_lb_probe", "submission_reserve", "daily_submission_cap", "public_code_policy", "external_data", "allowed_sources"];
+pub const COMPILE_KEYS: &[&str] = &["auto_lb_probe", "max_probes_per_day", "submission_reserve", "daily_submission_cap", "public_code_policy", "external_data", "allowed_sources"];
 
 /// Validate a constraint's compiled settings and apply them to `comp`. Returns the enforcement
 /// text. Err = not compilable (the caller downgrades the direction to a preference).
@@ -86,6 +86,16 @@ pub fn compile_constraint(compiled: &Value, comp: &mut Comp) -> std::result::Res
                 let b = v.as_bool().ok_or("auto_lb_probe must be true or false")?;
                 next.autonomy.auto_lb_probe = b;
                 said.push(format!("automatic LB probes {}", if b { "on" } else { "off" }));
+            }
+            "max_probes_per_day" => {
+                let n = v.as_u64().ok_or("max_probes_per_day must be a whole number")? as u32;
+                next.autonomy.max_probes_per_day = Some(n);
+                if n == 0 {
+                    next.autonomy.auto_lb_probe = false;
+                    said.push("automatic LB probes off (0 a day)".into());
+                } else {
+                    said.push(format!("at most {n} automatic LB probe{} a day", if n == 1 { "" } else { "s" }));
+                }
             }
             "submission_reserve" => {
                 let n = v.as_u64().ok_or("submission_reserve must be a whole number")? as u32;
@@ -400,6 +410,11 @@ pub(crate) mod tests {
         let mut comp = crate::ops::load_comp(&ws).unwrap();
         assert!(compile_constraint(&json!({"daily_submission_cap": 99}), &mut comp).is_err());
         assert!(compile_constraint(&json!({}), &mut comp).is_err());
+        // A probe limit is its own setting: the daily cap is untouched.
+        let cap = comp.daily_submission_cap;
+        let said = compile_constraint(&json!({"auto_lb_probe": true, "max_probes_per_day": 1}), &mut comp).unwrap();
+        assert!(said.contains("at most 1 automatic LB probe a day"), "{said}");
+        assert_eq!((comp.autonomy.max_probes_per_day, comp.daily_submission_cap), (Some(1), cap));
         // Idea → user idea in the reserved share.
         let i = add(&ws, "Try target encoding of the ticket prefix.", DirClass::Idea, Value::Null, "kickoff").unwrap();
         let idea = crate::ideas::get(&ws, i.link.as_deref().unwrap()).unwrap().unwrap();

@@ -50,6 +50,8 @@ pub enum Key {
     Cv(String),
     /// `notify.settings.get`.
     Notify,
+    /// `comp.notes.get`: the competition's free-text notes (G45).
+    Notes(String),
     /// A write: on success toast `label` and refetch `then`.
     Wrote(String, Option<Box<Key>>),
 }
@@ -72,6 +74,7 @@ impl Key {
             | Key::ObjStatus(s)
             | Key::ObjBank(s)
             | Key::Package(s)
+            | Key::Notes(s)
             | Key::Cv(s) => Some(s),
             _ => None,
         }
@@ -101,6 +104,16 @@ pub enum Got {
     Package(Box<p::PackageStatus>),
     Cv(Box<p::CvStatus>),
     Notify(p::NotifySettings),
+    Notes(NotesView),
+}
+
+/// `comp.notes.get` (the proto has no type for it): the notes and the meta revision.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+pub struct NotesView {
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub rev: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -122,10 +135,12 @@ pub enum Tab {
     Git,
     Sources,
     Cv,
+    /// The competition settings editor and notes (G15, G45).
+    Settings,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Digest,
         Tab::Events,
         Tab::Facts,
@@ -133,6 +148,7 @@ impl Tab {
         Tab::Git,
         Tab::Sources,
         Tab::Cv,
+        Tab::Settings,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -143,6 +159,7 @@ impl Tab {
             Tab::Git => "Git",
             Tab::Sources => "Sources",
             Tab::Cv => "CV & package",
+            Tab::Settings => "Settings",
         }
     }
 }
@@ -202,6 +219,15 @@ pub struct RState {
     /// Event-log slugs whose next page is on its way (append instead of replace).
     pub pending_more: BTreeSet<String>,
     sigs: BTreeMap<String, Sig>,
+    /// Competition settings typed but not saved: slug → field → text (crate::compset).
+    pub cs_edit: BTreeMap<String, BTreeMap<String, String>>,
+    /// The notes editors, per slug (filled when `comp.notes.get` lands).
+    pub notes_edit: BTreeMap<String, iced::widget::text_editor::Content>,
+    /// The service process the caches were filled from (G43).
+    pub pid: Option<u32>,
+    /// Cached data to read again when next shown (a new service process); it stays on screen
+    /// until the new read lands.
+    pub dirty: BTreeSet<Key>,
 }
 
 /// Messages of these screens.
@@ -280,9 +306,19 @@ pub enum RMsg {
     // notifications (kept by the service: desktop and Slack share quiet hours)
     NotifyDesktop(String),
     NotifySound(String),
+    /// `notify.away_only`: Slack only while away from the app (G47).
+    NotifyAway(bool),
     // objective
     ObjRefs(String),
     ObjOp(&'static str, Option<String>),
+    // competition settings (G15) and notes (G45)
+    /// Open the settings editor of a competition (its ⋯ menu).
+    CsOpen(String),
+    CsEdit(String, String),
+    CsReset,
+    CsSave,
+    NotesEdit(iced::widget::text_editor::Action),
+    NotesSave,
 }
 
 pub fn method_of(k: &Key) -> (&'static str, Value) {
@@ -307,6 +343,7 @@ pub fn method_of(k: &Key) -> (&'static str, Value) {
         Key::Package(s) => (m::PACKAGE_STATUS, json!({"slug": s})),
         Key::Cv(s) => (m::CV_STATUS, json!({"slug": s})),
         Key::Notify => (m::NOTIFY_SETTINGS_GET, json!({})),
+        Key::Notes(s) => (m::COMP_NOTES_GET, json!({"slug": s})),
         Key::Wrote(..) => ("", Value::Null),
     }
 }
@@ -337,6 +374,7 @@ pub fn decode(k: &Key, v: Value) -> Result<Got, String> {
         Key::Package(_) => Got::Package(Box::new(de(v)?)),
         Key::Cv(_) => Got::Cv(Box::new(de(v)?)),
         Key::Notify => Got::Notify(de(v)?),
+        Key::Notes(_) => Got::Notes(de(v)?),
         Key::Wrote(..) => return Err("not data".into()),
     })
 }
@@ -359,7 +397,7 @@ impl RState {
     pub fn status(&self, k: &Key) -> Status<'_> {
         match (self.got.get(k), self.err.get(k), self.loading.contains(k)) {
             (Some(g), _, _) => Status::Ready(g),
-            (None, Some(e), _) => Status::Failed(e),
+            (None, Some(e), _) => Status::Failed(e, k.clone()),
             (None, None, true) => Status::Loading,
             _ => Status::Missing,
         }
@@ -398,7 +436,8 @@ pub enum Status<'a> {
     Missing,
     Loading,
     Ready(&'a Got),
-    Failed(&'a String),
+    /// The read failed: the error and the key to read again (Retry).
+    Failed(&'a String, Key),
 }
 
 /// Which competition a pane shows: the one on screen, else the last opened, else the first.
@@ -430,6 +469,7 @@ impl App {
         if self.r.loading.contains(&k) || matches!(k, Key::Wrote(..)) {
             return;
         }
+        self.r.dirty.remove(&k);
         // The scroll bench replaces the ledger with HK_BENCH_ROWS synthetic rows.
         if let (Key::Ledger(slug), "scroll") = (&k, crate::bench::mode()) {
             let n = std::env::var("HK_BENCH_ROWS")
@@ -455,9 +495,30 @@ impl App {
 
     /// Fetch `k` if it was never fetched (screens call this from `r_show`).
     pub fn want_once(&mut self, k: Key) {
-        if !self.r.got.contains_key(&k) && !self.r.err.contains_key(&k) {
+        if (!self.r.got.contains_key(&k) && !self.r.err.contains_key(&k)) || self.r.dirty.contains(&k) {
             self.want(k);
         }
+    }
+
+    /// The app (re)connected (G40, G43). Replies of the old connection never come, and reads
+    /// that failed while the service was away are tried again when shown. A new service
+    /// process (another `hello.pid`) may hold other data: every cache is read again when next
+    /// shown, the old data staying on screen until then.
+    pub fn r_reconnected(&mut self) {
+        self.r.loading.clear();
+        self.r.err.clear();
+        self.r.pending_more.clear();
+        let pid = self.vm.service.pid;
+        if pid != self.r.pid {
+            self.r.pid = pid;
+            self.r.dirty = self.r.got.keys().cloned().collect();
+            self.r.sigs.clear();
+        }
+    }
+
+    /// Data on screen whose last refresh failed (stale): (key, error).
+    pub fn r_stale(&self, slug: Option<&str>) -> Vec<(Key, String)> {
+        self.r.err.iter().filter(|(k, _)| self.r.got.contains_key(*k) && (k.slug().is_none() || k.slug() == slug)).map(|(k, e)| (k.clone(), e.clone())).collect()
     }
 
     /// A reply for a data key.
@@ -466,6 +527,13 @@ impl App {
         if let Key::Wrote(label, then) = k {
             self.toast(label, Tone::Ok);
             if let Some(t) = then {
+                // A saved settings form starts over from what the service now has.
+                if let Key::CompSettings(s) = &*t {
+                    self.r.cs_edit.remove(s);
+                }
+                if let Key::Notes(s) = &*t {
+                    self.r.notes_edit.remove(s);
+                }
                 self.want(*t);
             }
             return Task::none();
@@ -492,6 +560,12 @@ impl App {
                     self.r_load_view(slug);
                     self.r.refilter(slug);
                 }
+                if let (Key::Notes(slug), Some(Got::Notes(n))) = (&k, self.r.got.get(&k)) {
+                    if !self.r.notes_edit.contains_key(slug) {
+                        let c = iced::widget::text_editor::Content::with_text(&n.notes);
+                        self.r.notes_edit.insert(slug.clone(), c);
+                    }
+                }
             }
             Err(e) => {
                 self.r.err.insert(k, e);
@@ -500,10 +574,12 @@ impl App {
         Task::none()
     }
 
-    pub fn r_fail(&mut self, k: Key, msg: String) {
+    pub fn r_fail(&mut self, k: Key, call_label: &str, msg: String) {
         self.r.loading.remove(&k);
         if let Key::Wrote(label, _) = &k {
-            let what = label.split(':').next().unwrap_or(label);
+            // The call's own label when it has one ("Settings of titanic"), else the success
+            // text up to its colon ("Digest sent to Slack").
+            let what = if call_label != label { call_label } else { label.split(':').next().unwrap_or(label) };
             self.toast(format!("{what}: {msg}"), Tone::Err);
             return;
         }
@@ -624,6 +700,10 @@ impl App {
             Tab::Cv => {
                 self.want_once(Key::Cv(s.clone()));
                 self.want_once(Key::Package(s));
+            }
+            Tab::Settings => {
+                self.want_once(Key::CompSettings(s.clone()));
+                self.want_once(Key::Notes(s));
             }
         }
     }
@@ -888,6 +968,13 @@ impl App {
                     p["expect_rev"] = json!(n.rev);
                 }
                 self.write(m::NOTIFY_SETTINGS_SET, p, format!("Notification sound: {v}"), Some(Key::Notify));
+            }
+            RMsg::NotifyAway(on) => {
+                let mut p = json!({"away_only": on});
+                if let Some(Got::Notify(n)) = self.r.got.get(&Key::Notify) {
+                    p["expect_rev"] = json!(n.rev);
+                }
+                self.write(m::NOTIFY_SETTINGS_SET, p, if on { "Slack only when you are away".to_string() } else { "Slack always".to_string() }, Some(Key::Notify));
             }
             RMsg::Tab(t) => {
                 self.r.tab = t;
@@ -1393,6 +1480,49 @@ impl App {
                 self.r.tokens_slug = Some(s.clone());
                 self.want_once(Key::Tokens(s));
             }
+            RMsg::CsOpen(s) => {
+                self.menu = None;
+                if self.current_slug().as_deref() != Some(s.as_str()) {
+                    self.go(Route::Comp(s.clone()), true);
+                }
+                self.r.tab = Tab::Settings;
+                if self.right_pane() != Some(Pane::Records) {
+                    self.update_pane(Some(Pane::Records));
+                }
+                self.r_show_tab(&s);
+            }
+            RMsg::CsEdit(k, v) => {
+                if let Some(s) = slug {
+                    self.r.cs_edit.entry(s).or_default().insert(k, v);
+                }
+            }
+            RMsg::CsReset => {
+                if let Some(s) = slug {
+                    self.r.cs_edit.remove(&s);
+                }
+            }
+            RMsg::CsSave => {
+                if let Some(s) = slug {
+                    return self.cs_save(&s);
+                }
+            }
+            RMsg::NotesEdit(a) => {
+                if let Some(c) = slug.and_then(|s| self.r.notes_edit.get_mut(&s)) {
+                    c.perform(a);
+                }
+            }
+            RMsg::NotesSave => {
+                if let Some(s) = slug {
+                    let Some(text) = self.r.notes_edit.get(&s).map(|c| c.text().trim_end().to_string()) else { return Task::none() };
+                    let mut params = json!({"slug": s, "text": text});
+                    if let Some(Got::Notes(n)) = self.r.got.get(&Key::Notes(s.clone())) {
+                        if !n.rev.is_empty() {
+                            params["expect_rev"] = json!(n.rev);
+                        }
+                    }
+                    self.write(m::COMP_NOTES_SET, params, format!("{s}: notes saved"), Some(Key::Notes(s)));
+                }
+            }
             RMsg::ObjRefs(t) => self.r.obj_refs = t,
             RMsg::ObjOp(method, task) => {
                 if let Some(s) = slug {
@@ -1428,6 +1558,46 @@ impl App {
                     );
                 }
             }
+        }
+        Task::none()
+    }
+
+    /// Save the settings editor of `slug` (G15): only the changed fields, against the revision
+    /// it was read at. Turning automatic LB probes on asks first in the app's own words (how
+    /// many submissions that allows); any other raise gets the service's confirmation.
+    pub fn cs_save(&mut self, slug: &str) -> Task<Msg> {
+        let Some(Got::CompSettings(sv)) = self.r.got.get(&Key::CompSettings(slug.into())).cloned() else {
+            self.toast("The settings are not loaded yet", Tone::Info);
+            return Task::none();
+        };
+        let edits = self.r.cs_edit.get(slug).cloned().unwrap_or_default();
+        let pt = match crate::compset::patch(&sv.settings, &edits) {
+            Err(e) => {
+                self.toast(e, Tone::Err);
+                return Task::none();
+            }
+            Ok(pt) => pt,
+        };
+        if crate::compset::is_empty(&pt) {
+            self.r.cs_edit.remove(slug);
+            self.toast("Nothing changed", Tone::Info);
+            return Task::none();
+        }
+        let params = json!({"slug": slug, "settings": pt, "expect_rev": sv.rev});
+        let label = format!("Settings of {slug}");
+        let on_ok = OnOk::Data(Key::Wrote(format!("{slug}: settings saved"), Some(Box::new(Key::CompSettings(slug.into())))));
+        match crate::compset::probes_turned_on(&sv.settings, &pt) {
+            Some(n) => {
+                let (b, a) = crate::compset::before_after(&sv.settings, &pt);
+                self.confirm = Some(crate::app::Confirm {
+                    summary: format!("Turn on automatic LB probes for {slug}? The harness may submit up to {n} probe{} a day without asking (the daily cap minus the reserve).", if n == 1 { "" } else { "s" }),
+                    rows: crate::app::diff_rows(&b, &a),
+                    method: m::COMP_SETTINGS_SET.into(),
+                    params,
+                    pending: crate::app::Pending { label, on_ok },
+                });
+            }
+            None => self.call(m::COMP_SETTINGS_SET, params, label, on_ok),
         }
         Task::none()
     }

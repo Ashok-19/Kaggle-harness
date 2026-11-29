@@ -58,6 +58,12 @@ pub fn release(api: &Arc<Api>, mu: p::Mutation) -> R<Value> {
     let active = api.sup.active_slugs();
     confirm_tier(&mu, (!active.is_empty()).then(|| (format!("Start dispatching? {} competition loop(s) start spending Claude usage and Kaggle quota: {}", active.len(), active.join(", ")), json!({"held": true}), json!({"held": false, "loops": active}))))?;
     api.sup.set_hold(false);
+    // G26: kickoffs left mid-round while held resume now.
+    for s in api.slugs() {
+        if let Ok(ws) = api.ws(&s) {
+            let _ = crate::kickoff::recover(&ws, true);
+        }
+    }
     api.publish(topics::SERVICE, kinds::RELEASE, None, json!({"held": false}));
     Ok(json!({"held": false}))
 }
@@ -366,6 +372,10 @@ fn find_row(ws: &Ws, exp: &str) -> anyhow::Result<LedgerRow> {
 
 pub async fn act(api: &Arc<Api>, method: &str, ap: p::ActParams) -> R<Value> {
     let ws = api.ws_mut(&ap.slug)?;
+    // G05: actions that run workers or kernels refuse a paused competition unless forced.
+    if matches!(method, m::ACT_STEP | m::ACT_RERUN | m::ACT_STRATEGIST | m::ACT_AUDIT | m::ACT_RECONCILE | m::ACT_SPLIT) {
+        crate::ops::refuse_if_paused(&ws, ap.force).map_err(|e| super::not_allowed(format!("{e:#}")))?;
+    }
     let need_exp = || ap.exp.clone().ok_or_else(|| bad("missing 'exp'"));
     let spends = |what: &str| (format!("{what} now? It spends Claude usage and Kaggle quota."), json!(null), json!({"action": method, "slug": ap.slug}));
     let slug = ws.slug.clone();
@@ -593,12 +603,12 @@ pub async fn limits_test(api: &Arc<Api>, lo: p::LongOpts) -> R<Value> {
 }
 
 pub async fn limits_status() -> p::LimitsStatus {
-    let out = tokio::process::Command::new("systemctl").args(["--user", "list-units", "--type=scope", "--no-legend", "--plain", "hk-*"]).output().await;
+    let out = tokio::process::Command::new("systemctl").args(["--user", "list-units", "--type=scope", "--no-legend", "--plain", &crate::paths::scope_glob()]).output().await;
     let mut scopes = vec![];
     if let Ok(o) = out {
         for line in String::from_utf8_lossy(&o.stdout).lines() {
             let unit = line.split_whitespace().next().unwrap_or("").to_string();
-            if !unit.starts_with("hk-") {
+            if !crate::paths::is_my_scope(&unit) {
                 continue;
             }
             if let Some(cg) = crate::limits::scope_cgroup(&unit).await {

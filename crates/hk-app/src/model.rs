@@ -59,6 +59,20 @@ pub struct ServiceVm {
     /// The service runs a different build (Upgrade offered; still usable).
     pub other_build: bool,
     pub pid: Option<u32>,
+    /// `hello.build` of the running service ("<sha>[-dirty] <UTC build time>").
+    pub build: Option<String>,
+    /// `hk service build-id` of the installed binary (None: not read, or the mock).
+    pub installed_build: Option<String>,
+    /// `hello.home`: the harness home the service runs on.
+    pub home: Option<String>,
+}
+
+impl ServiceVm {
+    /// The running service is another build than the installed one (Upgrade restarts it on the
+    /// installed binary).
+    pub fn stale_build(&self) -> bool {
+        matches!((&self.build, &self.installed_build), (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() && a.trim() != b.trim())
+    }
 }
 
 /// What a competition row in the sidebar needs.
@@ -174,6 +188,11 @@ pub struct Vm {
     pub order_rev: String,
     /// The last `exp.stage` event per competition: which experiment moves now.
     pub exp_stage: BTreeMap<String, p::ExpStage>,
+    /// Background reads whose last try failed (G40): the error, shown muted with Retry on the
+    /// view that uses the read; cleared when it succeeds again.
+    pub fetch_err: BTreeMap<Fetch, String>,
+    /// `app.presence` (G47): Slack posts held while the app is in use.
+    pub presence: Option<p::Presence>,
 }
 
 impl Vm {
@@ -253,6 +272,8 @@ pub enum Fetch {
     Secrets,
     Quota,
     Kickoffs,
+    /// `op.list`: long operations already running when the app connected (G27).
+    Ops,
     Exps(String),
     Ideas(String),
     Git(String),
@@ -271,6 +292,7 @@ impl Fetch {
             Fetch::Secrets => (m::SECRETS_STATUS, json!({})),
             Fetch::Quota => (m::QUOTA_GET, json!({})),
             Fetch::Kickoffs => (m::KICKOFF_LIST, json!({})),
+            Fetch::Ops => (m::OP_LIST, json!({})),
             Fetch::Exps(s) => (m::LEDGER_QUERY, json!({"slug": s, "columns": ["exp", "holdout", "status", "idea"], "limit": 2000})),
             Fetch::Ideas(s) => (m::IDEAS_LIST, json!({"slug": s})),
             Fetch::Git(s) => (m::GIT_STATUS, json!({"slug": s})),
@@ -279,7 +301,25 @@ impl Fetch {
 
     /// Everything a fresh connection (or a resync) reads.
     pub fn all() -> Vec<Fetch> {
-        vec![Fetch::Status, Fetch::CompList, Fetch::Gates, Fetch::Usage, Fetch::Limits, Fetch::Secrets, Fetch::Kickoffs]
+        vec![Fetch::Status, Fetch::CompList, Fetch::Gates, Fetch::Usage, Fetch::Limits, Fetch::Secrets, Fetch::Kickoffs, Fetch::Ops]
+    }
+
+    /// What the read is, for "Could not refresh …".
+    pub fn what(&self) -> &'static str {
+        match self {
+            Fetch::Status => "the service status",
+            Fetch::CompList => "the competitions",
+            Fetch::Gates => "the gates",
+            Fetch::Usage => "the usage readings",
+            Fetch::Limits => "the limits",
+            Fetch::Secrets => "the secrets status",
+            Fetch::Quota => "the Kaggle quota",
+            Fetch::Kickoffs => "the kickoffs",
+            Fetch::Ops => "the operations",
+            Fetch::Exps(_) => "the experiments",
+            Fetch::Ideas(_) => "the ideas",
+            Fetch::Git(_) => "the git status",
+        }
     }
 }
 
@@ -288,7 +328,7 @@ impl Fetch {
 pub enum Notice {
     /// A gate opened: urgency hint and badge (the service sends the desktop notification).
     Ping { slug: String, gate: String, summary: String },
-    OpDone { op_id: String, method: String, ok: bool, text: String },
+    OpDone { op_id: String, method: String, ok: bool, text: String, result: Option<Value> },
     NewChampion { slug: String, exp: String },
     Resynced,
 }
@@ -307,6 +347,15 @@ pub struct Model {
     pub vm: Vm,
     /// Competitions whose palette data is wanted (opened in the app).
     pub watched: BTreeSet<String>,
+}
+
+/// The service line under the status pill.
+fn service_detail(mock: bool, held: bool, version: &str) -> String {
+    match (mock, held) {
+        (true, _) => format!("mock server {version} (read-only)"),
+        (false, true) => format!("hk {version} · held: nothing is dispatched"),
+        (false, false) => format!("hk {version}"),
+    }
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -346,6 +395,11 @@ impl Model {
                     kinds::HOLD => self.vm.service.held = true,
                     kinds::RELEASE => self.vm.service.held = false,
                     _ => {}
+                }
+                if matches!(e.kind.as_str(), kinds::HOLD | kinds::RELEASE) {
+                    // The detail line follows hold/release, not only the hello it came with.
+                    let v = self.vm.service.version.clone().unwrap_or_default();
+                    self.vm.service.detail = service_detail(self.vm.service.mock, self.vm.service.held, &v);
                 }
                 if let Some(st) = self.vm.status.as_mut() {
                     st.held = self.vm.service.held;
@@ -464,14 +518,10 @@ impl Model {
                                 (None, p::OpState::Cancelled) => "cancelled".into(),
                                 _ => info.progress.last().cloned().unwrap_or_else(|| "done".into()),
                             };
-                            r.notices.push(Notice::OpDone { op_id: info.op_id.clone(), method: info.method.clone(), ok, text });
+                            r.notices.push(Notice::OpDone { op_id: info.op_id.clone(), method: info.method.clone(), ok, text, result: info.result.clone() });
                             self.vm.ops.insert(info.op_id.clone(), info);
                         }
-                        // Keep the last 30 finished ops.
-                        let finished: Vec<String> = self.vm.ops.values().filter(|o| o.state != p::OpState::Running).map(|o| o.op_id.clone()).collect();
-                        for id in finished.iter().take(finished.len().saturating_sub(30)) {
-                            self.vm.ops.remove(id);
-                        }
+                        self.trim_ops();
                     }
                     _ => {}
                 }
@@ -495,6 +545,20 @@ impl Model {
             _ => r.changed = false,
         }
         r
+    }
+
+    /// Keep the last 30 finished ops (oldest start first out).
+    fn trim_ops(&mut self) {
+        let mut finished: Vec<(String, String)> = self.vm.ops.values().filter(|o| o.state != p::OpState::Running).map(|o| (o.started.clone(), o.op_id.clone())).collect();
+        finished.sort();
+        for (_, id) in finished.iter().take(finished.len().saturating_sub(30)) {
+            self.vm.ops.remove(id);
+        }
+    }
+
+    /// A background read failed (G40): kept until it succeeds.
+    pub fn fetch_failed(&mut self, f: &Fetch, err: String) {
+        self.vm.fetch_err.insert(f.clone(), err);
     }
 
     /// A line of a competition's events.jsonl (`data: {ts, data}`).
@@ -587,6 +651,14 @@ impl Model {
                 let Some(q) = de::<p::Quota>(v) else { return false };
                 self.vm.quota = Some(q);
             }
+            Fetch::Ops => {
+                let Some(l) = de::<p::OpList>(v) else { return false };
+                // The service's list is the truth for its ops; ops it no longer keeps stay.
+                for o in l.ops {
+                    self.vm.ops.insert(o.op_id.clone(), o);
+                }
+                self.trim_ops();
+            }
             Fetch::Kickoffs => {
                 let Some(l) = de::<p::KickoffList>(v) else { return false };
                 // A kickoff.get read since replaces the live lines (it stores them).
@@ -607,6 +679,7 @@ impl Model {
                 self.vm.git.insert(slug.clone(), g);
             }
         }
+        self.vm.fetch_err.remove(f);
         true
     }
 
@@ -623,11 +696,9 @@ impl Model {
         self.vm.service.version = Some(hello.version.clone());
         self.vm.service.other_build = !hello.same_build;
         self.vm.service.pid = Some(hello.pid);
-        self.vm.service.detail = match (self.vm.service.mock, hello.held) {
-            (true, _) => format!("mock server {} (read-only)", hello.version),
-            (false, true) => format!("hk {} · started paused: nothing is dispatched", hello.version),
-            (false, false) => format!("hk {}", hello.version),
-        };
+        self.vm.service.build = hello.build.clone();
+        self.vm.service.home = hello.home.clone();
+        self.vm.service.detail = service_detail(self.vm.service.mock, hello.held, &hello.version);
         self.vm.service.log_tail.clear();
         self.vm.hello = Some(hello);
     }
@@ -745,6 +816,22 @@ mod tests {
     }
 
     #[test]
+    fn op_list_merges_running_ops() {
+        let mut m = Model::new();
+        assert!(Fetch::all().contains(&Fetch::Ops), "the connect batch reads op.list");
+        assert_eq!(Fetch::Ops.method().0, hk_proto::methods::OP_LIST);
+        let ok = m.apply_fetch(&Fetch::Ops, json!({"ops": [{"op_id": "op-1", "method": "doctor.run", "state": "running", "started": "2026-11-29T00:00:00Z", "progress": ["bwrap"]}, {"op_id": "op-0", "method": "py.setup", "state": "done", "started": "2026-11-28T00:00:00Z"}]}));
+        assert!(ok);
+        assert_eq!(m.vm.running_ops().count(), 1);
+        assert_eq!(m.vm.ops["op-1"].progress, vec!["bwrap"]);
+        // A failed read is kept for the view, and cleared by the next good one.
+        m.fetch_failed(&Fetch::Gates, "timed out".into());
+        assert_eq!(m.vm.fetch_err.get(&Fetch::Gates).map(String::as_str), Some("timed out"));
+        assert!(m.apply_fetch(&Fetch::Gates, json!({"gates": []})));
+        assert!(m.vm.fetch_err.is_empty());
+    }
+
+    #[test]
     fn meta_and_hold_events() {
         let mut m = Model::new();
         m.vm.comps = vec![titanic()];
@@ -791,5 +878,18 @@ mod tests {
         assert!(!m.apply_fetch(&Fetch::Quota, json!("nonsense")));
         assert!(m.apply_fetch(&Fetch::Exps("t".into()), json!({"rows": [{"exp": "e0001", "holdout": 0.8}], "total": 1, "columns": [], "direction": "max", "rev": "r"})));
         assert_eq!(m.vm.exps["t"][0].exp, "e0001");
+    }
+
+    /// The service line follows hold and release events (it was left at "started paused").
+    #[test]
+    fn detail_follows_hold_and_release() {
+        let mut m = Model::new();
+        m.vm.service.version = Some("0.1.0".into());
+        let ev = |kind: &str| p::Event { seq: 1, ts: "x".into(), topic: topics::SERVICE.into(), kind: kind.into(), slug: None, data: json!({}) };
+        m.apply_event(&ev(kinds::HOLD));
+        assert!(m.vm.service.held && m.vm.service.detail.contains("held"));
+        m.apply_event(&ev(kinds::RELEASE));
+        assert!(!m.vm.service.held);
+        assert_eq!(m.vm.service.detail, "hk 0.1.0");
     }
 }

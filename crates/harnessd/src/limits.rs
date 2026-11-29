@@ -331,7 +331,7 @@ pub fn wrap(unit: &str, l: &Limits, prog: &str, args: &[String]) -> (String, Vec
 }
 
 pub fn unit_name(role: &str) -> String {
-    format!("hk-{role}-{}.scope", &uuid::Uuid::new_v4().simple().to_string()[..12])
+    format!("{}{role}-{}.scope", crate::paths::scope_prefix(), &uuid::Uuid::new_v4().simple().to_string()[..12])
 }
 
 async fn systemctl_show(unit: &str, props: &[&str]) -> Result<std::collections::HashMap<String, String>> {
@@ -391,6 +391,26 @@ pub async fn apply_live(unit: &str, l: &Limits) -> Result<()> {
         bail!("systemctl set-property failed for {unit}");
     }
     verify(unit, l).await
+}
+
+/// Headroom kept above a worker's current memory when a profile switch lowers the cap (G29).
+pub const MEM_MARGIN_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The memory cap to apply now when the profile wants `want_gb` and the worker uses `current`
+/// bytes: never below current use plus the margin (lowering MemoryMax under the working set
+/// OOM-kills the worker), never above the old cap. Pure.
+pub fn soft_mem_gb(want_gb: f64, old_gb: f64, current: Option<u64>) -> f64 {
+    let Some(cur) = current else { return want_gb };
+    if want_gb >= old_gb {
+        return want_gb;
+    }
+    let floor_gb = (cur + MEM_MARGIN_BYTES) as f64 / (1024.0 * 1024.0 * 1024.0);
+    want_gb.max(floor_gb).min(old_gb)
+}
+
+/// `memory.current` of a scope's cgroup.
+pub fn mem_current(cg: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(cg.join("memory.current")).ok()?.trim().parse().ok()
 }
 
 pub async fn stop(unit: &str) {
@@ -501,8 +521,9 @@ pub fn brief_line(name: &str, l: &Limits) -> String {
 
 pub fn describe(l: &Limits) -> String {
     format!(
-        "{} cores, {} GB RAM, GPU {}{}, {} tasks, work/ ≤ {} GB, /tmp {} MiB",
+        "{} {}, {} GB RAM, GPU {}{}, {} tasks, work/ ≤ {} GB, /tmp {} MiB",
         l.cpus,
+        if l.cpus == 1.0 { "core" } else { "cores" },
         l.memory_gb,
         if l.gpu { "on" } else { "off" },
         l.gpu_mem_mb.map(|m| format!(" (≤ {m} MiB VRAM)")).unwrap_or_default(),

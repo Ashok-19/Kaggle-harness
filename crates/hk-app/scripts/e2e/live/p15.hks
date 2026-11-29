@@ -1,0 +1,9 @@
+wait connection == connected timeout=60
+select spaceship-titanic
+sleep 90s
+dump s15-limited
+shot s15-limited
+nav overview
+sleep 3s
+shot s15-overview
+exit

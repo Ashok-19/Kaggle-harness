@@ -32,7 +32,7 @@ Non-goals:
 | UI | Native Rust, GPU-rendered desktop client modelled on the Claude Code desktop app (§14), milestone 2. No web view. | User (2026-11-28, replaces Tauri 2 + Svelte) |
 | Git | Every competition is linked to the user's private GitHub repo. Only the harness commits, on its own `harness` branch under `hk/`: one commit per experiment, tags for champions, LB probes and finals; no data, predictions, holdout or secrets (scanner); pushes hourly and on key events, after a privacy and fast-forward check ([m1-s3.md](m1-s3.md)). | User (2026-11-28) |
 | LB probes | Automatic within the daily cap minus a reserve; the 2 finals always need the user. | User (2026-11-28) |
-| Away from keyboard | Slack bot: alerts, daily digest, ✅/❌ reactions approve gates, text commands; only the user's Slack id is obeyed. | User (2026-11-28) |
+| Away from keyboard | Slack bot: alerts, daily digest, 👍/👎 reactions approve or reject gates (the code accepts only these two), text and `/hk` commands; only the user's Slack id is obeyed. Non-urgent posts are held while the app is in use (`notify.away_only`, G47). | User (2026-11-28) |
 | Local compute | Hard limits on every worker, enforced by cgroups and a watchdog, with user-defined time-of-day profiles (§9.1). Never a prompt rule. | User (2026-11-28) |
 | Human gates | Objective contract, CV-scheme changes, the 2 final submissions. Direction changes notify the user and go ahead unless vetoed within a timeout. | User |
 | Milestone 1 | The core loop + CLI, proven on one competition chosen for compute feasibility. | User; review |

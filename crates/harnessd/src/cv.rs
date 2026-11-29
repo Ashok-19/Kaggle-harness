@@ -437,7 +437,7 @@ pub fn maybe_start_epoch(ws: &Ws, in_flight: usize) -> Result<Option<Vec<String>
     let old_champ = st.champion.take().map(|c| c.exp);
     st.prev_champion = None;
     st.split_sha = None;
-    store::save_json(&ws.state_json(), &st)?;
+    crate::context::save_state(&ws, &st)?;
     // Champion and top 5 banked of the old epoch, rerun unchanged on CPU under the new split.
     let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
     let mut banked: Vec<(String, f64)> = crate::bank::latest(ws)?.into_values().filter(|b| b.status == BankStatus::Kept).map(|b| (b.exp, b.holdout)).collect();

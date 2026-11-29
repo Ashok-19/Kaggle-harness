@@ -27,6 +27,7 @@ pub mod instance;
 pub mod keymap;
 pub mod layout;
 pub mod model;
+pub mod motion;
 pub mod palette;
 pub mod paths;
 pub mod persist;
@@ -37,7 +38,10 @@ pub mod tmap;
 pub mod ui;
 // Results, Kaggle, compute, objective and records (milestones 8–10): models and screen state.
 pub mod chart;
+pub mod compset;
 pub mod compute;
+#[cfg(any(test, feature = "e2e"))]
+pub mod e2e;
 pub mod data;
 pub mod ledger;
 // Milestones 5–7: kickoff, competition view, inbox, ideas & directions, plan.

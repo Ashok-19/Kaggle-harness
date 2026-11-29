@@ -13,6 +13,11 @@ path = "src/main.rs"
 name = "hk_app"
 path = "src/lib.rs"
 
+[features]
+# The test-only automation hook (`--script`, `--state-out`, crate::e2e). Never in the release
+# binary or the .deb: `cargo build -p hk-app --features e2e`.
+e2e = []
+
 [dependencies]
 # Same exact pin as hk-ui (it draws through iced_graphics internals).
 iced = { version = "=0.14.0", default-features = false, features = ["advanced", "wgpu", "x11", "crisp", "thread-pool", "tokio"] }

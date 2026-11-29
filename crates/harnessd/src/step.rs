@@ -135,7 +135,7 @@ pub async fn split(ws: &Ws) -> Result<()> {
     if st.phase == "onboard" {
         st.phase = "explore".into();
     }
-    store::save_json(&ws.state_json(), &st)?;
+    crate::context::save_state(&ws, &st)?;
     ops::event(ws, "split_done", json!({"sha": sha, "holdout": split.holdout_ids.len(), "folds_rows": split.folds.len(), "scheme": split.scheme().as_str(), "epoch": ep.epoch}))?;
     println!(
         "split installed: {} holdout ids, {} fold rows, sha {}",
@@ -161,7 +161,7 @@ pub fn next_exp_id(ws: &Ws) -> Result<String> {
     let mut st = context::load_state(ws)?;
     st.next_exp_seq += 1;
     let id = format!("e{:04}", st.next_exp_seq);
-    store::save_json(&ws.state_json(), &st)?;
+    crate::context::save_state(&ws, &st)?;
     Ok(id)
 }
 
@@ -388,8 +388,27 @@ pub(crate) async fn push_exp_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &S
     let spec = exp_job_spec(ws, comp, exp, mode, code.clone(), accel.clone())?;
     let build = ws.jobs_dir().join(exp).join(mode.as_str()).join("build");
     paths::ensure_dir(&build)?;
-    println!("  {exp}: {} kernel {} pushing ({}) ...", mode.as_str(), spec.slug, accel.label());
     let kref_guess = format!("{}/{}", kg.username(), spec.slug);
+    // G31: a crash between a successful push and the pending row left a `pushing` marker. The
+    // slug is deterministic: if Kaggle has our code under it, adopt that kernel instead of
+    // pushing it twice.
+    let marker = pushing_path(ws, exp, mode);
+    let code_sha = store::sha256_hex(code.as_bytes());
+    if let Ok(m) = store::load_json::<serde_json::Value>(&marker) {
+        if m["key"].as_str() == Some(key.as_str()) {
+            if let Ok(Some(sha)) = kg.pushed_code_sha(&kref_guess).await {
+                if sha == code_sha {
+                    println!("  {exp}: {} kernel {kref_guess} was pushed before a restart; adopting it", mode.as_str());
+                    if let Ok(Some(s)) = kg.gov().try_acquire(accel.session_kind(), &comp.competition) {
+                        kg.gov().hold(&kref_guess, s, Duration::from_secs(timeout_s + 3600));
+                    }
+                    return record_pushed(ws, exp, mode, kref_guess, None, idea_id, &accel, timeout_s, key, opts, &rec_path, &marker);
+                }
+            }
+        }
+    }
+    store::save_json(&marker, &json!({"ts": now(), "kref": kref_guess, "key": key, "code_sha": code_sha}))?;
+    println!("  {exp}: {} kernel {} pushing ({}) ...", mode.as_str(), spec.slug, accel.label());
     let (kref, version) = match kg.push_timed_versioned(&spec, &build, Duration::from_secs(timeout_s)).await {
         Ok(x) => x,
         Err(e) if kjobs::is_transient_err(&e) && !kjobs::definitely_unprocessed(&format!("{e:#}")) => {
@@ -408,12 +427,23 @@ pub(crate) async fn push_exp_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &S
         }
         Err(e) => return Err(e),
     };
+    record_pushed(ws, exp, mode, kref, version, idea_id, &accel, timeout_s, key, opts, &rec_path, &marker)
+}
+
+fn pushing_path(ws: &Ws, exp: &str, mode: Mode) -> PathBuf {
+    ws.jobs_dir().join(exp).join(mode.as_str()).join("pushing.json")
+}
+
+/// The pending row and push record of a pushed kernel; the `pushing` marker goes last.
+#[allow(clippy::too_many_arguments)]
+fn record_pushed(ws: &Ws, exp: &str, mode: Mode, kref: String, version: Option<u32>, idea_id: Option<&str>, accel: &Accel, timeout_s: u64, key: String, opts: &kernel::RunOpts, rec_path: &Path, marker: &Path) -> Result<Pushed> {
     store::append_jsonl(
         &pending_path(ws),
         &PendingRec { ts: now(), exp: exp.into(), mode: mode.as_str().into(), kernel_ref: kref.clone(), idea_id: idea_id.map(String::from), status: PendingStatus::Pending, ok: None, score: None, note: None, accel: Some(accel.label()), timeout_s: Some(timeout_s) },
     )?;
     let p = Pushed { kref, version, accel: accel.label(), timeout_s, key, pushed_at: now(), reserved_h: 0.0, budget_s: opts.budget_s };
-    store::save_json(&rec_path, &p)?;
+    store::save_json(rec_path, &p)?;
+    let _ = std::fs::remove_file(marker);
     Ok(p)
 }
 
@@ -680,6 +710,13 @@ pub async fn step_idea_task(ws: &Ws, idea: &str, parent: Option<&str>, idea_id: 
         let solution = match end? {
             WorkerEnd::Failed(row) => break row,
             WorkerEnd::Submitted(s) => s,
+            WorkerEnd::Interrupted(why) => {
+                if let Some(id) = idea_id {
+                    crate::ideas::set_status(ws, id, IdeaStatus::Queued, None, Some(&format!("requeued: {} {why}", meta.exp)))?;
+                }
+                ops::event(ws, "exp_interrupted", json!({"exp": meta.exp, "why": why}))?;
+                bail!("{}: {why}; nothing was recorded in the ledger", meta.exp);
+            }
         };
         match run_kernels(ws, &comp, &kg, Some(&split), &mut meta, &solution, None).await? {
             KernelsOutcome::Failed { mode, kr } => {
@@ -769,9 +806,7 @@ impl WorkerCtx {
 /// Save a worker's rate-limit report into state.json (feeds usage pacing).
 pub(crate) fn save_rate(ws: &Ws, wc: &mut WorkerCtx) -> Result<()> {
     if let Some(rl) = wc.rate.take() {
-        let mut st = context::load_state(ws)?;
-        st.last_rate = Some(rl);
-        store::save_json(&ws.state_json(), &st)?;
+        context::update_state(ws, |st| st.last_rate = Some(rl))?;
     }
     Ok(())
 }
@@ -780,6 +815,9 @@ pub(crate) enum WorkerEnd {
     /// A lint- and provenance-clean submit: the solution source to ship (with the hklib preamble).
     Submitted(String),
     Failed(LedgerRow),
+    /// The Claude usage limit (or an overage stop) ended the worker (G23): no ledger row, the
+    /// idea goes back to the queue, the governor waits for the reset.
+    Interrupted(String),
 }
 
 /// The worker phase: run (or resume) the experimenter until a clean submit, with bounded debug
@@ -843,6 +881,16 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, wc: &mut WorkerCt
         if let Some(req) = crate::stages::stop_requested(ws, &exp) {
             ops::event(ws, "worker_stopped", json!({"exp": exp, "requeue": req.requeue, "via": req.via}))?;
             return Ok(WorkerEnd::Failed(base_row(meta, ExpStatus::WorkerFailed, Some(crate::stages::stopped_failure(&req)))));
+        }
+        // The service is stopping (stop, drain, upgrade): the worker was killed with it. Not the
+        // idea's failure and no debug round: requeue.
+        if crate::daemon::stopping() && wo.subtype != "success" {
+            return Ok(WorkerEnd::Interrupted("was interrupted: the service stopped".into()));
+        }
+        // G23: the usage limit hit mid-worker. Not a failure and no debug round: requeue.
+        if wo.usage_limited {
+            ops::event(ws, "worker_usage_limited", json!({"exp": exp, "overage": wo.overage, "subtype": wo.subtype}))?;
+            return Ok(WorkerEnd::Interrupted(format!("stopped by the Claude usage limit ({})", wo.subtype)));
         }
         if let Some(v) = &wo.init_violation {
             ops::event(ws, "init_violation", json!({"exp": exp, "violation": v}))?;
@@ -1092,7 +1140,7 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
     } else if status == ExpStatus::Scored {
         st.stall += 1;
     }
-    store::save_json(&ws.state_json(), &st)?;
+    crate::context::save_state(&ws, &st)?;
 
     let card = json!({
         "exp": exp,

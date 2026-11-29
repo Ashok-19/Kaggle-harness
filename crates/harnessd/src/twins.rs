@@ -74,9 +74,13 @@ pub fn agreement(a: &[String], b: &[String]) -> f64 {
     let eq = a
         .iter()
         .zip(b)
-        .filter(|(x, y)| match (x.trim().parse::<f64>(), y.trim().parse::<f64>()) {
-            (Ok(p), Ok(q)) => (p - q).abs() < 1e-9,
-            _ => x.trim().eq_ignore_ascii_case(y.trim()),
+        .filter(|(x, y)| {
+            // True/False and 1/0 are the same prediction (public files mix both).
+            let (x, y) = (crate::rescore::norm_bool(x), crate::rescore::norm_bool(y));
+            match (x.parse::<f64>(), y.parse::<f64>()) {
+                (Ok(p), Ok(q)) => (p - q).abs() < 1e-9,
+                _ => x.eq_ignore_ascii_case(&y),
+            }
         })
         .count();
     eq as f64 / a.len() as f64

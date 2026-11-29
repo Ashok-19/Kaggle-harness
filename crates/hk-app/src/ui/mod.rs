@@ -18,7 +18,8 @@ pub mod table;
 use crate::app::{App, Msg};
 pub use crate::icons::Icon;
 use crate::theme::{self, Tokens};
-use iced::widget::{button, container, mouse_area, pin, row, stack, text, tooltip, Space};
+use iced::widget::{button, container, mouse_area, pin, row, stack, text, Space};
+pub use iced::widget::tooltip;
 use iced::{mouse, window, Color, Element, Length, Padding};
 
 pub type El<'a> = Element<'a, Msg>;
@@ -86,8 +87,28 @@ pub fn metric<'a>(tk: &Tokens, s: impl text::IntoFragment<'a>) -> text::Text<'a>
 }
 
 /// A Lucide icon at `size` px in `c`.
+/// The size lands on whole device pixels at the current zoom (14 px at 125 % is 17.5 device
+/// pixels: drawn at 18), so the glyph is not resampled between pixels.
 pub fn icon_c<'a>(i: Icon, size: f32, c: Color) -> text::Text<'a> {
-    text(i.char()).font(crate::icons::FONT).size(size.round()).color(c).line_height(text::LineHeight::Absolute(size.round().into())).shaping(text::Shaping::Basic)
+    let s = theme::device_round(size.round());
+    text(i.char()).font(crate::icons::FONT).size(s).color(c).line_height(text::LineHeight::Absolute(s.into())).shaping(text::Shaping::Basic)
+}
+
+/// A chevron at `angle` degrees (0 points right, 90 down), drawn as a mesh so it can turn.
+/// The feather is one device pixel at the app's zoom.
+pub fn chevron<'a>(app: &App, angle: f32, size: f32, c: Color) -> El<'a> {
+    hk_ui::motion::stroke(hk_ui::motion::Shape::Chevron, size, angle, c, 1.0 / app.settings.zoom()).into()
+}
+
+/// The running spinner: `loader-circle` turning while something runs (20 fps, see
+/// `App::spinning`); the static Lucide glyph with reduce-motion.
+pub fn spinner<'a>(app: &App, size: f32, c: Color) -> El<'a> {
+    if app.motion_on() {
+        app.spin_seen.set(true);
+        container(hk_ui::motion::stroke(hk_ui::motion::Shape::Loader, size, app.spin_angle(), c, 1.0 / app.settings.zoom())).center(size.round()).into()
+    } else {
+        icon_c(Icon::Loader, size, c).into()
+    }
 }
 
 /// A 16 px muted icon.
@@ -96,11 +117,54 @@ pub fn icon<'a>(tk: &Tokens, i: Icon) -> text::Text<'a> {
 }
 
 /// A tooltip that shows the label and the shortcut ("Label · Ctrl+L"), popover style.
+///
+/// It opens after 500 ms of hovering without idle frames (`hk_ui::tip`): hover enter sends
+/// `Msg::TipArm`, which schedules one `Msg::TipWake` after the delay; the redraw that message
+/// causes opens it if the pointer is still there.
 pub fn tip<'a>(tk: &Tokens, content: impl Into<El<'a>>, label: String, pos: tooltip::Position) -> El<'a> {
     if label.is_empty() {
         return content.into();
     }
-    tooltip(content, container(text(label).font(tk.ui).size(tk.small).color(tk.text)).padding([5, 9]).max_width(420).style(theme::floating(tk)), pos).gap(6).into()
+    let side = match pos {
+        tooltip::Position::Top | tooltip::Position::FollowCursor => hk_ui::tip::Side::Top,
+        tooltip::Position::Bottom => hk_ui::tip::Side::Bottom,
+        tooltip::Position::Left => hk_ui::tip::Side::Left,
+        tooltip::Position::Right => hk_ui::tip::Side::Right,
+    };
+    let bubble = container(text(label).font(tk.ui).size(tk.small).color(tk.text)).padding([5, 9]).max_width(420).style(theme::floating(tk));
+    hk_ui::tip::delay_tip(content, bubble, side, Some(Msg::TipArm)).gap(6.0).into()
+}
+
+/// `short` (a middle-truncated `full`) on one line, with `full` in the tooltip when it was cut.
+pub fn cut<'a>(tk: &Tokens, full: &str, short: String, t: impl FnOnce(String) -> text::Text<'a>) -> El<'a> {
+    let cut = short != full;
+    let el = t(short).wrapping(text::Wrapping::None);
+    if cut {
+        tip(tk, el, full.to_string(), tooltip::Position::Bottom)
+    } else {
+        el.into()
+    }
+}
+
+/// A path cut in the middle to `max` characters ("crates/…/widget.rs"), full in the tooltip.
+pub fn path_text<'a>(tk: &Tokens, full: &str, max: usize) -> El<'a> {
+    cut(tk, full, crate::fmt::mid_path(full, max), |s| small(tk, s).color(tk.text))
+}
+
+/// A path with the home folder as `~`, cut in the middle; the full path in the tooltip.
+pub fn home_path<'a>(tk: &Tokens, p: &std::path::Path, max: usize) -> El<'a> {
+    let full = p.display().to_string();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let shown = match full.strip_prefix(&home) {
+        Some(rest) if !home.is_empty() => format!("~{rest}"),
+        _ => full.clone(),
+    };
+    let short = crate::fmt::mid_path(&shown, max);
+    if short == full {
+        small(tk, short).wrapping(text::Wrapping::None).into()
+    } else {
+        tip(tk, small(tk, short).wrapping(text::Wrapping::None), full, tooltip::Position::Bottom)
+    }
 }
 
 /// A 32×32 icon button (16 px icon, muted; primary when on) with a tooltip.
@@ -179,11 +243,11 @@ pub fn keys<'a>(tk: &Tokens, s: &str) -> El<'a> {
 }
 
 pub fn hairline<'a>(tk: &Tokens) -> El<'a> {
-    container(Space::new()).width(Length::Fill).height(1).style(theme::bg(tk.hairline)).into()
+    container(Space::new()).width(Length::Fill).height(tk.hair).style(theme::bg(tk.hairline)).into()
 }
 
 pub fn vline<'a>(tk: &Tokens) -> El<'a> {
-    container(Space::new()).width(1).height(Length::Fill).style(theme::bg(tk.hairline)).into()
+    container(Space::new()).width(tk.hair).height(Length::Fill).style(theme::bg(tk.hairline)).into()
 }
 
 /// A tinted background for a colour `c` (diff lines, the settings-hit fade).
@@ -233,7 +297,7 @@ pub fn live_dots<'a>(tk: &Tokens, phase: u32, motion: bool) -> El<'a> {
 /// `on` receives the chosen option's text.
 pub fn dropdown<'a>(tk: &Tokens, options: Vec<String>, selected: Option<String>, placeholder: &str, width: impl Into<Length>, on: impl Fn(String) -> Msg + 'a) -> El<'a> {
     use iced::widget::{overlay, pick_list};
-    let (text_c, muted, hair, strong, hover, sel, pop, pop_line, shadow) = (tk.text, tk.muted, tk.hairline, tk.line_strong, tk.hover, tk.selected, tk.popover, tk.popover_line, tk.shadow);
+    let (text_c, muted, hair, strong, hover, sel, pop, pop_line, shadow, hw) = (tk.text, tk.muted, tk.hairline, tk.line_strong, tk.hover, tk.selected, tk.popover, tk.popover_line, tk.shadow, tk.hair);
     let handle = pick_list::Handle::Static(pick_list::Icon { font: crate::icons::FONT, code_point: Icon::ChevronDown.char(), size: Some(12.0.into()), line_height: text::LineHeight::default(), shaping: text::Shaping::Basic });
     pick_list(options, selected, on)
         .placeholder(placeholder)
@@ -249,12 +313,12 @@ pub fn dropdown<'a>(tk: &Tokens, options: Vec<String>, selected: Option<String>,
                 placeholder_color: muted,
                 handle_color: muted,
                 background: iced::Background::Color(if hot { hover } else { Color::TRANSPARENT }),
-                border: iced::Border { color: if hot { strong } else { hair }, width: 1.0, radius: theme::radius::BTN.into() },
+                border: iced::Border { color: if hot { strong } else { hair }, width: hw, radius: theme::radius::BTN.into() },
             }
         })
         .menu_style(move |_| overlay::menu::Style {
             background: iced::Background::Color(pop),
-            border: iced::Border { color: pop_line, width: 1.0, radius: theme::radius::CARD.into() },
+            border: iced::Border { color: pop_line, width: hw, radius: theme::radius::CARD.into() },
             text_color: text_c,
             selected_text_color: text_c,
             selected_background: iced::Background::Color(sel),
@@ -269,6 +333,20 @@ pub fn callout<'a>(tk: &Tokens, c: Color, body: impl Into<El<'a>>) -> El<'a> {
     container(row![icon_c(i, 16.0, c), container(body.into()).width(Length::Fill)].spacing(10)).padding(pad(12.0, 16.0, 12.0, 14.0)).width(Length::Fill).style(theme::callout(c)).into()
 }
 
+/// The overage stop (G07): dispatch stopped because extra usage would be billed, with the one
+/// fix behind a confirmation. None while there is no stop.
+pub fn overage_callout<'a>(app: &App) -> Option<El<'a>> {
+    let tk = &app.tk;
+    let at = app.vm.usage.as_ref()?.overage_stop.clone()?;
+    let body = iced::widget::column![
+        txt(tk, "Stopped: extra usage would be billed").font(medium(tk.ui)),
+        small(tk, format!("Since {}. Nothing is dispatched until you clear it; turn extra usage off in your Claude account first.", crate::fmt::ago(&at, app.now))).color(tk.text2),
+        row![spacer(), secondary_btn(tk, "Clear overage stop", app.vm.can_write().then_some(Msg::ClearOverage))],
+    ]
+    .spacing(6);
+    Some(callout(tk, tk.red, body))
+}
+
 /// "1 gate" / "3 gates".
 pub fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
@@ -276,6 +354,7 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
 
 impl App {
     pub fn view(&self) -> El<'_> {
+        self.spin_seen.set(false);
         let tk = &self.tk;
         let shell = shell::shell(self);
         let mut layers: Vec<El<'_>> = vec![shell];

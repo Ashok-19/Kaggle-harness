@@ -26,6 +26,12 @@ pub fn layers(app: &App) -> Vec<El<'_>> {
     if let Some(l) = &app.logs {
         v.push(modal(app, logs(app, l), Msg::CloseLogs));
     }
+    if let Some((t, b)) = &app.report {
+        v.push(modal(app, report(app, t, b), Msg::CloseReport));
+    }
+    if app.drain.is_some() {
+        v.push(drain_panel(app));
+    }
     if app.confirm.is_some() {
         v.push(modal(app, confirm(app), Msg::Confirm(false)));
     }
@@ -84,6 +90,8 @@ pub fn comp_menu<'a>(app: &'a App, slug: &str) -> El<'a> {
         col = col.push(menu_item(tk, "End snooze".into(), None, meta_ok.then(|| Msg::Snooze(s.clone(), Snooze::Off))));
     }
     col = col.push(sep(tk));
+    // The settings read works everywhere; saving needs a writable service (the editor says why).
+    col = col.push(menu_item(tk, "Competition settings…".into(), None, (app.vm.conn == crate::model::Conn::Connected).then(|| Msg::R(crate::data::RMsg::CsOpen(s.clone())))));
     col = col.push(menu_item(tk, if c.meta.archived { "Unarchive".into() } else { "Archive (read-only)".into() }, None, meta_ok.then(|| Msg::Archive(s.clone(), !c.meta.archived))));
     col = col.push(menu_item(tk, "Copy slug".into(), None, Some(Msg::Copy(s.clone()))));
     container(col).padding(4).width(250).style(theme::floating(tk)).into()
@@ -100,18 +108,137 @@ fn service_menu(app: &App) -> El<'_> {
         if s.held && s.state == ServiceState::Running {
             col = col.push(menu_item(tk, "Start dispatching (release hold)".into(), None, Some(Msg::Release)));
         }
-        for a in Action::for_state(s.state, s.held) {
-            col = col.push(menu_item(tk, a.label().into(), None, Some(Msg::Service(a))));
+        if !s.held && s.state == ServiceState::Running {
+            col = col.push(menu_item(tk, "Hold dispatch".into(), None, app.vm.can_write().then_some(Msg::Hold)));
         }
-        if s.other_build && s.state == ServiceState::Running {
+        for a in Action::for_state(s.state, s.held) {
+            let busy = a == Action::DrainStop && app.drain.is_some();
+            col = col.push(menu_item(tk, a.label().into(), None, (!busy).then_some(Msg::Service(a))));
+        }
+        if s.stale_build() && s.state == ServiceState::Running {
+            col = col.push(menu_item(tk, "Service is older than this app · Upgrade".into(), None, Some(Msg::Service(Action::Upgrade))));
+        } else if s.other_build && s.state == ServiceState::Running {
             col = col.push(menu_item(tk, "Upgrade (the service runs another build)".into(), None, Some(Msg::Service(Action::Upgrade))));
         }
         col = col.push(sep(tk));
         col = col.push(menu_item(tk, "Logs…".into(), None, Some(Msg::ShowLogs)));
     }
+    if app.vm.conn == crate::model::Conn::Connected {
+        col = col.push(menu_item(tk, "Run checks".into(), None, app.vm.can_dispatch().then_some(Msg::Doctor)));
+        col = col.push(menu_item(tk, "Rescan competitions".into(), None, Some(Msg::Rescan)));
+    }
+    let ops = op_rows(app, 6);
+    if !ops.is_empty() {
+        col = col.push(sep(tk));
+        col = col.push(container(label(tk, "Operations")).padding(pad(4.0, 10.0, 2.0, 10.0)));
+        for o in ops {
+            col = col.push(o);
+        }
+    }
     col = col.push(menu_item(tk, "Copy diagnostics".into(), None, Some(Msg::CopyDiagnostics)));
     col = col.push(menu_item(tk, "Reconnect".into(), None, (app.vm.conn != crate::model::Conn::Connected).then_some(Msg::Reconnect)));
     container(col).padding(4).width(300).style(theme::floating(tk)).into()
+}
+
+/// What a long op is, for people: "Service checks", "Python 3.13 setup", or the method.
+pub fn op_label(app: &App, o: &hk_proto::OpInfo) -> String {
+    if let Some(l) = app.my_ops.get(&o.op_id) {
+        return l.clone();
+    }
+    let what = match o.method.as_str() {
+        "doctor.run" => "Service checks".to_string(),
+        "py.setup" => "Python 3.13 setup".into(),
+        "limits.test" => "Limits test".into(),
+        "git.link" => "Git link".into(),
+        "git.push" => "Git push".into(),
+        "digest.send" => "Digest to Slack".into(),
+        "slack.test" => "Slack test".into(),
+        m => crate::fmt::cap(&m.replace(['.', '_'], " ")),
+    };
+    match &o.slug {
+        Some(s) => format!("{what} · {s}"),
+        None => what,
+    }
+}
+
+/// Long ops (G27): running ones first (with Cancel), then the latest finished, at most `max`.
+/// Ops that were already running when the app connected come from `op.list`.
+pub fn op_rows<'a>(app: &'a App, max: usize) -> Vec<El<'a>> {
+    let tk = &app.tk;
+    let mut ops: Vec<&hk_proto::OpInfo> = app.vm.ops.values().collect();
+    ops.sort_by(|a, b| (b.state == hk_proto::OpState::Running).cmp(&(a.state == hk_proto::OpState::Running)).then(b.started.cmp(&a.started)));
+    let mut v = vec![];
+    for o in ops.into_iter().filter(|o| o.state == hk_proto::OpState::Running || o.finished.as_deref().and_then(|f| crate::fmt::secs_until(f, app.now)).is_some_and(|s| s > -3600)).take(max) {
+        let (lead, status): (El<'a>, String) = match o.state {
+            hk_proto::OpState::Running => {
+                let age = crate::fmt::secs_until(&o.started, app.now).map(|s| -s).unwrap_or(0);
+                (spinner(app, 14.0, tk.accent), crate::fmt::timer(age.max(0)))
+            }
+            hk_proto::OpState::Done => (icon_c(Icon::Check, 14.0, tk.muted).into(), "Done".into()),
+            hk_proto::OpState::Failed => (icon_c(Icon::CircleX, 14.0, tk.red).into(), "Failed".into()),
+            hk_proto::OpState::Cancelled => (icon_c(Icon::CircleDashed, 14.0, tk.faint).into(), "Cancelled".into()),
+        };
+        let detail = o.error.clone().or_else(|| o.progress.last().cloned()).unwrap_or_default();
+        let mut text_col = column![row![txt(tk, op_label(app, o)).wrapping(text::Wrapping::None), spacer(), num(tk, status).size(tk.small).color(tk.muted)].spacing(8).align_y(Alignment::Center)].spacing(1).width(Length::Fill);
+        if !detail.is_empty() {
+            text_col = text_col.push(cut(tk, &detail, crate::ledger::one_line(&detail, 34), |s| small(tk, s)));
+        }
+        let mut r = row![container(lead).width(18), text_col].spacing(8).align_y(Alignment::Center);
+        if o.state == hk_proto::OpState::Running {
+            r = r.push(icon_btn_sm(tk, Icon::X, format!("Cancel {}", op_label(app, o)), app.vm.can_write().then(|| Msg::OpCancel(o.op_id.clone()))));
+        }
+        let ow = o.op_id.clone();
+        let full = format!("{} · {} · started {}", o.method, ow, crate::fmt::utc(&o.started));
+        v.push(tip(tk, container(r).padding([5, 10]).width(Length::Fill), full, iced::widget::tooltip::Position::Right));
+    }
+    v
+}
+
+/// "Drain and stop" as a long op (G42): elapsed time and what still runs, Stop now; a drain
+/// error says so and offers to stop anyway.
+fn drain_panel(app: &App) -> El<'_> {
+    let tk = &app.tk;
+    let Some(d) = &app.drain else { return Space::new().into() };
+    let body: El<'_> = match (&d.error, d.stopping) {
+        (Some(e), _) => column![
+            row![icon_c(Icon::CircleAlert, 16.0, tk.red), txt(tk, "Drain failed").font(medium(tk.ui))].spacing(8).align_y(Alignment::Center),
+            small(tk, format!("{e}. The service is still running; nothing was stopped.")).color(tk.text2),
+            row![spacer(), secondary_btn(tk, "Keep running", Some(Msg::DrainDismiss)), primary_btn(tk, "Stop anyway", Some(Msg::Service(Action::Stop)))].spacing(8),
+        ]
+        .spacing(8)
+        .into(),
+        (None, Some(aborted)) => row![spinner(app, 16.0, tk.accent), txt(tk, if aborted > 0 { format!("Drained ({} stopped at the grace limit) · stopping the unit…", plural(aborted as usize, "worker", "workers")) } else { "Drained · stopping the unit…".into() })].spacing(8).align_y(Alignment::Center).into(),
+        (None, None) => {
+            let el = d.started.elapsed().as_secs() as i64;
+            let running = app.vm.status.as_ref().map(|s| s.ops_running as usize).unwrap_or(0);
+            let workers = app.vm.comps.iter().filter(|c| c.running).count();
+            let what = match (workers, running) {
+                (0, 0) => "nothing new starts; waiting for the loops to settle".to_string(),
+                (w, 0) => format!("waiting for {} to finish", plural(w, "running worker", "running workers")),
+                (w, o) => format!("waiting for {} and {}", plural(w, "worker", "workers"), plural(o, "operation", "operations")),
+            };
+            column![
+                row![spinner(app, 16.0, tk.accent), txt(tk, "Draining").font(medium(tk.ui)), spacer(), num(tk, crate::fmt::timer(el)).size(tk.small).color(tk.muted)].spacing(8).align_y(Alignment::Center),
+                small(tk, format!("{what} (at most 10 min), then the unit stops.")).color(tk.text2),
+                row![spacer(), primary_btn(tk, "Stop now", Some(Msg::Service(Action::Stop)))],
+            ]
+            .spacing(8)
+            .into()
+        }
+    };
+    let panel = opaque(container(body).padding([12, 14]).width(360).style(theme::floating(tk)));
+    container(panel).width(Length::Fill).height(Length::Fill).align_bottom(Length::Fill).align_right(Length::Fill).padding(pad(0.0, 20.0, 20.0 + 64.0 * app.toasts.len().min(MAX_TOASTS) as f32, 0.0)).into()
+}
+
+fn report<'a>(app: &'a App, title: &'a str, body: &'a str) -> El<'a> {
+    let tk = &app.tk;
+    let text_el = scroll(tk, container(text(body).font(tk.mono).size(tk.mono_size).color(tk.text2)).padding(12).width(Length::Fill)).height(Length::Shrink);
+    let panel = column![
+        row![section(tk, title), spacer(), icon_btn(tk, Icon::Copy, "Copy".into(), Some(Msg::Copy(body.to_string())), false), icon_btn(tk, Icon::X, "Close · Esc".into(), Some(Msg::CloseReport), false)].spacing(4).align_y(Alignment::Center),
+        container(container(text_el).max_height(520.0)).style(theme::panel(tk.raised, tk.hairline, theme::radius::BTN))
+    ]
+    .spacing(12);
+    container(panel).padding(20).width(860).style(theme::floating(tk)).into()
 }
 
 fn menu<'a>(app: &'a App, m: &'a Menu) -> El<'a> {

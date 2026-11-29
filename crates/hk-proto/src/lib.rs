@@ -327,6 +327,58 @@ pub struct Hello {
     /// Every method this service answers.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Build id of the running binary: "<git sha>[-dirty] <UTC build time>" (G13). Compare it
+    /// with the installed `hk --build-id` to tell a stale service even when `proto` matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// Instance name (G50): None or "" for the default `hk.service`, else e.g. "e2e"
+    /// (unit `hk-e2e.service`, its own harness home and socket).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    /// The harness home this service runs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+}
+
+/// `app.presence` (G47): the app calls it on every focus change and every 60 s while focused.
+/// While the app was focused within the last 10 min, non-urgent Slack posts are held; held posts
+/// you haven't seen in the app (`comp.seen`) go out when that window lapses.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PresenceParams {
+    pub focused: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Presence {
+    /// Slack posts are being held because the app is (recently) focused.
+    pub holding: bool,
+    /// Posts waiting for the away window.
+    #[serde(default)]
+    pub held: u32,
+    /// RFC 3339; when the app last reported focus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_focused: Option<String>,
+    /// The `notify.away_only` setting.
+    #[serde(default)]
+    pub away_only: bool,
+}
+
+/// `logs.tail` (G14): the service's own log file (`<home>/logs/hk.log`, rotated 10 MB × 5),
+/// for when journalctl has nothing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LogsTailParams {
+    /// Lines (default 200, at most 5000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u32>,
+    /// Only lines containing this text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grep: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LogsTail {
+    pub path: String,
+    pub lines: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -569,6 +621,12 @@ pub struct CompSummary {
     pub meta: CompMeta,
     pub since: SinceSeen,
     pub rev: String,
+    /// When the oldest open gate opened (RFC 3339; G38: show its age).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_gate: Option<String>,
+    /// Why it is paused: "user" | "auth" | "overage" (None when running or an old pause).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -642,6 +700,9 @@ pub struct CompSettings {
     pub submission_reserve: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_lb_probe: Option<bool>,
+    /// At most this many automatic LB probes a day. On `set`, 0 removes the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_probes_per_day: Option<u32>,
     /// ideas_only | ensemble_allowed
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_code_policy: Option<String>,
@@ -2448,6 +2509,10 @@ pub struct ActParams {
     /// strategist: diverge.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub diverge: bool,
+    /// Run even though the competition is paused (step, rerun, strategist, audit, reconcile,
+    /// split refuse a paused competition otherwise).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
     #[serde(flatten)]
     pub m: Mutation,
     #[serde(flatten)]
@@ -2762,6 +2827,13 @@ pub struct UsageView {
     #[serde(default)]
     pub decision: Option<String>,
     pub rev: String,
+    /// When the account-wide reading was taken (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading_ts: Option<String>,
+    /// Set while dispatch is stopped because extra usage (overage) was billed (G07): when it
+    /// happened. Cleared by `usage.set {clear_overage: true}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overage_stop: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2770,6 +2842,9 @@ pub struct UsageSetParams {
     pub seven_day_share: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub five_hour_cap: Option<f64>,
+    /// Clear the overage stop (G07) after turning extra usage off in the Claude account.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_overage: bool,
     #[serde(flatten)]
     pub m: Mutation,
 }
@@ -2914,6 +2989,13 @@ pub struct NotifySettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet: Option<String>,
     pub rev: String,
+    /// `notify.away_only` (G47): hold non-urgent Slack posts while the app is in use.
+    #[serde(default = "yes")]
+    pub away_only: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2925,6 +3007,8 @@ pub struct NotifySettingsSetParams {
     /// "22:00-07:00", or "none" / "" to clear.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub away_only: Option<bool>,
     #[serde(flatten)]
     pub m: Mutation,
 }

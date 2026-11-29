@@ -1,6 +1,12 @@
 //! `hk`: the Kaggle harness CLI (M1 thin slice). See docs/m1-thin-slice.md.
 
 mod accept;
+mod logfile;
+mod presence;
+mod retention;
+mod events;
+#[cfg(test)]
+mod safety_tests;
 mod bank;
 mod context;
 mod daemon;
@@ -63,6 +69,11 @@ mod onboard;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+
+/// "<git sha>[-dirty] <UTC build time>" (build.rs), shown in `hello` (G13).
+pub fn build_id() -> String {
+    format!("{} {}", env!("HK_GIT_SHA"), env!("HK_BUILD_TIME"))
+}
 use model::*;
 use paths::Ws;
 use std::path::PathBuf;
@@ -70,6 +81,11 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(name = "hk", version, about = "Kaggle harness: keeps autonomous Claude workers on the real goal")]
 struct Cli {
+    /// Run against an isolated instance (G50): unit `hk-<name>.service`, harness home
+    /// `~/.local/share/kaggle-harness-<name>`, socket `$XDG_RUNTIME_DIR/hk-<name>/`. Same as
+    /// `HK_INSTANCE=<name>`.
+    #[arg(long, global = true)]
+    instance: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -115,6 +131,9 @@ enum Cmd {
         /// exact_objective: the experiment's target task (overrides the idea's).
         #[arg(long)]
         task: Option<String>,
+        /// Run even though the competition is paused.
+        #[arg(long)]
+        force: bool,
     },
     /// Re-run an existing solution unchanged (no worker) as a new experiment.
     Rerun {
@@ -122,15 +141,24 @@ enum Cmd {
         exp: String,
         #[arg(long)]
         reason: String,
+        #[arg(long)]
+        force: bool,
     },
     /// Run the autonomous loop (strategist → experiments → auditor), or one iteration with --once.
     Run {
         slug: String,
         #[arg(long)]
         once: bool,
+        /// Run even though the competition is paused.
+        #[arg(long)]
+        force: bool,
     },
     /// Finish experiments interrupted by a restart (pending kernels, Running ideas).
-    Reconcile { slug: String },
+    Reconcile {
+        slug: String,
+        #[arg(long)]
+        force: bool,
+    },
     /// Add your own idea to the queue (reserved share, 48 h deadline).
     Idea {
         slug: String,
@@ -156,9 +184,16 @@ enum Cmd {
         reason: String,
         #[arg(long)]
         diverge: bool,
+        #[arg(long)]
+        force: bool,
     },
     /// Audit a scored experiment now.
-    Audit { slug: String, exp: String },
+    Audit {
+        slug: String,
+        exp: String,
+        #[arg(long)]
+        force: bool,
+    },
     /// Show the ledger, newest first.
     Ledger {
         slug: String,
@@ -512,7 +547,8 @@ enum SlackCmd {
 
 #[derive(Subcommand)]
 enum ServiceCmd {
-    /// Install the binary (~/.local/lib/hk) and write hk.service + hk-alert.service. Never enables them.
+    /// Install the binary (~/.local/lib/hk) and write hk.service + hk-alert.service (with
+    /// `--instance e2e`: hk-e2e.service, its own home, HK_NO_SUBMIT=1). Never enables them.
     Install,
     /// Stop the service and remove the unit files (binaries stay).
     Uninstall,
@@ -526,11 +562,20 @@ enum ServiceCmd {
         #[arg(short, default_value_t = 200)]
         n: usize,
     },
-    /// Build, install the new binary, drain (10 min grace), restart the service.
+    /// Build hk and hk-app, install both, drain (10 min grace), restart the service.
     Upgrade {
         #[arg(long, default_value_t = 600)]
         grace_s: u64,
     },
+    /// The service's own log file (~/.local/share/kaggle-harness/logs/hk.log, rotated).
+    LogFile {
+        #[arg(short, default_value_t = 200)]
+        n: usize,
+        #[arg(long)]
+        grep: Option<String>,
+    },
+    /// Print this binary's build id (git sha and build time).
+    BuildId,
 }
 
 #[derive(Subcommand)]
@@ -544,6 +589,8 @@ enum UsageCmd {
         #[arg(long)]
         five_hour_cap: Option<f64>,
     },
+    /// Clear the overage stop (after turning extra usage off in your Claude account).
+    ClearOverage,
 }
 
 #[derive(Subcommand)]
@@ -830,6 +877,14 @@ async fn mech_cmd(cmd: MechCmd) -> Result<()> {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+    if let Some(i) = cli.instance.as_deref() {
+        if i != "default" && !paths::valid_instance(i) {
+            eprintln!("error: invalid instance name '{i}' (lowercase letters and digits, at most 20)");
+            std::process::exit(2);
+        }
+        // Children (workers, hooks) and every path helper see it.
+        std::env::set_var("HK_INSTANCE", i);
+    }
     // Worker-side entry points (inside the jail) stay lean: no git/Slack wiring there.
     let worker_side = matches!(cli.cmd, Cmd::Mcp { .. } | Cmd::Hook { .. });
     if !worker_side {
@@ -916,7 +971,7 @@ async fn run(cli: Cli) -> Result<()> {
                     out_of_scope: vec![],
                     roles: Roles { experimenter: RoleCfg { model, effort, max_turns }, ..Roles::default() },
                     approved: false,
-                    autonomy: Autonomy { auto_lb_probe: !no_auto_lb_probe, submission_reserve },
+                    autonomy: Autonomy { auto_lb_probe: !no_auto_lb_probe, submission_reserve, max_probes_per_day: None },
                     entry_deadline,
                     merger_deadline,
                     final_deadline,
@@ -995,8 +1050,9 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Split { slug } => step::split(&Ws::open(&slug)?).await?,
-        Cmd::Step { slug, idea, parent, task } => {
+        Cmd::Step { slug, idea, parent, task, force } => {
             let ws = Ws::open(&slug)?;
+            ops::refuse_if_paused(&ws, force)?;
             let row = step::step_idea_task(&ws, &idea, parent.as_deref(), None, task.as_deref()).await?.row;
             println!(
                 "{} {:?} holdout {}{}",
@@ -1006,18 +1062,25 @@ async fn run(cli: Cli) -> Result<()> {
                 row.failure.as_deref().map(|f| format!("\n  failure: {f}")).unwrap_or_default()
             );
         }
-        Cmd::Rerun { slug, exp, reason } => {
-            let row = step::rerun(&Ws::open(&slug)?, &exp, &reason).await?;
+        Cmd::Rerun { slug, exp, reason, force } => {
+            let ws = Ws::open(&slug)?;
+            ops::refuse_if_paused(&ws, force)?;
+            let row = step::rerun(&ws, &exp, &reason).await?;
             println!("{} {:?} holdout {}", row.exp, row.status, row.holdout.map(|h| format!("{h:.5}")).unwrap_or("-".into()));
         }
-        Cmd::Run { slug, once } => {
+        Cmd::Run { slug, once, force } => {
             let ws = Ws::open(&slug)?;
+            ops::refuse_if_paused(&ws, force)?;
             let bg = tokio::spawn(wire::background(slug.clone()));
             let r = daemon::run(&ws, once).await;
             bg.abort();
             r?
         }
-        Cmd::Reconcile { slug } => daemon::reconcile_cmd(&Ws::open(&slug)?).await?,
+        Cmd::Reconcile { slug, force } => {
+            let ws = Ws::open(&slug)?;
+            ops::refuse_if_paused(&ws, force)?;
+            daemon::reconcile_cmd(&ws).await?
+        }
         Cmd::Idea { slug, text, parent, priority } => {
             let ws = Ws::open(&slug)?;
             let draft = IdeaDraft { text, parent, priority: Some(priority), ..Default::default() };
@@ -1033,11 +1096,14 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Ideas { slug, all } => ops::ideas_print(&Ws::open(&slug)?, all)?,
         Cmd::Tombstones { slug } => ops::tombstones_print(&Ws::open(&slug)?)?,
-        Cmd::Strategist { slug, reason, diverge } => {
-            daemon::run_strategist(&Ws::open(&slug)?, &reason, diverge).await?;
-        }
-        Cmd::Audit { slug, exp } => {
+        Cmd::Strategist { slug, reason, diverge, force } => {
             let ws = Ws::open(&slug)?;
+            ops::refuse_if_paused(&ws, force)?;
+            daemon::run_strategist(&ws, &reason, diverge).await?;
+        }
+        Cmd::Audit { slug, exp, force } => {
+            let ws = Ws::open(&slug)?;
+            ops::refuse_if_paused(&ws, force)?;
             let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
             let row = rows.into_iter().rev().find(|r| r.exp == exp).ok_or_else(|| anyhow::anyhow!("{exp} not in ledger"))?;
             daemon::run_auditor(&ws, &row).await?;
@@ -1123,9 +1189,24 @@ async fn run(cli: Cli) -> Result<()> {
                         }
                     }
                 }
+                if let Some(r) = usage::load_reading() {
+                    println!("account-wide reading {} ({})", r.ts.format("%Y-%m-%d %H:%M UTC"), r.source);
+                    seen = Some(r.rate);
+                }
                 match seen {
                     Some(rl) => println!("{}", usage::describe(&usage::Windows::from_rate_limit(&rl), &cfg, chrono::Utc::now())),
                     None => println!("no usage reading yet (it arrives with the first worker run)"),
+                }
+                if let Some(o) = usage::overage_stopped() {
+                    println!("OVERAGE STOP since {}: nothing is dispatched (`hk usage clear-overage`)", o["ts"].as_str().unwrap_or("?"));
+                }
+            }
+            UsageCmd::ClearOverage => {
+                if usage::clear_overage_stop()? {
+                    println!("overage stop cleared; dispatch resumes on the next tick");
+                    poke_supervisor().await;
+                } else {
+                    println!("no overage stop");
                 }
             }
             UsageCmd::Set { seven_day_share, five_hour_cap } => {
@@ -1192,6 +1273,12 @@ async fn run(cli: Cli) -> Result<()> {
             ServiceCmd::Status => service::status().await?,
             ServiceCmd::Logs { slug, follow, n } => service::logs(slug, follow, n).await?,
             ServiceCmd::Upgrade { grace_s } => service::upgrade(grace_s).await?,
+            ServiceCmd::LogFile { n, grep } => {
+                for l in logfile::tail(&paths::hk_home(), n, grep.as_deref()) {
+                    println!("{l}");
+                }
+            }
+            ServiceCmd::BuildId => println!("{}", build_id()),
         },
         Cmd::Doctor { repin } => {
             let home = paths::hk_home();
@@ -1535,7 +1622,7 @@ async fn limits_cmd(cmd: LimitsCmd) -> Result<()> {
         }
         LimitsCmd::Status => {
             let out = std::process::Command::new("systemctl")
-                .args(["--user", "list-units", "--type=scope", "--no-legend", "--plain", "hk-*"])
+                .args(["--user", "list-units", "--type=scope", "--no-legend", "--plain", &paths::scope_glob()])
                 .output()?;
             let s = String::from_utf8_lossy(&out.stdout);
             if s.trim().is_empty() {

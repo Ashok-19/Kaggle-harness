@@ -64,6 +64,45 @@ pub fn save(ws: &Ws, c: &GitCfg) -> Result<()> { store::save_json(&cfg_path(ws),
 pub fn repo_dir(ws: &Ws) -> PathBuf { ws.root.join("repo") }
 fn commits_path(ws: &Ws) -> PathBuf { ws.root.join("commits.jsonl") }
 fn push_state_path(ws: &Ws) -> PathBuf { ws.root.join("git_push.json") }
+fn push_fail_path(ws: &Ws) -> PathBuf { ws.root.join("git_push_fail.json") }
+
+/// A streak of failed pushes (G21): retries back off, one notification per streak.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PushFail {
+    pub streak: u32,
+    pub first: Option<chrono::DateTime<chrono::Utc>>,
+    pub last: Option<chrono::DateTime<chrono::Utc>>,
+    pub next_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub error: String,
+}
+
+/// Wait before retry number `streak + 1`: 5 min, doubling, capped at 60 min. Pure.
+pub fn push_backoff(streak: u32) -> chrono::Duration {
+    let m = 5i64.saturating_mul(1i64 << streak.saturating_sub(1).min(10));
+    chrono::Duration::minutes(m.min(60))
+}
+
+pub fn push_fail(ws: &Ws) -> Option<PushFail> {
+    store::load_json(&push_fail_path(ws)).ok()
+}
+
+/// Inside a failure streak's backoff window?
+pub fn push_backing_off(ws: &Ws, now: chrono::DateTime<chrono::Utc>) -> Option<chrono::DateTime<chrono::Utc>> {
+    push_fail(ws).and_then(|f| f.next_at).filter(|t| *t > now)
+}
+
+/// Record a failed push; returns true for the first failure of a streak (notify once).
+pub fn record_push_fail(ws: &Ws, err: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let mut f = push_fail(ws).unwrap_or_default();
+    f.streak += 1;
+    f.first.get_or_insert(now);
+    f.last = Some(now);
+    f.next_at = Some(now + push_backoff(f.streak));
+    f.error = err.chars().take(500).collect();
+    let _ = store::save_json(&push_fail_path(ws), &f);
+    f.streak == 1
+}
 
 fn ensure_parent(p: &Path) -> Result<()> {
     if let Some(d) = p.parent() {
@@ -196,6 +235,10 @@ pub async fn is_private(remote: &str) -> Result<bool> {
 }
 
 async fn require_private(remote: &str) -> Result<()> {
+    // G20: a local bare repository (`file://…` or an absolute path) never leaves the machine.
+    if is_local_remote(remote) {
+        return Ok(());
+    }
     if !is_private(remote).await? {
         bail!("refusing: {remote} is not a private repository");
     }
@@ -247,6 +290,11 @@ async fn link_inner(ws: &Ws, remote: &str, check_private: bool, home: &Path) -> 
         if has_remote_branch {
             git(&cache, &["worktree", "add", "-q", "-B", &branch, &rdp, &remote_branch]).await?;
             summary.push_str(&format!("tracking existing origin/{branch}\n"));
+        } else if remote_is_empty(&cache).await? {
+            // A brand-new repository with no commits: the harness branch starts as an orphan
+            // (its first push creates it; the default branch stays the user's to create).
+            git(&cache, &["worktree", "add", "-q", "--orphan", "-b", &branch, &rdp]).await?;
+            summary.push_str(&format!("empty remote: started {branch} as a new branch\n"));
         } else {
             let def = default_branch(&cache).await?;
             let start = format!("refs/remotes/origin/{def}");
@@ -262,6 +310,12 @@ async fn link_inner(ws: &Ws, remote: &str, check_private: bool, home: &Path) -> 
     }
     summary.push_str(&format!("linked {} -> {} (branch {branch}, prefix {}/)", cfg.remote, rd.display(), cfg.prefix));
     Ok(summary)
+}
+
+/// The remote has no branches at all (a repository created without a README).
+async fn remote_is_empty(cache: &Path) -> Result<bool> {
+    let o = exec(Some(cache), "git", &["ls-remote", "--heads", "origin"], GIT_TIMEOUT).await?;
+    Ok(o.ok && o.stdout.trim().is_empty())
 }
 
 async fn default_branch(cache: &Path) -> Result<String> {
@@ -516,11 +570,33 @@ pub async fn push(ws: &Ws, reason: &str) -> Result<String> {
 }
 
 async fn push_inner(ws: &Ws, reason: &str, check_private: bool) -> Result<String> {
+    // G21: after a failure, no retry until the backoff ends (5 min doubling to 60 min); the
+    // commits wait locally and go with the next successful push.
+    if let Some(t) = push_backing_off(ws, chrono::Utc::now()) {
+        bail!("push backing off after a failure until {}", t.format("%H:%M UTC"));
+    }
+    // A new orphan branch (empty remote) has nothing to push until its first commit.
+    if !exec(Some(&repo_dir(ws)), "git", &["rev-parse", "--verify", "--quiet", "HEAD"], 30).await?.ok {
+        return Ok("nothing to push yet (no commit on the branch)".into());
+    }
     let r = push_checked(ws, reason, check_private).await;
-    if let Err(e) = &r {
-        let _ = crate::ops::event(ws, "git_push_refused", json!({"reason": reason, "error": e.to_string()}));
-        if !cfg!(test) {
-            crate::ops::notify("hk: git push refused", &format!("{}: {e}", ws.slug));
+    match &r {
+        Err(e) => {
+            let first = record_push_fail(ws, &e.to_string(), chrono::Utc::now());
+            let f = push_fail(ws).unwrap_or_default();
+            let _ = crate::ops::event(ws, "git_push_refused", json!({"reason": reason, "error": e.to_string(), "streak": f.streak, "next_at": f.next_at}));
+            if first && !cfg!(test) {
+                crate::ops::notify("hk: git push refused", &format!("{}: {e}\nRetrying with backoff (5 min, doubling to 60 min); no more messages until it works again.", ws.slug));
+            }
+        }
+        Ok(_) => {
+            if let Some(f) = push_fail(ws) {
+                let _ = std::fs::remove_file(push_fail_path(ws));
+                let _ = crate::ops::event(ws, "git_push_recovered", json!({"failed": f.streak, "since": f.first}));
+                if !cfg!(test) {
+                    crate::ops::notify_level(crate::slackfmt::Level::Thread, &format!("hk {}: git push works again", ws.slug), &format!("after {} failed attempt(s)", f.streak));
+                }
+            }
         }
     }
     r
@@ -556,6 +632,9 @@ async fn push_checked(ws: &Ws, reason: &str, check_private: bool) -> Result<Stri
 /// True if linked and the last push is older than `push_every_min` (or there was none).
 pub fn push_due(ws: &Ws) -> bool {
     let Ok(Some(cfg)) = load(ws) else { return false };
+    if push_backing_off(ws, chrono::Utc::now()).is_some() {
+        return false;
+    }
     let last = store::load_json::<serde_json::Value>(&push_state_path(ws))
         .ok()
         .and_then(|v| v.get("ts")?.as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()))
@@ -780,6 +859,26 @@ mod tests {
         assert!(e.contains("diverged"), "{e}");
     }
 
+    /// A repository created without a README (no branches): the harness branch starts as an
+    /// orphan, commits, and its first push creates it on the remote.
+    #[tokio::test]
+    async fn link_to_an_empty_remote() {
+        let fx = fixture();
+        let empty = fx._td.path().join("empty.git");
+        std::fs::create_dir_all(&empty).unwrap();
+        sh(&empty, &["init", "-q", "--bare", "-b", "main"]);
+        let url = format!("file://{}", empty.display());
+        let s = link_inner(&fx.ws, &url, false, &fx.home).await.unwrap();
+        assert!(s.contains("empty remote"), "{s}");
+        // Before the first commit there is nothing to push, and that is not a failure.
+        assert!(push_inner(&fx.ws, "early", false).await.unwrap().contains("nothing to push"));
+        assert!(push_fail(&fx.ws).is_none());
+        let sha = commit(&fx.ws, "exp-001 scored", &[]).await.unwrap().unwrap();
+        push_inner(&fx.ws, "first", false).await.unwrap();
+        assert_eq!(sh(&empty, &["rev-parse", "harness"]), sha);
+        assert!(sh(&empty, &["branch", "--list"]).trim().ends_with("harness"), "only the harness branch exists");
+    }
+
     #[tokio::test]
     async fn link_tracks_existing_remote_branch() {
         let fx = fixture();
@@ -798,7 +897,23 @@ mod tests {
     #[tokio::test]
     async fn link_refuses_unverifiable_privacy() {
         let fx = fixture();
-        assert!(link_inner(&fx.ws, &fx.remote_url, true, &fx.home).await.is_err());
+        // G20: a local bare repository never leaves the machine: the privacy check passes.
+        assert!(link_inner(&fx.ws, &fx.remote_url, true, &fx.home).await.is_ok());
+        // Anything else that isn't a verifiable private GitHub repo is refused.
+        assert!(require_private("https://gitlab.com/someone/thing.git").await.is_err());
+    }
+
+    #[test]
+    fn push_backoff_and_one_notice_per_streak() {
+        // G21: 5, 10, 20, 40, then 60 min at most.
+        let m: Vec<i64> = (1..=7).map(|n| push_backoff(n).num_minutes()).collect();
+        assert_eq!(m, vec![5, 10, 20, 40, 60, 60, 60]);
+        let fx = fixture();
+        let t0 = chrono::Utc::now();
+        assert!(record_push_fail(&fx.ws, "diverged", t0), "the first failure of a streak notifies");
+        assert!(!record_push_fail(&fx.ws, "diverged", t0), "later ones don't");
+        assert!(push_backing_off(&fx.ws, t0 + chrono::Duration::minutes(9)).is_some());
+        assert!(push_backing_off(&fx.ws, t0 + chrono::Duration::minutes(11)).is_none());
     }
 
     #[tokio::test]

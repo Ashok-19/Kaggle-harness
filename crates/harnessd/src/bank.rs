@@ -130,12 +130,18 @@ pub fn enforce_cap(ws: &Ws, comp: &Comp) -> Result<Vec<String>> {
     let prot = protected(ws)?;
     let bank = latest(ws)?;
     let mut dropped = vec![];
-    let mut freed = 0u64;
     let rm = |p: &Path| -> u64 {
         let n = if p.is_dir() { dir_size(p) } else { std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) };
         let _ = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
         n
     };
+    // 0. Prunable run files and build dirs (retention.rs): oldest first, protected runs kept.
+    let mut freed = 0u64;
+    {
+        let n = crate::retention::free_for_cap(ws, size - cap);
+        size = size.saturating_sub(n);
+        freed += n;
+    }
     // 1. Unbanked experiments' kernel outputs (smoke and full) — not ensemble material.
     let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
     for r in &rows {

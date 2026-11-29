@@ -1,0 +1,15 @@
+wait connection == connected timeout=60
+select spaceship-titanic
+sleep 3s
+log "S13 pause"
+press pause spaceship-titanic
+wait comps.spaceship-titanic.paused == true timeout=30
+dump s13-paused
+shot s13-paused
+sleep 300s
+dump s13-still-paused
+log "S13 resume"
+press resume spaceship-titanic
+wait comps.spaceship-titanic.paused == false timeout=30
+dump s13-resumed
+exit

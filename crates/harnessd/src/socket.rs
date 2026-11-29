@@ -280,6 +280,14 @@ impl Conn {
 
 static TLS: std::sync::Once = std::sync::Once::new();
 
+/// Our own ping interval on the Socket Mode connection (G36).
+pub const PING_EVERY: Duration = Duration::from_secs(30);
+
+/// No frame for twice the ping interval: the socket is dead. Pure.
+pub fn read_timed_out(silent: Duration, ping_every: Duration) -> bool {
+    silent > ping_every * 2
+}
+
 async fn connect(url: &str) -> Result<Conn> {
     TLS.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -292,19 +300,35 @@ async fn connect(url: &str) -> Result<Conn> {
     let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let task = tokio::spawn(async move {
+        // G36: a half-open socket is noticed. We ping every PING_EVERY; no frame at all (text,
+        // ping or pong) for 2 × PING_EVERY closes the connection and the caller reconnects.
+        let mut ping = tokio::time::interval(PING_EVERY);
+        ping.tick().await;
+        let mut last_rx = tokio::time::Instant::now();
         loop {
             tokio::select! {
+                _ = ping.tick() => {
+                    if read_timed_out(last_rx.elapsed(), PING_EVERY) {
+                        eprintln!("[slack] socket silent for {:?}: reconnecting", last_rx.elapsed());
+                        break;
+                    }
+                    if write.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
                 m = read.next() => match m {
                     Some(Ok(Message::Text(t))) => {
+                        last_rx = tokio::time::Instant::now();
                         if in_tx.send(t.to_string()).is_err() {
                             break;
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
+                        last_rx = tokio::time::Instant::now();
                         let _ = write.send(Message::Pong(p)).await;
                     }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => last_rx = tokio::time::Instant::now(),
                 },
                 o = out_rx.recv() => match o {
                     Some(Message::Close(f)) => {

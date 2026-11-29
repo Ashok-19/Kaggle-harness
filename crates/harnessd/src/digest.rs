@@ -39,6 +39,15 @@ fn due_with(ws: &Ws, now: NaiveDateTime, at: NaiveTime, to_local: impl Fn(DateTi
     }
 }
 
+/// " (2d old)" for gates open a day or more, else "". Pure.
+pub fn gate_age(d: Duration) -> String {
+    if d >= Duration::hours(24) {
+        format!(" ({}d old)", d.num_days())
+    } else {
+        String::new()
+    }
+}
+
 pub fn mark_sent(ws: &Ws) -> Result<()> {
     store::save_json(&state_path(ws), &DigestState { last_sent: Some(Utc::now()) })
 }
@@ -66,7 +75,7 @@ pub fn build_msg(ws: &Ws, now: DateTime<Utc>) -> Result<Msg> {
     let st = context::load_state(ws)?;
     let c = slackfmt::Ctx::load(ws);
     let ledger: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
-    let events: Vec<Event> = store::read_jsonl(&ws.events())?;
+    let events: Vec<Event> = crate::events::read_since(ws, since);
     let jobs: Vec<JobRecord> = store::read_jsonl(&ws.jobs())?;
     let rows: Vec<&LedgerRow> = ledger.iter().filter(|r| inwin(r.ts)).collect();
     let evs: Vec<&Event> = events.iter().filter(|e| inwin(e.ts)).collect();
@@ -124,8 +133,12 @@ pub fn build_msg(ws: &Ws, now: DateTime<Utc>) -> Result<Msg> {
     let overdue = ideas::overdue_user_ideas(ws, now)?;
     let mut needs = vec![];
     if !open.is_empty() {
-        let ids: Vec<String> = open.iter().map(|g| format!("{} {}", g.id, slackfmt::esc(&g.kind))).collect();
+        let ids: Vec<String> = open.iter().map(|g| format!("{} {}{}", g.id, slackfmt::esc(&g.kind), gate_age(now - g.ts))).collect();
         needs.push(format!("{} open gate{} ({})", open.len(), if open.len() == 1 { "" } else { "s" }, ids.join(", ")));
+    }
+    // G38: a gate open for a day or more re-pings you once a day, here.
+    if open.iter().any(|g| now - g.ts >= Duration::hours(24)) {
+        m.level = Level::Ping;
     }
     if !overdue.is_empty() {
         let ids: Vec<&str> = overdue.iter().take(3).map(|i| i.id.as_str()).collect();

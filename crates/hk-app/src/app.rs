@@ -1,8 +1,7 @@
 //! The iced application: state, messages and `update`. Views live in [`crate::ui`].
 //!
-//! Extension points for the screens that come next (kickoff, transcript cards, gates, ledger,
-//! ...): add a [`Route`] arm in `ui::screens::main_view`, a [`Pane`] arm in
-//! `ui::shell::pane_body`, and send socket calls with [`App::call`] (confirmation,
+//! A new screen is a [`Route`] arm in `ui::screens::main_view`, a pane a [`Pane`] arm in
+//! `ui::screens::pane_body`; socket calls go through [`App::call`] (confirmation,
 //! stale-revision, undo toast and op tracking are handled for every call).
 
 use crate::backend::{self, Cmd, TUpdate, Update};
@@ -241,6 +240,9 @@ pub struct Wizard {
     pub slack_app: String,
     pub slack_channel: String,
     pub slack_user: String,
+    pub slack_team: String,
+    pub slack_app_id: String,
+    pub slack_digest: String,
     pub git_remote: BTreeMap<String, String>,
     pub limits: Option<String>,
 }
@@ -320,6 +322,21 @@ pub enum Msg {
     // service
     Service(Action),
     Release,
+    /// `service.hold`: stop dispatching new work on a running service (G45).
+    Hold,
+    /// `comp.rescan`: the service looks for new or changed workspaces now.
+    Rescan,
+    /// `doctor.run` (a long op): the result opens in a report dialog.
+    Doctor,
+    /// `op.cancel` for a running long op (G27).
+    OpCancel(String),
+    /// Read a failed background read again (G40).
+    RetryFetch(Fetch),
+    /// Close the drain panel (after a failure or once stopped).
+    DrainDismiss,
+    /// `usage.set {clear_overage}` after a confirmation (G07).
+    ClearOverage,
+    CloseReport,
     ShowLogs,
     CloseLogs,
     CopyDiagnostics,
@@ -338,6 +355,10 @@ pub enum Msg {
     ToastHover(u64, bool),
     /// An animation frame (only subscribed while something animates).
     Frame,
+    /// The pointer entered a tooltip's target: wake once after the hover delay.
+    TipArm,
+    /// The hover delay passed (the redraw it causes opens the tooltip).
+    TipWake,
     Confirm(bool),
     // settings
     SettingsPage(&'static str),
@@ -375,6 +396,19 @@ pub enum Msg {
     R(crate::data::RMsg),
     /// Kickoff, competition, inbox, ideas and plan screens (crate::screens).
     S(crate::screens::SMsg),
+    /// The test-only automation hook (cargo feature `e2e`, crate::e2e).
+    #[cfg(any(test, feature = "e2e"))]
+    E2e(crate::e2e::EMsg),
+}
+
+/// "Drain and stop" in progress or failed (G42).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrainUi {
+    pub started: Instant,
+    /// The drain call failed: the unit still runs ("Stop anyway").
+    pub error: Option<String>,
+    /// Drained: the unit is being stopped (`aborted` workers hit the grace limit).
+    pub stopping: Option<u64>,
 }
 
 // ---------- the app ----------
@@ -408,6 +442,9 @@ pub struct App {
     pub cheatsheet: bool,
     pub confirm: Option<Confirm>,
     pub logs: Option<String>,
+    /// A text report dialog: (title, body) — the `doctor.run` result.
+    pub report: Option<(String, String)>,
+    pub drain: Option<DrainUi>,
     pub toasts: Vec<Toast>,
     next_toast: u64,
     pub pending: HashMap<u64, Pending>,
@@ -439,6 +476,13 @@ pub struct App {
     pub r: crate::data::RState,
     /// State of the kickoff, competition, inbox, ideas and plan screens (crate::screens).
     pub sx: crate::screens::Sx,
+    /// Pane and chevron animations (frames are subscribed only while one is in flight).
+    pub motion: crate::motion::Motion,
+    /// The last view drew a running spinner (set by `ui::spinner`, cleared at each view).
+    pub spin_seen: std::cell::Cell<bool>,
+    /// The `--script` runner (cargo feature `e2e`).
+    #[cfg(any(test, feature = "e2e"))]
+    pub e2e: Option<crate::e2e::Runner>,
 }
 
 pub const SEARCH_ID: &str = "settings-search";
@@ -487,6 +531,8 @@ impl App {
             cheatsheet: false,
             confirm: None,
             logs: None,
+            report: None,
+            drain: None,
             toasts: vec![],
             next_toast: 1,
             pending: HashMap::new(),
@@ -511,8 +557,14 @@ impl App {
             first_run,
             custom_socket: args.socket.is_some(),
             r: Default::default(),
+            motion: Default::default(),
+            spin_seen: Default::default(),
+            #[cfg(any(test, feature = "e2e"))]
+            e2e: crate::e2e::take_configured(),
         };
-        app.size = Size::new(app.layout.window.width, app.layout.window.height);
+        // The layout keeps the window in screen pixels; the view works in zoomed (logical) units.
+        let z = app.settings.zoom();
+        app.size = Size::new(app.layout.window.width / z, app.layout.window.height / z);
         if let Some(e) = err {
             app.toast(format!("settings file has errors, using defaults: {e}"), Tone::Err);
         }
@@ -680,8 +732,16 @@ impl App {
     /// Re-derive everything that depends on the settings (applied live).
     fn apply_settings(&mut self) {
         self.tk = Tokens::from_settings(&self.settings, self.system_dark);
+        // A zoom change keeps the window's screen size: its logical size follows the zoom.
+        let z = self.settings.zoom();
+        if self.layout.window.width > 0.0 && !self.minimized {
+            self.size = Size::new(self.layout.window.width / z, self.layout.window.height / z);
+        }
         self.transcript.set_style(self.tk.transcript_style(&self.settings));
         self.transcript.set_power(power(&self.settings));
+        if !self.motion_on() {
+            self.motion.stop_all();
+        }
         let km_text = std::fs::read_to_string(crate::paths::keymap_file()).ok();
         self.keymap = Keymap::load(&self.settings.keyboard.preset, km_text.as_deref());
         self.send(Cmd::Pace(self.pace()));
@@ -727,6 +787,8 @@ impl App {
         if let Route::Comp(s) = &self.route {
             let s = s.clone();
             if self.tslug.as_deref() != Some(&s) {
+                // A new competition follows its live run.
+                self.sx.comp.pick = Default::default();
                 self.send(Cmd::Watch(Some(s.clone())));
             }
             if let Some(p) = self.layout.comps.get(&s).and_then(|c| c.pane.clone()).and_then(|p| Pane::parse(&p)) {
@@ -782,7 +844,28 @@ impl App {
         }
     }
 
+    /// Animations allowed (the reduce-motion setting is off, or auto on mains power).
+    pub fn motion_on(&self) -> bool {
+        !self.transcript.reduce_motion()
+    }
+
     fn set_pane(&mut self, p: Option<Pane>) {
+        use crate::motion::Key;
+        let (old, on, now) = (self.right_pane(), self.motion_on(), Instant::now());
+        match (old, p) {
+            (None, Some(_)) => {
+                self.motion.closing_pane = None;
+                self.motion.start(Key::Pane, 0.0, 1.0, on, now);
+            }
+            (Some(o), None) => {
+                // Keep drawing it while it slides out (the expanded state goes with it).
+                if !self.layout.right_expanded {
+                    self.motion.closing_pane = Some(o);
+                    self.motion.start(Key::Pane, 1.0, 0.0, on, now);
+                }
+            }
+            _ => {}
+        }
         self.layout.right_pane = p.map(|p| p.key().to_string());
         if p.is_none() {
             self.layout.right_expanded = false;
@@ -819,9 +902,12 @@ impl App {
                 v.push(Item::new(format!("action:{id}"), Kind::Action, *label, "action").hint(km.hint(id)));
             }
             for a in [Action::Start, Action::StartPaused, Action::Stop, Action::DrainStop, Action::Restart, Action::Install, Action::Upgrade] {
-                v.push(Item::new(format!("service:{}", a.label()), Kind::Action, format!("Service: {}", a.label()), "hk.service"));
+                v.push(Item::new(format!("service:{}", a.label()), Kind::Action, format!("Service: {}", a.label()), crate::service::unit()));
             }
             v.push(Item::new("action:service.logs", Kind::Action, "Service: logs", "journalctl"));
+            v.push(Item::new("action:service.hold", Kind::Action, "Service: hold dispatch", "service.hold"));
+            v.push(Item::new("action:service.checks", Kind::Action, "Service: run checks", "doctor.run"));
+            v.push(Item::new("action:service.rescan", Kind::Action, "Service: rescan competitions", "comp.rescan"));
             for r in settings::SCHEMA {
                 v.push(Item::new(format!("setting:{}", r.key), Kind::Setting, r.label, format!("Settings › {} · {}", r.page, r.help)));
             }
@@ -858,6 +944,9 @@ impl App {
             "screen" => self.go(Route::parse(rest), true),
             "comp" => self.go(Route::Comp(rest.into()), true),
             "action" if rest == "service.logs" => return self.update(Msg::ShowLogs),
+            "action" if rest == "service.hold" => return self.update(Msg::Hold),
+            "action" if rest == "service.checks" => return self.update(Msg::Doctor),
+            "action" if rest == "service.rescan" => return self.update(Msg::Rescan),
             "action" => return self.action(rest),
             "service" => {
                 if let Some(a) = [Action::Start, Action::StartPaused, Action::Stop, Action::DrainStop, Action::Restart, Action::Install, Action::Upgrade].into_iter().find(|a| a.label() == rest) {
@@ -956,6 +1045,14 @@ impl App {
             }
             "sidebar.toggle" => {
                 self.layout.sidebar_visible = !self.layout.sidebar_visible;
+                let (on, now) = (self.motion_on(), Instant::now());
+                if self.layout.sidebar_visible {
+                    self.motion.closing_sidebar = false;
+                    self.motion.start(crate::motion::Key::Sidebar, 0.0, 1.0, on, now);
+                } else {
+                    self.motion.closing_sidebar = on;
+                    self.motion.start(crate::motion::Key::Sidebar, 1.0, 0.0, on, now);
+                }
                 self.save_layout();
             }
             "focus.region" => return self.next_region(),
@@ -968,6 +1065,8 @@ impl App {
                     _ => 0,
                 });
                 self.save_settings();
+                // Hairlines, icon sizes and the logical window size follow the zoom.
+                self.apply_settings();
                 self.toast(format!("Zoom {}%", self.settings.appearance.zoom), Tone::Info);
             }
             "undo" => {
@@ -1003,8 +1102,12 @@ impl App {
                     self.toast(format!("{}: changed elsewhere, reloaded", p.label), Tone::Info);
                     self.send(Cmd::Refresh(Fetch::CompList));
                     self.send(Cmd::Refresh(Fetch::Gates));
+                    // A form saved against an old revision: read it again (the edits stay).
+                    if let OnOk::Data(crate::data::Key::Wrote(_, Some(t))) = p.on_ok {
+                        self.want(*t);
+                    }
                 } else if let OnOk::Data(k) = p.on_ok {
-                    self.r_fail(k, e.message);
+                    self.r_fail(k, &p.label, e.message);
                 } else if !matches!(p.on_ok, OnOk::Silent) {
                     self.toast(format!("{}: {}", p.label, e.message), Tone::Err);
                 }
@@ -1063,10 +1166,14 @@ impl App {
                         self.toast(format!("{slug}: {summary}"), Tone::Info);
                     }
                 }
-                Notice::OpDone { op_id, method, ok, text } => {
+                Notice::OpDone { op_id, method, ok, text, result } => {
                     let label = self.my_ops.remove(&op_id);
                     if method == m::LIMITS_TEST {
                         self.wizard.limits = Some(if ok { format!("passed: {text}") } else { format!("failed: {text}") });
+                    }
+                    if method == m::DOCTOR_RUN && label.is_some() {
+                        let body = result.as_ref().and_then(|r| r.get("text")).and_then(|t| t.as_str()).map(String::from).unwrap_or_else(|| text.clone());
+                        self.report = Some(("Service checks".into(), body));
                     }
                     if let Some(l) = label {
                         self.toast(format!("{l}: {text}"), if ok { Tone::Ok } else { Tone::Err });
@@ -1117,6 +1224,9 @@ impl App {
                     let first = self.vm.conn != Conn::Connected && vm.conn == Conn::Connected;
                     self.vm = vm;
                     if first {
+                        // Retry what failed while away; a new service process re-reads all.
+                        self.r_reconnected();
+                        crate::screens::reconnected(self);
                         if let Some(s) = self.current_slug() {
                             self.send(Cmd::Watch(Some(s)));
                         }
@@ -1132,9 +1242,30 @@ impl App {
                 Update::Notices(ns) => return self.notices(ns),
                 Update::Reply { req, method, params, result } => return self.reply(req, method, params, result),
                 Update::Transcript(t) => self.transcript_update(t),
-                Update::ServiceDone { action, result } => match result {
-                    Ok(t) => self.toast(format!("{}: {t}", action.label()), Tone::Ok),
-                    Err(t) => self.toast(t, Tone::Err),
+                Update::ServiceDone { action, result } => {
+                    if action == Action::DrainStop || action == Action::Stop {
+                        // The unit stopped (or did not): the drain panel has done its job.
+                        if result.is_ok() || self.drain.as_ref().is_some_and(|d| d.error.is_none()) {
+                            self.drain = None;
+                        }
+                    }
+                    match result {
+                        Ok(t) => self.toast(format!("{}: {t}", action.label()), Tone::Ok),
+                        Err(t) => self.toast(t, Tone::Err),
+                    }
+                }
+                Update::Drain(d) => match d {
+                    backend::DrainUpdate::Started => self.drain = Some(DrainUi { started: Instant::now(), error: None, stopping: None }),
+                    backend::DrainUpdate::Drained { aborted } => {
+                        if let Some(dr) = &mut self.drain {
+                            dr.stopping = Some(aborted);
+                        }
+                    }
+                    backend::DrainUpdate::Failed(e) => {
+                        let started = self.drain.as_ref().map(|d| d.started).unwrap_or_else(Instant::now);
+                        self.drain = Some(DrainUi { started, error: Some(e), stopping: None });
+                    }
+                    backend::DrainUpdate::Ended => self.drain = None,
                 },
                 Update::Logs(t) => self.logs = Some(t),
                 Update::Check(c) => {
@@ -1193,6 +1324,7 @@ impl App {
                 }
             }
             Msg::Focus(f) => {
+                self.send(Cmd::Presence(f));
                 self.focused = f;
                 if f {
                     self.minimized = false;
@@ -1332,10 +1464,13 @@ impl App {
                 self.menu = if self.menu == mm { None } else { mm };
             }
             Msg::ToggleGroup(g) => {
+                let (on, now) = (self.motion_on(), Instant::now());
                 if let Some(i) = self.layout.collapsed.iter().position(|x| *x == g) {
                     self.layout.collapsed.remove(i);
+                    self.motion.start(crate::motion::Key::Group(g), 0.0, 1.0, on, now);
                 } else {
-                    self.layout.collapsed.push(g);
+                    self.layout.collapsed.push(g.clone());
+                    self.motion.start(crate::motion::Key::Group(g), 1.0, 0.0, on, now);
                 }
                 self.save_layout();
             }
@@ -1436,13 +1571,50 @@ impl App {
             Msg::RenameCancel => self.rename = None,
             Msg::Service(a) => {
                 self.menu = None;
-                self.toast(format!("{}…", a.label()), Tone::Info);
+                // The drain has its own panel (progress, Stop now); the rest toast.
+                if a != Action::DrainStop {
+                    self.toast(format!("{}…", a.label()), Tone::Info);
+                }
                 self.send(Cmd::Service(a));
             }
             Msg::Release => {
                 self.menu = None;
                 self.call(m::SERVICE_RELEASE, json!({}), "Start dispatching", OnOk::Toast("The service is dispatching".into()));
             }
+            Msg::Hold => {
+                self.menu = None;
+                // Holding lowers autonomy: one click, with undo (release asks to confirm).
+                let undo = Undo::Call { method: m::SERVICE_RELEASE.into(), params: json!({}), label: "hold".into() };
+                self.call(m::SERVICE_HOLD, json!({}), "Hold dispatch", OnOk::Undoable("Dispatch held: running work finishes, nothing new starts".into(), undo));
+            }
+            Msg::Rescan => {
+                self.menu = None;
+                self.call(m::COMP_RESCAN, json!({}), "Rescan", OnOk::Toast("Rescanning the competition workspaces".into()));
+            }
+            Msg::Doctor => {
+                self.menu = None;
+                self.call(m::DOCTOR_RUN, json!({}), "Service checks", OnOk::Toast("Checks done".into()));
+            }
+            Msg::OpCancel(id) => {
+                self.call(m::OP_CANCEL, json!({"op_id": id}), "Cancel", OnOk::Toast("Cancel requested".into()));
+            }
+            Msg::RetryFetch(f) => self.send(Cmd::Refresh(f)),
+            Msg::DrainDismiss => self.drain = None,
+            Msg::ClearOverage => {
+                let mut params = json!({"clear_overage": true});
+                if let Some(u) = &self.vm.usage {
+                    params["expect_rev"] = json!(u.rev);
+                }
+                // Resuming dispatch after extra usage was billed: always asked first.
+                self.confirm = Some(Confirm {
+                    summary: "Clear the overage stop? Dispatch starts again; turn extra usage off in your Claude account first, or the next run may be billed.".into(),
+                    rows: diff_rows(&json!({"overage_stop": self.vm.usage.as_ref().and_then(|u| u.overage_stop.clone())}), &json!({"overage_stop": null})),
+                    method: m::USAGE_SET.into(),
+                    params,
+                    pending: Pending { label: "Clear overage stop".into(), on_ok: OnOk::Toast("Overage stop cleared".into()) },
+                });
+            }
+            Msg::CloseReport => self.report = None,
             Msg::ShowLogs => {
                 self.menu = None;
                 self.logs = Some("loading…".into());
@@ -1508,8 +1680,11 @@ impl App {
                     t.hover = on;
                 }
             }
+            Msg::TipArm => return Task::perform(tokio::time::sleep(hk_ui::tip::DELAY), |_| Msg::TipWake),
+            Msg::TipWake => {}
             Msg::Frame => {
                 let now = Instant::now();
+                self.motion.frame(now);
                 if self.sui.highlight.is_some_and(|(_, t)| now.duration_since(t) > crate::ui::settings_view::HIT_FADE_END) {
                     self.sui.highlight = None;
                 }
@@ -1617,6 +1792,9 @@ impl App {
                 "bot" => self.wizard.slack_bot = v,
                 "app" => self.wizard.slack_app = v,
                 "channel" => self.wizard.slack_channel = v,
+                "team" => self.wizard.slack_team = v,
+                "app_id" => self.wizard.slack_app_id = v,
+                "digest" => self.wizard.slack_digest = v,
                 _ => self.wizard.slack_user = v,
             },
             Msg::SlackSave(f) => match f {
@@ -1627,9 +1805,24 @@ impl App {
                         self.call(m::SECRETS_SET, json!({"name": name, "value": v.trim()}), "Save token", OnOk::Toast("Token saved by the service".into()));
                     }
                 }
-                _ => {
-                    let params = json!({"channel": self.wizard.slack_channel.trim(), "user": self.wizard.slack_user.trim()});
-                    self.call(m::SLACK_CONFIG_SET, params, "Slack settings", OnOk::Toast("Slack channel and user saved".into()));
+                f => {
+                    // Only the fields typed in (G17): an empty one is never sent, so saving the
+                    // channel alone keeps the user, and the other way round.
+                    let (params, saved) = slack_params(&self.wizard, f);
+                    if saved.is_empty() {
+                        return Task::none();
+                    }
+                    for k in &saved {
+                        match *k {
+                            "channel" => self.wizard.slack_channel.clear(),
+                            "user" => self.wizard.slack_user.clear(),
+                            "team_id" => self.wizard.slack_team.clear(),
+                            "app_id" => self.wizard.slack_app_id.clear(),
+                            _ => self.wizard.slack_digest.clear(),
+                        }
+                    }
+                    let what = saved.iter().map(|k| k.replace('_', " ")).collect::<Vec<_>>().join(" and ");
+                    self.call(m::SLACK_CONFIG_SET, params, "Slack settings", OnOk::Toast(format!("Slack {what} saved")));
                 }
             },
             Msg::SlackTest => self.call(m::SLACK_TEST, json!({}), "Slack test", OnOk::Toast("Slack test sent".into())),
@@ -1681,12 +1874,14 @@ impl App {
             }
             Msg::R(m) => return self.r_update(m),
             Msg::S(m) => return crate::screens::update(self, m),
+            #[cfg(any(test, feature = "e2e"))]
+            Msg::E2e(m) => return crate::e2e::update(self, m),
         }
         Task::none()
     }
 
     fn escape(&mut self) -> Task<Msg> {
-        if self.palette.take().is_some() || self.confirm.take().is_some() || self.logs.take().is_some() {
+        if self.palette.take().is_some() || self.confirm.take().is_some() || self.logs.take().is_some() || self.report.take().is_some() {
             return Task::none();
         }
         if self.r.drawer.take().is_some() || std::mem::take(&mut self.r.columns_menu) {
@@ -1743,8 +1938,20 @@ impl App {
         if self.toasts.iter().any(|t| !t.sticky()) {
             return Some(Duration::from_secs(1));
         }
+        // The drain panel's elapsed time (only while a drain runs).
+        if self.drain.as_ref().is_some_and(|d| d.error.is_none()) {
+            return Some(Duration::from_secs(1));
+        }
         let now = chrono::Utc::now();
         let mut need: Option<u64> = None;
+        // Deadlines show days or hours ("Xh Ym left" only inside the last day): a day or more
+        // away, an hourly tick is enough, so a minute of idle draws no frame.
+        for c in self.vm.comps.iter().filter(|c| !c.meta.archived) {
+            if let Some(d) = c.deadline.as_deref().and_then(|d| crate::fmt::secs_until(d, now)).filter(|s| *s > 0) {
+                let every = if d < 86400 { 60 } else { 3600 };
+                need = Some(need.map_or(every, |n| n.min(every)));
+            }
+        }
         let mut want = |s: Option<i64>| {
             if let Some(s) = s.filter(|s| *s > 0) {
                 let every = if s < 3600 { 1 } else { 60 };
@@ -1753,7 +1960,6 @@ impl App {
         };
         for c in self.vm.comps.iter().filter(|c| !c.meta.archived) {
             want(c.veto_due.as_deref().and_then(|d| crate::fmt::secs_until(d, now)));
-            want(c.deadline.as_deref().and_then(|d| crate::fmt::secs_until(d, now)).map(|s| s.max(3601)));
         }
         for a in self.vm.activity.values().filter(|a| a.live) {
             if let Some(age) = crate::fmt::secs_until(&a.ts, now).map(|s| -s) {
@@ -1792,6 +1998,12 @@ impl App {
         if let Some(d) = self.tick_every() {
             subs.push(iced::time::every(d).map(|_| Msg::Tick));
         }
+        // Frames only while something animates (pane, sidebar, chevrons; see crate::motion).
+        let mut frames = self.motion.active();
+        if self.spinning() {
+            // The running spinner: a capped 20 fps clock, only while something runs.
+            subs.push(spin_sub());
+        }
         // The settings-hit fade: wait out the hold, then frames for the 150 ms fade only.
         if let Some((_, t0)) = self.sui.highlight {
             let age = t0.elapsed();
@@ -1801,8 +2013,11 @@ impl App {
                 let left = if motion { left } else { left + crate::ui::settings_view::HIT_FADE_END - crate::ui::settings_view::HIT_HOLD };
                 subs.push(iced::time::every(left).map(|_| Msg::Frame));
             } else {
-                subs.push(window::frames().map(|_| Msg::Frame));
+                frames = true;
             }
+        }
+        if frames {
+            subs.push(frames_sub());
         }
         if let Some(s) = self.r_subscription() {
             subs.push(s);
@@ -1810,9 +2025,43 @@ impl App {
         if crate::bench::mode() == "type" {
             subs.push(iced::time::every(Duration::from_millis(90)).map(|_| Msg::BenchKey));
         }
+        #[cfg(feature = "e2e")]
+        if self.e2e.as_ref().is_some_and(|r| r.active() || r.shots_pending > 0) {
+            subs.push(iced::time::every(crate::e2e::POLL).map(|_| Msg::E2e(crate::e2e::EMsg::Poll)));
+        }
         Subscription::batch(subs)
     }
 }
+
+/// The animation clock: `window::frames()` (one function so a test can identify the recipe).
+pub fn frames_sub() -> Subscription<Msg> {
+    window::frames().map(|_| Msg::Frame)
+}
+
+/// The running spinner's clock.
+pub fn spin_sub() -> Subscription<Msg> {
+    iced::time::every(SPIN_STEP).map(|_| Msg::Frame)
+}
+
+/// The running spinner's step (20 fps): it turns only while something runs, never with
+/// reduce-motion.
+pub const SPIN_STEP: Duration = Duration::from_millis(50);
+
+impl App {
+    /// The spinner turns: motion allowed, the window visible and focused, and the last view
+    /// showed a running spinner (something is running on screen).
+    pub fn spinning(&self) -> bool {
+        self.motion_on() && self.focused && !self.minimized && self.spin_seen.get()
+    }
+
+    /// The spinner's angle in degrees (one turn a second), from the last frame's clock.
+    pub fn spin_angle(&self) -> f32 {
+        let ms = self.motion.now.duration_since(*SPIN_EPOCH.get_or_init(Instant::now)).as_millis() % 1000;
+        ms as f32 * 0.36
+    }
+}
+
+static SPIN_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 fn power(s: &Settings) -> hk_ui::PowerSettings {
     let mut p = hk_ui::PowerSettings::default();
@@ -1823,6 +2072,25 @@ fn power(s: &Settings) -> hk_ui::PowerSettings {
     };
     p.battery_fps_cap = s.battery_fps_cap;
     p
+}
+
+/// `slack.config.set` params for a Save in the wizard: `which` is "cfg" (channel and user
+/// row), "ids" (team and app id) or "digest"; only non-empty typed fields go out (G17).
+pub fn slack_params(w: &Wizard, which: &str) -> (Value, Vec<&'static str>) {
+    let fields: Vec<(&'static str, &str)> = match which {
+        "ids" => vec![("team_id", w.slack_team.as_str()), ("app_id", w.slack_app_id.as_str())],
+        "digest" => vec![("digest_time", w.slack_digest.as_str())],
+        _ => vec![("channel", w.slack_channel.as_str()), ("user", w.slack_user.as_str())],
+    };
+    let mut p = serde_json::Map::new();
+    let mut saved = vec![];
+    for (k, v) in fields {
+        if !v.trim().is_empty() {
+            p.insert(k.into(), json!(v.trim()));
+            saved.push(k);
+        }
+    }
+    (Value::Object(p), saved)
 }
 
 /// Flatten before/after JSON into rows for the confirmation dialog.
@@ -1989,6 +2257,22 @@ mod tests {
         for p in Pane::ALL {
             assert_eq!(Pane::parse(p.key()), Some(p));
         }
+    }
+
+    #[test]
+    fn slack_saves_only_typed_fields() {
+        let mut w = Wizard { slack_channel: " C0123ABCD ".into(), ..Default::default() };
+        let (p, saved) = slack_params(&w, "cfg");
+        assert_eq!(p, json!({"channel": "C0123ABCD"}), "the user is not sent (and so not cleared)");
+        assert_eq!(saved, vec!["channel"]);
+        w.slack_channel.clear();
+        w.slack_user = "U0456".into();
+        assert_eq!(slack_params(&w, "cfg").0, json!({"user": "U0456"}));
+        w.slack_team = "T01".into();
+        assert_eq!(slack_params(&w, "ids").0, json!({"team_id": "T01"}));
+        w.slack_digest = "08:30".into();
+        assert_eq!(slack_params(&w, "digest").0, json!({"digest_time": "08:30"}));
+        assert!(slack_params(&Wizard::default(), "cfg").1.is_empty());
     }
 
     #[test]

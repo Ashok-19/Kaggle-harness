@@ -207,6 +207,17 @@ impl Store {
         self.again.clear();
     }
 
+    /// After a reconnect: what failed is read again when wanted; nothing stays in flight.
+    pub fn retry_errors(&mut self) {
+        for (k, e) in &self.vals {
+            if matches!(e.val, DVal::Err(_)) {
+                self.dirty.insert(k.clone());
+            }
+        }
+        self.inflight.clear();
+        self.again.clear();
+    }
+
     pub fn kickoff(&self, slug: &str) -> Option<&p::KickoffView> {
         match self.get(&DKey::Kickoff(slug.into())) {
             Some(DVal::Kickoff(k)) => Some(k),

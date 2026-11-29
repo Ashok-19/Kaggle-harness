@@ -69,7 +69,23 @@ pub fn rescore(metric: &str, id_col: &str, targets: &[String], preds_csv: &Path,
     Ok(total / targets.len() as f64)
 }
 
+/// Boolean labels as numbers, like the kit's Python scorer: "True"/"False" (any case) → 1/0,
+/// so a `True`/`False` label column matches 0/1 predictions.
+pub fn norm_bool(v: &str) -> String {
+    let t = v.trim();
+    if t.eq_ignore_ascii_case("true") {
+        "1".into()
+    } else if t.eq_ignore_ascii_case("false") {
+        "0".into()
+    } else {
+        t.to_string()
+    }
+}
+
 pub fn score_one(metric: &str, y: &[String], p: &[String]) -> Result<f64> {
+    let y: Vec<String> = y.iter().map(|v| norm_bool(v)).collect();
+    let p: Vec<String> = p.iter().map(|v| norm_bool(v)).collect();
+    let (y, p) = (y.as_slice(), p.as_slice());
     let n = y.len() as f64;
     if y.is_empty() {
         bail!("no rows");
@@ -174,6 +190,10 @@ mod tests {
     #[test]
     fn metrics() {
         assert_eq!(score_one("accuracy", &s(&["1", "0", "1"]), &s(&["1.0", "1", "1"])).unwrap(), 2.0 / 3.0);
+        // Boolean labels (spaceship-titanic's Transported) against 0/1 or True/False predictions.
+        assert_eq!(score_one("accuracy", &s(&["True", "True", "False"]), &s(&["0", "1", "0"])).unwrap(), 2.0 / 3.0);
+        assert_eq!(score_one("accuracy", &s(&["True", "false"]), &s(&["true", "False"])).unwrap(), 1.0);
+        assert!((score_one("auc", &s(&["False", "False", "True", "True"]), &s(&["0.1", "0.4", "0.35", "0.8"])).unwrap() - 0.75).abs() < 1e-12);
         let a = score_one("auc", &s(&["0", "0", "1", "1"]), &s(&["0.1", "0.4", "0.35", "0.8"])).unwrap();
         assert!((a - 0.75).abs() < 1e-12);
         let r = score_one("rmse", &s(&["1", "2"]), &s(&["1", "4"])).unwrap();

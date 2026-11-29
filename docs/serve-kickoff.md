@@ -159,7 +159,9 @@ There is no `--resume`, so answers can arrive hours later. A missing `structured
 
 The interview stops when every item is resolved, when the candidates converge, or at the caps. The budget is about 15–25k input and 5–8k output tokens.
 
-**Always confirmed by the user** on the approval screen: metric and direction, CV scheme, the external-data and public-code policy, automatic LB probes and the submission reserve, GPU share, and the target.
+**Always confirmed by the user** on the approval screen: metric and direction, CV scheme, the external-data and public-code policy, automatic LB probes and the submission reserve, GPU share, and the target, plus the daily submission cap when the page scan found none (the harness default). The confirmation is recorded with the confirmed values (`kickoff/confirmed.json`); every approval path checks it (the app, Slack 👍, `hk gate approve`, `kickoff.approve`). A kickoff gate whose must-confirm fields were never confirmed, or were edited since, can only be approved from the app's kickoff form or `hk new`, which show them; any other path is refused and the reason posted.
+
+**Recovery.** At service start, a kickoff left in a working stage (onboarding, an interview round being generated, the draft) is resumed, and an approval a crash interrupted (gate decided, contract not yet approved) is finished. A kickoff waiting on you for more than 10 min (joining the competition, answers, approval, an error) posts one Slack ping per wait.
 
 ### What the kickoff produces
 

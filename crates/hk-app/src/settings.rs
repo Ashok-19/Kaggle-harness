@@ -223,6 +223,7 @@ pub const SCHEMA: &[Row] = &[
     r("Notifications", "service.notify_desktop", "Desktop notifications", "Sent by the service, app open or not (kept by the service)", Kind::Service),
     r("Notifications", "notifications.only_unfocused", "Only when unfocused", "Skip desktop notifications while the app has focus", Kind::Bool),
     r("Notifications", "service.notify_sound", "Sound", "A soft sound with desktop notifications (kept by the service)", Kind::Service),
+    r("Notifications", "service.notify_away_only", "Send Slack only when I'm away from the app", "Non-urgent posts wait while you use the app; pings always go (kept by the service)", Kind::Service),
     r("Notifications", "service.quiet_hours", "Quiet hours", "Shared with Slack, e.g. 22:00-07:00 (kept by the service)", Kind::Service),
     r("Keyboard", "keyboard.preset", "Preset", "Default, or vim-style list keys (gg / G / Ctrl+D / Ctrl+U)", Kind::Choice(&["default", "vim-lists"])),
     r("Data", "data.score_precision", "Score precision", "Digits for scores (auto: the metric's precision)", Kind::Choice(&["auto", "3", "4", "5", "6"])),

@@ -1,0 +1,30 @@
+wait connection == connected timeout=60
+select spaceship-titanic
+sleep 3s
+log "S11a open a submit gate and reject it"
+type composer "/submit e0008"
+press composer.send
+sleep 2s
+dump s11-sent
+wait gates_open >= 1 timeout=60
+sleep 2s
+nav inbox
+sleep 2s
+shot s11a-inbox
+gate reject spaceship-titanic
+sleep 4s
+dump s11a-rejected
+log "S11b open again, approve, undo"
+select spaceship-titanic
+type composer "/submit e0008"
+press composer.send
+wait gates_open >= 1 timeout=60
+sleep 2s
+gate approve spaceship-titanic
+wait toasts ~= "applies in 60 s" timeout=30
+dump s11b-held
+sleep 3s
+gate undo
+sleep 4s
+dump s11b-undone
+exit

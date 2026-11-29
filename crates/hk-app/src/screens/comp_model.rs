@@ -427,6 +427,48 @@ pub fn compose(slug: &str, mode: Mode, text: &str) -> Result<Call, String> {
     }
 }
 
+// ---------- the transcript's run picker ----------
+
+/// The run picker's options: "Live", then the roles that have runs (newest run of each, via
+/// the `role` selector), then experiments newest first (their worker run, via the `exp`
+/// selector) from the runs list and the ledger's recent results. (label, pick).
+pub fn run_options(runs: &[p::RunInfo], ledger_exps: &[String]) -> Vec<(String, crate::backend::RunPick)> {
+    use crate::backend::RunPick;
+    let mut v = vec![("Live".to_string(), RunPick::Live)];
+    let start = |r: &p::RunInfo| r.started.clone().unwrap_or_else(|| r.modified.clone());
+    let mut sorted: Vec<&p::RunInfo> = runs.iter().collect();
+    sorted.sort_by_key(|r| std::cmp::Reverse(start(r)));
+    let mut roles: Vec<String> = vec![];
+    for r in &sorted {
+        if r.role != "experimenter" && r.exp.is_none() && !r.role.is_empty() && !roles.contains(&r.role) {
+            roles.push(r.role.clone());
+        }
+    }
+    // The usual role runs first, in a fixed order, then any other role.
+    let order = |r: &String| ["strategist", "auditor", "researcher"].iter().position(|x| x == r).unwrap_or(9);
+    roles.sort_by_key(order);
+    for r in roles {
+        v.push((format!("{} · latest run", crate::fmt::cap(&r)), RunPick::Role(r)));
+    }
+    let mut exps: Vec<String> = vec![];
+    for e in sorted.iter().filter_map(|r| r.exp.clone()).chain(ledger_exps.iter().cloned()) {
+        if !exps.contains(&e) {
+            exps.push(e);
+        }
+    }
+    // Newest first by id (e0012 before e0004) where the runs list did not order them.
+    exps.sort_by(|a, b| b.cmp(a));
+    for e in exps.into_iter().take(40) {
+        v.push((format!("{e} · worker"), RunPick::Exp(e)));
+    }
+    v
+}
+
+/// The option label for the current pick ("Live" when the pick is not in the list).
+pub fn run_label(opts: &[(String, crate::backend::RunPick)], pick: &crate::backend::RunPick) -> String {
+    opts.iter().find(|o| &o.1 == pick).map(|o| o.0.clone()).unwrap_or_else(|| "Live".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,5 +579,31 @@ mod tests {
         }
         assert!(action_call("t", "step", "").unwrap_err().contains("needs the idea"));
         assert_eq!(action_call("t", "step", "WCG rules on the residual males").unwrap().params["idea"], "WCG rules on the residual males");
+    }
+    #[test]
+    fn run_picker_options() {
+        use crate::backend::RunPick;
+        let run = |run: &str, role: &str, exp: Option<&str>, started: &str| p::RunInfo { run: run.into(), role: role.into(), exp: exp.map(String::from), bytes: 10, modified: started.into(), live: false, started: Some(started.into()), ended: None };
+        let runs = vec![
+            run("e0004/r0", "experimenter", Some("e0004"), "2026-11-28T06:00:00Z"),
+            run("auditor-20261128-070000", "auditor", None, "2026-11-28T07:00:00Z"),
+            run("strategist-20261128-060812", "strategist", None, "2026-11-28T06:08:12Z"),
+            run("strategist-20261128-090000", "strategist", None, "2026-11-28T09:00:00Z"),
+            run("e0006/r1", "experimenter", Some("e0006"), "2026-11-28T08:00:00Z"),
+        ];
+        let o = run_options(&runs, &["e0005".into(), "e0006".into()]);
+        let labels: Vec<&str> = o.iter().map(|x| x.0.as_str()).collect();
+        assert_eq!(labels, ["Live", "Strategist · latest run", "Auditor · latest run", "e0006 · worker", "e0005 · worker", "e0004 · worker"]);
+        assert_eq!(o[1].1, RunPick::Role("strategist".into()));
+        assert_eq!(o[3].1, RunPick::Exp("e0006".into()));
+        assert_eq!(run_label(&o, &RunPick::Exp("e0005".into())), "e0005 · worker");
+        assert_eq!(run_label(&o, &RunPick::Exp("e9999".into())), "Live");
+        // The selector params: a backward read from the end of the newest matching run.
+        let p = RunPick::Role("auditor".into()).read_params("titanic").unwrap();
+        assert_eq!((p["role"].as_str(), p["run"].as_str(), p["limit"].as_u64()), (Some("auditor"), Some(""), Some(400)));
+        assert!(p.get("exp").is_none() && p["before"].as_u64().is_some());
+        assert!(RunPick::Live.read_params("titanic").is_none());
+        // Nothing known yet: just Live.
+        assert_eq!(run_options(&[], &[]).len(), 1);
     }
 }

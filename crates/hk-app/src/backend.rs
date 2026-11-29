@@ -37,6 +37,9 @@ pub enum Cmd {
     Pace(Option<Duration>),
     /// What to report with `app.focus` (kept on the long-lived connection).
     Focus(bool),
+    /// The window's real focus, for `app.presence` (on each change, and every 60 s while
+    /// focused, from the backend's own timer: no UI frames).
+    Presence(bool),
     Service(Action),
     Logs,
     Check(Check),
@@ -44,10 +47,38 @@ pub enum Cmd {
     ImportKaggle,
     /// The competition on screen (its transcript and palette data are kept fresh).
     Watch(Option<String>),
+    /// Which run of the watched competition the transcript shows (read-only for a past run).
+    WatchRun(RunPick),
     Refresh(Fetch),
     Save { path: PathBuf, contents: String },
     Reconnect,
     Quit,
+}
+
+/// The transcript's run: follow the live one, or pin a past run through `transcript.read`'s
+/// selectors (the newest run of an experiment or of a role).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RunPick {
+    /// The live run (newest start), else the newest experiment run; new runs replace it.
+    #[default]
+    Live,
+    /// The newest worker run of this experiment (`exp` selector).
+    Exp(String),
+    /// The newest run of this role: strategist, auditor, researcher … (`role` selector).
+    Role(String),
+}
+
+impl RunPick {
+    /// `transcript.read` params for a pinned pick: the selector, newest items first (a
+    /// backward read from the end of the file).
+    pub fn read_params(&self, slug: &str) -> Option<Value> {
+        let end = 9_007_199_254_740_991u64; // read_backward clamps to the file size
+        match self {
+            RunPick::Live => None,
+            RunPick::Exp(e) => Some(json!({"slug": slug, "run": "", "exp": e, "before": end, "limit": 400})),
+            RunPick::Role(r) => Some(json!({"slug": slug, "run": "", "role": r, "before": end, "limit": 400})),
+        }
+    }
 }
 
 /// Transcript changes for the competition on screen.
@@ -74,6 +105,20 @@ pub enum Update {
     Info(Result<String, String>),
     /// Another launch asked this window to come forward.
     FocusWindow,
+    /// "Drain and stop" as a long op (G42).
+    Drain(DrainUpdate),
+}
+
+/// The drain's progress: started, then either the stop follows (a `ServiceDone` for
+/// `DrainStop`) or it failed and the unit is still running.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DrainUpdate {
+    Started,
+    /// Drained: `aborted` workers were stopped at the grace limit; the unit is being stopped.
+    Drained { aborted: u64 },
+    Failed(String),
+    /// Ended without a result of its own ("Stop now" stopped the unit meanwhile).
+    Ended,
 }
 
 #[derive(Clone, Debug)]
@@ -102,13 +147,33 @@ enum Int {
     Fetched(Fetch, Reply),
     Probed(ServiceState, String, Vec<String>),
     Runs(String, Reply),
-    TranscriptPage(String, String, Reply),
+    /// (slug, run, the watch's pick generation, reply).
+    TranscriptPage(String, String, u64, Reply),
     ServiceDone(Action, Result<String, String>),
+    Drained(Result<Value, String>),
+    /// `hk service build-id` of the installed binary.
+    InstalledBuild(Option<String>),
+    Presence(Reply),
+    /// The Logs dialog's text: journalctl, else the service's own log file (`logs.tail`).
+    Logs(String, Option<Reply>),
+    /// The resubscribe backoff ran out: subscribe again.
+    Resubscribe,
+}
+
+/// The events resubscribe backoff (G41): 1 s, doubling, at most 10 s.
+pub fn next_backoff(cur: Option<Duration>) -> Duration {
+    match cur {
+        None => Duration::from_secs(1),
+        Some(d) => (d * 2).min(Duration::from_secs(10)),
+    }
 }
 
 struct Watch {
     slug: String,
     run: Option<String>,
+    pick: RunPick,
+    /// Bumped on each pick: a page read for an older pick is dropped.
+    gen: u64,
     batch: hk_ui::StreamBatcher,
     queue: Vec<TOp>,
     reset_pending: bool,
@@ -137,6 +202,16 @@ struct Backend {
     focus: bool,
     watch: Option<Watch>,
     saves: Debouncer,
+    /// The pending subscription resumes from this seq (None: from scratch).
+    sub_since: Option<u64>,
+    /// The resubscribe backoff after a failed subscribe (None: the last one worked).
+    sub_backoff: Option<Duration>,
+    /// A drain is in flight; `stop_asked`: "Stop now" was pressed meanwhile.
+    draining: bool,
+    stop_asked: bool,
+    /// The window has focus (for `app.presence`); the next 60 s presence call.
+    present: bool,
+    presence_at: Option<Instant>,
 }
 
 const STREAM_EVERY: Duration = Duration::from_millis(100);
@@ -173,6 +248,12 @@ impl Backend {
             focus: false,
             watch: None,
             saves: Debouncer::default(),
+            sub_since: None,
+            sub_backoff: None,
+            draining: false,
+            stop_asked: false,
+            present: false,
+            presence_at: None,
         }
     }
 
@@ -192,6 +273,7 @@ impl Backend {
             let flush_at = self.flush_at();
             let retry_at = if self.rpc.is_none() && !self.connecting { self.retry_at } else { None };
             let save_at = self.saves.deadline();
+            let presence_at = if self.rpc.is_some() && self.present { self.presence_at } else { None };
             tokio::select! {
                 c = cmds.recv() => match c {
                     None | Some(Cmd::Quit) => {
@@ -208,6 +290,7 @@ impl Backend {
                 _ = async { match self.rpc_closed.as_mut() { Some(r) => { let _ = r.await; } None => std::future::pending().await } } => self.conn_lost(),
                 _ = tokio::time::sleep_until(flush_at.unwrap_or_else(far).into()), if flush_at.is_some() => self.flush(),
                 _ = tokio::time::sleep_until(retry_at.unwrap_or_else(far).into()), if retry_at.is_some() => self.connect(),
+                _ = tokio::time::sleep_until(presence_at.unwrap_or_else(far).into()), if presence_at.is_some() => self.presence(),
                 _ = tokio::time::sleep_until(save_at.unwrap_or_else(far).into()), if save_at.is_some() => {
                     for e in self.saves.write_due(Instant::now(), false) {
                         let _ = self.ui.send(Update::Info(Err(format!("could not save {e}"))));
@@ -253,6 +336,7 @@ impl Backend {
     }
 
     fn subscribe(&mut self, since: Option<u64>) {
+        self.sub_since = since;
         let path = self.cfg.socket.clone();
         let tx = self.int_tx.clone();
         let sp = p::SubscribeParams { topics: vec![], slugs: vec![], since_seq: since };
@@ -262,12 +346,18 @@ impl Backend {
         });
     }
 
+    /// Where a resubscribe to the same service process resumes (its seq so far).
+    fn resume_seq(&self) -> Option<u64> {
+        (self.model.vm.seq > 0 && self.last_pid.is_some() && self.model.vm.service.pid == self.last_pid).then_some(self.model.vm.seq)
+    }
+
     fn conn_lost(&mut self) {
         self.rpc = None;
         self.rpc_closed = None;
         self.events = None;
         self.in_flight.clear();
         self.again.clear();
+        self.sub_backoff = None;
         self.model.disconnected();
         self.model.set_service(if self.cfg.custom_socket { ServiceState::Unreachable } else { ServiceState::Unknown }, "the service went away".into(), vec![]);
         self.probe_at = Instant::now();
@@ -279,9 +369,13 @@ impl Backend {
         self.events = None;
         if self.rpc.is_some() {
             // The stream ended (overflow without a resync line, or the service is going
-            // away): resubscribe from scratch and re-read.
-            self.subscribe(None);
-            self.fetch_all();
+            // away): resume from the last seq; the service replays the gap, or says
+            // resync_required (a full re-read) when its buffer no longer has it.
+            let since = self.resume_seq();
+            self.subscribe(since);
+            if since.is_none() {
+                self.fetch_all();
+            }
         }
     }
 
@@ -345,8 +439,18 @@ impl Backend {
                         let _ = r.call(m::APP_FOCUS, json!({"focused": true})).await;
                     });
                 }
+                // The installed binary's build id, to tell a stale service (G13).
+                if !self.cfg.custom_socket && !self.model.vm.service.mock && self.model.vm.service.build.is_some() {
+                    let tx = self.int_tx.clone();
+                    tokio::spawn(async move {
+                        let (ok, out) = service::run(&crate::paths::hk_bin(), &service::hk_args_pub(&["service", "build-id"]), Duration::from_secs(10)).await;
+                        let id = out.lines().map(str::trim).find(|l| !l.is_empty()).map(String::from);
+                        let _ = tx.send(Int::InstalledBuild(if ok { id } else { None }));
+                    });
+                }
                 self.rpc = Some(rpc);
                 self.rpc_closed = Some(closed);
+                self.presence();
                 self.subscribe(if same && self.model.vm.seq > 0 { Some(self.model.vm.seq) } else { None });
                 self.fetch_all();
                 if let Some(w) = &self.watch {
@@ -377,6 +481,14 @@ impl Backend {
                 self.dirty = true;
             }
             Int::Subscribed(Ok((info, rx))) => {
+                self.sub_backoff = None;
+                // A resume the service did not replay (nothing buffered for the gap, yet the
+                // seq moved): re-read everything once.
+                if let Some(since) = self.sub_since.take() {
+                    if info.seq > since && info.replayed == 0 {
+                        self.fetch_all();
+                    }
+                }
                 if self.model.vm.seq == 0 {
                     self.model.vm.seq = info.seq;
                 }
@@ -384,24 +496,83 @@ impl Backend {
             }
             Int::Subscribed(Err(_)) => {
                 if self.rpc.is_some() {
+                    // Back off 1 s → 10 s; the retry resumes from the seq we have.
+                    let d = next_backoff(self.sub_backoff);
+                    self.sub_backoff = Some(d);
                     let tx = self.int_tx.clone();
-                    let path = self.cfg.socket.clone();
                     tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        let r = client::subscribe(&path, &p::SubscribeParams::default()).await;
-                        let _ = tx.send(Int::Subscribed(r));
+                        tokio::time::sleep(d).await;
+                        let _ = tx.send(Int::Resubscribe);
                     });
+                }
+            }
+            Int::Resubscribe => {
+                if self.rpc.is_some() && self.events.is_none() {
+                    let since = self.resume_seq();
+                    self.subscribe(since);
                 }
             }
             Int::Fetched(f, r) => {
                 self.in_flight.remove(&f);
-                if let Ok(v) = r {
-                    if self.model.apply_fetch(&f, v) {
+                match r {
+                    Ok(v) => {
+                        if self.model.apply_fetch(&f, v) {
+                            self.dirty = true;
+                        } else if !self.model.vm.service.mock || f != Fetch::Quota {
+                            self.model.fetch_failed(&f, "unexpected reply".into());
+                            self.dirty = true;
+                        }
+                    }
+                    // A mock refuses some reads (quota.get): not an error worth showing.
+                    Err(e) if !(self.model.vm.service.mock && e.code == codes::NOT_ALLOWED) => {
+                        self.model.fetch_failed(&f, e.message);
                         self.dirty = true;
                     }
+                    Err(_) => {}
                 }
                 if self.again.remove(&f) {
                     self.fetch(f);
+                }
+            }
+            Int::InstalledBuild(b) => {
+                self.model.vm.service.installed_build = b;
+                self.dirty = true;
+            }
+            Int::Presence(r) => {
+                if let Ok(pr) = r.and_then(|v| serde_json::from_value::<p::Presence>(v).map_err(|e| RpcError::local(e.to_string()))) {
+                    // Only a change reaches the UI (a redraw); the 60 s calls are otherwise silent.
+                    if self.model.vm.presence.as_ref() != Some(&pr) {
+                        self.model.vm.presence = Some(pr);
+                        self.dirty = true;
+                    }
+                }
+            }
+            Int::Logs(journal, tail) => {
+                let file = tail.and_then(|r| r.ok()).and_then(|v| serde_json::from_value::<p::LogsTail>(v).ok());
+                let text = match file {
+                    Some(f) if journal.trim().is_empty() || journal.starts_with("(no journal") => {
+                        if f.lines.is_empty() { format!("(no journal lines, and {} is empty)", f.path) } else { format!("{}\n{}", f.path, f.lines.join("\n")) }
+                    }
+                    Some(f) if !f.lines.is_empty() => format!("{journal}\n--- {} (last {} lines) ---\n{}", f.path, f.lines.len(), f.lines.join("\n")),
+                    _ => journal,
+                };
+                let _ = self.ui.send(Update::Logs(text));
+            }
+            Int::Drained(r) => {
+                self.draining = false;
+                let asked = std::mem::take(&mut self.stop_asked);
+                match r {
+                    _ if asked => {
+                        let _ = self.ui.send(Update::Drain(DrainUpdate::Ended));
+                    }
+                    Ok(v) => {
+                        let aborted = v.get("aborted").and_then(|a| a.as_u64().or_else(|| a.as_array().map(|x| x.len() as u64))).unwrap_or(0);
+                        let _ = self.ui.send(Update::Drain(DrainUpdate::Drained { aborted }));
+                        self.run_service(Action::DrainStop);
+                    }
+                    Err(e) => {
+                        let _ = self.ui.send(Update::Drain(DrainUpdate::Failed(e)));
+                    }
                 }
             }
             Int::Probed(s, d, t) => {
@@ -411,11 +582,16 @@ impl Backend {
                 }
             }
             Int::Runs(slug, r) => self.pick_run(slug, r),
-            Int::TranscriptPage(slug, run, r) => {
-                let Some(w) = self.watch.as_mut().filter(|w| w.slug == slug) else { return };
+            Int::TranscriptPage(slug, run, gen, r) => {
+                let Some(w) = self.watch.as_mut().filter(|w| w.slug == slug && w.gen == gen) else { return };
                 let mut ops = vec![];
+                let mut run = run;
                 match r.and_then(|v| serde_json::from_value::<p::TranscriptPage>(v).map_err(|e| RpcError::local(e.to_string()))) {
                     Ok(pg) => {
+                        // A selector read names the run it resolved to.
+                        if !pg.run.is_empty() {
+                            run = pg.run.clone();
+                        }
                         ops.push(TOp::Push(hk_ui::ItemContent::Divider(format!("run {run}"))));
                         for it in &pg.items {
                             if let Some(ts) = &it.ts {
@@ -425,7 +601,12 @@ impl Backend {
                         }
                         ops.push(TOp::EndStream);
                     }
-                    Err(e) => ops.push(TOp::Push(hk_ui::ItemContent::Tool { summary: format!("could not read the transcript: {e}"), detail: String::new() })),
+                    Err(e) => {
+                        if run.is_empty() {
+                            run = "none".into();
+                        }
+                        ops.push(TOp::Push(hk_ui::ItemContent::Tool { summary: format!("could not read the transcript: {e}"), detail: String::new() }));
+                    }
                 }
                 w.run = Some(run.clone());
                 w.queue = ops;
@@ -475,22 +656,47 @@ impl Backend {
                     let _ = self.ui.send(Update::ServiceDone { action: a, result: Err("the app points at a custom socket (--socket): service control is off".into()) });
                     return;
                 }
-                if matches!(a, Action::Start | Action::StartPaused | Action::Restart) {
-                    self.model.set_service(ServiceState::Starting, "starting…".into(), vec![]);
-                    self.dirty = true;
+                if a == Action::DrainStop {
+                    // A long op (G42): `drain` blocks until the in-flight work is done (10 min
+                    // grace), then the unit is stopped; a drain error stops nothing.
+                    if self.draining {
+                        return;
+                    }
+                    self.draining = true;
+                    self.stop_asked = false;
+                    let _ = self.ui.send(Update::Drain(DrainUpdate::Started));
+                    let tx = self.int_tx.clone();
+                    let ctl = self.cfg.socket.clone();
+                    tokio::spawn(async move {
+                        let r = client::call_once(&ctl, m::DRAIN, json!({"grace_s": 600}), Duration::from_secs(700)).await;
+                        let _ = tx.send(Int::Drained(r.map_err(|e| e.message)));
+                    });
+                    self.fetch(Fetch::Status);
+                    return;
                 }
-                let tx = self.int_tx.clone();
-                let ctl = self.cfg.socket.clone();
-                tokio::spawn(async move {
-                    let r = service::act(a, &ctl).await;
-                    let _ = tx.send(Int::ServiceDone(a, r));
-                });
+                if a == Action::Stop && self.draining {
+                    self.stop_asked = true;
+                }
+                self.run_service(a);
             }
             Cmd::Logs => {
-                let ui = self.ui.clone();
+                // journalctl, plus the service's own log file (G14) when the service answers.
+                let tx = self.int_tx.clone();
+                let rpc = self.rpc.clone();
                 tokio::spawn(async move {
-                    let _ = ui.send(Update::Logs(service::logs(300).await));
+                    let journal = service::logs(300).await;
+                    let tail = match rpc {
+                        Some(r) => Some(r.call(m::LOGS_TAIL, json!({"lines": 300})).await),
+                        None => None,
+                    };
+                    let _ = tx.send(Int::Logs(journal, tail));
                 });
+            }
+            Cmd::Presence(f) => {
+                if f != self.present {
+                    self.present = f;
+                    self.presence();
+                }
             }
             Cmd::Check(c) => {
                 let ui = self.ui.clone();
@@ -512,13 +718,26 @@ impl Backend {
                     Some(s) => {
                         self.model.watched.insert(s.clone());
                         if self.watch.as_ref().map(|w| w.slug != s).unwrap_or(true) {
-                            self.watch = Some(Watch { slug: s.clone(), run: None, batch: hk_ui::StreamBatcher::new(STREAM_EVERY), queue: vec![], reset_pending: false });
+                            self.watch = Some(Watch { slug: s.clone(), run: None, pick: RunPick::Live, gen: 0, batch: hk_ui::StreamBatcher::new(STREAM_EVERY), queue: vec![], reset_pending: false });
                             self.load_runs(&s);
                         }
                         self.fetch(Fetch::Exps(s.clone()));
                         self.fetch(Fetch::Ideas(s));
                     }
                 }
+            }
+            Cmd::WatchRun(pick) => {
+                let Some(w) = self.watch.as_mut() else { return };
+                if w.pick == pick && w.run.is_some() {
+                    return;
+                }
+                w.pick = pick;
+                w.gen += 1;
+                w.run = None;
+                w.queue.clear();
+                w.batch = hk_ui::StreamBatcher::new(STREAM_EVERY);
+                let s = w.slug.clone();
+                self.load_runs(&s);
             }
             Cmd::Refresh(f) => self.fetch(f),
             Cmd::Save { path, contents } => self.saves.put(path, contents, Instant::now()),
@@ -533,6 +752,30 @@ impl Backend {
         }
     }
 
+    /// `app.presence {focused}`; while focused, again in 60 s.
+    fn presence(&mut self) {
+        self.presence_at = self.present.then(|| Instant::now() + Duration::from_secs(60));
+        let Some(rpc) = self.rpc.clone() else { return };
+        let (tx, f) = (self.int_tx.clone(), self.present);
+        tokio::spawn(async move {
+            let r = rpc.call(m::APP_PRESENCE, json!({"focused": f})).await;
+            let _ = tx.send(Int::Presence(r));
+        });
+    }
+
+    fn run_service(&mut self, a: Action) {
+        if matches!(a, Action::Start | Action::StartPaused | Action::Restart) {
+            self.model.set_service(ServiceState::Starting, "starting…".into(), vec![]);
+            self.dirty = true;
+        }
+        let tx = self.int_tx.clone();
+        let ctl = self.cfg.socket.clone();
+        tokio::spawn(async move {
+            let r = service::act(a, &ctl).await;
+            let _ = tx.send(Int::ServiceDone(a, r));
+        });
+    }
+
     fn load_runs(&mut self, slug: &str) {
         let Some(rpc) = self.rpc.clone() else { return };
         let tx = self.int_tx.clone();
@@ -544,7 +787,16 @@ impl Backend {
     }
 
     fn pick_run(&mut self, slug: String, r: Reply) {
-        if self.watch.as_ref().map(|w| w.slug != slug).unwrap_or(true) {
+        let Some(w) = self.watch.as_ref().filter(|w| w.slug == slug) else { return };
+        let gen = w.gen;
+        // A pinned run: let the service resolve the selector.
+        if let Some(params) = w.pick.read_params(&slug) {
+            let Some(rpc) = self.rpc.clone() else { return };
+            let tx = self.int_tx.clone();
+            tokio::spawn(async move {
+                let res = rpc.call(m::TRANSCRIPT_READ, params).await;
+                let _ = tx.send(Int::TranscriptPage(slug, String::new(), gen, res));
+            });
             return;
         }
         let runs = r.ok().and_then(|v| serde_json::from_value::<p::RunsList>(v).ok()).map(|l| l.runs).unwrap_or_default();
@@ -562,7 +814,7 @@ impl Backend {
         let tx = self.int_tx.clone();
         tokio::spawn(async move {
             let res = rpc.call(m::TRANSCRIPT_READ, json!({"slug": slug, "run": run.run, "before": run.bytes, "limit": 400})).await;
-            let _ = tx.send(Int::TranscriptPage(slug, run.run, res));
+            let _ = tx.send(Int::TranscriptPage(slug, run.run, gen, res));
         });
     }
 
@@ -578,6 +830,7 @@ impl Backend {
         if r.resubscribe {
             self.events = None;
             self.model.vm.seq = 0;
+            self.sub_backoff = None;
             self.subscribe(None);
         }
         for f in r.fetch {
@@ -591,6 +844,10 @@ impl Backend {
             return;
         }
         let Ok(te) = serde_json::from_value::<p::TranscriptEvent>(e.data.clone()) else { return };
+        // A pinned run only takes its own lines (and never switches to a newer run).
+        if w.pick != RunPick::Live && w.run.as_deref() != Some(te.run.as_str()) {
+            return;
+        }
         let now = Instant::now();
         if w.run.as_deref() != Some(te.run.as_str()) {
             // A new run: start over with it.
@@ -716,6 +973,18 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn resubscribe_backs_off_to_ten_seconds() {
+        let mut d = None;
+        let mut seen = vec![];
+        for _ in 0..6 {
+            let n = next_backoff(d);
+            seen.push(n.as_secs());
+            d = Some(n);
+        }
+        assert_eq!(seen, vec![1, 2, 4, 8, 10, 10]);
     }
 
     #[test]

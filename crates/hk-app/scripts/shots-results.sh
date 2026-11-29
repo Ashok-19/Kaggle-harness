@@ -24,7 +24,7 @@ TMP=$(mktemp -d)
 mkdir -p "$OUT" "$RUN"
 
 cargo build --release -q -p hk-app
-cargo build -q -p harnessd
+[ -n "${SKIP_HK_BUILD:-}" ] || cargo build -q -p harnessd
 BIN=$ROOT/target/release/hk-app
 HK=$ROOT/target/debug/hk
 
@@ -96,8 +96,8 @@ win() {
 geo() { eval "$(xdotool getwindowgeometry --shell "$(win)")"; }
 shot() {
   [ -n "${NO_SHOTS:-}" ] && return 0
-  geo
-  ffmpeg -loglevel error -y -f x11grab -video_size "${WIDTH}x${HEIGHT}" -i "$DISP+$X,$Y" -frames:v 1 "$OUT/$1.png"
+  # By the app's window id (only its own pixels, on the private display).
+  xwd -silent -id "$(win)" | ffmpeg -loglevel error -y -f xwd_pipe -i - -frames:v 1 "$OUT/$1.png"
   echo "  shot $1.png"
 }
 key() { xdotool key --clearmodifiers "$@"; sleep 0.7; }
@@ -106,6 +106,40 @@ hover() { geo; xdotool mousemove $((X + $1)) $((Y + $2)); sleep 0.8; }
 wheel() { hover "$1" "$2"; xdotool click --repeat "$3" --delay 30 5; sleep 0.8; }
 start() { app "$@" >"$TMP/app.log" 2>&1 & APP=$!; sleep 3.5; xdotool windowfocus --sync "$(win)"; sleep 0.3; }
 stop() { kill "$APP" 2>/dev/null || true; wait "$APP" 2>/dev/null || true; APP=; sleep 0.3; }
+
+# POLISH=1: only the polish shots (docs/app-restyle.md: run picker, tooltip delay, pane and
+# chevron motion end states), then an idle check with a tooltip open. Files are numbered from
+# POLISH_N (default 127). Control positions (window pixels at 1900x1060): FIND_X/FIND_Y (the
+# find icon), PICK_X/PICK_Y (the run picker), OPT_Y (its second option), PANE_X/PANE_Y (the
+# ledger pane icon), GROUP_X/GROUP_Y (the "Competitions" group header). DISCOVER=1 takes one
+# shot of the competition view to read them from.
+if [ -n "${POLISH:-}" ]; then
+  n=${POLISH_N:-127}
+  pshot() { shot "$n-$1"; n=$((n + 1)); }
+  layout ""
+  start --open comp:titanic
+  [ -n "${DISCOVER:-}" ] && { shot discover; stop; exit 0; }
+  echo "P1. run picker: the options, then a pinned strategist run (read-only)"
+  click "$PICK_X" "$PICK_Y"
+  pshot run-picker-open-dark
+  click "$PICK_X" "$OPT_Y"; sleep 1.5
+  pshot run-picker-strategist-dark
+  stop
+  echo "P2. tooltip after the 500 ms delay (pointer resting on the find icon)"
+  start --open comp:titanic
+  hover "$FIND_X" "$FIND_Y"; sleep 0.4
+  pshot tooltip-delay-dark
+  echo "P3. motion end states: the ledger pane slid in, the group chevron turned"
+  click "$PANE_X" "$PANE_Y"
+  click "$GROUP_X" "$GROUP_Y"
+  pshot pane-open-group-collapsed-dark
+  stop
+  echo "P4. idle with a tooltip open and the pointer still (frames must be 0)"
+  xdotool mousemove $((10 + FIND_X)) $((10 + FIND_Y))
+  tip_idle=$( (HK_BENCH_SECS=${IDLE_SECS:-30} HK_BENCH_SETTLE=4 app --open comp:titanic --bench idle) 2>/dev/null | sed -n 's/^BENCH //p')
+  echo "  idle with a tooltip open: $tip_idle"
+  exit 0
+fi
 
 if [ -z "${NO_SHOTS:-}" ]; then
   echo "1. overview"
@@ -194,6 +228,16 @@ else
   scroll=$( (HK_BENCH_SECS=20 HK_BENCH_SETTLE=3 HK_BENCH_ROWS=10000 app --open comp:titanic --bench scroll) 2>/dev/null | sed -n 's/^BENCH //p')
 fi
 echo "  scroll (10k rows): $scroll"
+if [ -n "${BENCH_ALL:-}" ]; then
+  # The competition view idle, the transcript scroll (3000 items) and typing in the composer.
+  layout ""
+  cidle=$( (HK_BENCH_SECS=${IDLE_SECS:-20} HK_BENCH_SETTLE=4 app --open comp:titanic --bench idle) 2>/dev/null | sed -n 's/^BENCH //p')
+  echo "  idle (competition): $cidle"
+  tscroll=$( (HK_BENCH_SECS=20 HK_BENCH_SETTLE=3 app --open comp:titanic --bench tscroll) 2>/dev/null | sed -n 's/^BENCH //p')
+  echo "  transcript scroll (3000 items): $tscroll"
+  typing=$( (HK_BENCH_SECS=20 HK_BENCH_SETTLE=3 app --open comp:titanic --bench type) 2>/dev/null | sed -n 's/^BENCH //p')
+  echo "  typing: $typing"
+fi
 echo "  loadavg: $(cut -d' ' -f1-3 /proc/loadavg)"
 python3 - "$median" "$idle" "$scroll" <<'EOF'
 import json, sys

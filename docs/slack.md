@@ -81,7 +81,11 @@ The user sets the channel to notify on mentions only, so only pings buzz the pho
 
 **Decided gates.** The original message is edited in place (`chat.update`), for example "✓ Approved 14:02 via 👍".
 
-**Irreversible gates** (submissions, the mission contract). A 👍 becomes final after 60 s; removing the reaction within that window cancels it. Buttons apply immediately.
+**Irreversible gates** (submissions, the mission contract). A 👍 becomes final after 60 s; removing the reaction within that window cancels it. Buttons apply immediately. A pending 👍 lost to a service restart is reported once after the restart ("approve again"). A kickoff gate can't be approved from Slack unless its must-confirm fields were confirmed in the app; the refusal is posted.
+
+**Only when away** (`notify.away_only`, default on). While the app had focus in the last 10 min (`app.presence` heartbeats), Posts and Thread replies are held; once that window lapses, held messages about competitions you haven't looked at in the app since (`comp.seen`) go out, folded per competition. Pings and urgent kinds (kernel or run failures, final-pick and deadline escalations, auth or usage stops, overage) always go at once. With the app closed everything goes to Slack as before.
+
+**Limits.** The outbox holds at most 200 messages (more fold per competition into one). A failed send is retried 3 times (2 s, 8 s). The Socket Mode connection is pinged every 30 s and reconnects after 60 s of silence. Open gates older than a day turn the daily digest into a ping and show their age.
 
 **CV→LB transfer band.** An LB message shows the gap against the usual gap from earlier probes. It warns when the gap is more than 2σ off.
 

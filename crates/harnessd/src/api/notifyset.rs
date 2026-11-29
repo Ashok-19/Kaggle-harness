@@ -15,6 +15,13 @@ struct File {
     desktop: DesktopNotify,
     #[serde(default)]
     sound: NotifySound,
+    /// G47: hold non-urgent Slack posts while the app is in use (default on).
+    #[serde(default = "yes")]
+    away_only: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// What the notification path reads (no file reads there). Defaults until the service loads it.
@@ -26,8 +33,9 @@ fn path(home: &Path) -> PathBuf {
 
 /// Read the stored settings into the notification path (service start).
 pub fn load_active(home: &Path) {
-    let f: File = crate::store::load_json(&path(home)).unwrap_or_default();
+    let f: File = crate::store::load_json(&path(home)).unwrap_or(File { away_only: true, ..Default::default() });
     *ACTIVE.write().unwrap_or_else(|e| e.into_inner()) = (f.desktop, f.sound);
+    crate::presence::set_away_only(f.away_only);
 }
 
 /// Pure: does a desktop popup at `level` pass the level setting and quiet hours? Pings always
@@ -52,19 +60,19 @@ pub fn desktop_plan(level: Level, title: &str) -> Option<NotifySound> {
     allows(level, desktop, quiet).then_some(sound)
 }
 
-fn view(desktop: DesktopNotify, sound: NotifySound, quiet: Option<String>) -> p::NotifySettings {
-    let rev = super::rev_value(&(desktop, sound, &quiet));
-    p::NotifySettings { desktop, sound, quiet, rev }
+fn view(desktop: DesktopNotify, sound: NotifySound, quiet: Option<String>, away_only: bool) -> p::NotifySettings {
+    let rev = super::rev_value(&(desktop, sound, &quiet, away_only));
+    p::NotifySettings { desktop, sound, quiet, rev, away_only }
 }
 
 pub fn get(api: &Api) -> R<p::NotifySettings> {
     if api.mode == Mode::Mock {
         let (d, s, q) = api.notify_mock.lock().unwrap().clone();
-        return Ok(view(d, s, q));
+        return Ok(view(d, s, q, true));
     }
-    let f: File = crate::store::load_json(&path(&api.home)).unwrap_or_default();
+    let f: File = crate::store::load_json(&path(&api.home)).unwrap_or(File { away_only: true, ..Default::default() });
     let quiet = config::slack_raw(&api.home).quiet.map(|q| format!("{}-{}", q.start, q.end));
-    Ok(view(f.desktop, f.sound, quiet))
+    Ok(view(f.desktop, f.sound, quiet, f.away_only))
 }
 
 pub async fn set(api: &std::sync::Arc<Api>, pp: p::NotifySettingsSetParams) -> R<p::NotifySettings> {
@@ -73,6 +81,7 @@ pub async fn set(api: &std::sync::Arc<Api>, pp: p::NotifySettingsSetParams) -> R
     check_rev(&pp.m, &cur.rev)?;
     let desktop = pp.desktop.unwrap_or(cur.desktop);
     let sound = pp.sound.unwrap_or(cur.sound);
+    let away_only = pp.away_only.unwrap_or(cur.away_only);
     let quiet_parsed = pp.quiet.as_deref().map(config::parse_quiet).transpose()?;
     let quiet = match &quiet_parsed {
         Some(q) => q.as_ref().map(|q| format!("{}-{}", q.start, q.end)),
@@ -87,11 +96,12 @@ pub async fn set(api: &std::sync::Arc<Api>, pp: p::NotifySettingsSetParams) -> R
             crate::notify::save_cfg_in(&api.home, &c).map_err(ApiErr::from)?;
         }
         crate::paths::ensure_dir(&api.home.join("app")).map_err(ApiErr::from)?;
-        crate::store::save_json(&path(&api.home), &File { desktop, sound }).map_err(ApiErr::from)?;
+        crate::store::save_json(&path(&api.home), &File { desktop, sound, away_only }).map_err(ApiErr::from)?;
         *ACTIVE.write().unwrap_or_else(|e| e.into_inner()) = (desktop, sound);
+        crate::presence::set_away_only(away_only);
     }
     api.publish(topics::SECRETS, kinds::SECRETS_CHANGED, None, json!({"name": "notify_settings"}));
-    Ok(view(desktop, sound, quiet))
+    Ok(view(desktop, sound, quiet, away_only))
 }
 
 #[cfg(test)]

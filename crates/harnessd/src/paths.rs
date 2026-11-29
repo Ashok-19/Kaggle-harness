@@ -3,23 +3,109 @@
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
-/// `$HK_HOME`, or `~/.local/share/kaggle-harness`.
+/// The instance name (G50): `HK_INSTANCE` (the CLI's `--instance` sets it), validated; None for
+/// the default instance. An instance has its own unit (`hk-<name>.service`), harness home
+/// (`~/.local/share/kaggle-harness-<name>`), socket dir (`$XDG_RUNTIME_DIR/hk-<name>/`) and
+/// worker scope names (`hkx-<name>-*.scope`), so a test service never touches the real one.
+pub fn instance() -> Option<String> {
+    let v = std::env::var("HK_INSTANCE").ok()?;
+    let v = v.trim().to_string();
+    if v.is_empty() || v == "default" {
+        return None;
+    }
+    valid_instance(&v).then_some(v)
+}
+
+pub fn valid_instance(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 20 && v.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) && v != "alert"
+}
+
+/// `$HK_HOME`, else `~/.local/share/kaggle-harness[-<instance>]`.
 pub fn hk_home() -> PathBuf {
     if let Ok(h) = std::env::var("HK_HOME") {
-        return PathBuf::from(h);
+        if !h.is_empty() {
+            return PathBuf::from(h);
+        }
     }
-    home_dir().join(".local/share/kaggle-harness")
+    // Tests never see the real harness home: without HK_HOME they get a scratch one.
+    #[cfg(test)]
+    {
+        static T: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        return T.get_or_init(|| std::env::temp_dir().join(format!("hk-test-home-{}", std::process::id()))).clone();
+    }
+    #[allow(unreachable_code)]
+    match instance() {
+        Some(i) => home_dir().join(format!(".local/share/kaggle-harness-{i}")),
+        None => home_dir().join(".local/share/kaggle-harness"),
+    }
+}
+
+/// The default home of an instance (ignores HK_HOME). Pure.
+pub fn instance_home(home: &Path, instance: Option<&str>) -> PathBuf {
+    match instance {
+        Some(i) => home.join(format!(".local/share/kaggle-harness-{i}")),
+        None => home.join(".local/share/kaggle-harness"),
+    }
 }
 
 pub fn home_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
 }
 
-/// Per-user runtime dir for sockets and worker run files: `$XDG_RUNTIME_DIR/hk`.
+/// Per-user runtime dir for sockets and worker run files: `$HK_RUNTIME_DIR`, else
+/// `$XDG_RUNTIME_DIR/hk[-<instance>]`.
 pub fn runtime_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("HK_RUNTIME_DIR") {
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    let name = match instance() {
+        Some(i) => format!("hk-{i}"),
+        None => "hk".to_string(),
+    };
     match std::env::var("XDG_RUNTIME_DIR") {
-        Ok(d) => PathBuf::from(d).join("hk"),
-        Err(_) => std::env::temp_dir().join(format!("hk-{}", whoami_uid())),
+        Ok(d) => PathBuf::from(d).join(name),
+        Err(_) => std::env::temp_dir().join(format!("{name}-{}", whoami_uid())),
+    }
+}
+
+/// Worker scope unit prefix: "hk-" for the default instance, "hkx-<instance>-" otherwise
+/// (disjoint: `hk-*.scope` never matches another instance's workers).
+pub fn scope_prefix() -> String {
+    match instance() {
+        Some(i) => format!("hkx-{i}-"),
+        None => "hk-".to_string(),
+    }
+}
+
+/// The glob for this instance's worker scopes.
+pub fn scope_glob() -> String {
+    format!("{}*.scope", scope_prefix())
+}
+
+/// Is this unit one of this instance's worker scopes?
+pub fn is_my_scope(unit: &str) -> bool {
+    unit.starts_with(&scope_prefix()) && unit.ends_with(".scope")
+}
+
+/// Any harness worker scope, of any instance (the control socket refuses peers inside one).
+pub fn is_any_worker_scope(seg: &str) -> bool {
+    (seg.starts_with("hk-") || seg.starts_with("hkx-")) && seg.ends_with(".scope")
+}
+
+/// The systemd unit of this instance.
+pub fn unit_name() -> String {
+    match instance() {
+        Some(i) => format!("hk-{i}.service"),
+        None => "hk.service".to_string(),
+    }
+}
+
+pub fn alert_unit_name() -> String {
+    match instance() {
+        Some(i) => format!("hk-{i}-alert.service"),
+        None => "hk-alert.service".to_string(),
     }
 }
 
@@ -110,4 +196,31 @@ pub fn home_ro_allowlist() -> Vec<PathBuf> {
         .map(|p| h.join(p))
         .filter(|p| p.exists())
         .collect()
+}
+
+/// Start time of a process (clock ticks since boot, `/proc/<pid>/stat` field 22), or None.
+pub fn proc_start(pid: u32) -> Option<u64> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name (field 2) may contain spaces and parentheses: split after the last ')'.
+    let rest = &s[s.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// This process's start time (cached).
+pub fn my_start() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| proc_start(std::process::id()).unwrap_or(0))
+}
+
+/// Is `pid` alive *and* the same process (G30)? A pid reused after a reboot has another start
+/// time. `start` None (an old record) falls back to the pid alone.
+pub fn pid_alive_since(pid: u32, start: Option<u64>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    match (proc_start(pid), start) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(now), Some(then)) => now == then,
+    }
 }

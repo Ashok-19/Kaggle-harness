@@ -142,6 +142,10 @@ fn aligned(path: &Path, id_col: &str, targets: &[String], label_ids: &[String], 
 }
 
 fn build_col(metric: &str, y: &[String], p: &[String]) -> Result<Col> {
+    // Boolean labels (True/False) score like 1/0, as in the kit and the spot check.
+    let y: Vec<String> = y.iter().map(|v| crate::rescore::norm_bool(v)).collect();
+    let p: Vec<String> = p.iter().map(|v| crate::rescore::norm_bool(v)).collect();
+    let (y, p) = (y.as_slice(), p.as_slice());
     if metric == "accuracy" {
         let hits = y
             .iter()
@@ -408,6 +412,12 @@ mod tests {
         let h = mk("h.csv", 0.4, &mut s);
         let r = paired_bootstrap("accuracy", "id", &t(), &c, &h, &fx.labels, Direction::Max, 0.0, 0.8, 1000, 9).unwrap();
         assert!(r.accept && r.p_better > 0.99, "{}", r.detail);
+        // Boolean labels (spaceship-titanic's Transported: True/False) against 0/1 predictions.
+        let bl = fx.dir.join("bool_labels.csv");
+        let rows: Vec<String> = y.iter().enumerate().map(|(i, &l)| format!("{i},{}", if l == 1 { "True" } else { "False" })).collect();
+        std::fs::write(&bl, format!("id,t\n{}\n", rows.join("\n"))).unwrap();
+        let rb = paired_bootstrap("accuracy", "id", &t(), &c, &h, &bl, Direction::Max, 0.0, 0.8, 1000, 9).unwrap();
+        assert!(rb.accept && (rb.gain - r.gain).abs() < 1e-12, "{}", rb.detail);
         let rs = rescore("accuracy", "id", &t(), &c, &fx.labels).unwrap() - rescore("accuracy", "id", &t(), &h, &fx.labels).unwrap();
         assert!((r.gain - rs).abs() < 1e-12);
 

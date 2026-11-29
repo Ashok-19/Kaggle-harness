@@ -15,10 +15,54 @@ pub const MIN_EFFECT: f64 = 0.0;
 
 pub fn load_state(ws: &Ws) -> Result<State> {
     if ws.state_json().exists() {
-        store::load_json(&ws.state_json())
+        let st: State = store::load_json(&ws.state_json())?;
+        if st.schema > crate::model::STATE_SCHEMA {
+            anyhow::bail!("{} has schema {} but this hk knows only {} (written by a newer hk; upgrade)", ws.state_json().display(), st.schema, crate::model::STATE_SCHEMA);
+        }
+        Ok(st)
     } else {
         Ok(State { phase: "onboard".into(), ..Default::default() })
     }
+}
+
+/// Save state.json under its file lock (G06). The pause fields are never taken from `st`: they
+/// keep their on-disk value, so a writer that loaded the state before a `comp.pause` can't undo
+/// it. Only `set_pause` changes them.
+pub fn save_state(ws: &Ws, st: &State) -> Result<()> {
+    let _l = store::lock_exclusive(&ws.state_json())?;
+    save_state_locked(ws, st)
+}
+
+fn save_state_locked(ws: &Ws, st: &State) -> Result<()> {
+    let mut st = st.clone();
+    if let Ok(disk) = store::load_json::<State>(&ws.state_json()) {
+        st.paused = disk.paused;
+        st.pause_reason = disk.pause_reason;
+    }
+    st.schema = crate::model::STATE_SCHEMA;
+    store::save_json(&ws.state_json(), &st)
+}
+
+/// Read-modify-write of state.json under its file lock (the pause fields are kept, as in
+/// `save_state`).
+pub fn update_state<T>(ws: &Ws, f: impl FnOnce(&mut State) -> T) -> Result<T> {
+    let _l = store::lock_exclusive(&ws.state_json())?;
+    let mut st = load_state(ws)?;
+    let r = f(&mut st);
+    save_state_locked(ws, &st)?;
+    Ok(r)
+}
+
+/// The only writer of `paused` / `pause_reason`. Returns the state before the change.
+pub fn set_pause(ws: &Ws, paused: bool, reason: Option<&str>) -> Result<State> {
+    let _l = store::lock_exclusive(&ws.state_json())?;
+    let before = load_state(ws)?;
+    let mut st = before.clone();
+    st.paused = paused;
+    st.pause_reason = if paused { reason.map(String::from) } else { None };
+    st.schema = crate::model::STATE_SCHEMA;
+    store::save_json(&ws.state_json(), &st)?;
+    Ok(before)
 }
 
 pub fn load_plan(ws: &Ws) -> Result<Plan> {

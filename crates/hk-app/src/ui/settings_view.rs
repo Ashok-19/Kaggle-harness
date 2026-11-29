@@ -97,6 +97,19 @@ fn control<'a>(app: &'a App, r: &'static Row) -> El<'a> {
             }
             rr.into()
         }
+        Kind::Service if r.key == "service.notify_away_only" => {
+            let ns = match app.r.got.get(&crate::data::Key::Notify) {
+                Some(crate::data::Got::Notify(n)) => n,
+                _ => return small(tk, if app.vm.conn == crate::model::Conn::Connected { "Loading…" } else { "Needs the service" }).into(),
+            };
+            let can = app.vm.can_write() || app.vm.service.mock;
+            let on = ns.away_only;
+            let mut rr = row![super::shell::segmented(tk, vec![("On".into(), on, (can && !on).then_some(Msg::R(crate::data::RMsg::NotifyAway(true)))), ("Off".into(), !on, (can && on).then_some(Msg::R(crate::data::RMsg::NotifyAway(false))))])].spacing(8).align_y(Alignment::Center);
+            if let Some(pr) = app.vm.presence.as_ref().filter(|p| p.held > 0) {
+                rr = rr.push(small(tk, format!("{} held now", plural(pr.held as usize, "post", "posts"))));
+            }
+            rr.into()
+        }
         Kind::Service if r.key == "service.notify_desktop" || r.key == "service.notify_sound" => {
             // Kept by the service (`notify.settings`): it sends the notifications, app or not.
             let ns = match app.r.got.get(&crate::data::Key::Notify) {
@@ -208,7 +221,7 @@ fn extra(app: &App) -> Option<El<'_>> {
             Some(col.into())
         }
         "Setup" => Some(column![small(tk, "Checks for Claude, Kaggle, gh, bwrap and Python 3.13; Slack; GitHub per competition."), primary_btn(tk, "Open the setup wizard", Some(Msg::Nav(crate::app::Route::Setup)))].spacing(10).into()),
-        "Appearance" => Some(row![link(tk, "Open the themes folder", Some(Msg::OpenPath(crate::paths::themes_dir()))), small(tk, "themes/<theme>.toml may override any colour token.")].spacing(10).align_y(Alignment::Center).into()),
+        "Appearance" => Some(column![row![link(tk, "Open the themes folder", Some(Msg::OpenPath(crate::paths::themes_dir()))), home_path(tk, &crate::paths::themes_dir(), 44)].spacing(10).align_y(Alignment::Center), small(tk, "themes/<theme>.toml may override any colour token.")].spacing(4).into()),
         _ => None,
     }
 }
@@ -239,7 +252,8 @@ pub fn view(app: &App) -> El<'_> {
     }
     // The file itself: a link at the foot of the list.
     col = col.push(vgap(24.0));
-    col = col.push(row![link(tk, "Open app.toml", Some(Msg::OpenPath(crate::paths::settings_file()))), small(tk, "Every setting lives there; edits apply live.")].spacing(10).align_y(Alignment::Center));
+    col = col.push(row![link(tk, "Open app.toml", Some(Msg::OpenPath(crate::paths::settings_file()))), home_path(tk, &crate::paths::settings_file(), 44)].spacing(10).align_y(Alignment::Center));
+    col = col.push(small(tk, "Every setting lives there; edits apply live."));
     let right = scroll(tk, container(col.max_width(theme::space::COLUMN)).padding(pad(32.0, 24.0, 48.0, 24.0))).id(SETTINGS_SCROLL_ID).height(Length::Fill).width(Length::Fill);
     row![left, vline(tk), right].height(Length::Fill).into()
 }

@@ -103,6 +103,9 @@ pub fn hello(api: &Arc<Api>, hp: p::HelloParams) -> R<p::Hello> {
         mode: if api.mode == super::Mode::Mock { p::ServiceMode::Mock } else { p::ServiceMode::Live },
         held: api.sup.held(),
         capabilities: p::METHODS.iter().map(|(m, _)| m.to_string()).collect(),
+        build: Some(crate::build_id()),
+        instance: crate::paths::instance(),
+        home: Some(api.home.display().to_string()),
     })
 }
 
@@ -198,6 +201,8 @@ pub fn comp_summary(api: &Api, slug: &str, acts: &BTreeMap<String, crate::serve:
         veto_due,
         kickoff_stage,
         since: since(&ws, &c, &rows, open.len() as u32, &meta),
+        oldest_gate: open.iter().map(|g| g.ts).min().map(|t| super::ts_s(&t)),
+        pause_reason: st.paused.then(|| st.pause_reason.clone()).flatten(),
         meta,
         rev,
     })
@@ -545,7 +550,7 @@ pub fn ledger_series(api: &Arc<Api>, sp: p::SeriesParams) -> R<p::Series> {
     let mut suspended = vec![];
     let mut markers = vec![];
     let mut open: Option<String> = None;
-    for e in read_values(&ws.events()) {
+    for e in crate::events::read_all::<Value>(&ws) {
         let (Some(kind), Some(ts)) = (e["kind"].as_str(), e["ts"].as_str()) else { continue };
         let t = parse_t(ts);
         match kind {
@@ -835,7 +840,11 @@ pub fn events_query(api: &Arc<Api>, q: p::EventsQueryParams) -> R<p::EventsPage>
     let mut all: Vec<(chrono::DateTime<chrono::Utc>, p::LogEvent)> = vec![];
     for s in slugs {
         let ws = api.ws(&s)?;
-        for e in read_values(&ws.events()) {
+        let evs: Vec<Value> = match since {
+            Some(t) => crate::events::read_since(&ws, t),
+            None => crate::events::read_all(&ws),
+        };
+        for e in evs {
             let Some(t) = e["ts"].as_str().and_then(parse_t) else { continue };
             let kind = e["kind"].as_str().unwrap_or("").to_string();
             if !q.kinds.is_empty() && !q.kinds.contains(&kind) {
