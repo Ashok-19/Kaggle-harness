@@ -79,8 +79,9 @@ pub fn target_task(comp: &Comp, text: &str, refs: &[String], over: Option<&str>)
 // ---------------------------------------------------------------- worker side
 
 /// `work/_sample/` for objective local checks: kit, evaluator copy, runner, config (score salt
-/// only; champions as fallback costs; comp_dir = the read-only data mirror).
-pub fn install_sample(ws: &Ws, comp: &Comp, task: &str) -> Result<()> {
+/// only; champions as fallback costs; comp_dir = the read-only data mirror; `champions` = the
+/// read-only champion views, docs/champion-access.md). Returns the `champions` map.
+pub async fn install_sample(ws: &Ws, comp: &Comp, task: &str) -> Result<std::collections::BTreeMap<String, Value>> {
     let ev = obj::evaluator_src(ws, comp)?;
     let sd = ws.sample_dir();
     paths::ensure_dir(&sd)?;
@@ -94,16 +95,46 @@ pub fn install_sample(ws: &Ws, comp: &Comp, task: &str) -> Result<()> {
         }
     }
     opts.reference_costs = obj::cfg(comp)?.reference_costs.clone();
-    std::fs::write(sd.join("hk_config.json"), kernel::objective_local_config_json(comp, &ev, &opts, &obj::data_dir(ws).to_string_lossy()))?;
-    Ok(())
+    let champions = obj::install_champion_views(ws, comp).await?;
+    let mut cfgv: Value = serde_json::from_str(&kernel::objective_local_config_json(comp, &ev, &opts, &obj::data_dir(ws).to_string_lossy()))?;
+    cfgv["champions"] = json!(champions);
+    std::fs::write(sd.join("hk_config.json"), cfgv.to_string())?;
+    Ok(champions)
+}
+
+/// What an objective worker may read but never change: the data mirror and the champion views.
+pub fn objective_readonly(ws: &Ws) -> Vec<std::path::PathBuf> {
+    [obj::data_dir(ws), obj::champion_view_dir(ws)].into_iter().filter(|p| p.exists()).collect()
+}
+
+/// The CHAMPION block of the brief (from `champion_access`, like the views and the build).
+fn champion_block(ws: &Ws, comp: &Comp, task: &str) -> Result<String> {
+    let acc = match obj::champion_access(ws, comp, task)? {
+        Ok(a) => a,
+        Err(why) => return Ok(format!("CHAMPION bytes not available: {why}.")),
+    };
+    let r = &acc.rec;
+    let source = match r.source.kind.as_str() {
+        "exp" => format!("`{}/solution.py`", r.source.exp.clone().unwrap_or_default()),
+        _ => format!("`kaggle_read {{\"kind\": \"kernel\", \"ref\": \"{}\"}}`", r.source.public_ref.clone().unwrap_or_default()),
+    };
+    let head = format!("CHAMPION (`{task}`): {}, cost {:.6e}, sha {}.", r.source.label(), r.cost_score, obj::short(&r.sha256));
+    let tail = format!("Improving it is the default starting point; copying it unchanged is detected by sha and recorded as no change.\nSource: {source}. Facts: `hk.champion_info(\"{task}\")`.");
+    Ok(match (&acc.local_zip, &acc.attach) {
+        (Some(_), Some(_)) => format!("{head} Its files are read-only at `hk.champion_path(\"{task}\")` locally and in the build kernel.\n{tail}"),
+        (None, Some(_)) => format!("{head} Its files are read-only at `hk.champion_path(\"{task}\")` in the build kernel: locally unavailable ({}); available inside `build()`.\n{tail}", acc.why_local.clone().unwrap_or_default()),
+        (Some(_), None) => format!("{head} Its files are read-only at `hk.champion_path(\"{task}\")` locally only; not inside `build()` ({}): copy what you need into your solution's output yourself.\n{tail}", acc.why_kernel.clone().unwrap_or_default()),
+        (None, None) => format!("{head} CHAMPION bytes not available: locally {}; in the build kernel {}.", acc.why_local.clone().unwrap_or_default(), acc.why_kernel.clone().unwrap_or_default()),
+    })
 }
 
 pub fn objective_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, task: &str, parent: Option<&str>) -> Result<String> {
     let o = obj::cfg(comp)?;
     let parent_s = match parent {
         Some(p) => format!("PARENT: build on `{p}/solution.py` (copy it into `{exp}/` first)."),
-        None => "PARENT: none (start from scratch or from the competition data's reference circuits).".into(),
+        None => "PARENT: none (start from the champion above if available, else from the reference circuits).".into(),
     };
+    let champion = champion_block(ws, comp, task)?;
     let limits = {
         let (n, l) = crate::limits::active_now(&crate::limits::load()?);
         crate::limits::brief_line(&n, &l)
@@ -128,7 +159,7 @@ pub fn objective_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, task: &str, 
          Then call `experiment_submit` with notes (what you built, local costs, observations). Stop after an accepted submit.\n\
          The harness runs your build in a Kaggle kernel (no evaluator there), verifies the artifacts itself (smoke, then\n\
          full shots, then hidden audit salts for improvers) and promotes per task. A failure resumes you with the error.\n\n\
-         {limits}\n\n{parent_s}\n\n\
+         {limits}\n\n{champion}\n\n{parent_s}\n\n\
          REMINDER: {goal_line} Your task now: implement and submit `{exp}` for task `{task}`.",
         c = comp.competition,
         tasks = o.tasks.join(", "),
@@ -152,7 +183,21 @@ enum WorkerEnd {
 async fn worker_phase(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, first_prompt: String) -> Result<WorkerEnd> {
     let exp = meta.exp.clone();
     let task = meta.obj.as_ref().map(|o| o.task.clone()).unwrap_or_default();
-    install_sample(ws, comp, &task)?;
+    let champions = install_sample(ws, comp, &task).await?;
+    // The champion this worker is shown (kept from GC while it runs; re-set at the build push).
+    if let (Some(ob), Some(c)) = (meta.obj.as_mut(), champions.get(&task)) {
+        let info = &c["info"];
+        if let Some(sha) = info["sha256"].as_str() {
+            let mut base = ob.champion_base.clone().filter(|b| b["sha256"].as_str() == Some(sha)).unwrap_or_else(|| json!({"task": task, "sha256": sha}));
+            let public = info["kind"].as_str() == Some("public");
+            base["label"] = info["source"].clone();
+            base["public"] = json!(public);
+            base["derived"] = json!(!public && info["derived_from"].as_array().map(|a| !a.is_empty()).unwrap_or(false));
+            base["local_view"] = json!(!c["dir"].is_null() || base["local_view"].as_bool().unwrap_or(false));
+            ob.champion_base = Some(base);
+            step::save_meta_pub(ws, meta)?;
+        }
+    }
     let rt = paths::runtime_dir();
     paths::ensure_dir(&rt)?;
     let socket = rt.join(format!("{}-{exp}.sock", ws.slug));
@@ -183,10 +228,9 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: Strin
         let round = meta.debug_rounds;
         let mut spec = step::worker_spec(ws, comp, &exp, prompt.clone(), socket, round)?;
         spec.resume = meta.obj.as_ref().and_then(|o| o.session.clone());
-        // The data mirror is visible read-only (local checks); nothing else of the workspace is.
-        if obj::data_dir(ws).exists() {
-            spec.readonly.push(obj::data_dir(ws));
-        }
+        // The data mirror and the champion views are visible read-only (local checks);
+        // nothing else of the workspace is.
+        spec.readonly.extend(objective_readonly(ws));
         println!("  {exp}: experimenter round {round} ({} / {})", spec.model, spec.effort);
         let wo = {
             let _slot = crate::daemon::acquire_slot().await?;
@@ -322,9 +366,43 @@ async fn push_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta) -> Re
     let exp = meta.exp.clone();
     let task = meta.obj.as_ref().context("no objective meta")?.task.clone();
     let solution = std::fs::read_to_string(ws.exp_dir(&exp).join("solution.py"))?;
-    let code = kernel::assemble_build(comp, &exp, &task, &solution)?;
-    // Agent code: no kernel sources at all (continuation experiments come later).
-    let spec = obj::harness_spec(ws, comp, kg, &build_what(&exp), code, vec![], &[])?;
+    // Agent code: the only kernel source is the task champion's (our own build kernel, or its
+    // original public notebook), resolved by `champion_access` and checked by
+    // `check_build_sources`; the cell finds the bytes by sha (docs/champion-access.md).
+    let access = obj::champion_access(ws, comp, &task)?;
+    let mut attach = access.as_ref().ok().and_then(|a| a.attach.clone());
+    let mut refused = None;
+    let spec = loop {
+        let code = kernel::assemble_build(comp, &exp, &task, &solution, attach.as_ref())?;
+        let sources: Vec<String> = attach.iter().map(|a| a.kref()).collect();
+        let public: Vec<String> = attach.iter().filter(|a| a.public).map(|a| a.kref()).collect();
+        match obj::build_spec(ws, comp, kg, &build_what(&exp), code, sources, &public) {
+            Ok(s) => break s,
+            Err(e) if attach.is_some() => {
+                // Never attach what the check refuses; build without the champion instead.
+                ops::event(ws, "champion_attach_refused", json!({"exp": exp, "task": task, "kernel_ref": attach.as_ref().map(|a| a.kref()), "why": format!("{e:#}")}))?;
+                refused = Some(format!("{e:#}"));
+                attach = None;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let base = match &access {
+        Ok(a) => {
+            let prev = meta.obj.as_ref().and_then(|o| o.champion_base.clone()).filter(|b| b["sha256"].as_str() == Some(a.rec.sha256.as_str()));
+            let mut b = prev.unwrap_or_else(|| json!({}));
+            b["task"] = json!(task);
+            b["sha256"] = json!(a.rec.sha256);
+            b["label"] = json!(a.rec.source.label());
+            b["public"] = json!(a.rec.source.kind == "public");
+            b["derived"] = json!(!obj::derived_chain(&a.rec).is_empty() && a.rec.source.kind != "public");
+            b["kernel_ref"] = json!(attach.as_ref().map(|x| x.kref()));
+            b["ok"] = Value::Null;
+            b["why"] = json!(if attach.is_some() { None } else { refused.clone().or_else(|| a.why_kernel.clone()) });
+            Some(b)
+        }
+        Err(_) => None,
+    };
     let dir = ws.jobs_dir().join(&exp).join("build");
     paths::ensure_dir(&dir)?;
     println!("  {exp}: build kernel {} pushing ...", spec.slug);
@@ -334,15 +412,29 @@ async fn push_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta) -> Re
     ob.stage = "build".into();
     ob.build_kref = Some(kref.clone());
     ob.candidates.clear();
+    ob.known.clear();
     ob.verify.clear();
+    ob.champion_base = base;
+    ob.solution_sha = Some(store::sha256_hex(solution.as_bytes()));
     step::save_meta_pub(ws, meta)?;
     let _ = std::fs::remove_file(ws.jobs_dir().join(&exp).join("verify_desktop.json"));
     let _ = std::fs::remove_file(ws.jobs_dir().join(&exp).join("verify_kaggle.json"));
     Ok(kref)
 }
 
-/// Collect a finished build kernel: HK_RESULT + manifest. Err(message) = the build failed.
-async fn collect_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, kref: &str) -> Result<std::result::Result<(), String>> {
+/// How a collected build ended.
+enum BuildEnd {
+    /// New candidates to verify.
+    Verify,
+    /// The build failed (message for a debug round).
+    Failed(String),
+    /// Every candidate's bytes were already banked (message for a debug round).
+    NoChange(String),
+}
+
+/// Collect a finished build kernel: HK_RESULT + manifest, the champion it resolved, and the
+/// partition of its candidates into known (banked) and new ones.
+async fn collect_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, kref: &str) -> Result<BuildEnd> {
     let o = obj::cfg(comp)?;
     let exp = meta.exp.clone();
     let out = ws.jobs_dir().join(&exp).join("build").join("out");
@@ -352,12 +444,13 @@ async fn collect_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, kr
         Err(e) if kjobs::is_transient_err(&e) => return Err(e),
         Err(e) => {
             append_pending(ws, &exp, "build", kref, meta.idea_id.as_deref(), PendingStatus::Failed, Some(false), Some(store::tail(&format!("{e:#}"), 300)))?;
-            return Ok(Err(format!("build kernel could not be collected: {e:#}")));
+            return Ok(BuildEnd::Failed(format!("build kernel could not be collected: {e:#}")));
         }
     };
     store::append_jsonl(&ws.jobs(), &JobRecord { ts: now(), exp: Some(exp.clone()), kind: "build".into(), kernel_ref: kref.into(), status: format!("{:?}", jo.status), elapsed_s: Some(jo.elapsed_s), accel: "Cpu".into() })?;
     std::fs::write(ws.jobs_dir().join(&exp).join("build").join("log.txt"), store::tail(&jo.log_text, 200_000))?;
     let res = kernel::parse_result(&jo.log_text);
+    record_champion_used(ws, meta, res.as_ref().and_then(|r| r.champion_used.clone()))?;
     let fail = match (&jo.status, &res) {
         (KStatus::Complete, Some(r)) if r.ok => None,
         (_, Some(r)) if !r.ok => Some(r.error.clone().unwrap_or_else(|| "build cell reported failure".into())),
@@ -366,7 +459,7 @@ async fn collect_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, kr
     };
     if let Some(f) = fail {
         append_pending(ws, &exp, "build", kref, meta.idea_id.as_deref(), PendingStatus::Done, Some(false), Some(store::tail(&f, 300)))?;
-        return Ok(Err(format!("{f}\n\nLog tail:\n{}", store::tail(&jo.log_tail, 3000))));
+        return Ok(BuildEnd::Failed(format!("{f}\n\nLog tail:\n{}", store::tail(&jo.log_tail, 3000))));
     }
     let man: Value = store::load_json(&out.join("hk_artifacts").join("manifest.json")).context("build output has no hk_artifacts/manifest.json")?;
     if man["exp"].as_str() != Some(exp.as_str()) || man["kind"].as_str() != Some("build") {
@@ -376,15 +469,58 @@ async fn collect_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, kr
     let task = meta.obj.as_ref().unwrap().task.clone();
     let cands: Vec<BuildCand> = cands.into_iter().filter(|c| c.task == task).collect();
     if cands.is_empty() {
-        return Ok(Err(format!("the build wrote no {task} candidates")));
+        return Ok(BuildEnd::Failed(format!("the build wrote no {task} candidates")));
     }
     append_pending(ws, &exp, "build", kref, meta.idea_id.as_deref(), PendingStatus::Done, Some(true), None)?;
+    // Bytes already banked (or the champion's) need no verify kernel: same bytes, same costs.
+    let known_rows: std::collections::BTreeMap<String, String> = obj::bank_latest(ws)?
+        .into_iter()
+        .filter(|r| r.task == task && r.status == TaskBankStatus::Verified)
+        .map(|r| (r.sha256.clone(), r.source.label()))
+        .chain(obj::champions(ws)?.get(&task).map(|c| (c.sha256.clone(), c.label.clone())))
+        .collect();
+    let (known, new): (Vec<BuildCand>, Vec<BuildCand>) = cands.into_iter().partition(|c| known_rows.contains_key(&c.sha256));
     let ob = meta.obj.as_mut().unwrap();
-    ob.candidates = cands;
     ob.build_seconds = res.and_then(|r| r.runtime_s);
+    ob.known = known.clone();
+    if new.is_empty() {
+        ob.candidates.clear();
+        step::save_meta_pub(ws, meta)?;
+        let what = known.iter().map(|c| format!("{} ({})", obj::short(&c.sha256), known_rows[&c.sha256])).collect::<Vec<_>>().join(", ");
+        return Ok(BuildEnd::NoChange(format!("your build reproduced banked artifact {what}: nothing to verify. Copying the champion unchanged can never promote; change the circuit (and check it locally) before submitting again.")));
+    }
+    if !known.is_empty() {
+        ops::event(ws, "build_known_candidates", json!({"exp": exp, "known": known.iter().map(|c| format!("{}:{}", c.cand, obj::short(&c.sha256))).collect::<Vec<_>>()}))?;
+    }
+    ob.candidates = new;
     ob.stage = "verify".into();
     step::save_meta_pub(ws, meta)?;
-    Ok(Ok(()))
+    Ok(BuildEnd::Verify)
+}
+
+/// The build cell's `champion_used` into `champion_base` (ok / why); a failed resolution of an
+/// attached champion is logged so `champion_access` stops attaching it until the row is re-homed.
+fn record_champion_used(ws: &Ws, meta: &mut ExpMeta, used: Option<Value>) -> Result<()> {
+    let exp = meta.exp.clone();
+    let Some(ob) = meta.obj.as_mut() else { return Ok(()) };
+    let Some(base) = ob.champion_base.as_mut() else { return Ok(()) };
+    if base["kernel_ref"].is_null() {
+        return Ok(());
+    }
+    let Some(u) = used else {
+        base["ok"] = json!(false);
+        base["why"] = json!("the build printed no champion_used");
+        return Ok(());
+    };
+    let ok = u["ok"].as_bool().unwrap_or(false) && u["sha256"] == base["sha256"];
+    base["ok"] = json!(ok);
+    base["why"] = u["why"].clone();
+    if !ok {
+        let row = json!({"ts": now(), "task": base["task"], "sha256": base["sha256"], "exp": exp, "kernel_ref": base["kernel_ref"], "why": u["why"]});
+        store::append_jsonl(&obj::champion_access_log(ws), &row)?;
+        ops::event(ws, "champion_attach_failed", row)?;
+    }
+    Ok(())
 }
 
 /// Are all `verify_lanes` taken by verify, ingest or re-verify kernels of other jobs? (The
@@ -509,9 +645,17 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                     }
                 }
                 match collect_build(ws, comp, kg, &mut meta, &kref).await? {
-                    Ok(()) => continue,
-                    Err(msg) => {
+                    BuildEnd::Verify => continue,
+                    BuildEnd::Failed(msg) => {
                         if let Some(c) = debug_or_fail(ws, comp, kg, &mut meta, "build", &msg, ExpStatus::RunFailed).await? {
+                            return Ok(Some(c));
+                        }
+                        if !block {
+                            return Ok(None);
+                        }
+                    }
+                    BuildEnd::NoChange(msg) => {
+                        if let Some(c) = no_change(ws, comp, kg, &mut meta, &msg).await? {
                             return Ok(Some(c));
                         }
                         if !block {
@@ -535,9 +679,10 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                                 return Ok(None);
                             }
                             let ev = obj::evaluator_src(ws, comp)?;
-                            let (cfgv, ids) = obj::kaggle_verify_cfg(ws, comp, exp, &kag)?;
-                            let code = kernel::assemble_verify(&ev, &cfgv)?;
+                            let (mut cfgv, ids) = obj::kaggle_verify_cfg(ws, comp, exp, &kag)?;
                             let build_ref = ob.build_kref.clone().context("no build kernel")?;
+                            obj::guard_verify_cfg(&mut cfgv, comp, std::slice::from_ref(&build_ref));
+                            let code = kernel::assemble_verify(&ev, &cfgv)?;
                             let spec = obj::harness_spec(ws, comp, kg, &verify_what(exp), code, vec![build_ref], &[])?;
                             let dir = ws.jobs_dir().join(exp).join("kverify");
                             println!("  {exp}: verify kernel {} pushing ...", spec.slug);
@@ -616,6 +761,91 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
     }
 }
 
+/// A build that reproduced only banked bytes: the first time, with a resumable session and debug
+/// rounds left, the worker is resumed with that news; otherwise the experiment is committed as
+/// scored with no change (no verify kernel is spent). Returns the committed row when it ended.
+async fn no_change(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, msg: &str) -> Result<Option<Committed>> {
+    let first = meta.obj.as_ref().map(|o| o.no_change_rounds == 0).unwrap_or(false);
+    if let Some(o) = meta.obj.as_mut() {
+        o.no_change_rounds += 1;
+    }
+    let can = first && meta.debug_rounds < MAX_DEBUG_ROUNDS && meta.obj.as_ref().and_then(|o| o.session.clone()).is_some();
+    ops::event(ws, "build_no_change", json!({"exp": meta.exp, "known": meta.obj.as_ref().map(|o| o.known.iter().map(|c| obj::short(&c.sha256).to_string()).collect::<Vec<_>>()), "debug_round": can}))?;
+    if can {
+        meta.debug_rounds += 1;
+        mark_stage(ws, meta, "worker")?;
+        let prompt = format!("The build kernel for `{}` finished, but {msg}", meta.exp);
+        match worker_phase(ws, comp, meta, prompt).await? {
+            WorkerEnd::Submitted => {
+                push_build(ws, comp, kg, meta).await?;
+                return Ok(None);
+            }
+            WorkerEnd::Failed(row) => {
+                mark_stage(ws, meta, "failed")?;
+                let c = commit(ws, comp, row, meta, None)?;
+                crate::stages::settle_stopped(ws, meta.idea_id.as_deref(), &meta.exp)?;
+                return Ok(Some(c));
+            }
+        }
+    }
+    let (row, trow) = finish_no_change(ws, comp, meta)?;
+    mark_stage(ws, meta, "done")?;
+    let c = commit(ws, comp, row, meta, Some(trow))?;
+    if let Some(id) = &meta.idea_id {
+        crate::ideas::set_status(ws, id, IdeaStatus::Done, Some(&meta.exp), Some(&step::outcome_text(&c.row)))?;
+    }
+    Ok(Some(c))
+}
+
+/// Card and ledger rows of a no-change experiment: scored at the current overall, nothing banked.
+fn finish_no_change(ws: &Ws, comp: &Comp, meta: &ExpMeta) -> Result<(LedgerRow, LedgerTaskRow)> {
+    let ob = meta.obj.as_ref().context("no objective meta")?;
+    let exp = meta.exp.as_str();
+    let (overall_now, _) = obj::overall(ws, comp)?;
+    let kref = ob.build_kref.clone().unwrap_or_default();
+    let known: Vec<Value> = ob
+        .known
+        .iter()
+        .map(|c| {
+            let label = obj::bank_find(ws, &c.task, &c.sha256).ok().flatten().map(|r| r.source.label());
+            json!({"id": format!("{}:{}", c.cand, c.task), "task": c.task, "sha256": c.sha256, "known_as": label, "level": "known"})
+        })
+        .collect();
+    let mut st = crate::context::load_state(ws)?;
+    st.stall += 1;
+    crate::context::save_state(ws, &st)?;
+    let card = json!({
+        "exp": exp, "idea": meta.idea, "idea_id": meta.idea_id, "parent": meta.parent, "task": ob.task,
+        "status": "scored", "no_change": true, "overall_now": overall_now, "overall_with_best": overall_now,
+        "known": known, "candidates": [], "banked": [], "promoted": [],
+        "champion_base": base_card(ws, &ob.task, ob.champion_base.as_ref()),
+        "build_kernel": kref, "build_seconds": ob.build_seconds,
+        "worker_notes": store::tail(&meta.notes, 2000), "debug_rounds": meta.debug_rounds,
+        "rule": "a build whose every candidate is already banked (the same bytes) is recorded as no change; nothing is verified",
+    });
+    store::save_json(&ws.cards_dir().join(format!("{exp}.json")), &card)?;
+    println!("  {exp}: {} build reproduced banked bytes: no change", ob.task);
+    let mut row = step::base_row_pub(meta, ExpStatus::Scored, None);
+    row.holdout = Some(overall_now);
+    row.kernel_ref = Some(kref);
+    row.banked = false;
+    row.champion = false;
+    row.kit_sha = Some(kernel::build_kit_sha());
+    row.runtime_s = ob.build_seconds;
+    row.pred_hash = ob.known.first().map(|c| c.sha256.clone());
+    let trow = LedgerTaskRow { exp: exp.into(), ts: now(), task: ob.task.clone(), log_ratios: Default::default(), log_gain: Some(0.0), promoted: false, candidates: known };
+    Ok((row, trow))
+}
+
+/// `champion_base` for a card: built on <sha12>, and the champion now if it moved since.
+fn base_card(ws: &Ws, task: &str, base: Option<&Value>) -> Value {
+    let Some(b) = base else { return Value::Null };
+    let now_sha = obj::champions(ws).ok().and_then(|m| m.get(task).map(|c| c.sha256.clone()));
+    let built = b["sha256"].as_str().unwrap_or("");
+    json!({"built_on": obj::short(built), "label": b["label"], "kernel_ref": b["kernel_ref"], "ok": b["ok"], "why": b["why"], "local_view": b["local_view"],
+        "now": now_sha.as_deref().filter(|s| *s != built).map(obj::short)})
+}
+
 /// A failed build or verification: resume the worker with the error (bounded), re-lint and
 /// re-push the build; or write the failed row. Returns the committed row when it gave up.
 async fn debug_or_fail(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, stage: &str, msg: &str, status: ExpStatus) -> Result<Option<Committed>> {
@@ -658,11 +888,12 @@ fn finish(ws: &Ws, comp: &Comp, meta: &ExpMeta, docs: &[VerifyDoc]) -> Result<(L
     let before_cost = before.as_ref().map(|c| c.cost_score).unwrap_or(reference);
     let kref = ob.build_kref.clone().unwrap_or_default();
     let cands = ob.candidates.clone();
+    let derived = derived_attribution(ws, ob.champion_base.as_ref());
     let place = |r: &CandResult| {
         let (cand, t) = r.id.split_once(':')?;
         let c = cands.iter().find(|c| c.cand == cand && c.task == t)?;
         let path = format!("kaggle:{kref}:hk_artifacts/{}", c.zip);
-        Some((TaskSource { kind: "exp".into(), exp: Some(exp.into()), cand: Some(cand.into()), kernel_ref: Some(kref.clone()), ..Default::default() }, "own".to_string(), path, c.zip_bytes, None))
+        Some((TaskSource { kind: "exp".into(), exp: Some(exp.into()), cand: Some(cand.into()), kernel_ref: Some(kref.clone()), ..Default::default() }, "own".to_string(), path, c.zip_bytes, derived.clone()))
     };
     let mut applied = obj::Applied::default();
     for d in docs {
@@ -700,6 +931,8 @@ fn finish(ws: &Ws, comp: &Comp, meta: &ExpMeta, docs: &[VerifyDoc]) -> Result<(L
         "status": "scored", "overall_with_best": score, "overall_now": overall_now,
         "champion_before": before.as_ref().map(|c| json!({"source": c.source.label(), "cost_score": c.cost_score, "cost_audit_worst": c.cost_audit_worst})),
         "candidates": applied.decisions, "banked": applied.banked, "promoted": applied.promoted.iter().map(|p| json!({"task": p.0, "sha": p.1, "acceptance": p.2})).collect::<Vec<_>>(),
+        "champion_base": base_card(ws, &task, ob.champion_base.as_ref()),
+        "known": ob.known.iter().map(|c| json!({"id": format!("{}:{}", c.cand, c.task), "sha256": c.sha256, "level": "known"})).collect::<Vec<_>>(),
         "build_kernel": kref, "build_seconds": ob.build_seconds, "verify_seconds": ob.verify_seconds,
         "data_sha": docs.iter().find_map(|d| d.data_sha.clone()),
         "worker_notes": store::tail(&meta.notes, 2000), "debug_rounds": meta.debug_rounds,
@@ -722,6 +955,24 @@ fn finish(ws: &Ws, comp: &Comp, meta: &ExpMeta, docs: &[VerifyDoc]) -> Result<(L
     row.pred_hash = best.and_then(|b| b.1.sha256.clone());
     let trow = LedgerTaskRow { exp: exp.into(), ts: now(), task: task.clone(), log_ratios, log_gain, promoted, candidates: card["candidates"].as_array().cloned().unwrap_or_default() };
     Ok((row, trow))
+}
+
+/// Attribution of rows built on a champion with a public origin (its own, or one it derives
+/// from), when the worker or the build could see its bytes (local view or attached kernel). The
+/// harness cannot prove the bytes went unused, so it attributes conservatively; the licence stays
+/// "own" and the chain is carried forward to every later derivation.
+fn derived_attribution(ws: &Ws, base: Option<&Value>) -> Option<Value> {
+    let b = base?;
+    let seen = b["ok"].as_bool() == Some(true) || b["local_view"].as_bool() == Some(true);
+    if !seen {
+        return None;
+    }
+    let rec = obj::bank_find(ws, b["task"].as_str()?, b["sha256"].as_str()?).ok()??;
+    let chain = obj::derived_chain(&rec);
+    if chain.is_empty() {
+        return None;
+    }
+    Some(json!({"derived_from": chain, "champion_sha": rec.sha256, "champion": rec.source.label()}))
 }
 
 fn commit(ws: &Ws, comp: &Comp, row: LedgerRow, meta: &ExpMeta, trow: Option<LedgerTaskRow>) -> Result<Committed> {
@@ -976,6 +1227,213 @@ esac
         r.path = z.to_string_lossy().into();
         obj::bank_add(ws, &r).unwrap();
         r
+    }
+
+    fn fake_ws(d: &Path) -> (Ws, Comp) {
+        let (ws, mut comp) = ws_with(&d.join("ws"));
+        std::fs::create_dir_all(obj::evaluator_dir(&ws)).unwrap();
+        std::fs::write(obj::evaluator_path(&ws), FAKE_EV).unwrap();
+        comp.objective.as_mut().unwrap().evaluator_sha = kernel::sha256_hex(FAKE_EV);
+        store::save_json(&ws.comp_json(), &comp).unwrap();
+        std::env::set_var("HK_OBJ_PY", "python3");
+        (ws, comp)
+    }
+
+    /// Local champion views: built from an existing local zip only, sha-checked by the tool,
+    /// `champion.json` without salts; a mismatching zip, the reference and a too-large artifact
+    /// give no view and a why; a cached view is not re-extracted; GC keeps running bases.
+    #[tokio::test]
+    async fn install_champion_views_copies_and_checks_sha() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, comp) = fake_ws(d.path());
+        let salts = obj::fresh_salts(&ws, 8, "t").unwrap();
+        let a1 = bank_local(&ws, d.path(), "a", "50");
+        obj::promote(&ws, &a1, "t").unwrap();
+        // b: the bank's sha differs from the local zip's bytes.
+        let mut b1 = bank_local(&ws, d.path(), "b", "500");
+        b1.sha256 = "f".repeat(64);
+        obj::bank_add(&ws, &b1).unwrap();
+        obj::promote(&ws, &b1, "t").unwrap();
+        let m = obj::install_champion_views(&ws, &comp).await.unwrap();
+        let dir = std::path::PathBuf::from(m["a"]["dir"].as_str().unwrap());
+        assert_eq!(dir, obj::champion_view_dir(&ws).join("a").join(obj::short(&a1.sha256)));
+        assert!(!dir.starts_with(ws.work_dir()), "outside work/");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "50");
+        let cj = std::fs::read_to_string(dir.join("champion.json")).unwrap();
+        let v: Value = serde_json::from_str(&cj).unwrap();
+        assert_eq!((v["sha256"].as_str(), v["files"].clone()), (Some(a1.sha256.as_str()), json!(["a.txt"])));
+        assert!(!cj.contains("salt"), "{cj}");
+        for s in &salts {
+            assert!(!cj.contains(&s.salt) && !cj.contains(&s.id));
+        }
+        assert!(m["b"]["dir"].is_null() && m["b"]["why"].as_str().unwrap().contains("does not match the bank"), "{}", m["b"]);
+        assert!(crate::events::read_all::<Event>(&ws).iter().any(|e| e.kind == "champion_view_mismatch"));
+        assert!(m["c"]["why"].as_str().unwrap().contains("reference is champion"));
+        // Cached per sha: the zip is not needed again, the files are not rewritten.
+        let t0 = std::fs::metadata(dir.join("a.txt")).unwrap().modified().unwrap();
+        std::fs::remove_file(&a1.path).unwrap();
+        let m = obj::install_champion_views(&ws, &comp).await.unwrap();
+        assert_eq!(m["a"]["dir"].as_str(), Some(dir.to_str().unwrap()));
+        assert_eq!(std::fs::metadata(dir.join("a.txt")).unwrap().modified().unwrap(), t0);
+        // Over the local cap: no view (the kernel path is unaffected).
+        let mut b2 = bank_local(&ws, d.path(), "b", "400");
+        b2.bytes = 200 * 1024 * 1024;
+        obj::bank_add(&ws, &b2).unwrap();
+        obj::promote(&ws, &b2, "t").unwrap();
+        // A new a champion while e0009 still runs on the old one: both views stay; once e0009
+        // is done the old one goes.
+        step::save_meta_pub(&ws, &ExpMeta { exp: "e0009".into(), obj: Some(ObjMeta { task: "a".into(), stage: "build".into(), champion_base: Some(json!({"task": "a", "sha256": a1.sha256})), ..Default::default() }), ..Default::default() }).unwrap();
+        let a2 = bank_local(&ws, d.path(), "a", "45");
+        obj::promote(&ws, &a2, "t").unwrap();
+        let m = obj::install_champion_views(&ws, &comp).await.unwrap();
+        assert!(m["b"]["why"].as_str().unwrap().contains("over the local view cap"), "{}", m["b"]);
+        assert!(dir.exists(), "the running experiment's base stays");
+        assert!(Path::new(m["a"]["dir"].as_str().unwrap()).join("a.txt").exists());
+        let mut e9 = step::load_meta(&ws, "e0009").unwrap();
+        e9.obj.as_mut().unwrap().stage = "done".into();
+        step::save_meta_pub(&ws, &e9).unwrap();
+        // install_sample puts the map into the shared local config.
+        let m = install_sample(&ws, &comp, "a").await.unwrap();
+        assert!(!dir.exists(), "GC'd");
+        let cfg: Value = store::load_json(&ws.sample_dir().join("hk_config.json")).unwrap();
+        assert_eq!(cfg["champions"]["a"]["dir"], m["a"]["dir"]);
+        assert_eq!(cfg["champions"]["a"]["info"]["sha256"], json!(a2.sha256));
+        assert_eq!(objective_readonly(&ws), vec![obj::champion_view_dir(&ws)], "the data mirror does not exist here");
+    }
+
+    /// The brief's CHAMPION block, from champion_access: exposable (local and kernel), kernel
+    /// only (no local copy), and not exposable.
+    #[test]
+    fn brief_mentions_champion_path() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, comp) = fake_ws(d.path());
+        let mut a = bank_local(&ws, d.path(), "a", "50");
+        a.path = "kaggle:u/hk-gq-e0001-build:hk_artifacts/a-c0.zip".into();
+        a.source.cand = Some("c0".into());
+        obj::bank_add(&ws, &a).unwrap();
+        obj::promote(&ws, &a, "t").unwrap();
+        let b = champion_block(&ws, &comp, "a").unwrap();
+        assert!(b.contains("CHAMPION (`a`)") && b.contains("in the build kernel: locally unavailable (no local copy") && b.contains("available inside `build()`"), "{b}");
+        let p = obj::artifact_store(&ws, "a", &a.sha256);
+        paths::ensure_dir(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "z").unwrap();
+        let b = champion_block(&ws, &comp, "a").unwrap();
+        assert!(b.contains("`hk.champion_path(\"a\")` locally and in the build kernel") && b.contains("`e0001/solution.py`") && b.contains("recorded as no change"), "{b}");
+        let mut pb = crate::objective::tests::rec("b", &"9".repeat(64), 10.0, Some(10.0), "public");
+        pb.source = TaskSource { kind: "public".into(), public_ref: Some("alice/sota".into()), ..Default::default() };
+        pb.licence = "MIT".into();
+        obj::bank_add(&ws, &pb).unwrap();
+        obj::promote(&ws, &pb, "t").unwrap();
+        assert_eq!(champion_block(&ws, &comp, "b").unwrap(), "CHAMPION bytes not available: licence MIT: bytes not exposed.");
+        let brief = objective_brief(&ws, &comp, "e0002", "shorter a", "a", None).unwrap();
+        assert!(brief.contains("hk.champion_path(\"a\")") && brief.contains("PARENT: none (start from the champion above if available"), "{brief}");
+    }
+
+    /// A build whose every candidate is already banked: no verify kernel, a scored no-change row
+    /// (no worker session to resume); mixed builds verify only the new candidates. A failed
+    /// champion resolution is logged for champion_access.
+    #[tokio::test]
+    async fn collect_build_known_sha_is_no_change() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, comp) = fake_ws(d.path());
+        let a1 = bank_local(&ws, d.path(), "a", "50");
+        obj::promote(&ws, &a1, "t").unwrap();
+        let a0 = bank_local(&ws, d.path(), "a", "60"); // banked, not champion
+        let zip = d.path().join("a-50.zip");
+        let zb = std::fs::read(&zip).unwrap();
+        let new_zip = d.path().join("a-new.zip");
+        py_zip(&new_zip, "a.txt", "41");
+        let nb = std::fs::read(&new_zip).unwrap();
+        let cand = |c: &str, sha: &str, z: &[u8]| json!({"cand": c, "task": "a", "sha256": sha, "zip": format!("a-{c}.zip"), "zip_sha256": store::sha256_hex(z), "zip_bytes": z.len(), "files": ["a.txt"], "bytes": 2});
+        let res = |exp: &str, used: Value| json!({"exp": exp, "mode": "build", "ok": true, "error": null, "holdout_score": null, "pred_hash": "p", "n_holdout": null, "n_test": null, "runtime_s": 3.0, "kit_sha": "k", "champion_used": used});
+        // e0001: c0 = the champion, c1 = another banked artifact.
+        let man1 = d.path().join("man1.json");
+        std::fs::write(&man1, json!({"exp": "e0001", "kind": "build", "candidates": [cand("c0", &a1.sha256, &zb), cand("c1", &a0.sha256, &zb)]}).to_string()).unwrap();
+        fake_kernel(d.path(), "hk-gq-e0001-build", "COMPLETE", Some(&res("e0001", json!({"task": "a", "sha256": a1.sha256, "ok": false, "why": "public output changed: no a artifact"}))), &[("hk_artifacts/manifest.json", &man1)]);
+        // e0002: c0 = the champion, c1 = new bytes.
+        let man2 = d.path().join("man2.json");
+        let new_sha = task_sha("a.txt", "41");
+        std::fs::write(&man2, json!({"exp": "e0002", "kind": "build", "candidates": [cand("c0", &a1.sha256, &zb), cand("c1", &new_sha, &nb)]}).to_string()).unwrap();
+        fake_kernel(d.path(), "hk-gq-e0002-build", "COMPLETE", Some(&res("e0002", json!({"task": "a", "sha256": a1.sha256, "ok": true, "why": null}))), &[("hk_artifacts/manifest.json", &man2)]);
+        let kg = test_kaggle(d.path());
+        for exp in ["e0001", "e0002"] {
+            std::fs::create_dir_all(ws.exp_dir(exp)).unwrap();
+            let kref = format!("u/hk-gq-{exp}-build");
+            let base = json!({"task": "a", "sha256": a1.sha256, "label": "e0001:c0", "kernel_ref": "u/hk-gq-e0000-build", "ok": null, "local_view": false});
+            step::save_meta_pub(&ws, &ExpMeta { exp: exp.into(), idea: "copy".into(), obj: Some(ObjMeta { task: "a".into(), stage: "build".into(), build_kref: Some(kref.clone()), champion_base: Some(base), ..Default::default() }), ..Default::default() }).unwrap();
+            append_pending(&ws, exp, "build", &kref, None, PendingStatus::Pending, None, None).unwrap();
+        }
+        let c = drive(&ws, &comp, &kg, "e0001", false).await.unwrap().expect("committed without a verify kernel");
+        assert_eq!(c.row.status, ExpStatus::Scored);
+        assert!(!c.row.champion && !c.row.banked, "{:?}", c.row);
+        let overall = obj::overall(&ws, &comp).unwrap().0;
+        assert!((c.row.holdout.unwrap() - overall).abs() < 1e-12);
+        let card: Value = store::load_json(&ws.cards_dir().join("e0001.json")).unwrap();
+        assert_eq!(card["no_change"], json!(true));
+        assert_eq!(card["known"].as_array().unwrap().len(), 2);
+        assert_eq!(card["champion_base"]["ok"], json!(false));
+        assert!(!d.path().join("fx/pushes").exists(), "no verify kernel");
+        assert!(crate::events::read_all::<Event>(&ws).iter().any(|e| e.kind == "build_no_change"));
+        let log: Vec<Value> = store::read_jsonl(&obj::champion_access_log(&ws)).unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(log[0]["why"].as_str().unwrap().contains("public output changed"));
+        // Mixed: only the new candidate goes to verification.
+        assert!(drive(&ws, &comp, &kg, "e0002", false).await.unwrap().is_none());
+        let m = step::load_meta(&ws, "e0002").unwrap().obj.unwrap();
+        assert_eq!(m.stage, "verify");
+        assert_eq!(m.candidates.iter().map(|c| c.cand.as_str()).collect::<Vec<_>>(), vec!["c1"]);
+        assert_eq!(m.known.iter().map(|c| c.cand.as_str()).collect::<Vec<_>>(), vec!["c0"]);
+        assert_eq!(m.champion_base.unwrap()["ok"], json!(true));
+        assert_eq!(std::fs::read_to_string(d.path().join("fx/pushes")).unwrap().trim(), "hk-gq-e0002-verify");
+        let meta: Value = store::load_json(&d.path().join("fx/meta-hk-gq-e0002-verify.json")).unwrap();
+        assert_eq!(meta["kernel_sources"], json!(["u/hk-gq-e0002-build"]));
+        assert_eq!(store::read_jsonl::<Value>(&obj::champion_access_log(&ws)).unwrap().len(), 1, "an ok resolution logs nothing");
+    }
+
+    /// Rows built on a champion with a public origin carry `derived_from` (licence stays own);
+    /// a later build on such a row carries the chain forward. A build that saw no champion
+    /// bytes gets no attribution.
+    #[tokio::test]
+    async fn finish_attributes_derived_rows() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, comp) = fake_ws(d.path());
+        let kg = test_kaggle(d.path());
+        let mut p = crate::objective::tests::rec("a", &"p".repeat(64), 50.0, Some(50.0), "public");
+        p.source = TaskSource { kind: "public".into(), public_ref: Some("alice/sota".into()), ..Default::default() };
+        p.licence = obj::DEFAULT_LICENCE.into();
+        p.attribution = Some(json!({"ref": "alice/sota", "licence": obj::DEFAULT_LICENCE, "author": "Alice", "code_snapshot": "/h/x"}));
+        obj::bank_add(&ws, &p).unwrap();
+        obj::promote(&ws, &p, "t").unwrap();
+        let run = |exp: &'static str, base: Value, sha: String, cost: f64| {
+            let ws = ws.clone();
+            let comp = comp.clone();
+            let kg = &kg;
+            async move {
+                std::fs::create_dir_all(ws.exp_dir(exp)).unwrap();
+                let c = BuildCand { cand: "c0".into(), task: "a".into(), sha256: sha.clone(), zip: "a-c0.zip".into(), zip_sha256: "z".into(), ..Default::default() };
+                step::save_meta_pub(&ws, &ExpMeta { exp: exp.into(), idea: "i".into(), obj: Some(ObjMeta { task: "a".into(), stage: "verify".into(), build_kref: Some(format!("u/hk-gq-{exp}-build")), candidates: vec![c], champion_base: Some(base), ..Default::default() }), ..Default::default() }).unwrap();
+                let doc = VerifyDoc { ok: true, results: vec![crate::objective::tests::audited("a", &sha, cost, cost, 8, 0.0)], data_sha: Some("d1".into()), done: true, ..Default::default() };
+                store::save_json(&ws.jobs_dir().join(exp).join("verify_kaggle.json"), &doc).unwrap();
+                drive(&ws, &comp, kg, exp, false).await.unwrap().expect("committed");
+                obj::bank_find(&ws, "a", &sha).unwrap().unwrap()
+            }
+        };
+        let r1 = run("e0001", json!({"task": "a", "sha256": p.sha256, "public": true, "ok": true, "kernel_ref": "alice/sota"}), "1".repeat(64), 40.0).await;
+        assert_eq!(r1.licence, "own");
+        let a = r1.attribution.clone().unwrap();
+        assert_eq!(a["champion_sha"], json!(p.sha256));
+        assert_eq!(a["derived_from"][0]["ref"], json!("alice/sota"));
+        assert!(a["derived_from"][0].get("code_snapshot").is_none());
+        assert_eq!(obj::champion(&ws, "a").unwrap().unwrap().sha256, r1.sha256, "promoted");
+        // Built on the derived row (seen through the local view only): the chain is carried.
+        let r2 = run("e0002", json!({"task": "a", "sha256": r1.sha256, "ok": false, "local_view": true}), "2".repeat(64), 30.0).await;
+        assert_eq!(r2.attribution.unwrap()["derived_from"][0]["author"], json!("Alice"));
+        // Built on an own, underived champion, or without seeing the bytes: no attribution.
+        let r3 = run("e0003", json!({"task": "a", "sha256": p.sha256, "ok": false, "local_view": false}), "3".repeat(64), 20.0).await;
+        assert!(r3.attribution.is_none());
+        let card: Value = store::load_json(&ws.cards_dir().join("e0002.json")).unwrap();
+        assert_eq!(card["champion_base"]["built_on"], json!(obj::short(&r1.sha256)));
+        assert!(card["champion_base"]["now"].is_string(), "the champion moved since: {card}");
     }
 
     /// Desktop zip assembly with the evaluator's file rules, and one-task-delta probes against

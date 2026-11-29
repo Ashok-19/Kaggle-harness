@@ -1257,6 +1257,37 @@ mod tests {
         assert_eq!(env["BASH_MAX_TIMEOUT_MS"], json!("300000"));
     }
 
+    /// The champion views (docs/champion-access.md) are bound read-only next to the data
+    /// mirror: readable, never editable; the rest of the workspace stays hidden.
+    #[test]
+    fn worker_spec_readonly_champion_view() {
+        let d = tempfile::tempdir().unwrap();
+        let h = d.path().join("hkhome");
+        let ws = h.join("comps/gq");
+        let (w, data, view) = (ws.join("work"), ws.join("data/comp"), ws.join("champion_view"));
+        for p in [w.clone(), data.clone(), view.join("a/0123456789ab"), ws.join("artifacts/a"), ws.join("secrets")] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let mut s = spec(&["Bash", "Read"], &[]);
+        s.hidden = vec![h.clone()];
+        s.writable = vec![w.clone()];
+        s.cwd = w.clone();
+        s.readonly = vec![data.clone(), view.clone()];
+        let roots = deny_roots(&s);
+        assert!(!roots.iter().any(|r| r.starts_with(&view) || view.starts_with(r)), "{roots:?}");
+        assert!(roots.contains(&ws.join("artifacts")) && roots.contains(&ws.join("secrets")), "{roots:?}");
+        let deny = settings_json(&s)["permissions"]["deny"].to_string();
+        assert!(!deny.contains(&format!("Read(/{}", view.display())), "{deny}");
+        for tool in ["Edit", "Write"] {
+            assert!(deny.contains(&format!("{tool}(/{}/**)", view.display())), "{tool}: {deny}");
+            assert!(deny.contains(&format!("{tool}(/{})", view.display())), "{tool}: {deny}");
+        }
+        let (_, args) = build_command(&s, "sid");
+        let v = view.to_string_lossy().to_string();
+        assert!(args.windows(3).any(|a| a[0] == "--ro-bind" && a[1] == v && a[2] == v), "{args:?}");
+        assert!(!args.windows(2).any(|a| a[0] == "--bind" && a[1] == v), "never writable");
+    }
+
     #[test]
     fn deny_rules_carve_out_work_dir() {
         let d = tempfile::tempdir().unwrap();

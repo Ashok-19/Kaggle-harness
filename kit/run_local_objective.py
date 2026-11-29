@@ -8,6 +8,8 @@ the competition data at hk_config.json's comp_dir (read-only; sample_submission/
 the local mirror, so dqi's reference artifact is unavailable locally). Every candidate build()
 wrote (out_dir itself, or out_dir/c0..c2) is checked; tasks it did not build are scored from the
 reference costs (or the champion's, when the harness put them in hk_config.json's "fallback").
+A candidate byte-identical to the task champion (hk.champion_info) gets a warning: it is recorded
+as no change, not verified.
 Costs are under the competition's score salt only (the harness's audit salts are never available
 here). Local is light: the check is smoke-only with 1 verifier worker. Full shots (many minutes
 per task) run in the harness's Kaggle verify kernel after `experiment_submit`.
@@ -97,6 +99,11 @@ def main():
         built = [t for t in ev.TASKS if ev.task_artifacts(root, t) and t in tasks]
         if not built:
             continue
+        for t in built:
+            want = (hk.champion_info(t) or {}).get("sha256")
+            if want and ev.sha_files(root, ev.task_artifacts(root, t)) == want:
+                print("WARNING: candidate %s's %s files are byte-identical to the champion (%s): the harness records"
+                      " this as no change and verifies nothing. Change the circuit before submitting." % (cand, t, want[:12]))
         t1 = time.time()
         r = ev.evaluate(root, built, mode=mode, fallback=fb, comp_dir=hk.COMP_DIR,
                         salts=[salt] if salt else None, workers=a.workers)

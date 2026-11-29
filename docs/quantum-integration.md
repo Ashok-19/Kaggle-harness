@@ -27,7 +27,7 @@ An experiment is one task and one generator. `build(out_dir)` is either a constr
 
 1. **Build kernel** (agent code only, no evaluator):
    - Per-experiment slug: `hk-<slug>-<exp>-build`. A slug that is never pushed again keeps serving its output.
-   - A continuation experiment attaches an earlier build's output with `kernel_sources` (only our own kernels are allowed).
+   - The only kernel source is the task champion's ([champion-access.md](champion-access.md)): our own `hk-<slug>-eNNNN-build` kernel, or the champion's original public notebook (never an ingest, verify or re-verify kernel, whose scripts hold audit salts). `kjobs::check_build_sources` enforces this at push. The build cell finds the bytes by the bank sha, copies them to a private read-only dir, and the child gets only `hk.champion_path(task)` and `hk.champion_info(task)`. A failed resolution never fails the build; it is recorded as `champion_used`.
    - The docker image is pinned to the metric's digest.
    - Timeout: up to the session limit; the build checkpoints using `hk.time_left()`.
 2. **Verify job** (harness code only, on the downloaded artifacts; their sha256 is checked against the manifest):
@@ -44,6 +44,10 @@ An experiment is one task and one generator. `build(out_dir)` is either a constr
    - for dqi, the gain is larger than the spread observed across salts.
 
    Every verified artifact is banked, promoted or not.
+
+   A build whose every candidate is already banked (the same sha, e.g. the champion copied unchanged) spends no verify kernel: the first time the worker is resumed with that news; otherwise the experiment is committed as scored with `no_change: true`. Mixed builds verify only the new candidates. Rows built on a champion with a public origin keep licence `own` and carry `attribution.derived_from`.
+
+**What workers see.** Locally (the jail): `work/` (writable), the slim data mirror `data/comp/` and the champion views `champion_view/<task>/<sha12>/` (both read-only binds: Read allowed, Edit/Write denied). A view holds the champion's task files and a `champion.json` (sha, costs, source, licence, attribution, files; never salts); `work/_sample/hk_config.json` → `champions` maps each task to its view or to the reason it has none, which `hk.champion_path` raises. Views are built only from local zips that already exist (never downloaded), sha-checked, at most `limits.local.artifact_mb` extracted per task (gq's dqi, 589 MB extracted, is kernel-only) and 300 MB together. In the build kernel: the competition data and the champion's bytes, as above. Never: the bank, `artifacts/`, salts, the evaluator copy outside `_sample/`, other kernels' outputs.
 
 **Lanes and concurrency.** There are N build lanes and `verify_lanes` (default 2) verify lanes shared by verify, ingest and re-verify kernels, so verifications never wait behind long searches. The session governor bounds the total (2 build + 2 verify ≤ 4 CPU sessions). Kaggle's binding limits are concurrent sessions and the 12 h session cap; CPU time is not.
 

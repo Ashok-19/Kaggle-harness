@@ -162,6 +162,8 @@ Full details in [adaptive-compute.md](adaptive-compute.md); architecture in [arc
 
 **Local is light.** Heavy CPU work (exact-objective verify, ingest, re-verify) always runs in Kaggle CPU kernels; `run_tool` refuses `verify`, `extract` and `train` before spawning. Local helpers have per-class budgets (wall-clock, CPU-seconds, 1 core, RAM) enforced by a helper scope and `prlimit`; worker Bash commands stop after 5 min, a run's tools after 600 CPU-seconds. Downloads pass one gate: per-kind caps, free disk ≥ max(10 GB, 10 %), the harness home ≤ 5 GB, and `prlimit --fsize` on the kaggle CLI.
 
+**What exact-objective workers see.** `work/` (writable), plus two read-only binds: the slim data mirror and the champion views (`<ws>/champion_view/<task>/<sha12>/`, [champion-access.md](champion-access.md)). Read-only binds are readable (Read is not denied) and never editable (Edit/Write denied, bwrap `--ro-bind`). One resolver, `objective::champion_access`, decides what is exposed (verified rows under an exposable licence; public bytes never under an ideas-only policy) for the view, the build kernel and the brief.
+
 **The whole harness has one share.** All scopes run in `hk.slice`; the active profile ("4 cores, 4 GB, GPU on" by default) caps the slice's total. Each scope keeps the profile as its own cap.
 
 **Adaptive.** While local work runs, the controller samples the user's own pressure every 2 s and parks when idle:

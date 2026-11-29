@@ -699,9 +699,15 @@ pub fn kernel_slug(ws: &Ws, what: &str) -> String {
 
 /// A harness-owned objective kernel spec: pinned docker image, CPU, no internet.
 pub fn harness_spec(ws: &Ws, comp: &Comp, kg: &Kaggle, what: &str, code: String, kernel_sources: Vec<String>, public: &[String]) -> Result<JobSpec> {
+    let spec = spec_of(ws, comp, what, code, kernel_sources)?;
+    kjobs::check_sources_harness(&spec, &comp.competition, &comp.allowed_sources, kg.username(), &ws.slug, public)?;
+    Ok(spec)
+}
+
+fn spec_of(ws: &Ws, comp: &Comp, what: &str, code: String, kernel_sources: Vec<String>) -> Result<JobSpec> {
     let o = cfg(comp)?;
     let slug = kernel_slug(ws, what);
-    let spec = JobSpec {
+    Ok(JobSpec {
         slug: slug.clone(),
         title: slug,
         code,
@@ -711,9 +717,7 @@ pub fn harness_spec(ws: &Ws, comp: &Comp, kg: &Kaggle, what: &str, code: String,
         accel: Accel::Cpu,
         internet: false,
         docker_image: o.docker_image.clone(),
-    };
-    kjobs::check_sources_harness(&spec, &comp.competition, &comp.allowed_sources, kg.username(), &ws.slug, public)?;
-    Ok(spec)
+    })
 }
 
 /// Config of a Kaggle verify kernel for build candidates of `exp` (dqi and other Kaggle tasks).
@@ -746,6 +750,421 @@ pub fn doc_from_result(res: &crate::kernel::HkResult) -> (VerifyDoc, Option<Valu
         VerifyDoc { ok: res.ok, results, data_sha: res.data_sha.clone(), error: res.error.clone(), seconds: res.runtime_s, reference_smoke, done: true },
         public,
     )
+}
+
+// ---------------------------------------------------------------- champion access (docs/champion-access.md)
+
+/// Licences under which a champion's bytes may be shown to workers and build kernels (the
+/// row's own licence and that of every origin it derives from).
+pub const EXPOSABLE_LICENCES: &[&str] = &["own", DEFAULT_LICENCE];
+/// All local champion views together (per view: `limits.local.artifact_mb`).
+const CHAMPION_VIEWS_TOTAL_MB: u64 = 300;
+const MB: u64 = 1024 * 1024;
+
+/// Where a build kernel finds the champion's bytes: our own build kernel's
+/// `hk_artifacts/<zip>`, or a public notebook's output searched by sha (`@extract`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ChampionAttach {
+    pub task: String,
+    pub sha256: String,
+    pub owner: String,
+    pub slug: String,
+    /// `hk_artifacts/<zip>` or "@extract".
+    pub file: String,
+    pub public: bool,
+    /// The experiment whose build output holds the zip (own builds; the manifest's `exp`).
+    #[serde(default)]
+    pub exp: Option<String>,
+    /// `champion_info_public`: all the build child learns besides the files.
+    #[serde(default)]
+    pub info: Value,
+}
+
+impl ChampionAttach {
+    pub fn kref(&self) -> String {
+        format!("{}/{}", self.owner, self.slug)
+    }
+}
+
+/// An exposable task champion: its bank row, a local zip for the read-only view (or why not),
+/// and the kernel attachment for build kernels (or why not).
+#[derive(Clone, Debug)]
+pub struct ChampionAccess {
+    pub rec: TaskBankRec,
+    pub local_zip: Option<PathBuf>,
+    pub attach: Option<ChampionAttach>,
+    pub why_local: Option<String>,
+    pub why_kernel: Option<String>,
+}
+
+/// `<ws>/champion_view/<task>/<sha12>/`: harness-owned, bound read-only into workers.
+pub fn champion_view_dir(ws: &Ws) -> PathBuf {
+    ws.root.join("champion_view")
+}
+
+/// Failed champion resolutions in build kernels (`{ts, task, sha256, exp, kernel_ref, why}`).
+pub fn champion_access_log(ws: &Ws) -> PathBuf {
+    ws.root.join("champion_access.jsonl")
+}
+
+/// Drop harness-side paths (code snapshots) from an attribution, at any depth.
+fn clean_attr(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| k.as_str() != "code_snapshot").map(|(k, v)| (k.clone(), clean_attr(v))).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(clean_attr).collect()),
+        x => x.clone(),
+    }
+}
+
+/// The public origins a bank row's bytes derive from: its own public source, then its
+/// `attribution.derived_from` chain (so a writeup always reaches the public origin).
+pub fn derived_chain(rec: &TaskBankRec) -> Vec<Value> {
+    let mut v = vec![];
+    if rec.source.kind == "public" {
+        let mut a = rec.attribution.as_ref().map(clean_attr).unwrap_or_else(|| json!({}));
+        if let Some(o) = a.as_object_mut() {
+            o.remove("derived_from");
+            o.entry("ref").or_insert(json!(rec.source.public_ref));
+            o.entry("licence").or_insert(json!(rec.licence));
+        }
+        v.push(a);
+    }
+    if let Some(df) = rec.attribution.as_ref().and_then(|a| a.get("derived_from")).and_then(Value::as_array) {
+        v.extend(df.iter().map(clean_attr));
+    }
+    v
+}
+
+/// What a worker or a build child may know about a champion: costs, source, licence,
+/// attribution, files and where its source code is. Never a salt, a salt id or a harness path.
+pub fn champion_info_public(ws: &Ws, rec: &TaskBankRec) -> Value {
+    let (solution, matches, files) = match rec.source.kind.as_str() {
+        "exp" => {
+            let exp = rec.source.exp.clone().unwrap_or_default();
+            let ob = crate::step::load_meta(ws, &exp).ok().and_then(|m| m.obj);
+            let now_sha = std::fs::read(ws.exp_dir(&exp).join("solution.py")).ok().map(|b| store::sha256_hex(&b));
+            let built = ob.as_ref().and_then(|o| o.solution_sha.clone());
+            let matches = match (now_sha, built) {
+                (Some(a), Some(b)) => Some(a == b),
+                _ => None,
+            };
+            let files = ob.and_then(|o| o.candidates.into_iter().chain(o.known).find(|c| c.task == rec.task && c.sha256 == rec.sha256).map(|c| c.files));
+            (json!(format!("{exp}/solution.py")), json!(matches), json!(files))
+        }
+        "public" => (json!(format!("kaggle_read {{\"kind\": \"kernel\", \"ref\": \"{}\"}}", rec.source.public_ref.clone().unwrap_or_default())), Value::Null, Value::Null),
+        _ => (Value::Null, Value::Null, Value::Null),
+    };
+    json!({"task": rec.task, "sha256": rec.sha256, "cost_score": rec.cost_score, "cost_audit_worst": rec.cost_audit_worst,
+        "source": rec.source.label(), "kind": rec.source.kind, "public_ref": rec.source.public_ref, "licence": rec.licence,
+        "derived_from": derived_chain(rec), "files": files, "bytes": rec.bytes,
+        "solution": solution, "solution_matches_build": matches})
+}
+
+/// `<owner>/hk-<slug>-eNNNN-build`: one of our build kernels (their scripts hold no secret).
+fn is_build_kref(ws: &Ws, kref: &str) -> bool {
+    regex::Regex::new(&format!(r"^[^/]+/hk-{}-e\d{{4,}}-build$", regex::escape(&ws.slug))).map(|r| r.is_match(kref)).unwrap_or(false)
+}
+
+/// The latest failed build-kernel resolution of these bytes since the bank row was written.
+fn attach_failure(ws: &Ws, rec: &TaskBankRec) -> Option<String> {
+    let rows: Vec<Value> = store::read_jsonl(&champion_access_log(ws)).ok()?;
+    // "not attached" is Kaggle's side (no mount): not evidence that the bytes are gone.
+    let f = rows.iter().rev().find(|r| r["task"].as_str() == Some(rec.task.as_str()) && r["sha256"].as_str() == Some(rec.sha256.as_str()) && !r["why"].as_str().unwrap_or("").contains("not attached"))?;
+    let ts: DateTime<Utc> = serde_json::from_value(f["ts"].clone()).ok()?;
+    (ts > rec.ts).then(|| format!("a build at {} could not resolve these bytes ({}); not attached until a re-verify or ingest re-homes the row", ts.format("%Y-%m-%d %H:%M"), f["why"].as_str().unwrap_or("?")))
+}
+
+fn champion_attach(ws: &Ws, rec: &TaskBankRec) -> (Option<ChampionAttach>, Option<String>) {
+    if rec.local_only {
+        return (None, Some("held only locally: no Kaggle kernel serves these bytes".into()));
+    }
+    if let Some(why) = attach_failure(ws, rec) {
+        return (None, Some(why));
+    }
+    let info = champion_info_public(ws, rec);
+    match rec.source.kind.as_str() {
+        // Wherever the bank keeps a public row (an ingest kernel of ours holds audit salts in its
+        // script), the build attaches the original public notebook and finds the bytes by sha.
+        "public" => match rec.source.public_ref.as_deref().and_then(|p| p.split_once('/')) {
+            Some((owner, slug)) => (Some(ChampionAttach { task: rec.task.clone(), sha256: rec.sha256.clone(), owner: owner.into(), slug: slug.into(), file: "@extract".into(), public: true, exp: None, info }), None),
+            None => (None, Some("public row without a public notebook ref".into())),
+        },
+        "exp" => {
+            let path = if rec.path.starts_with("kaggle:") { Some(rec.path.clone()) } else { kaggle_origin(ws, rec) };
+            let Some((kref, file)) = path.as_deref().and_then(|p| p.strip_prefix("kaggle:")).and_then(|p| p.rsplit_once(':')) else {
+                return (None, Some("no Kaggle kernel holds these bytes".into()));
+            };
+            if !is_build_kref(ws, kref) || !file.starts_with("hk_artifacts/") || file.contains("..") {
+                return (None, Some(format!("held in {kref}, which is not one of our build kernels")));
+            }
+            let (owner, slug) = kref.split_once('/').unwrap_or(("", kref));
+            (Some(ChampionAttach { task: rec.task.clone(), sha256: rec.sha256.clone(), owner: owner.into(), slug: slug.into(), file: file.into(), public: false, exp: rec.source.exp.clone(), info }), None)
+        }
+        k => (None, Some(format!("{k} rows are not attachable"))),
+    }
+}
+
+/// The one place that decides whether a task champion's bytes may be exposed (local view, build
+/// kernel, brief) and where they are. `Err(why)` = not exposable. Never downloads anything.
+pub fn champion_access(ws: &Ws, comp: &Comp, task: &str) -> Result<std::result::Result<ChampionAccess, String>> {
+    let Some(rec) = champion(ws, task)? else {
+        return Ok(Err(format!("the reference is champion: hk.comp_path('sample_submission', ...) (task {task})")));
+    };
+    if rec.status != TaskBankStatus::Verified {
+        return Ok(Err(format!("the champion {} is void until re-verified (data drift)", short(&rec.sha256))));
+    }
+    if !EXPOSABLE_LICENCES.contains(&rec.licence.as_str()) {
+        return Ok(Err(format!("licence {}: bytes not exposed", rec.licence)));
+    }
+    let chain = derived_chain(&rec);
+    for a in &chain {
+        if let Some(l) = a.get("licence").and_then(Value::as_str) {
+            if !EXPOSABLE_LICENCES.contains(&l) {
+                return Ok(Err(format!("derived from {} under licence {l}: bytes not exposed", a.get("ref").and_then(Value::as_str).unwrap_or("a public source"))));
+            }
+        }
+    }
+    if !chain.is_empty() && crate::provenance::ideas_only(comp) {
+        return Ok(Err("the public code policy is ideas-only: public bytes are not exposed".into()));
+    }
+    let cap_mb = crate::limits::load().map(|c| c.local.artifact_mb).unwrap_or(100);
+    let stored = artifact_store(ws, task, &rec.sha256);
+    let local = if stored.is_file() {
+        Some(stored)
+    } else if !rec.path.starts_with("kaggle:") && Path::new(&rec.path).is_file() {
+        Some(PathBuf::from(&rec.path))
+    } else {
+        None
+    };
+    // The bank's `bytes` is the zip size for ingested rows; the cap is on the extracted bytes
+    // (gq's dqi: a 76 MB zip of 617 MB), read from the zip's central directory.
+    let extracted = local.as_deref().and_then(zip_uncompressed_size).unwrap_or(rec.bytes);
+    let (local_zip, why_local) = if rec.bytes.max(extracted) > cap_mb * MB {
+        (None, Some(format!("{} MB extracted is over the local view cap of {cap_mb} MB", rec.bytes.max(extracted) / MB)))
+    } else if local.is_none() {
+        (None, Some("no local copy (the bytes are kept on Kaggle; nothing is downloaded for a view)".into()))
+    } else {
+        (local, None)
+    };
+    let (attach, why_kernel) = champion_attach(ws, &rec);
+    Ok(Ok(ChampionAccess { rec, local_zip, attach, why_local, why_kernel }))
+}
+
+/// Sum of the uncompressed sizes in a zip's central directory (zip64 included), without
+/// extracting anything. None if it is not a readable zip.
+pub fn zip_uncompressed_size(p: &Path) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(p).ok()?;
+    let len = f.metadata().ok()?.len();
+    let tail_len = len.min(22 + 65535 + 20);
+    f.seek(SeekFrom::Start(len - tail_len)).ok()?;
+    let mut tail = vec![0u8; tail_len as usize];
+    f.read_exact(&mut tail).ok()?;
+    let u16le = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as u64;
+    let u32le = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as u64;
+    let u64le = |b: &[u8], i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+    let e = (0..=tail.len().checked_sub(22)?).rev().find(|&i| tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06])?;
+    let (mut count, mut cd_size, mut cd_off) = (u16le(&tail, e + 10), u32le(&tail, e + 12), u32le(&tail, e + 16));
+    if (count == 0xFFFF || cd_off == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF) && e >= 20 && tail[e - 20..e - 16] == [0x50, 0x4b, 0x06, 0x07] {
+        let z64 = u64le(&tail, e - 12);
+        let mut r = [0u8; 56];
+        f.seek(SeekFrom::Start(z64)).ok()?;
+        f.read_exact(&mut r).ok()?;
+        if r[..4] != [0x50, 0x4b, 0x06, 0x06] {
+            return None;
+        }
+        (count, cd_size, cd_off) = (u64le(&r, 32), u64le(&r, 40), u64le(&r, 48));
+    }
+    if cd_size > 64 * MB || cd_off + cd_size > len {
+        return None;
+    }
+    let mut cd = vec![0u8; cd_size as usize];
+    f.seek(SeekFrom::Start(cd_off)).ok()?;
+    f.read_exact(&mut cd).ok()?;
+    let (mut i, mut total) = (0usize, 0u64);
+    for _ in 0..count {
+        if i + 46 > cd.len() || cd[i..i + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            return None;
+        }
+        let (n, x, c) = (u16le(&cd, i + 28) as usize, u16le(&cd, i + 30) as usize, u16le(&cd, i + 32) as usize);
+        let mut size = u32le(&cd, i + 24);
+        if size == 0xFFFF_FFFF {
+            // zip64 extra field (id 1): the uncompressed size comes first.
+            let (mut j, end) = (i + 46 + n, (i + 46 + n + x).min(cd.len()));
+            size = u64::MAX;
+            while j + 4 <= end {
+                let (id, l) = (u16le(&cd, j), u16le(&cd, j + 2) as usize);
+                if id == 1 && j + 12 <= end {
+                    size = u64le(&cd, j + 4);
+                    break;
+                }
+                j += 4 + l;
+            }
+        }
+        total = total.saturating_add(size);
+        i += 46 + n + x + c;
+    }
+    Some(total)
+}
+
+/// Champion shas of experiments still running (their views survive GC).
+fn in_flight_bases(ws: &Ws) -> Vec<(String, String)> {
+    let mut v = vec![];
+    for e in std::fs::read_dir(ws.jobs_dir()).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.starts_with('e') || !e.path().join("meta.json").exists() {
+            continue;
+        }
+        let Some(ob) = crate::step::load_meta(ws, &name).ok().and_then(|m| m.obj) else { continue };
+        if !matches!(ob.stage.as_str(), "worker" | "build" | "verify") {
+            continue;
+        }
+        if let Some(b) = &ob.champion_base {
+            if let (Some(t), Some(s)) = (b["task"].as_str(), b["sha256"].as_str()) {
+                v.push((t.to_string(), s.to_string()));
+            }
+        }
+    }
+    v
+}
+
+/// Unpack one view (sha-checked by the tool) into a temp dir, then rename it into place.
+async fn build_view(ws: &Ws, comp: &Comp, acc: &ChampionAccess, zip: &Path, dest: &Path, max_bytes: u64, info: &Value) -> std::result::Result<Value, String> {
+    let rec = &acc.rec;
+    let parent = dest.parent().ok_or("no parent")?;
+    paths::ensure_dir(parent).map_err(|e| format!("{e:#}"))?;
+    let nonce = format!("{}-{}", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap_or(0));
+    let tmp = parent.join(format!(".{}.tmp-{nonce}", short(&rec.sha256)));
+    let args: Vec<String> = vec!["unpack".into(), zip.to_string_lossy().into(), rec.task.clone(), tmp.to_string_lossy().into(), format!("--max-bytes={max_bytes}")];
+    let r = run_tool(ws, comp, &args).await;
+    let fail = |why: String| {
+        let _ = std::fs::remove_dir_all(&tmp);
+        Err(why)
+    };
+    let (ok, text) = match r {
+        Ok(x) => x,
+        Err(e) => return fail(format!("the local view could not be built: {e:#}")),
+    };
+    let got: Option<Value> = text.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok()).filter(|v| v.get("sha256").is_some());
+    let Some(got) = got.filter(|_| ok) else {
+        return fail(format!("the local view could not be built: {}", store::tail(&text, 300)));
+    };
+    if got["sha256"].as_str() != Some(rec.sha256.as_str()) {
+        let _ = ops::event(ws, "champion_view_mismatch", json!({"task": rec.task, "want": rec.sha256, "got": got["sha256"], "zip": zip}));
+        return fail("local copy does not match the bank".into());
+    }
+    let mut v = info.clone();
+    v["files"] = got["files"].clone();
+    v["bytes"] = got["bytes"].clone();
+    if let Err(e) = store::save_json(&tmp.join("champion.json"), &v) {
+        return fail(format!("{e:#}"));
+    }
+    if dest.exists() {
+        // Another worker start built the same view meanwhile.
+        let _ = std::fs::remove_dir_all(&tmp);
+    } else if let Err(e) = std::fs::rename(&tmp, dest) {
+        return fail(format!("{e:#}"));
+    }
+    Ok(v)
+}
+
+/// Read-only champion views for every task whose champion is exposable and held locally (built
+/// once per sha, never downloaded), plus GC of views no longer needed (current champions and
+/// the bases of running experiments stay). Returns `{task: {dir, info}}` or `{dir: null, why}`
+/// for `_sample/hk_config.json` → `champions` (what `hk.champion_path` reads). Never fails on a
+/// single task: a broken view is a `why`.
+pub async fn install_champion_views(ws: &Ws, comp: &Comp) -> Result<BTreeMap<String, Value>> {
+    let o = cfg(comp)?;
+    let root = champion_view_dir(ws);
+    let cap = crate::limits::load().map(|c| c.local.artifact_mb).unwrap_or(100) * MB;
+    let mut out = BTreeMap::new();
+    let mut keep: Vec<PathBuf> = vec![];
+    let mut total = 0u64;
+    for t in &o.tasks {
+        let acc = match champion_access(ws, comp, t)? {
+            Ok(a) => a,
+            Err(why) => {
+                out.insert(t.clone(), json!({"dir": null, "why": why}));
+                continue;
+            }
+        };
+        let info = champion_info_public(ws, &acc.rec);
+        let kernel_note = if acc.attach.is_some() { "; available inside build()" } else { "" };
+        let dest = root.join(t).join(short(&acc.rec.sha256));
+        let cached = store::load_json::<Value>(&dest.join("champion.json")).ok().filter(|v| v["sha256"].as_str() == Some(acc.rec.sha256.as_str()));
+        let zip = match (&acc.local_zip, &cached) {
+            (Some(z), _) => z.clone(),
+            (None, Some(_)) => PathBuf::new(), // built earlier: the view no longer needs the zip
+            (None, None) => {
+                out.insert(t.clone(), json!({"dir": null, "why": format!("locally unavailable ({}){kernel_note}", acc.why_local.clone().unwrap_or_default()), "info": info}));
+                continue;
+            }
+        };
+        let view = match cached {
+            Some(c) => {
+                // Refresh the facts (solution_matches_build changes); the files stay.
+                let mut v = info.clone();
+                v["files"] = c["files"].clone();
+                v["bytes"] = c["bytes"].clone();
+                if v != c {
+                    let _ = store::save_json(&dest.join("champion.json"), &v);
+                }
+                Ok(v)
+            }
+            None if total + acc.rec.bytes > CHAMPION_VIEWS_TOTAL_MB * MB => Err(format!("locally unavailable (all champion views together would exceed {CHAMPION_VIEWS_TOTAL_MB} MB)")),
+            None => build_view(ws, comp, &acc, &zip, &dest, cap, &info).await,
+        };
+        match view {
+            Ok(v) => {
+                total += v["bytes"].as_u64().unwrap_or(0);
+                keep.push(dest.clone());
+                out.insert(t.clone(), json!({"dir": dest, "info": v}));
+            }
+            Err(why) => {
+                out.insert(t.clone(), json!({"dir": null, "why": format!("{why}{kernel_note}"), "info": info}));
+            }
+        }
+    }
+    for (t, s) in in_flight_bases(ws) {
+        keep.push(root.join(t).join(short(&s)));
+    }
+    gc_views(&root, &keep);
+    Ok(out)
+}
+
+fn gc_views(root: &Path, keep: &[PathBuf]) {
+    let stale = std::time::Duration::from_secs(3600);
+    for t in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        for v in std::fs::read_dir(t.path()).into_iter().flatten().flatten() {
+            let p = v.path();
+            if keep.contains(&p) {
+                continue;
+            }
+            // A temp dir of a view being built right now is left alone.
+            let young = v.metadata().and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).map(|a| a < stale).unwrap_or(true);
+            if v.file_name().to_string_lossy().starts_with('.') && young {
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
+/// A build kernel spec: like `harness_spec`, but its sources pass `kjobs::check_build_sources`
+/// (only our own build kernels and the champion's public notebook).
+pub fn build_spec(ws: &Ws, comp: &Comp, kg: &Kaggle, what: &str, code: String, kernel_sources: Vec<String>, public: &[String]) -> Result<JobSpec> {
+    let spec = spec_of(ws, comp, what, code, kernel_sources)?;
+    kjobs::check_build_sources(&spec, &comp.competition, &comp.allowed_sources, kg.username(), &ws.slug, public)?;
+    Ok(spec)
+}
+
+/// Keys of a verify, ingest or re-verify kernel config that pin the competition data lookup:
+/// the competition mount is preferred and attached outputs are never taken for it
+/// (`objective_tool.guard_comp_dir`).
+pub fn guard_verify_cfg(cfgv: &mut Value, comp: &Comp, sources: &[String]) {
+    cfgv["competition"] = json!(comp.competition);
+    cfgv["comp_markers"] = json!(comp.objective.as_ref().map(|o| o.comp_markers.clone()).unwrap_or_default());
+    cfgv["source_refs"] = json!(sources);
 }
 
 // ---------------------------------------------------------------- data_sha drift
@@ -1120,8 +1539,9 @@ pub async fn push_reverify_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, task: &str,
         }
     }
     let st = load_state(ws)?;
-    let cfgv = json!({"exp": format!("reverify-{task}"), "kit_sha": crate::kernel::build_kit_sha(), "evaluator_sha": o.evaluator_sha, "artifacts": arts,
+    let mut cfgv = json!({"exp": format!("reverify-{task}"), "kit_sha": crate::kernel::build_kit_sha(), "evaluator_sha": o.evaluator_sha, "artifacts": arts,
         "plan": {"score_salt": o.score_salt, "smoke_gate": o.smoke_gate, "min_rel_gain": o.min_rel_gain, "workers": KAGGLE_VERIFY_WORKERS, "candidates": [], "reference_smoke": st.reference_smoke, "evaluator_sha": o.evaluator_sha}});
+    guard_verify_cfg(&mut cfgv, comp, &sources);
     let code = crate::kernel::assemble_verify(&ev, &cfgv)?;
     // Public sources among them (ingested artifacts kept in an ingest kernel are ours).
     let public: Vec<String> = sources.iter().filter(|k| !k.starts_with(&format!("{}/hk-{}-", kg.username(), ws.slug))).cloned().collect();
@@ -1674,12 +2094,13 @@ pub async fn push_ingest_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, snaps: &[Publ
     }
     let known: Vec<String> = bank_latest(ws)?.into_iter().filter(|r| r.status == TaskBankStatus::Verified && r.data_sha == o.data_sha).map(|r| r.sha256).collect();
     let st = load_state(ws)?;
-    let cfgv = json!({"exp": "ingest", "kit_sha": crate::kernel::build_kit_sha(), "evaluator_sha": o.evaluator_sha,
+    let mut cfgv = json!({"exp": "ingest", "kit_sha": crate::kernel::build_kit_sha(), "evaluator_sha": o.evaluator_sha,
         "public": snaps.iter().map(|s| json!({"ref": s.kref, "label": s.label})).collect::<Vec<_>>(),
         "tasks": tasks, "verify_tasks": verify_tasks, "champions": champs, "known_shas": known, "public_salts": public_salts,
         "plan": {"score_salt": o.score_salt, "smoke_gate": o.smoke_gate, "min_rel_gain": o.min_rel_gain, "workers": KAGGLE_VERIFY_WORKERS, "candidates": [], "reference_smoke": st.reference_smoke, "evaluator_sha": o.evaluator_sha}});
-    let code = crate::kernel::assemble_verify(&ev, &cfgv)?;
     let refs: Vec<String> = snaps.iter().map(|s| s.kref.clone()).collect();
+    guard_verify_cfg(&mut cfgv, comp, &refs);
+    let code = crate::kernel::assemble_verify(&ev, &cfgv)?;
     let what = format!("ing-{}", &store::sha256_hex(refs.join(",").as_bytes())[..8]);
     let spec = harness_spec(ws, comp, kg, &what, code, refs.clone(), &refs)?;
     let job = ws.jobs_dir().join("_ingest").join(&what);
@@ -1968,7 +2389,7 @@ pub(crate) mod tests {
         assert_eq!(mode, 0o600);
         assert!(!salts_path(&ws).starts_with(ws.work_dir()), "salts live outside the worker-visible dir");
         // Worker-facing material: the build kernel script, the local config, the brief's goal block.
-        let build = crate::kernel::assemble_build(&comp, "e0001", "a", "def build(o, t=None):\n    pass\n").unwrap();
+        let build = crate::kernel::assemble_build(&comp, "e0001", "a", "def build(o, t=None):\n    pass\n", None).unwrap();
         let local = crate::kernel::objective_local_config_json(&comp, "x", &Default::default(), "/data/comp");
         let goal = goal_block(&ws, &comp).unwrap();
         for s in &all {
@@ -1983,6 +2404,135 @@ pub(crate) mod tests {
         let doc = doc_from_result(&serde_json::from_value(json!({"exp": "e0001", "mode": "verify", "ok": true,
             "components": {"results": [{"id": "c0:b", "task": "b", "ok": true, "audit": [{"id": ids[0], "cost": 1.0, "error": null}]}]}})).unwrap()).0;
         assert_eq!(doc.results[0].audit[0]["id"], json!(ids[0]));
+    }
+
+    fn public_rec(task: &str, sha: &str, licence: &str) -> TaskBankRec {
+        let mut p = rec(task, sha, 25.0, Some(25.0), "public");
+        p.source = TaskSource { kind: "public".into(), public_ref: Some("alice/sota".into()), ..Default::default() };
+        p.licence = licence.into();
+        p.path = "kaggle:alice/sota:@extract".into();
+        p.attribution = Some(json!({"ref": "alice/sota", "licence": licence, "code_snapshot": "/home/x/public/code.txt"}));
+        p
+    }
+
+    /// The exposure gate: verified rows under an exposable licence (own or derived) only; never a
+    /// stated other licence, an ideas-only competition's public bytes, or the reference.
+    #[test]
+    fn champion_access_gate() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, mut comp) = ws_with(d.path());
+        let set = |r: &TaskBankRec| {
+            bank_add(&ws, r).unwrap();
+            promote(&ws, r, "t").unwrap();
+        };
+        // Reference champion.
+        assert!(champion_access(&ws, &comp, "c").unwrap().unwrap_err().contains("the reference is champion"));
+        // Own row in our build kernel: attachable, no local copy yet.
+        let mut own = rec("a", &"1".repeat(64), 50.0, Some(50.0), "exp");
+        own.source.cand = Some("c0".into());
+        own.path = "kaggle:u/hk-gq-e0001-build:hk_artifacts/a-c0.zip".into();
+        set(&own);
+        let acc = champion_access(&ws, &comp, "a").unwrap().unwrap();
+        let at = acc.attach.clone().unwrap();
+        assert_eq!((at.kref().as_str(), at.file.as_str(), at.public, at.exp.as_deref()), ("u/hk-gq-e0001-build", "hk_artifacts/a-c0.zip", false, Some("e0001")));
+        assert!(acc.local_zip.is_none() && acc.why_local.unwrap().contains("no local copy"));
+        let store_p = artifact_store(&ws, "a", &own.sha256);
+        paths::ensure_dir(store_p.parent().unwrap()).unwrap();
+        std::fs::write(&store_p, "zip").unwrap();
+        assert_eq!(champion_access(&ws, &comp, "a").unwrap().unwrap().local_zip, Some(store_p));
+        // Over the local view cap: kernel only.
+        let mut big = own.clone();
+        big.sha256 = "2".repeat(64);
+        big.bytes = 101 * MB;
+        set(&big);
+        let acc = champion_access(&ws, &comp, "a").unwrap().unwrap();
+        assert!(acc.local_zip.is_none() && acc.why_local.unwrap().contains("over the local view cap") && acc.attach.is_some());
+        // Public, Kaggle's default licence: exposable, attached as the public notebook.
+        set(&public_rec("b", &"3".repeat(64), DEFAULT_LICENCE));
+        let acc = champion_access(&ws, &comp, "b").unwrap().unwrap();
+        let at = acc.attach.unwrap();
+        assert_eq!((at.kref().as_str(), at.file.as_str(), at.public), ("alice/sota", "@extract", true));
+        assert!(!at.info.to_string().contains("code_snapshot") && !at.info.to_string().contains("/home/x"), "{}", at.info);
+        // A stated other licence: not exposed.
+        set(&public_rec("b", &"4".repeat(64), "MIT"));
+        assert_eq!(champion_access(&ws, &comp, "b").unwrap().unwrap_err(), "licence MIT: bytes not exposed");
+        // An own row derived from a public origin under another licence: not exposed either.
+        let mut der = own.clone();
+        der.sha256 = "5".repeat(64);
+        der.bytes = 1;
+        der.attribution = Some(json!({"derived_from": [{"ref": "bob/x", "licence": "GPL-3.0"}], "champion_sha": "4"}));
+        set(&der);
+        assert!(champion_access(&ws, &comp, "a").unwrap().unwrap_err().contains("GPL-3.0"));
+        // Ideas-only competitions never expose public bytes (own bytes stay exposable).
+        set(&public_rec("b", &"6".repeat(64), DEFAULT_LICENCE));
+        comp.public_code_policy = Some(PublicCodePolicy::IdeasOnly);
+        assert!(champion_access(&ws, &comp, "b").unwrap().unwrap_err().contains("ideas-only"));
+        set(&own);
+        assert!(champion_access(&ws, &comp, "a").unwrap().is_ok());
+        comp.public_code_policy = None;
+        // Local only: no attach. Void (drift): not exposed.
+        let mut lo = public_rec("b", &"7".repeat(64), DEFAULT_LICENCE);
+        lo.local_only = true;
+        set(&lo);
+        let acc = champion_access(&ws, &comp, "b").unwrap().unwrap();
+        assert!(acc.attach.is_none() && acc.why_kernel.unwrap().contains("only locally"));
+        let mut st = load_state(&ws).unwrap();
+        mark_drift(&ws, &mut st, Some("d2".into()), "t").unwrap();
+        assert!(champion_access(&ws, &comp, "b").unwrap().unwrap_err().contains("void"));
+    }
+
+    /// The local view cap is on extracted bytes, read from the zip's directory (plain and zip64).
+    #[test]
+    fn zip_uncompressed_size_reads_the_directory() {
+        let d = tempfile::tempdir().unwrap();
+        for (name, force64) in [("plain.zip", "False"), ("z64.zip", "True")] {
+            let p = d.path().join(name);
+            let st = std::process::Command::new("python3")
+                .args(["-c", &format!("import sys, zipfile\nz = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED, allowZip64=True)\nfor n, k in (('a.kmb', 3000000), ('b.kmx', 5)):\n    zi = zipfile.ZipInfo(n)\n    zi.compress_type = zipfile.ZIP_DEFLATED\n    with z.open(zi, 'w', force_zip64={force64}) as f:\n        f.write(b'0' * k)\nz.close()")])
+                .arg(&p)
+                .status()
+                .unwrap();
+            assert!(st.success());
+            assert!(std::fs::metadata(&p).unwrap().len() < 100_000, "compressible");
+            assert_eq!(zip_uncompressed_size(&p), Some(3_000_005), "{name}");
+        }
+        std::fs::write(d.path().join("junk.zip"), "not a zip").unwrap();
+        assert_eq!(zip_uncompressed_size(&d.path().join("junk.zip")), None);
+    }
+
+    /// Public rows kept in an ingest kernel of ours (whose script holds audit salts) attach the
+    /// public notebook with `@extract`, never the ingest kernel; exp rows only our build kernels.
+    /// A failed resolution stops the attach until the row is re-homed.
+    #[test]
+    fn champion_access_maps_ingest_paths_to_public_extract() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, comp) = ws_with(d.path());
+        let mut p = public_rec("a", &"1".repeat(64), DEFAULT_LICENCE);
+        p.path = "kaggle:u/hk-gq-ing-051c0617:hk_artifacts/pdc7338ef/a.zip".into();
+        p.source.kernel_ref = Some("u/hk-gq-ing-051c0617".into());
+        bank_add(&ws, &p).unwrap();
+        promote(&ws, &p, "t").unwrap();
+        let at = champion_access(&ws, &comp, "a").unwrap().unwrap().attach.unwrap();
+        assert_eq!((at.kref().as_str(), at.file.as_str()), ("alice/sota", "@extract"));
+        // Not attachable: an exp row in a kernel that is not a build kernel.
+        let mut e = rec("b", &"2".repeat(64), 5.0, Some(5.0), "exp");
+        e.path = "kaggle:u/hk-gq-e0001-verify:hk_artifacts/x/b.zip".into();
+        bank_add(&ws, &e).unwrap();
+        promote(&ws, &e, "t").unwrap();
+        let acc = champion_access(&ws, &comp, "b").unwrap().unwrap();
+        assert!(acc.attach.is_none() && acc.why_kernel.unwrap().contains("not one of our build kernels"));
+        // A failed resolution after the row was written: no attach; a "not attached" one is
+        // Kaggle's side and does not count; a newer row (re-homed) attaches again.
+        store::append_jsonl(&champion_access_log(&ws), &json!({"ts": now(), "task": "a", "sha256": p.sha256, "why": "alice/sota is not attached"})).unwrap();
+        assert!(champion_access(&ws, &comp, "a").unwrap().unwrap().attach.is_some());
+        store::append_jsonl(&champion_access_log(&ws), &json!({"ts": now(), "task": "a", "sha256": p.sha256, "why": "public output changed: no a artifact"})).unwrap();
+        let acc = champion_access(&ws, &comp, "a").unwrap().unwrap();
+        assert!(acc.attach.is_none() && acc.why_kernel.unwrap().contains("public output changed"));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut p2 = p.clone();
+        p2.ts = now();
+        bank_add(&ws, &p2).unwrap();
+        assert!(champion_access(&ws, &comp, "a").unwrap().unwrap().attach.is_some());
     }
 
     #[test]

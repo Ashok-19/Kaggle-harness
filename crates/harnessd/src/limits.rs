@@ -617,7 +617,7 @@ impl JobClass {
             "verify" => JobClass::Verify,
             "extract" => JobClass::Extract,
             "train" | "build" => JobClass::Train,
-            "sha" | "datasha" => JobClass::Hash,
+            "sha" | "datasha" | "unpack" => JobClass::Hash,
             "assemble" => JobClass::Assemble,
             _ => return None,
         })

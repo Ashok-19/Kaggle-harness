@@ -62,6 +62,36 @@ def test_unpack_rules_without_data(tmp_path):
     assert found == {"invsqrt": ["invsqrt.kmb"], "dqi": ["dqi.kmx"], "dfthcsos": ["dfthcsos/angle_k_0.kmb", "dfthcsos/submission.npz"]}
 
 
+def test_unpack_keeps_one_task_sha_checked(tmp_path):
+    # unpack (champion views, docs/champion-access.md): only the task's files, the same sha as
+    # `sha`, unsafe paths and links refused, the size cap checked before anything is written.
+    z = _zip(tmp_path / "a.zip", [("invsqrt.kmb", b"k" * 10), ("invsqrt.kmx", b"x"), ("dqi.kmb", b"other task"), ("notes.txt", b"n")])
+    dest = tmp_path / "view" / "invsqrt"
+    r = T.unpack(str(z), "invsqrt", str(dest))
+    assert r["sha256"] == T.task_sha_of_zip(str(z), "invsqrt")
+    assert sorted(os.listdir(dest)) == ["invsqrt.kmb", "invsqrt.kmx"] and r["files"] == ["invsqrt.kmb", "invsqrt.kmx"]
+    assert r["bytes"] == 11
+    assert not (tmp_path / "view" / "invsqrt.part").exists()
+    df = _zip(tmp_path / "d.zip", [("dfthcsos/angle_k_0.kmb", b"a"), ("dfthcsos/submission.npz", b"n"), ("invsqrt.kmb", b"i")])
+    r = T.unpack(str(df), "dfthcsos", str(tmp_path / "df"))
+    assert r["files"] == ["dfthcsos/angle_k_0.kmb", "dfthcsos/submission.npz"] and not (tmp_path / "df" / "invsqrt.kmb").exists()
+    bad = _zip(tmp_path / "bad.zip", [("../invsqrt.kmb", b"x")])
+    with pytest.raises(ValueError, match="unsafe path"):
+        T.unpack(str(bad), "invsqrt", str(tmp_path / "b1"))
+    link = tmp_path / "link.zip"
+    with zipfile.ZipFile(link, "w") as zf:
+        info = zipfile.ZipInfo("invsqrt.kmb")
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(info, "/etc/passwd")
+    with pytest.raises(ValueError, match="link"):
+        T.unpack(str(link), "invsqrt", str(tmp_path / "b2"))
+    with pytest.raises(ValueError, match="over the cap"):
+        T.unpack(str(z), "invsqrt", str(tmp_path / "b3"), max_bytes=5)
+    with pytest.raises(ValueError, match="no dqi files|no invsqrt files"):
+        T.unpack(str(_zip(tmp_path / "e.zip", [("x.txt", b"1")])), "invsqrt", str(tmp_path / "b4"))
+    assert not any((tmp_path / n).exists() for n in ("b1", "b2", "b3", "b4"))
+
+
 @needs_data
 def test_validate_zip_and_assemble(tmp_path):
     # Without dqi the zip is invalid (exactly one dqi.km[xb] is required).

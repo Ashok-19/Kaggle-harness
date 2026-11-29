@@ -104,6 +104,10 @@ pub struct HkResult {
     pub model_bytes: Option<u64>,
     #[serde(default)]
     pub n_dropped_gap: Option<u64>,
+    /// exact_objective build kernels: `{task, sha256, ok, why}` of the champion the build cell
+    /// resolved for `build()` (docs/champion-access.md).
+    #[serde(default)]
+    pub champion_used: Option<Value>,
 }
 
 /// The split as stored in `split/split.json` (ids as strings).
@@ -394,10 +398,12 @@ _hk_main(_HK_KIT_SRC, _HK_SOLUTION_SRC, _HK_EVAL_SRC)
 // ---------------------------------------------------------------- build / verify kernels
 
 /// Config of a build kernel: what the child process and the build cell see. No salts besides
-/// the score salt, no evaluator, no fallback.
-pub fn build_config(comp: &Comp, exp: &str, task: &str) -> Result<Value> {
+/// the score salt, no evaluator, no fallback. `champ`: the task champion's bytes in an attached
+/// kernel output (the cell resolves them by sha and gives the child only a path and `info`);
+/// `source_slugs` lists the attached kernels so `find_comp_dir` never picks one of them.
+pub fn build_config(comp: &Comp, exp: &str, task: &str, champ: Option<&crate::objective::ChampionAttach>) -> Result<Value> {
     let o = comp.objective.as_ref().context("not an exact_objective competition (no objective config)")?;
-    Ok(json!({
+    let mut v = json!({
         "competition": comp.competition,
         "slug": comp.slug,
         "scorer": "exact_objective",
@@ -414,7 +420,12 @@ pub fn build_config(comp: &Comp, exp: &str, task: &str) -> Result<Value> {
         "max_candidates": o.max_candidates,
         "layout": o.layout,
         "comp_markers": o.comp_markers,
-    }))
+        "source_slugs": champ.map(|c| vec![c.kref()]).unwrap_or_default(),
+    });
+    if let Some(c) = champ {
+        v["champion"] = json!({"task": c.task, "sha256": c.sha256, "owner": c.owner, "slug": c.slug, "file": c.file, "exp": c.exp, "info": c.info});
+    }
+    Ok(v)
 }
 
 /// Hash of the kit plus the build cell (the harness code a build kernel runs).
@@ -427,8 +438,8 @@ pub fn build_kit_sha() -> String {
 
 /// Build kernel: config, kit (for the child), build cell, agent solution (a string only the child
 /// process runs), then the build cell's `main`.
-pub fn assemble_build(comp: &Comp, exp: &str, task: &str, solution: &str) -> Result<String> {
-    let cfg = build_config(comp, exp, task)?.to_string();
+pub fn assemble_build(comp: &Comp, exp: &str, task: &str, solution: &str, champ: Option<&crate::objective::ChampionAttach>) -> Result<String> {
+    let cfg = build_config(comp, exp, task, champ)?.to_string();
     Ok(format!(
         r#"# === hk config ===
 import json
@@ -1292,7 +1303,7 @@ def build(out_dir, tasks=None):
     open(os.path.join(out_dir, "c1", "b.txt"), "w").write("1")
     json.dump({"c0": 58.0, "c1": {"a": 54.0}}, open(os.path.join(out_dir, "proxy_costs.json"), "w"))
 "#;
-        let script = assemble_build(&c, "e0007", "a", sol).unwrap();
+        let script = assemble_build(&c, "e0007", "a", sol, None).unwrap();
         assert!(!script.contains("_HK_EVAL_SRC") && !script.contains("def evaluate("), "no evaluator in a build kernel");
         let (r, log) = run_obj(t, &script);
         assert!(r.ok, "{log}");
@@ -1316,7 +1327,7 @@ def build(out_dir, tasks=None):
 def build(out_dir, tasks=None):
     os.symlink(hk.comp_path('sample_submission', 'a.txt'), os.path.join(out_dir, 'a.txt'))
 ";
-        let (r, _) = run_obj(t, &assemble_build(&c, "e0008", "a", bad_link).unwrap());
+        let (r, _) = run_obj(t, &assemble_build(&c, "e0008", "a", bad_link, None).unwrap());
         assert!(!r.ok && r.error.as_deref().unwrap().contains("regular file"), "{r:?}");
         let too_many = "import os
 def build(out_dir, tasks=None):
@@ -1324,8 +1335,290 @@ def build(out_dir, tasks=None):
         os.makedirs(os.path.join(out_dir, 'c%d' % k))
         open(os.path.join(out_dir, 'c%d' % k, 'a.txt'), 'w').write(str(k))
 ";
-        let (r, _) = run_obj(t, &assemble_build(&c, "e0009", "a", too_many).unwrap());
+        let (r, _) = run_obj(t, &assemble_build(&c, "e0009", "a", too_many, None).unwrap());
         assert!(!r.ok && r.error.as_deref().unwrap().contains("at most 3"), "{r:?}");
+    }
+
+    // ---------------------------------------------------------------- champion access
+
+    /// Task sha as the build cell and the evaluator compute it (name, NUL, bytes, NUL; sorted).
+    fn files_sha(files: &[(&str, &str)]) -> String {
+        let mut v = files.to_vec();
+        v.sort();
+        let mut h = Sha256::new();
+        for (n, b) in v {
+            h.update(n.as_bytes());
+            h.update(b"\0");
+            h.update(b.as_bytes());
+            h.update(b"\0");
+        }
+        hex::encode(h.finalize())
+    }
+
+    fn write_zip(zip: &Path, files: &[(&str, &str)]) {
+        let arg = serde_json::to_string(&files.iter().map(|(n, b)| (n.to_string(), b.to_string())).collect::<Vec<_>>()).unwrap();
+        let st = Command::new("python3")
+            .args(["-c", "import sys, json, zipfile\nz = zipfile.ZipFile(sys.argv[1], 'w')\nfor n, b in json.loads(sys.argv[2]):\n    z.writestr(n, b)\nz.close()"])
+            .arg(zip)
+            .arg(arg)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+
+    fn put(p: &Path, body: &str) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+
+    fn attach(task: &str, sha: &str, kref: &str, file: &str, public: bool) -> crate::objective::ChampionAttach {
+        let (owner, slug) = kref.split_once('/').unwrap();
+        crate::objective::ChampionAttach {
+            task: task.into(),
+            sha256: sha.into(),
+            owner: owner.into(),
+            slug: slug.into(),
+            file: file.into(),
+            public,
+            exp: (!public).then(|| "e0001".to_string()),
+            info: json!({"task": task, "sha256": sha, "cost_score": 40.0, "source": if public { "public:x" } else { "e0001:c0" }, "licence": "own"}),
+        }
+    }
+
+    fn q_comp() -> Comp {
+        let mut c = obj_comp();
+        c.objective = Some(crate::objective::tests::obj_cfg());
+        c
+    }
+
+    /// The config of a build kernel with a champion: the champion spec and the attached source
+    /// slugs; still no audit salt, fallback or evaluator.
+    #[test]
+    fn build_config_champion_has_no_secrets() {
+        let c = q_comp();
+        let a = attach("a", &"f".repeat(64), "u/hk-gq-e0001-build", "hk_artifacts/a-c0.zip", false);
+        let v = build_config(&c, "e0002", "a", Some(&a)).unwrap();
+        assert_eq!(v["champion"]["sha256"], json!("f".repeat(64)));
+        assert_eq!(v["champion"]["file"], json!("hk_artifacts/a-c0.zip"));
+        assert_eq!(v["source_slugs"], json!(["u/hk-gq-e0001-build"]));
+        let s = v.to_string();
+        for bad in ["audit", "fallback", "evaluator", "salt_id", "public_salts"] {
+            assert!(!s.contains(bad), "{bad} in {s}");
+        }
+        assert_eq!(build_config(&c, "e0002", "a", None).unwrap()["source_slugs"], json!([]));
+        assert!(build_config(&c, "e0002", "a", None).unwrap().get("champion").is_none());
+    }
+
+    /// The build cell resolves an own-build champion (manifest, zip sha, task sha) before
+    /// build(); the child sees only a read-only path and the public facts.
+    #[test]
+    fn build_kernel_resolves_champion_from_own_build_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let (input, work) = (t.join("input"), t.join("work"));
+        put(&input.join("comp-q/sample_submission/a.txt"), "100");
+        std::fs::create_dir_all(&work).unwrap();
+        let out = input.join("hk-gq-e0001-build/hk_artifacts");
+        std::fs::create_dir_all(&out).unwrap();
+        let files = [("a.txt", "40")];
+        let sha = files_sha(&files);
+        write_zip(&out.join("a-c0.zip"), &files);
+        let zsha = crate::store::sha256_hex(&std::fs::read(out.join("a-c0.zip")).unwrap());
+        // A second candidate of the same build with other bytes is not the champion.
+        write_zip(&out.join("a-c1.zip"), &[("a.txt", "41")]);
+        std::fs::write(out.join("manifest.json"), json!({"exp": "e0001", "kind": "build", "candidates": [
+            {"cand": "c0", "task": "a", "sha256": sha, "zip": "a-c0.zip", "zip_sha256": zsha},
+            {"cand": "c1", "task": "a", "sha256": files_sha(&[("a.txt", "41")]), "zip": "a-c1.zip", "zip_sha256": "x"}]}).to_string()).unwrap();
+        let c = q_comp();
+        let a = attach("a", &sha, "u/hk-gq-e0001-build", "hk_artifacts/a-c0.zip", false);
+        let sol = r#"
+import hk, os, json, shutil
+def build(out_dir, tasks=None):
+    cfg = json.load(open(os.path.join(os.path.dirname(hk.__file__), "hk_config.json")))
+    s = json.dumps(cfg)
+    assert "audit" not in s and "fallback" not in s and "evaluator" not in s and "champion\"" not in s, s
+    assert set(cfg["champions"]) == {"a"} and cfg["score_salt"].startswith("score-salt")
+    p = hk.champion_path("a", "a.txt")
+    assert open(p).read() == "40" and not p.startswith(os.environ.get("HK_WORK_DIR", "/kaggle/working"))
+    assert not os.access(p, os.W_OK), "read-only"
+    assert hk.champion_info("a")["sha256"] == cfg["champions"]["a"]["info"]["sha256"]
+    shutil.copyfile(p, os.path.join(out_dir, "a.txt"))
+"#;
+        let (r, log) = run_obj(t, &assemble_build(&c, "e0002", "a", sol, Some(&a)).unwrap());
+        assert!(r.ok, "{log}");
+        let used = r.champion_used.clone().unwrap();
+        assert_eq!((used["ok"].as_bool(), used["sha256"].as_str()), (Some(true), Some(sha.as_str())), "{used}");
+        let man: Value = serde_json::from_slice(&std::fs::read(work.join("hk_artifacts/manifest.json")).unwrap()).unwrap();
+        assert_eq!(man["candidates"][0]["sha256"], json!(sha), "the copy has the champion's sha");
+        assert_eq!(man["champion_used"]["ok"], json!(true));
+        assert!(!work.join("champion").exists(), "the champion copy is never re-published");
+        // A manifest zip that does not match its zip_sha256: no champion, the build still runs.
+        let bad = attach("a", &files_sha(&[("a.txt", "41")]), "u/hk-gq-e0001-build", "hk_artifacts/a-c1.zip", false);
+        let sol2 = "import hk, os\ndef build(out_dir, tasks=None):\n    try:\n        hk.champion_path('a')\n        raise SystemExit('expected no champion')\n    except RuntimeError as e:\n        assert 'zip_sha256' in str(e), e\n    open(os.path.join(out_dir, 'a.txt'), 'w').write('39')\n";
+        let (r, log) = run_obj(t, &assemble_build(&c, "e0003", "a", sol2, Some(&bad)).unwrap());
+        assert!(r.ok, "{log}");
+        assert_eq!(r.champion_used.unwrap()["ok"], json!(false));
+    }
+
+    /// `@extract`: the champion is found by its bank sha in a public output (loose at depth,
+    /// inside a zip, flat files of a subdir layout); other artifacts there are ignored; a changed
+    /// output gives ok=false with the why, and build() still runs.
+    #[test]
+    fn build_kernel_extracts_public_champion_by_sha() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let (input, work) = (t.join("input"), t.join("work"));
+        put(&input.join("comp-q/sample_submission/a.txt"), "100");
+        std::fs::create_dir_all(&work).unwrap();
+        let c = q_comp();
+        let want = files_sha(&[("a.txt", "37")]);
+        let sol = "import hk, os, shutil\ndef build(out_dir, tasks=None):\n    t = tasks[0]\n    try:\n        src = hk.champion_path(t)\n        print('CHAMP', sorted(os.listdir(src)))\n        shutil.copytree(src, out_dir, dirs_exist_ok=True)\n    except RuntimeError as e:\n        print('NOCHAMP', e)\n        open(os.path.join(out_dir, 'a.txt'), 'w').write('50')\n";
+        let run = |pub_dir: &Path, task: &str, sha: &str, exp: &str| {
+            let rel = pub_dir.strip_prefix(&input).unwrap().to_string_lossy().to_string();
+            let slug = pub_dir.file_name().unwrap().to_string_lossy().to_string();
+            let owner = if rel.starts_with("notebooks/") { rel.split('/').nth(1).unwrap().to_string() } else { "someone".into() };
+            let a = attach(task, sha, &format!("{owner}/{slug}"), "@extract", true);
+            let _ = std::fs::remove_dir_all(&work);
+            std::fs::create_dir_all(&work).unwrap();
+            let (r, log) = run_obj(t, &assemble_build(&c, exp, task, sol, Some(&a)).unwrap());
+            assert!(r.ok, "{log}");
+            (r.champion_used.unwrap(), log)
+        };
+        // 1. Loose, deep, next to a different artifact of the same task (ignored, not ambiguous).
+        let p1 = input.join("notebooks/alice/sota");
+        put(&p1.join("runs/v1/a.txt"), "99");
+        put(&p1.join("runs/v2/best/a.txt"), "37");
+        let (u, log) = run(&p1, "a", &want, "e0002");
+        assert_eq!(u["ok"], json!(true), "{u} {log}");
+        assert!(log.contains("CHAMP ['a.txt']"), "{log}");
+        let man: Value = serde_json::from_slice(&std::fs::read(work.join("hk_artifacts/manifest.json")).unwrap()).unwrap();
+        assert_eq!(man["candidates"][0]["sha256"], json!(want));
+        std::fs::remove_dir_all(input.join("notebooks")).unwrap();
+        // 2. Inside a zip (with a prefix dir).
+        let p2 = input.join("zipped");
+        std::fs::create_dir_all(&p2).unwrap();
+        write_zip(&p2.join("submission.zip"), &[("sub/a.txt", "37"), ("sub/b.txt", "1")]);
+        put(&p2.join("a.txt"), "38");
+        let (u, _) = run(&p2, "a", &want, "e0003");
+        assert_eq!(u["ok"], json!(true), "{u}");
+        std::fs::remove_dir_all(&p2).unwrap();
+        // 3. Flat files of a subdir layout (c/x*.txt written without the c/ dir).
+        let p3 = input.join("flat");
+        put(&p3.join("x0.txt"), "4");
+        put(&p3.join("x1.txt"), "5");
+        let csha = files_sha(&[("c/x0.txt", "4"), ("c/x1.txt", "5")]);
+        let (u, log) = run(&p3, "c", &csha, "e0004");
+        assert_eq!(u["ok"], json!(true), "{u} {log}");
+        assert!(log.contains("CHAMP ['c']"), "{log}");
+        // 4. The author replaced the output: ok=false with the why; build() still ran.
+        let p4 = input.join("changed");
+        put(&p4.join("a.txt"), "36");
+        let (u, log) = run(&p4, "a", &want, "e0005");
+        assert_eq!(u["ok"], json!(false));
+        assert!(u["why"].as_str().unwrap().contains("public output changed"), "{u}");
+        assert!(log.contains("NOCHAMP") && log.contains("public output changed"), "{log}");
+        // 5. Not attached at all.
+        let (u, _) = run(&input.join("missing"), "a", &want, "e0006");
+        assert!(u["why"].as_str().unwrap().contains("not attached"), "{u}");
+    }
+
+    /// find_comp_dir in the build cell: the competition mount first; an attached output that
+    /// looks like competition data (sample_submission/ + verifiers/) is never chosen.
+    #[test]
+    fn build_cell_find_comp_dir_skips_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let (input, work) = (t.join("input"), t.join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        for d in ["aaa-pub", "comp-q", "notebooks/bob/bbb"] {
+            put(&input.join(d).join("sample_submission/a.txt"), d);
+            std::fs::create_dir_all(input.join(d).join("verifiers")).unwrap();
+        }
+        let sol = "import hk, os\ndef build(out_dir, tasks=None):\n    print('COMP', hk.COMP_DIR)\n    open(os.path.join(out_dir, 'a.txt'), 'w').write('1')\n";
+        // Mount by name (competition = comp-q): preferred even though aaa-pub sorts first.
+        let mut c = q_comp();
+        c.competition = "comp-q".into();
+        let a = attach("a", &"0".repeat(64), "pub/aaa-pub", "@extract", true);
+        let (r, log) = run_obj(t, &assemble_build(&c, "e0002", "a", sol, Some(&a)).unwrap());
+        assert!(r.ok && log.contains(&format!("COMP {}", input.join("comp-q").display())), "{log}");
+        // No mount by that name: the walk skips the attached outputs and notebooks/.
+        let c = q_comp();
+        let (r, log) = run_obj(t, &assemble_build(&c, "e0003", "a", sol, Some(&a)).unwrap());
+        assert!(r.ok && log.contains(&format!("COMP {}", input.join("comp-q").display())), "{log}");
+    }
+
+    /// The verify / ingest kernel's evaluator lookup is pinned to the competition mount; a lookup
+    /// that lands in an attached output (look-alike verifiers) is refused.
+    #[test]
+    fn verify_kernel_comp_dir_skips_attached_outputs() {
+        const EV: &str = r#"
+import os
+TASKS = ("a",)
+def find_comp_dir(root=None):
+    for base in [root, os.environ.get("HK_INPUT_DIR")]:
+        if not base:
+            continue
+        for d, dirs, _ in os.walk(base):
+            dirs.sort()
+            if "sample_submission" in dirs:
+                return d
+    raise FileNotFoundError("no data")
+def prepare(comp_dir=None):
+    return find_comp_dir(comp_dir)
+def data_sha(comp_dir):
+    return os.path.basename(comp_dir)
+"#;
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let (input, work) = (t.join("input"), t.join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        put(&input.join("aaa-evil/sample_submission/a.txt"), "x");
+        put(&input.join("comp-q/sample_submission/a.txt"), "x");
+        let mut cfg = json!({"exp": "e0001", "plan": {"score_salt": "s", "candidates": []}});
+        let c = q_comp();
+        let mut cq = c.clone();
+        cq.competition = "comp-q".into();
+        crate::objective::guard_verify_cfg(&mut cfg, &cq, &["u/aaa-evil".to_string()]);
+        let (r, log) = run_obj(t, &assemble_verify(EV, &cfg).unwrap());
+        assert!(r.ok && r.data_sha.as_deref() == Some("comp-q"), "{log}");
+        // Without a mount by name the walk still skips the attached output.
+        crate::objective::guard_verify_cfg(&mut cfg, &c, &["u/aaa-evil".to_string()]);
+        let (r, log) = run_obj(t, &assemble_verify(EV, &cfg).unwrap());
+        assert!(r.ok && r.data_sha.as_deref() == Some("comp-q"), "{log}");
+        // Only the attached output looks like the data: the evaluator's own walk finds it, and
+        // the guard refuses it.
+        std::fs::remove_dir_all(input.join("comp-q")).unwrap();
+        let (r, log) = run_obj(t, &assemble_verify(EV, &cfg).unwrap());
+        assert!(!r.ok && r.error.as_deref().unwrap_or("").contains("attached kernel output"), "{log}");
+    }
+
+    /// Locally hk.champion_path reads `_sample/hk_config.json` → champions (relative or absolute
+    /// dirs); a missing champion raises with the reason.
+    #[test]
+    fn local_kit_champion_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sample = tmp.path().join("_sample");
+        std::fs::create_dir_all(&sample).unwrap();
+        std::fs::write(sample.join("hk.py"), KIT_SRC).unwrap();
+        let abs = tmp.path().join("view/b");
+        let opts = ObjectiveOpts::default();
+        let mut cfg: Value = serde_json::from_str(&objective_local_config_json(&q_comp(), "x", &opts, "comp")).unwrap();
+        cfg["champions"] = json!({"a": {"dir": "views/a", "info": {"sha256": "s1", "cost_score": 4.0}}, "b": {"dir": abs, "info": {"sha256": "s2"}},
+            "c": {"dir": null, "why": "licence MIT: bytes not exposed", "info": {"sha256": "s3"}}});
+        std::fs::write(sample.join("hk_config.json"), cfg.to_string()).unwrap();
+        let script = format!(
+            "import os, hk\nassert hk.champion_path('a', 'a.txt') == os.path.join({s:?}, 'views', 'a', 'a.txt'), hk.champion_path('a', 'a.txt')\n\
+             assert hk.champion_path('b') == {b:?}\n\
+             for t, want in (('c', 'licence MIT'), ('zz', 'no champion bytes')):\n    try:\n        hk.champion_path(t)\n        raise SystemExit('no raise for ' + t)\n    except RuntimeError as e:\n        assert want in str(e), e\n\
+             assert hk.champion_info('a') == {{'sha256': 's1', 'cost_score': 4.0, 'available': True}}\n\
+             i = hk.champion_info('c')\nassert i['available'] is False and 'MIT' in i['why'] and i['info']['sha256'] == 's3'\n\
+             assert hk.champion_info('zz')['available'] is False\nprint('KIT_OK')\n",
+            s = sample.display().to_string(),
+            b = abs.display().to_string()
+        );
+        let out = Command::new("python3").args(["-c", &script]).current_dir(&sample).env("PYTHONPATH", &sample).output().unwrap();
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(log.contains("KIT_OK"), "{log}");
     }
 
     /// The Quantum onboarding check: `build` copies the sample submission. Writes the smoke and

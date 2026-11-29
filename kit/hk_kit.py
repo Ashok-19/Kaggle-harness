@@ -66,6 +66,42 @@ def comp_path(*parts):
     return _os.path.join(COMP_DIR, *parts)
 
 
+def _champion_entry(task):
+    return (_CFG.get("champions") or {}).get(task)
+
+
+def champion_path(task, *parts):
+    """Path inside the task champion's files (read-only, in the submission layout), e.g.
+    hk.champion_path("invsqrt", "invsqrt.kmb") or hk.champion_path("dfthcsos", "dfthcsos").
+    Locally and in build kernels (docs/champion-access.md). Raises RuntimeError with the reason
+    when this run has no champion bytes for the task (the reference is champion, the licence
+    keeps the bytes out, they are only on Kaggle, ...)."""
+    c = _champion_entry(task)
+    if not c:
+        raise RuntimeError("no champion bytes for %r in this run (the reference may be champion: "
+                           "use hk.comp_path('sample_submission', ...))" % task)
+    if not c.get("dir"):
+        raise RuntimeError("champion bytes for %r are not available here: %s" % (task, c.get("why") or "unknown reason"))
+    d = c["dir"]
+    if not _os.path.isabs(d) and "__file__" in globals():
+        d = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), d)
+    return _os.path.join(d, *parts)
+
+
+def champion_info(task):
+    """The task champion's public facts (sha256, costs, source, licence, files, solution), with
+    available=True; or {"available": False, "why": ...}."""
+    c = _champion_entry(task)
+    if not c or not c.get("dir"):
+        out = {"available": False, "why": (c or {}).get("why") or "no champion bytes for %r in this run" % task}
+        if c and c.get("info"):
+            out["info"] = _copy.deepcopy(c["info"])
+        return out
+    out = _copy.deepcopy(c.get("info") or {})
+    out["available"] = True
+    return out
+
+
 def folds(df):
     """Fold index per row of `df` (numpy int array), looked up by id; -1 if the id has no fold
     (-2: a gap row the time split dropped). For random and stratified schemes; under a time or

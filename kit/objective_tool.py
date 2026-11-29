@@ -11,6 +11,9 @@ Commands (python objective_tool.py <cmd> ...):
     assemble OUT.zip T=ZIP...      build a submission zip from per-task zips, then validate it
     validate ZIP                   the metric's file-level rules on the exact zip bytes
     sha ZIP TASK                   the task sha256 of a per-task zip
+    unpack ZIP TASK DEST [--max-bytes=N]
+                                   a per-task zip's TASK files into DEST (safe unzip, size cap checked
+                                   before writing); prints {sha256, files, bytes}
     datasha [COMP_DIR]             the evaluator's data_sha of the competition data
 
 The plan of `verify`:
@@ -97,6 +100,106 @@ def task_sha_of_zip(zpath, task):
 def task_sha(root, task):
     rels = EV.task_artifacts(root, task)
     return EV.sha_files(root, rels), rels
+
+
+def unpack(zpath, task, dest, max_bytes=None):
+    """`task`'s files of a per-task zip into dest (docs/champion-access.md): safe unzip into a
+    temp dir, task sha by the evaluator, only that task's regular files kept, then renamed into
+    place. The uncompressed size is checked against max_bytes before anything is written."""
+    with zipfile.ZipFile(zpath) as z:
+        total = sum(i.file_size for i in z.infolist() if not i.is_dir())
+    if max_bytes is not None and total > max_bytes:
+        raise ValueError("%s holds %d bytes, over the cap of %d" % (os.path.basename(zpath), total, max_bytes))
+    part = dest.rstrip("/") + ".part"
+    shutil.rmtree(part, ignore_errors=True)
+    tmp = tempfile.mkdtemp(prefix="hk_unpack_")
+    try:
+        safe_unzip(zpath, tmp)
+        sha, rels = task_sha(tmp, task)
+        if not rels:
+            raise ValueError("no %s files in %s" % (task, os.path.basename(zpath)))
+        n = 0
+        for r in rels:
+            src = os.path.join(tmp, r)
+            st = os.lstat(src)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("%s is not a regular file" % r)
+            d = os.path.join(part, r)
+            os.makedirs(os.path.dirname(d), exist_ok=True)
+            shutil.copyfile(src, d)
+            n += st.st_size
+        if os.path.isdir(dest):
+            shutil.rmtree(dest)
+        os.replace(part, dest)
+        return {"sha256": sha, "files": rels, "bytes": n}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(part, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- competition data in kernels
+
+def _source_dirs(root, refs):
+    """Where attached kernel outputs are mounted: <root>/<slug> and <root>/notebooks/<owner>/<slug>."""
+    out = [os.path.join(root, "notebooks")]
+    for ref in refs or []:
+        owner, _, slug = str(ref).rpartition("/")
+        out.append(os.path.join(root, slug))
+        if owner:
+            out.append(os.path.join(root, "notebooks", owner, slug))
+    return [os.path.realpath(p) for p in out]
+
+
+def _inside(path, dirs):
+    p = os.path.realpath(path)
+    return any(p == d or p.startswith(d + os.sep) for d in dirs)
+
+
+def find_comp_mount(root, competition, markers, refs):
+    """The competition data root in a kernel: the competition mount (<root>/<comp> or
+    <root>/competitions/<comp>) first; else a dir holding every marker outside attached kernel
+    outputs (an author- or agent-controlled output could hold look-alike verifiers/)."""
+    markers = list(markers or [])
+    skip = _source_dirs(root, refs)
+
+    def walk(base, depth_max):
+        for d, dirs, _ in os.walk(base):
+            dirs[:] = sorted(x for x in dirs if x != "__MACOSX" and not _inside(os.path.join(d, x), skip))
+            if markers and all(m in dirs for m in markers):
+                return d
+            if len(os.path.relpath(d, base).split(os.sep)) >= depth_max:
+                dirs[:] = []
+        return None
+
+    if competition:
+        for m in (os.path.join(root, competition), os.path.join(root, "competitions", competition)):
+            if os.path.isdir(m) and not markers:
+                return m
+            if os.path.isdir(m):
+                hit = walk(m, 3)
+                if hit:
+                    return hit
+    return walk(root, 4) if markers and os.path.isdir(root) else None
+
+
+def guard_comp_dir(cfg, root):
+    """Pin the evaluator's competition data lookup (verify, ingest and re-verify kernels): the
+    competition mount is passed explicitly, and a lookup that lands inside an attached kernel
+    output is refused (it would import that output's verifiers with audit salts in memory).
+    The pinned evaluator itself is unchanged; this wraps its `find_comp_dir`."""
+    refs = cfg.get("source_refs") or []
+    pinned = find_comp_mount(root, cfg.get("competition"), cfg.get("comp_markers"), refs)
+    skip = _source_dirs(root, refs)
+    orig = EV.find_comp_dir
+
+    def find_comp_dir(r=None):
+        d = orig(r or pinned)
+        if d and os.path.isdir(d) and _inside(d, skip):
+            raise FileNotFoundError("competition data resolved inside an attached kernel output (%s): refused" % d)
+        return d
+
+    EV.find_comp_dir = find_comp_dir
+    return pinned
 
 
 # ---------------------------------------------------------------- verify
@@ -423,6 +526,10 @@ def main(argv=None):
         d = EV.find_comp_dir(argv[1] if len(argv) > 1 else None)
         print(json.dumps({"comp_dir": d, "data_sha": EV.data_sha(d)}))
         return 0
+    if cmd == "unpack":
+        mb = [int(a.split("=", 1)[1]) for a in argv[4:] if a.startswith("--max-bytes=")]
+        print(json.dumps(unpack(argv[1], argv[2], argv[3], mb[0] if mb else None)))
+        return 0
     if cmd == "sha":
         d = tempfile.mkdtemp(prefix="hk_sha_")
         try:
@@ -454,7 +561,8 @@ def kernel_main(cfg, evaluator_src):
         root = os.environ.get("HK_INPUT_DIR", "/kaggle/input")
         work = os.environ.get("HK_WORK_DIR", "/kaggle/working")
         plan = dict(cfg["plan"])
-        plan["comp_dir"] = None
+        plan["comp_dir"] = guard_comp_dir(cfg, root)
+        res["comp_dir"] = plan["comp_dir"]
         cands = []
         if cfg.get("build_exp"):
             man_dir = None

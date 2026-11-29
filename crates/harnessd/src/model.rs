@@ -889,6 +889,25 @@ pub struct ObjMeta {
     pub verify_seconds: Option<f64>,
     #[serde(default)]
     pub note: Option<String>,
+    /// The task champion this experiment was shown and built on (docs/champion-access.md):
+    /// `{task, sha256, label, public, derived, local_view, kernel_ref, ok, why}`. Set when the
+    /// worker starts (local view), re-set at the build push, confirmed from the build's
+    /// `champion_used` at collection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub champion_base: Option<Value>,
+    /// sha256 of the `solution.py` the last build ran (the champion view's `solution_matches_build`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solution_sha: Option<String>,
+    /// Build candidates whose bytes were already banked (or are the champion): never verified.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known: Vec<BuildCand>,
+    /// Builds that reproduced only banked bytes (the first one gets a debug round).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub no_change_rounds: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 // ---------- exact_objective: per-task bank and champions ----------

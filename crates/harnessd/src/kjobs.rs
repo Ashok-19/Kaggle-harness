@@ -316,6 +316,34 @@ pub fn check_sources_harness(spec: &JobSpec, competition: &str, allowed: &[crate
     check_sources(&rest, competition, allowed)
 }
 
+/// Sources of a build kernel (agent code reads every attached input, and Kaggle may expose an
+/// attached kernel's rendered source): only our own *build* kernels (`<user>/hk-<slug>-eNNNN-build`,
+/// whose scripts hold no secret beyond the score salt) and the champion's original public
+/// notebook (`public`). Verify, ingest, re-verify and package kernels embed audit salts or
+/// harness config and are refused, as is any other kernel (docs/champion-access.md).
+pub fn check_build_sources(spec: &JobSpec, competition: &str, allowed: &[crate::model::AllowedSource], user: &str, slug: &str, public: &[String]) -> Result<()> {
+    let build = Regex::new(&format!(r"^{}/hk-{}-e\d{{4,}}-build$", regex::escape(user), regex::escape(slug))).expect("regex");
+    let own = format!("{user}/hk-");
+    for k in &spec.kernel_sources {
+        if build.is_match(k) {
+            continue;
+        }
+        if k.starts_with(&own) {
+            bail!("source refused for a build kernel: '{k}' is a harness kernel that is not a build kernel (its script may hold audit salts)");
+        }
+        if !public.iter().any(|p| p == k) {
+            bail!("source refused for a build kernel: '{k}' is neither one of our build kernels ({user}/hk-{slug}-eNNNN-build) nor the champion's public notebook");
+        }
+        if !valid_kernel_ref(k) {
+            bail!("source refused: invalid kernel ref '{k}'");
+        }
+    }
+    if !spec.dataset_sources.is_empty() {
+        bail!("source refused for a build kernel: no datasets may be attached ({:?})", spec.dataset_sources);
+    }
+    check_sources_harness(spec, competition, allowed, user, slug, public)
+}
+
 /// Does a failed `competitions submissions` call mean "not entered / rules not accepted"?
 pub fn is_not_entered(text: &str) -> bool {
     let t = text.to_lowercase();
@@ -1573,6 +1601,27 @@ mod tests {
             internet: false,
             docker_image: None,
         }
+    }
+
+    /// A build kernel (agent code reads every input) may attach only our own build kernels and
+    /// the champion's public notebook; harness kernels whose scripts hold salts never.
+    #[test]
+    fn check_build_sources_refuses_secret_kernels() {
+        let mk = |k: &str| JobSpec { competition_sources: vec!["comp-q".into()], dataset_sources: vec![], kernel_sources: vec![k.into()], ..spec() };
+        let public = vec!["ozertuu/sota-apex".to_string()];
+        let ok = |k: &str| check_build_sources(&mk(k), "comp-q", &[], "u", "gq", &public);
+        assert!(ok("u/hk-gq-e0001-build").is_ok());
+        assert!(ok("u/hk-gq-e12345-build").is_ok());
+        assert!(ok("ozertuu/sota-apex").is_ok(), "the declared public notebook");
+        for bad in ["u/hk-gq-e0001-verify", "u/hk-gq-ing-051c0617", "u/hk-gq-reverify-dqi", "u/hk-gq-pkg", "u/hk-gq-e0001-build-x", "u/hk-other-e0001-build", "stranger/hk-gq-e0001-build", "bob/some-kernel"] {
+            let e = ok(bad).unwrap_err().to_string();
+            assert!(e.contains("source refused"), "{bad}: {e}");
+        }
+        // Even declared as "public", our own non-build kernels stay refused.
+        assert!(check_build_sources(&mk("u/hk-gq-ing-051c0617"), "comp-q", &[], "u", "gq", &["u/hk-gq-ing-051c0617".into()]).is_err());
+        // No datasets; no foreign competition.
+        assert!(check_build_sources(&JobSpec { dataset_sources: vec!["a/b".into()], ..mk("u/hk-gq-e0001-build") }, "comp-q", &[], "u", "gq", &public).is_err());
+        assert!(check_build_sources(&JobSpec { competition_sources: vec!["other".into()], ..mk("u/hk-gq-e0001-build") }, "comp-q", &[], "u", "gq", &public).is_err());
     }
 
     #[test]
