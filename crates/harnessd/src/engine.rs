@@ -225,9 +225,13 @@ fn abs_rule(tool: &str, p: &Path, tree: bool) -> String {
 /// descending into the ancestors of those paths (snapshot at spawn time; the jail's tmpfs is
 /// the real barrier, these rules are defense in depth).
 pub fn deny_roots(spec: &WorkerSpec) -> Vec<PathBuf> {
+    // Read-only binds (an exact-objective competition's data mirror) are exposed for reading:
+    // denying Read on them left workers blind to the very files they were meant to check
+    // against (gq, 2026-11-29). Edit/Write on them stay denied in `settings_json`.
     let keep: Vec<&PathBuf> = spec
         .writable
         .iter()
+        .chain(spec.readonly.iter())
         .chain(std::iter::once(&spec.cwd))
         .collect();
     fn walk(dir: &Path, keep: &[&PathBuf], out: &mut Vec<PathBuf>) {
@@ -272,6 +276,15 @@ pub fn settings_json(spec: &WorkerSpec) -> Value {
                 deny.push(abs_rule(tool, &h, true));
             }
             deny.push(abs_rule(tool, &h, false));
+        }
+    }
+    for r in &spec.readonly {
+        let is_file = r.is_file();
+        for tool in ["Edit", "Write"] {
+            if !is_file {
+                deny.push(abs_rule(tool, r, true));
+            }
+            deny.push(abs_rule(tool, r, false));
         }
     }
     let cred = home().join(".claude/.credentials.json");
@@ -1280,6 +1293,18 @@ mod tests {
         )));
         assert!(!deny.contains(&format!("{}/**", w.display())));
         assert!(!deny.contains(&format!("Read(/{}/**)", h.display())));
+
+        // A read-only bind inside the hidden home (the objective data mirror) is readable but
+        // never editable.
+        let data = h.join("comps/x/data");
+        std::fs::create_dir_all(&data).unwrap();
+        s.readonly = vec![data.clone()];
+        assert!(!deny_roots(&s).contains(&data));
+        let deny = settings_json(&s)["permissions"]["deny"].to_string();
+        assert!(!deny.contains(&format!("Read(/{}", data.display())), "{deny}");
+        assert!(deny.contains(&format!("Edit(/{}/**)", data.display())));
+        assert!(deny.contains(&format!("Write(/{})", data.display())));
+        assert!(deny.contains(&format!("Read(/{}/**)", h.join("comps/x/split").display())), "siblings stay hidden");
     }
 
     /// The CPU-seconds budget counts the worker's tools only: claude, hk and the jail's

@@ -877,6 +877,12 @@ pub struct ObjMeta {
     /// Worker session, for debug rounds after a failed build.
     #[serde(default)]
     pub session: Option<String>,
+    /// The session's last context size and when its last call ended: a session that is big or
+    /// cold is restarted fresh from a checkpoint instead of resumed (as in the scored loop).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ended: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub build_seconds: Option<f64>,
     #[serde(default)]

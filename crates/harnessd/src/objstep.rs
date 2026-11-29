@@ -121,6 +121,8 @@ pub fn objective_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, task: &str, 
          (optionally `out_dir/proxy_costs.json` = {{\"c0\": <your proxy cost>}}). Read the competition data with\n\
          `hk.comp_path(...)`; long searches must checkpoint and stop on `hk.time_left()` (budget {budget} s).\n\
          A parameter sweep belongs inside one build: emit the best candidates, not one experiment per setting.\n\
+         Optimisers, fits and searches go inside `build()`: it runs in a Kaggle CPU kernel (4 cores, about 30 GB). Locally,\n\
+         only read the data, try small pieces, and smoke-check; a long local run is killed and wastes the round.\n\
          Check it locally: `$HK_PY _sample/run_local.py {exp}/solution.py --task {task} --mode smoke --workers 1`\n\
          ($HK_PY is CPython 3.13 with numpy/scipy; kickmix needs 3.13). The local data has no reference dqi.kmb.\n\
          Then call `experiment_submit` with notes (what you built, local costs, observations). Stop after an accepted submit.\n\
@@ -164,7 +166,20 @@ async fn worker_phase(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, first_prompt: St
 
 async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: String, socket: &Path, ctx: &Arc<ServerCtx>) -> Result<WorkerEnd> {
     let exp = meta.exp.clone();
+    let mut history: Vec<String> = vec![];
     loop {
+        // Resume only while the session is small and its cache warm; otherwise (and always
+        // after the context ceiling) start fresh from a harness-written checkpoint. Without
+        // this, a stop near the ceiling resumed straight into it and burned every debug round.
+        if let Some(reason) = meta.obj.as_ref().and_then(|o| restart_reason(o, chrono::Utc::now())) {
+            let tokens = meta.obj.as_ref().and_then(|o| o.session_tokens).unwrap_or(0);
+            prompt = fresh_from_checkpoint(ws, &exp, meta.debug_rounds, &reason, &history, ctx, tokens, &prompt)?;
+            if let Some(o) = meta.obj.as_mut() {
+                o.session = None;
+                o.session_tokens = None;
+                o.session_ended = None;
+            }
+        }
         let round = meta.debug_rounds;
         let mut spec = step::worker_spec(ws, comp, &exp, prompt.clone(), socket, round)?;
         spec.resume = meta.obj.as_ref().and_then(|o| o.session.clone());
@@ -212,6 +227,24 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: Strin
         if !wo.session_id.is_empty() {
             if let Some(o) = meta.obj.as_mut() {
                 o.session = Some(wo.session_id.clone());
+                o.session_tokens = Some(wo.last_context_tokens);
+                o.session_ended = Some(wo.ended_at.unwrap_or_else(chrono::Utc::now));
+            }
+        }
+        // The context ceiling: never resume into it; restart fresh from a checkpoint.
+        if wo.subtype == "context_ceiling" && ctx.submitted.lock().unwrap().is_none() {
+            ops::event(ws, "worker_restart", json!({"exp": exp, "reason": "context ceiling", "context_tokens": wo.last_context_tokens}))?;
+            if round < MAX_DEBUG_ROUNDS {
+                meta.debug_rounds += 1;
+                history.push("context ceiling".into());
+                prompt = fresh_from_checkpoint(ws, &exp, meta.debug_rounds, "context ceiling", &history, ctx, wo.last_context_tokens, "")?;
+                if let Some(o) = meta.obj.as_mut() {
+                    o.session = None;
+                    o.session_tokens = None;
+                    o.session_ended = None;
+                }
+                step::save_meta_pub(ws, meta)?;
+                continue;
             }
         }
         step::save_meta_pub(ws, meta)?;
@@ -240,6 +273,41 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: Strin
         step::save_meta_pub(ws, meta)?;
         return Ok(WorkerEnd::Submitted);
     }
+}
+
+/// Why a stored session must not be resumed (None = resume it, or there is none). Pure.
+/// Rows saved before sizes were recorded resume as before.
+fn restart_reason(o: &ObjMeta, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    o.session.as_ref()?;
+    let tokens = o.session_tokens?;
+    let age = o.session_ended.map(|t| (now - t).to_std().unwrap_or_default()).unwrap_or_default();
+    (!crate::checkpoint::should_resume(age, tokens)).then(|| format!("restart instead of resume (last call {} min ago, context {tokens} tokens)", age.as_secs() / 60))
+}
+
+/// Write a harness-side checkpoint of the last run and return the fresh-session prompt: the
+/// checkpoint brief, then `next` (the instruction that was going to be sent), if any.
+#[allow(clippy::too_many_arguments)]
+fn fresh_from_checkpoint(ws: &Ws, exp: &str, round: u32, reason: &str, history: &[String], ctx: &ServerCtx, tokens: u64, next: &str) -> Result<String> {
+    let last = ws.runs_dir().join(exp);
+    let transcript = std::fs::read_dir(&last)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path().join("transcript.jsonl"))
+        .filter(|p| p.exists())
+        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
+    let info = crate::checkpoint::OutcomeInfo {
+        reason: reason.to_string(),
+        transcript,
+        history: history.to_vec(),
+        kernel_errors: vec![],
+        budgets_left: server::budgets_left(ctx),
+        context_tokens: tokens,
+    };
+    let cp = crate::checkpoint::write(ws, exp, round, &info)?;
+    let brief = crate::checkpoint::brief(&crate::checkpoint::load(&cp)?);
+    Ok(if next.trim().is_empty() { brief } else { format!("{brief}\n\n{next}") })
 }
 
 // ---------------------------------------------------------------- kernels
@@ -912,6 +980,22 @@ esac
 
     /// Desktop zip assembly with the evaluator's file rules, and one-task-delta probes against
     /// the last scored zip (largest log-gain task first, every other task unchanged).
+    #[test]
+    fn big_or_cold_sessions_restart_fresh_instead_of_resuming() {
+        let now = chrono::Utc::now();
+        let mut o = ObjMeta { task: "t".into(), session: Some("s".into()), session_tokens: Some(12_000), session_ended: Some(now), ..Default::default() };
+        assert_eq!(restart_reason(&o, now), None, "small and warm: resume");
+        // The live failure (gq e0005): an 80k-token session resumed straight into the ceiling.
+        o.session_tokens = Some(80_187);
+        assert!(restart_reason(&o, now).unwrap().contains("80187 tokens"));
+        o.session_tokens = Some(12_000);
+        o.session_ended = Some(now - chrono::Duration::minutes(55));
+        assert!(restart_reason(&o, now).unwrap().contains("55 min ago"));
+        // No session, or a row from before sizes were recorded: unchanged behaviour.
+        assert_eq!(restart_reason(&ObjMeta { session_tokens: Some(90_000), ..Default::default() }, now), None);
+        assert_eq!(restart_reason(&ObjMeta { session: Some("s".into()), ..Default::default() }, now), None);
+    }
+
     #[tokio::test]
     async fn one_task_delta_probe_assembly_and_validation() {
         let d = tempfile::tempdir().unwrap();
