@@ -1324,10 +1324,27 @@ async fn gpu_package_and_cv_status() {
     assert_eq!(cv.proposed.unwrap()["id"], json!(gate));
 }
 
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let t = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &t);
+        } else {
+            std::fs::copy(e.path(), &t).unwrap();
+        }
+    }
+}
+
 /// Every new read method answers from the recorded Titanic fixture in the mock.
 #[tokio::test]
 async fn mock_serves_the_new_reads_from_the_fixture() {
-    let fx = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/titanic"));
+    // A copy: the mock writes its `hold` file into the home it serves, and the committed
+    // fixture must stay unchanged.
+    let src = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/titanic"));
+    let d = tempfile::tempdir().unwrap();
+    let fx = d.path().join("titanic");
+    copy_tree(&src, &fx);
     let api = mock::mock_api(&fx);
     let l: p::KickoffList = serde_json::from_value(api.dispatch("kickoff.list", json!({})).await.unwrap()).unwrap();
     assert!(l.kickoffs.iter().any(|k| k.slug == "spaceship-titanic" && k.waiting_for.as_deref() == Some("answers")));
