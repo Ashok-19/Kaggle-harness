@@ -67,6 +67,12 @@ pub struct LimitsCfg {
     pub battery: Option<Limits>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub battery_off: bool,
+    /// "Local is light" budgets for helper jobs, worker checks and downloads (docs/adaptive-compute.md A3/A4).
+    #[serde(default)]
+    pub local: LocalBudget,
+    /// The adaptive controller (docs/adaptive-compute.md §1.7).
+    #[serde(default)]
+    pub adaptive: Adaptive,
 }
 
 /// A temporary limits override. Raising limits through it needs a confirmation (Slack).
@@ -123,6 +129,8 @@ fn validate_limits(l: &Limits, what: &str) -> Result<()> {
 
 pub fn validate(c: &LimitsCfg) -> Result<()> {
     validate_limits(&c.default, "default")?;
+    validate_local(&c.local)?;
+    validate_adaptive(&c.adaptive)?;
     if let Some(b) = &c.battery {
         validate_limits(b, "battery")?;
     }
@@ -303,29 +311,45 @@ fn mem_bytes(gb: f64) -> u64 {
     (gb * 1024.0 * 1024.0 * 1024.0) as u64
 }
 
-/// systemd properties for the scope. MemoryHigh at 92% makes the kernel reclaim and throttle
-/// before the hard cap, so the OOM killer is the last resort (and it picks the largest process,
-/// normally the runaway training job rather than claude).
+/// systemd properties for the scope. At MemoryMax the OOM killer picks the largest process,
+/// normally the runaway python job rather than claude. `OOMPolicy=continue` (F1): the user
+/// manager's default `stop` would end the whole scope, claude included, when one python child
+/// is OOM-killed; with `continue` only the victim dies and claude reports the failure.
+/// No per-scope `MemoryHigh` (F11, probed 2026-11-29): with swap off, a process growing past
+/// memory.high is throttled in D state indefinitely instead of reaching MemoryMax and being
+/// OOM-killed (a 1 GB allocation in a 512 MiB scope with MemoryHigh at 92% hung for minutes;
+/// without it the child died at once and the parent saw 137). The squeeze lives on the slice,
+/// where the adaptive controller keeps it short (clamp, then evict).
 pub fn scope_props(l: &Limits) -> Vec<String> {
     let max = mem_bytes(l.memory_gb);
     vec![
         format!("CPUQuota={}%", (l.cpus * 100.0).round() as u64),
         "CPUWeight=20".into(),
         format!("MemoryMax={max}"),
-        format!("MemoryHigh={}", max / 100 * 92),
         "MemorySwapMax=0".into(),
         format!("TasksMax={}", l.tasks),
+        "OOMPolicy=continue".into(),
     ]
 }
 
-/// Wrap a command in a limited scope: `systemd-run --user --scope … -- nice ionice <cmd>`.
-pub fn wrap(unit: &str, l: &Limits, prog: &str, args: &[String]) -> (String, Vec<String>) {
-    let mut a: Vec<String> = vec!["--user".into(), "--scope".into(), "--quiet".into(), "--collect".into(), format!("--unit={unit}")];
-    for p in scope_props(l) {
+/// The `systemd-run` prefix for a scope in the harness slice, with `props`.
+fn scope_prefix_args(unit: &str, props: &[String]) -> Vec<String> {
+    let mut a: Vec<String> = vec!["--user".into(), "--scope".into(), "--quiet".into(), "--collect".into(), format!("--slice={}", paths::hk_slice()), format!("--unit={unit}")];
+    for p in props {
         a.push("-p".into());
-        a.push(p);
+        a.push(p.clone());
     }
-    a.extend(["--".into(), "nice".into(), "-n".into(), "10".into(), "ionice".into(), "-c2".into(), "-n7".into(), prog.into()]);
+    a
+}
+
+/// Wrap a command in a limited scope inside the harness slice:
+/// `systemd-run --user --scope --slice=hk.slice … -- choom -n 1000 -- nice -n 10 <cmd>`.
+/// `choom` sets `oom_score_adj=1000` on everything in the jail (F4: scopes reject
+/// `OOMScoreAdjust=`), so a global OOM takes harness work before the user's apps. There is no
+/// `ionice`: the io controller is not delegated to the user manager here (F7).
+pub fn wrap(unit: &str, l: &Limits, prog: &str, args: &[String]) -> (String, Vec<String>) {
+    let mut a = scope_prefix_args(unit, &scope_props(l));
+    a.extend(["--".into(), "choom".into(), "-n".into(), "1000".into(), "--".into(), "nice".into(), "-n".into(), "10".into(), prog.into()]);
     a.extend(args.iter().cloned());
     ("systemd-run".into(), a)
 }
@@ -349,6 +373,7 @@ async fn systemctl_show(unit: &str, props: &[&str]) -> Result<std::collections::
 pub async fn verify(unit: &str, l: &Limits) -> Result<()> {
     let want_cpu = (l.cpus * 1_000_000.0).round() as u64; // µs per second
     let want_mem = mem_bytes(l.memory_gb);
+    let mut last_adj: Option<i32> = None;
     for _ in 0..50 {
         let m = systemctl_show(unit, &["ActiveState", "CPUQuotaPerSecUSec", "MemoryMax", "TasksMax", "ControlGroup"]).await?;
         if m.get("ActiveState").map(|s| s == "active").unwrap_or(false) && !m.get("ControlGroup").map(|s| s.is_empty()).unwrap_or(true) {
@@ -364,8 +389,21 @@ pub async fn verify(unit: &str, l: &Limits) -> Result<()> {
             };
             let mem_ok = mem_max.trim().parse::<u64>().map(|v| v.abs_diff(want_mem) <= 4096).unwrap_or(false);
             let pids_ok = pids_max.trim().parse::<u32>().map(|v| v == l.tasks).unwrap_or(false);
-            if cpu_ok && mem_ok && pids_ok {
+            let slice = paths::hk_slice();
+            let slice_ok = m["ControlGroup"].split('/').any(|seg| seg == slice);
+            if !slice_ok {
+                bail!("scope {unit} is not in the harness slice {slice} (cgroup {})", m["ControlGroup"]);
+            }
+            // choom runs right after systemd-run moves itself into the scope: retry until the
+            // exec chain has reached it (a few ms), fail closed after the wait.
+            let adj = scope_pids(&cg).first().and_then(|p| oom_score_adj(*p));
+            if cpu_ok && mem_ok && pids_ok && adj == Some(1000) {
                 return Ok(());
+            }
+            if cpu_ok && mem_ok && pids_ok {
+                last_adj = adj;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
             }
             bail!(
                 "scope {unit} limits not applied as requested (cpu.max '{}', memory.max '{}', pids.max '{}')",
@@ -376,21 +414,15 @@ pub async fn verify(unit: &str, l: &Limits) -> Result<()> {
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    if last_adj.is_some() {
+        bail!("scope {unit}: oom_score_adj is {:?}, not 1000 (choom did not apply)", last_adj);
+    }
     bail!("scope {unit} did not appear; cgroup limits unavailable")
 }
 
-/// Apply a new profile's CPU/memory/task limits to a running scope (runtime only).
-pub async fn apply_live(unit: &str, l: &Limits) -> Result<()> {
-    let mut cmd = Command::new("systemctl");
-    cmd.args(["--user", "set-property", "--runtime", unit]);
-    for p in scope_props(l) {
-        cmd.arg(p);
-    }
-    let st = cmd.status().await?;
-    if !st.success() {
-        bail!("systemctl set-property failed for {unit}");
-    }
-    verify(unit, l).await
+/// `oom_score_adj` of a pid (host view).
+pub fn oom_score_adj(pid: u32) -> Option<i32> {
+    std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj")).ok()?.trim().parse().ok()
 }
 
 /// Headroom kept above a worker's current memory when a profile switch lowers the cap (G29).
@@ -502,12 +534,16 @@ pub fn dir_size(p: &Path) -> u64 {
 }
 
 /// One line for the worker's brief, so it plans within the limits instead of discovering them.
+/// The budgets are facts the code enforces (Bash timeout, CPU-seconds watchdog), not rules.
 pub fn brief_line(name: &str, l: &Limits) -> String {
+    let b = load().map(|c| c.local).unwrap_or_default();
     format!(
-        "LOCAL LIMITS (profile '{name}', enforced by the kernel; exceeding them kills the process): {} CPU cores, {} GB RAM including your tools, GPU {}, work/ ≤ {} GB. Local runs are for correctness checks; heavy training belongs in Kaggle kernels.",
+        "LOCAL LIMITS (profile '{name}', enforced by the kernel; exceeding them kills the process): up to {} CPU cores and {} GB RAM, shared by all local workers (your tools included), GPU {}, work/ ≤ {} GB. Local is light: checks are smoke-only with 1 worker, ≤ {} min per command and ≤ {} CPU-min per run (over that, your processes are killed). Full verification and heavy training run in Kaggle kernels. The harness may slow local work down while the user is busy.",
         l.cpus,
         l.memory_gb,
-        if l.gpu {
+        if l.gpu && crate::adaptive::gpu_held() {
+            "off for this run (the user is using it)".into()
+        } else if l.gpu {
             match l.gpu_mem_mb {
                 Some(m) => format!("on (≤ {m} MiB VRAM)"),
                 None => "on".into(),
@@ -515,7 +551,9 @@ pub fn brief_line(name: &str, l: &Limits) -> String {
         } else {
             "off".into()
         },
-        l.work_disk_gb
+        l.work_disk_gb,
+        b.bash_max_ms / 60_000,
+        b.worker_cpu_s / 60
     )
 }
 
@@ -531,6 +569,366 @@ pub fn describe(l: &Limits) -> String {
         l.work_disk_gb,
         l.tmp_mb
     )
+}
+
+// ---------- local is light: job classes, budgets, the download policy ----------
+
+/// What a local helper job is. Every local job declares one; the budget is enforced by systemd
+/// and the kernel (RuntimeMaxSec, CPUQuota, MemoryMax, RLIMIT_CPU), never by the job itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobClass {
+    /// AST parsing of a solution (lint, family, outline, provenance).
+    Ast,
+    /// sha / datasha.
+    Hash,
+    /// Zip assembly and the evaluator's file rules on the exact upload bytes.
+    Assemble,
+    /// The researcher's `analysis_run` on the sample.
+    Analysis,
+    /// Never local: routed to the Kaggle verify kernel.
+    Verify,
+    /// Never local: the ingest kernel extracts public outputs.
+    Extract,
+    /// Never local: training runs in build kernels.
+    Train,
+}
+
+impl JobClass {
+    pub fn name(&self) -> &'static str {
+        match self {
+            JobClass::Ast => "Ast",
+            JobClass::Hash => "Hash",
+            JobClass::Assemble => "Assemble",
+            JobClass::Analysis => "Analysis",
+            JobClass::Verify => "Verify",
+            JobClass::Extract => "Extract",
+            JobClass::Train => "Train",
+        }
+    }
+
+    /// Classes that are refused before spawning (local is light).
+    pub fn never_local(&self) -> bool {
+        matches!(self, JobClass::Verify | JobClass::Extract | JobClass::Train)
+    }
+
+    /// The class of an `objective_tool.py` sub-command (None = unknown, refused).
+    pub fn of_tool(cmd: &str) -> Option<JobClass> {
+        Some(match cmd {
+            "verify" => JobClass::Verify,
+            "extract" => JobClass::Extract,
+            "train" | "build" => JobClass::Train,
+            "sha" | "datasha" => JobClass::Hash,
+            "assemble" => JobClass::Assemble,
+            _ => return None,
+        })
+    }
+}
+
+/// One class's budget.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Budget {
+    pub wall_s: u64,
+    pub cpu_s: u64,
+    pub cores: f64,
+    pub ram_mb: u64,
+}
+
+/// `limits.json` → `local` (hidden from the jail like the rest of the file).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LocalBudget {
+    pub ast: Budget,
+    pub hash: Budget,
+    pub assemble: Budget,
+    pub analysis: Budget,
+    /// Worker Bash tool: default and maximum timeout per command (pinned in settings.json).
+    pub bash_default_ms: u64,
+    pub bash_max_ms: u64,
+    /// CPU-seconds per worker run, summed over the worker's processes except claude itself.
+    pub worker_cpu_s: u64,
+    /// Download caps.
+    pub comp_mirror_total_mb: u64,
+    pub artifact_mb: u64,
+    pub public_output_mb: u64,
+    pub kernel_output_mb: u64,
+    pub paper_mb: u64,
+    /// Free disk on the harness home's filesystem must stay above max(gb, pct %) after a download.
+    pub free_floor_gb: f64,
+    pub free_floor_pct: f64,
+    /// The harness home is held at or under this size.
+    pub home_cap_gb: f64,
+}
+
+impl Default for LocalBudget {
+    fn default() -> Self {
+        LocalBudget {
+            ast: Budget { wall_s: 30, cpu_s: 20, cores: 1.0, ram_mb: 512 },
+            hash: Budget { wall_s: 120, cpu_s: 60, cores: 1.0, ram_mb: 512 },
+            assemble: Budget { wall_s: 300, cpu_s: 120, cores: 1.0, ram_mb: 1024 },
+            analysis: Budget { wall_s: 90, cpu_s: 90, cores: 1.0, ram_mb: 1024 },
+            bash_default_ms: 120_000,
+            bash_max_ms: 300_000,
+            worker_cpu_s: 600,
+            comp_mirror_total_mb: 200,
+            artifact_mb: 100,
+            public_output_mb: 100,
+            kernel_output_mb: 50,
+            paper_mb: 30,
+            free_floor_gb: 10.0,
+            free_floor_pct: 10.0,
+            home_cap_gb: 5.0,
+        }
+    }
+}
+
+impl LocalBudget {
+    /// The budget of a class that may run locally (None for the never-local ones).
+    pub fn budget(&self, c: JobClass) -> Option<Budget> {
+        match c {
+            JobClass::Ast => Some(self.ast),
+            JobClass::Hash => Some(self.hash),
+            JobClass::Assemble => Some(self.assemble),
+            JobClass::Analysis => Some(self.analysis),
+            JobClass::Verify | JobClass::Extract | JobClass::Train => None,
+        }
+    }
+}
+
+fn validate_local(b: &LocalBudget) -> Result<()> {
+    for (n, x) in [("ast", b.ast), ("hash", b.hash), ("assemble", b.assemble), ("analysis", b.analysis)] {
+        if x.wall_s == 0 || x.cpu_s == 0 || x.ram_mb < 64 || !(0.1..=4.0).contains(&x.cores) {
+            bail!("local.{n}: wall_s and cpu_s must be positive, ram_mb >= 64, cores 0.1..4");
+        }
+    }
+    if b.bash_default_ms == 0 || b.bash_max_ms < b.bash_default_ms || b.bash_max_ms > 600_000 {
+        bail!("local: need 0 < bash_default_ms <= bash_max_ms <= 600000");
+    }
+    if b.worker_cpu_s < 30 {
+        bail!("local.worker_cpu_s must be at least 30");
+    }
+    if b.free_floor_gb < 0.0 || !(0.0..=90.0).contains(&b.free_floor_pct) || b.home_cap_gb <= 0.0 {
+        bail!("local: free_floor_gb >= 0, free_floor_pct 0..90, home_cap_gb > 0");
+    }
+    Ok(())
+}
+
+/// The refusal for a never-local class (no process is spawned).
+pub fn refusal(c: JobClass, what: &str) -> String {
+    format!("{what} is not run locally (local is light: {} jobs are never local): route it through the Kaggle verify kernel (objstep verify / reverify / ingest)", c.name())
+}
+
+/// Do helper jobs get their own systemd scope? Always in the service; tests opt in with
+/// `HK_TEST_SCOPES=1` (otherwise they run under `prlimit` only, which needs no user manager).
+pub fn helper_scopes() -> bool {
+    if cfg!(test) {
+        std::env::var_os("HK_TEST_SCOPES").is_some()
+    } else {
+        true
+    }
+}
+
+/// argv for a local helper job of `class`: a scope in the harness slice with
+/// `RuntimeMaxSec=<wall>`, `CPUQuota=<cores>`, `MemoryMax=<ram>`, `OOMPolicy=continue`, then
+/// `choom -n 1000`, `prlimit --cpu=<cpu_s>` (RLIMIT_CPU: SIGXCPU, then SIGKILL; children
+/// inherit it) and `nice`. A never-local class is an error before anything is spawned.
+pub fn wrap_job(class: JobClass, b: &LocalBudget, prog: &str, args: &[String]) -> Result<(String, Vec<String>)> {
+    wrap_job_scoped(class, b, prog, args, helper_scopes())
+}
+
+/// [`wrap_job`] with the scope choice explicit (`scoped` = false: `prlimit` only).
+pub fn wrap_job_scoped(class: JobClass, b: &LocalBudget, prog: &str, args: &[String], scoped: bool) -> Result<(String, Vec<String>)> {
+    let Some(bg) = b.budget(class) else { bail!("{}", refusal(class, &format!("a {} job", class.name()))) };
+    let mut inner: Vec<String> = vec!["prlimit".into(), format!("--cpu={}:{}", bg.cpu_s, bg.cpu_s + 5), "--".into(), "nice".into(), "-n".into(), "10".into(), prog.into()];
+    inner.extend(args.iter().cloned());
+    if !scoped {
+        let prog = inner.remove(0);
+        return Ok((prog, inner));
+    }
+    let unit = unit_name(&format!("job-{}", class.name().to_ascii_lowercase()));
+    let max = bg.ram_mb * 1024 * 1024;
+    let props = vec![
+        format!("RuntimeMaxSec={}", bg.wall_s),
+        format!("CPUQuota={}%", (bg.cores * 100.0).round() as u64),
+        "CPUWeight=20".into(),
+        format!("MemoryMax={max}"),
+        "MemorySwapMax=0".into(),
+        "TasksMax=128".into(),
+        "OOMPolicy=continue".into(),
+    ];
+    let mut a = scope_prefix_args(&unit, &props);
+    a.extend(["--".into(), "choom".into(), "-n".into(), "1000".into(), "--".into()]);
+    a.extend(inner);
+    Ok(("systemd-run".into(), a))
+}
+
+/// A `std::process::Command` for a local helper job (see [`wrap_job`]).
+pub fn job_command(class: JobClass, prog: &str, args: &[String]) -> Result<std::process::Command> {
+    let b = load().map(|c| c.local).unwrap_or_default();
+    let (p, a) = wrap_job(class, &b, prog, args)?;
+    let mut c = std::process::Command::new(p);
+    c.args(a);
+    Ok(c)
+}
+
+/// The tokio form of [`job_command`].
+pub fn job_command_async(class: JobClass, prog: &str, args: &[String]) -> Result<Command> {
+    let b = load().map(|c| c.local).unwrap_or_default();
+    let (p, a) = wrap_job(class, &b, prog, args)?;
+    let mut c = Command::new(p);
+    c.args(a);
+    Ok(c)
+}
+
+/// Why a helper ended over its budget, if it did (None = it ended on its own). Pure.
+/// RuntimeMaxSec sends SIGTERM, RLIMIT_CPU SIGXCPU (then SIGKILL), the memory cap SIGKILL.
+pub fn budget_exceeded(class: JobClass, b: &Budget, signal: Option<i32>, elapsed: std::time::Duration) -> Option<String> {
+    let sig = signal?;
+    let over_wall = elapsed.as_secs_f64() + 1.0 >= b.wall_s as f64;
+    let what = match sig {
+        24 => format!("{} s of CPU", b.cpu_s),
+        15 | 9 if over_wall => format!("{} s wall-clock", b.wall_s),
+        9 => format!("{} MB of RAM", b.ram_mb),
+        _ => return None,
+    };
+    Some(format!("exceeded the local {} budget ({what}): run it in a kernel", class.name()))
+}
+
+/// Check a finished helper: `Err` naming the budget and the Kaggle route when it was killed.
+pub fn check_job(class: JobClass, what: &str, status: &std::process::ExitStatus, elapsed: std::time::Duration) -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    let b = load().map(|c| c.local).unwrap_or_default();
+    let Some(bg) = b.budget(class) else { return Ok(()) };
+    if let Some(m) = budget_exceeded(class, &bg, status.signal(), elapsed) {
+        bail!("{what} {m}");
+    }
+    Ok(())
+}
+
+// ---------- downloads and disk ----------
+
+/// Free and total bytes of the filesystem holding `p` (statvfs).
+pub fn fs_space(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut q = p.to_path_buf();
+    while !q.exists() {
+        q = q.parent()?.to_path_buf();
+    }
+    let c = std::ffi::CString::new(q.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let f = st.f_frsize as u64;
+    Some((st.f_bavail as u64 * f, st.f_blocks as u64 * f))
+}
+
+/// The free-disk floor in bytes for a filesystem of `total` bytes: max(gb, pct %). Pure.
+pub fn free_floor(b: &LocalBudget, total: u64) -> u64 {
+    let gb = (b.free_floor_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+    gb.max((total as f64 * b.free_floor_pct / 100.0) as u64)
+}
+
+/// The download decision (pure): `Err(why)` when `expected` bytes would exceed `cap_mb`, leave
+/// less than the free-disk floor, or push the harness home past its cap.
+pub fn download_ok(b: &LocalBudget, kind: &str, expected: u64, cap_mb: u64, free: u64, total: u64, home_used: u64) -> std::result::Result<(), String> {
+    let mb = |x: u64| x as f64 / (1024.0 * 1024.0);
+    let gb = |x: u64| x as f64 / (1024.0 * 1024.0 * 1024.0);
+    let route = "attach the data to a Kaggle kernel instead (competition_sources / kernel_sources); the kernel reads it in place";
+    if expected > cap_mb * 1024 * 1024 {
+        return Err(format!("download refused ({kind}): {:.1} MB is over the local {kind} cap of {cap_mb} MB (local is light); {route}", mb(expected)));
+    }
+    let floor = free_floor(b, total);
+    if free < floor.saturating_add(expected) {
+        return Err(format!("download refused ({kind}): {:.1} MB would leave {:.1} GB free, under the floor of {:.1} GB; {route}", mb(expected), gb(free.saturating_sub(expected)), gb(floor)));
+    }
+    let cap = (b.home_cap_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+    if home_used.saturating_add(expected) > cap {
+        return Err(format!("download refused ({kind}): the harness home would reach {:.2} GB, over its {} GB cap (retention frees old artifacts); {route}", gb(home_used + expected), b.home_cap_gb));
+    }
+    Ok(())
+}
+
+// ---------- the adaptive controller's config (docs/adaptive-compute.md §1.7) ----------
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Adaptive {
+    pub enabled: bool,
+    /// Headroom always left to the user (GB of MemAvailable).
+    pub reserve_gb: f64,
+    /// Below this, admissions are held and growth is clamped.
+    pub tight_gb: f64,
+    /// Below this, all local work is evicted at once.
+    pub emergency_gb: f64,
+    /// Non-harness logical CPUs in use that make the user "busy", "heavy", "saturated".
+    pub busy_cores: f64,
+    pub heavy_cores: f64,
+    pub saturated_cores: f64,
+    /// The slice's CPU quota never goes below this (cores, all workers together).
+    pub cpu_floor: f64,
+    pub vram_reserve_mb: u64,
+    pub helper_freeze_max_s: u64,
+}
+
+impl Default for Adaptive {
+    fn default() -> Self {
+        Adaptive { enabled: true, reserve_gb: 2.0, tight_gb: 3.0, emergency_gb: 0.75, busy_cores: 4.0, heavy_cores: 8.0, saturated_cores: 14.0, cpu_floor: 1.0, vram_reserve_mb: 512, helper_freeze_max_s: 600 }
+    }
+}
+
+fn validate_adaptive(a: &Adaptive) -> Result<()> {
+    if !(a.emergency_gb > 0.0 && a.emergency_gb < a.reserve_gb && a.reserve_gb < a.tight_gb && a.tight_gb <= 1024.0) {
+        bail!("adaptive: need 0 < emergency_gb < reserve_gb < tight_gb");
+    }
+    if a.cpu_floor < 0.5 {
+        bail!("adaptive.cpu_floor must be at least 0.5");
+    }
+    if !(a.busy_cores > 0.0 && a.busy_cores < a.heavy_cores && a.heavy_cores < a.saturated_cores) {
+        bail!("adaptive: need 0 < busy_cores < heavy_cores < saturated_cores");
+    }
+    Ok(())
+}
+
+// ---------- the harness slice (all worker and helper scopes) ----------
+
+/// Runtime-only `systemctl --user set-property` (never persisted: `--runtime`, F6, pitfall 2).
+pub async fn set_unit_props(unit: &str, props: &[String]) -> Result<()> {
+    let st = Command::new("systemctl").args(["--user", "set-property", "--runtime", unit]).args(props).stderr(std::process::Stdio::null()).status().await?;
+    if !st.success() {
+        bail!("systemctl set-property {unit} failed");
+    }
+    Ok(())
+}
+
+pub async fn freeze(unit: &str) -> Result<()> {
+    let st = Command::new("systemctl").args(["--user", "freeze", unit]).stderr(std::process::Stdio::null()).status().await?;
+    if !st.success() {
+        bail!("systemctl freeze {unit} failed");
+    }
+    Ok(())
+}
+
+/// Ask the kernel to reclaim `bytes` from a cgroup (`memory.reclaim`; page cache only with swap off).
+pub fn reclaim(cg: &Path, bytes: u64) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    std::fs::write(cg.join("memory.reclaim"), bytes.to_string()).context("memory.reclaim")
+}
+
+/// One key of a flat-keyed cgroup file (`memory.stat`, `memory.events`, `cpu.stat`).
+pub fn cg_key(cg: &Path, file: &str, key: &str) -> Option<u64> {
+    crate::pressure::parse_flat(&std::fs::read_to_string(cg.join(file)).ok()?, key)
+}
+
+/// `memory.events oom_kill` of a scope (a child OOM inside the scope, or an oomd kill).
+pub fn mem_events_oom_kill(cg: &Path) -> u64 {
+    cg_key(cg, "memory.events", "oom_kill").unwrap_or(0)
+}
+
+/// `memory.peak` of a scope (learned admission estimates).
+pub fn memory_peak(cg: &Path) -> Option<u64> {
+    std::fs::read_to_string(cg.join("memory.peak")).ok()?.trim().parse().ok()
 }
 
 #[cfg(test)]
@@ -606,10 +1004,107 @@ mod tests {
         assert!(p.contains(&"CPUQuota=400%".to_string()));
         assert!(p.contains(&"MemoryMax=4294967296".to_string()));
         assert!(p.contains(&"MemorySwapMax=0".to_string()));
+        assert!(p.contains(&"OOMPolicy=continue".to_string()));
         let (prog, a) = wrap("hk-x.scope", &l, "bwrap", &["--ro-bind".into()]);
         assert_eq!(prog, "systemd-run");
+        assert!(a.contains(&format!("--slice={}", paths::hk_slice())));
         let dd = a.iter().position(|x| x == "--").unwrap();
-        assert_eq!(&a[dd + 1..dd + 8], &["nice", "-n", "10", "ionice", "-c2", "-n7", "bwrap"]);
+        assert_eq!(&a[dd + 1..dd + 9], &["choom", "-n", "1000", "--", "nice", "-n", "10", "bwrap"]);
+        assert!(!a.iter().any(|x| x == "ionice"));
+    }
+
+    #[test]
+    fn job_classes_budgets_and_refusals() {
+        let b = LocalBudget::default();
+        // Never-local classes are refused before anything is spawned.
+        for c in [JobClass::Verify, JobClass::Extract, JobClass::Train] {
+            let e = wrap_job_scoped(c, &b, "python3", &[], true).unwrap_err().to_string();
+            assert!(e.contains("not run locally") && e.contains("Kaggle verify kernel"), "{e}");
+        }
+        assert_eq!(JobClass::of_tool("verify"), Some(JobClass::Verify));
+        assert_eq!(JobClass::of_tool("sha"), Some(JobClass::Hash));
+        assert_eq!(JobClass::of_tool("nope"), None);
+        // A helper scope: wall-clock, 1 core, RAM, OOMPolicy, in the slice, choom, RLIMIT_CPU.
+        let (p, a) = wrap_job_scoped(JobClass::Hash, &b, "python3", &["-I".into()], true).unwrap();
+        assert_eq!(p, "systemd-run");
+        let j = a.join(" ");
+        for want in ["RuntimeMaxSec=120", "CPUQuota=100%", "MemoryMax=536870912", "OOMPolicy=continue", "MemorySwapMax=0", "choom -n 1000 --", "prlimit --cpu=60:65 -- nice -n 10 python3 -I"] {
+            assert!(j.contains(want), "{want}: {j}");
+        }
+        assert!(j.contains(&format!("--slice={}", paths::hk_slice())));
+        let (p, a) = wrap_job_scoped(JobClass::Ast, &b, "python3", &[], false).unwrap();
+        assert_eq!((p.as_str(), a[0].as_str()), ("prlimit", "--cpu=20:25"));
+        // Over-budget is never silent: the message names the budget and the Kaggle route.
+        let bg = b.hash;
+        let d = std::time::Duration::from_secs;
+        assert!(budget_exceeded(JobClass::Hash, &bg, Some(24), d(3)).unwrap().contains("60 s of CPU"));
+        assert!(budget_exceeded(JobClass::Hash, &bg, Some(15), d(120)).unwrap().contains("120 s wall-clock"));
+        assert!(budget_exceeded(JobClass::Hash, &bg, Some(9), d(5)).unwrap().contains("512 MB of RAM"));
+        assert!(budget_exceeded(JobClass::Hash, &bg, Some(9), d(5)).unwrap().contains("run it in a kernel"));
+        assert!(budget_exceeded(JobClass::Hash, &bg, None, d(500)).is_none());
+        assert!(budget_exceeded(JobClass::Hash, &bg, Some(15), d(5)).is_none(), "a plain SIGTERM early is not the budget");
+        // Defaults round-trip and older files without the blocks load.
+        let c: LimitsCfg = serde_json::from_str(r#"{"default":{"cpus":4.0,"memory_gb":4.0,"gpu":true,"gpu_mem_mb":3072,"tasks":512,"work_disk_gb":2.0,"tmp_mb":1024},"windows":[]}"#).unwrap();
+        assert_eq!(c.local, LocalBudget::default());
+        assert_eq!(c.adaptive, Adaptive::default());
+        let mut bad = LimitsCfg::default();
+        bad.adaptive.reserve_gb = 5.0;
+        assert!(validate(&bad).is_err(), "emergency < reserve < tight");
+        let mut bad = LimitsCfg::default();
+        bad.local.bash_max_ms = 900_000;
+        assert!(validate(&bad).is_err());
+    }
+
+    /// RLIMIT_CPU really ends a CPU burner, reported as the local budget (no systemd needed).
+    #[test]
+    fn helper_over_its_cpu_budget_is_killed_and_named() {
+        let b = LocalBudget { hash: Budget { wall_s: 30, cpu_s: 1, cores: 1.0, ram_mb: 256 }, ..Default::default() };
+        let (p, a) = wrap_job_scoped(JobClass::Hash, &b, "python3", &["-c".into(), "while True: pass".into()], false).unwrap();
+        let t0 = std::time::Instant::now();
+        let st = std::process::Command::new(p).args(a).status().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        let m = budget_exceeded(JobClass::Hash, &b.hash, st.signal(), t0.elapsed()).expect("killed by RLIMIT_CPU");
+        assert!(m.contains("1 s of CPU") && m.contains("kernel"), "{m}");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// A real helper scope (throwaway, in the test slice): RuntimeMaxSec ends it. Skipped when
+    /// there is no user manager (CI containers).
+    #[test]
+    fn helper_scope_runtime_max_sec_is_enforced() {
+        if !std::process::Command::new("systemctl").args(["--user", "is-system-running"]).output().map(|o| !o.stdout.is_empty()).unwrap_or(false) {
+            return;
+        }
+        let b = LocalBudget { hash: Budget { wall_s: 2, cpu_s: 30, cores: 1.0, ram_mb: 256 }, ..Default::default() };
+        let (p, a) = wrap_job_scoped(JobClass::Hash, &b, "sleep", &["8".into()], true).unwrap();
+        let t0 = std::time::Instant::now();
+        let st = std::process::Command::new(p).args(a).status().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        let el = t0.elapsed();
+        assert!(el < std::time::Duration::from_secs(7), "{el:?}");
+        let m = budget_exceeded(JobClass::Hash, &b.hash, st.signal(), el).expect("ended by RuntimeMaxSec");
+        assert!(m.contains("2 s wall-clock"), "{m}");
+        let _ = std::process::Command::new("systemctl").args(["--user", "stop", &paths::hk_slice()]).status();
+    }
+
+    #[test]
+    fn download_gate_caps_floor_and_home() {
+        let b = LocalBudget::default();
+        let mb = 1024 * 1024u64;
+        let gb = 1024 * mb;
+        let total = 500 * gb;
+        // gq's mirror: 155 MB of 200, 48 GB free on this laptop's 243 GB disk (floor 24.3 GB).
+        assert!(download_ok(&b, "comp_mirror", 155 * mb, 200, 48 * gb, 243 * gb, 563 * mb).is_ok());
+        let e = download_ok(&b, "artifact", 150 * mb, 100, 50 * gb, total, 0).unwrap_err();
+        assert!(e.contains("over the local artifact cap of 100 MB") && e.contains("attach the data to a Kaggle kernel"), "{e}");
+        // The floor is max(10 GB, 10 %): 50 GB on a 500 GB disk.
+        assert_eq!(free_floor(&b, total), 50 * gb);
+        let e = download_ok(&b, "artifact", 50 * mb, 100, 50 * gb, total, 0).unwrap_err();
+        assert!(e.contains("under the floor"), "{e}");
+        assert!(download_ok(&b, "artifact", 50 * mb, 100, 12 * gb, 60 * gb, 0).is_ok(), "10 GB floor on a small disk");
+        let e = download_ok(&b, "artifact", 50 * mb, 100, 100 * gb, total, 5 * gb).unwrap_err();
+        assert!(e.contains("5 GB cap"), "{e}");
+        assert!(fs_space(std::path::Path::new("/tmp/does/not/exist/yet")).map(|(f, t)| f <= t).unwrap_or(false));
     }
 
     #[test]
@@ -720,13 +1215,24 @@ pub async fn canary(l: &Limits) -> Result<String> {
     ));
     stop(&unit).await;
 
+    // F1: a child's OOM inside a scope must leave its parent (claude, in a worker) alive.
+    let unit = unit_name("canary-oom");
+    let small = Limits { memory_gb: 0.5, ..l.clone() };
+    let script = "python3 -c 'b = bytearray(1024 * 1024 * 1024)\nfor j in range(0, len(b), 4096): b[j] = 1'; echo parent-alive $?".to_string();
+    let (prog, args) = wrap(&unit, &small, "sh", &["-c".into(), script]);
+    let out = Command::new(&prog).args(&args).output().await.context("spawn OOM canary")?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let parent_ok = text.contains("parent-alive 137");
+    report.push(format!("OOM: a child over a 0.5 GB scope cap → {}", if parent_ok { "child killed, parent alive (OOMPolicy=continue)" } else { "PARENT KILLED TOO" }));
+    stop(&unit).await;
+
     // GPU visibility is a property of the jail: report what the jail would expose.
     report.push(format!(
         "GPU: {} ({} device nodes would be exposed)",
         if l.gpu { "allowed" } else { "hidden" },
         if l.gpu { gpu_devices().len() } else { 0 }
     ));
-    if !ok_cpu || survived {
+    if !ok_cpu || survived || !parent_ok {
         bail!("limits canary FAILED:\n{}", report.join("\n"));
     }
     Ok(report.join("\n"))

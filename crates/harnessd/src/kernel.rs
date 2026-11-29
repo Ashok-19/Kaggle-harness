@@ -1256,6 +1256,13 @@ def build(out_dir, tasks=None):
         std::fs::write(t.join("work/e0001/solution.py"), "def build(out_dir):\n    pass\n").unwrap();
         let log = run_py(&["_sample/run_local.py", "e0001/solution.py"], &w, &w, &w);
         assert!(log.contains("LOCAL_CHECK FAILED"), "{log}");
+        // Local is light: no full shots and no extra workers on the desktop.
+        for extra in [&["--mode", "full"][..], &["--full"][..], &["--workers", "4"][..]] {
+            let mut a = vec!["_sample/run_local.py", "e0001/solution.py"];
+            a.extend_from_slice(extra);
+            let log = run_py(&a, &w, &w, &w);
+            assert!(log.contains("LOCAL_CHECK FAILED") && log.contains("smoke-only"), "{extra:?}: {log}");
+        }
     }
 
     /// Build kernels: agent code in a child, candidates staged, hashed and zipped; no evaluator;

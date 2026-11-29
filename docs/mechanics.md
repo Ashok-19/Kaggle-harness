@@ -33,7 +33,7 @@ This design comes from an Opus review with web research (2026-11-29). It has equ
 2. CPU smoke on a subsample.
 3. GPU full run, with the timeout set to the reservation. The kit's budget is 0.85 × timeout minus the predict time, so training stops in time to still predict.
 
-The local RTX 3050 (capped at 3 GB) is used only for `run_local.py` with `HK_DEVICE=cuda` inside the jail. It never trains.
+The local RTX 3050 (capped at 3 GB) is used only for `run_local.py` with `HK_DEVICE=cuda` inside the jail. It never trains. While the user uses the GPU (≥ 512 MiB of their own VRAM), new local runs start without it, and a worker whose VRAM no longer fits is evicted and requeued ("GPU needed by you"), never killed piecemeal ([adaptive-compute.md](adaptive-compute.md)). The watchdog asks nvidia-smi only when the dGPU is already awake.
 
 **Kit.**
 - `hk.DEVICE`, `hk.N_GPU`
@@ -155,6 +155,21 @@ The split reports a mimic score: how well the classifier separates the holdout f
 - **Idempotent pushes:** the key is experiment + mode + code hash. After an unclear push error, `kernels status` is checked before pushing again.
 
 **Not built.** More than 2 lanes by default, SQLite, speculative runs, reliance on cancelling kernels.
+
+## 5. Local compute: light, and yielding to the user
+
+Full details in [adaptive-compute.md](adaptive-compute.md); architecture in [architecture.md §9.1](architecture.md).
+
+**Local is light.** Heavy CPU work (exact-objective verify, ingest, re-verify) always runs in Kaggle CPU kernels; `run_tool` refuses `verify`, `extract` and `train` before spawning. Local helpers have per-class budgets (wall-clock, CPU-seconds, 1 core, RAM) enforced by a helper scope and `prlimit`; worker Bash commands stop after 5 min, a run's tools after 600 CPU-seconds. Downloads pass one gate: per-kind caps, free disk ≥ max(10 GB, 10 %), the harness home ≤ 5 GB, and `prlimit --fsize` on the kaggle CLI.
+
+**The whole harness has one share.** All scopes run in `hk.slice`; the active profile ("4 cores, 4 GB, GPU on" by default) caps the slice's total. Each scope keeps the profile as its own cap.
+
+**Adaptive.** While local work runs, the controller samples the user's own pressure every 2 s and parks when idle:
+- **CPU ladder** (C1 busy ≥ 4 of the user's cores, C2 heavy ≥ 8, C3 saturated ≥ 14): the slice's quota drops to what is left (never below 1 core) and new helper/worker admissions are held at C1/C2. It recovers one level per 30 s of calm, the quota climbing 2 cores per step.
+- **Memory ladder** (M1 tight < 3 GB free, M2 critical < 2 GB, M3 emergency < 0.75 GB, or the user's own PSI): hold admissions, clamp growth on the slice and reclaim page cache, then evict one worker (helpers, then a fast grower, then the youngest) with a 20 s cooldown, or everything at M3. A clamp still hit after 60 s becomes an eviction (with swap off a clamped process stalls).
+- **Eviction** is freeze (milliseconds) → checkpoint from the transcript → kill → requeue: `WorkerEnd::Interrupted`, no debug round, no loop count. Claude workers are never frozen longer.
+- **Flap guards:** each recent eviction raises the admission threshold by 1 GB; more than 3 in an hour holds new local work for 10 min (one notification). After an eviction, at most one new worker per 60 s.
+- **Notifications:** Slack only for an eviction, a hold over 30 min, or the hold-only guard; at most one per hour, never in quiet hours. A yield or quota change is never notified.
 
 ## Order
 

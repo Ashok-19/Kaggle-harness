@@ -99,6 +99,8 @@ pub async fn acquire_slot() -> Result<Slot> {
     if stopping() {
         bail!("the supervisor is stopping: no new workers");
     }
+    // Tier 3 of the adaptive controller: wait while the user needs the memory or the CPU.
+    crate::adaptive::admit(crate::adaptive::Kind::Claude, "worker").await?;
     let dir = paths::hk_home().join("locks");
     paths::ensure_dir(&dir)?;
     let mut waited = false;
@@ -200,6 +202,11 @@ async fn run_role(ws: &Ws, comp: &Comp, role: &str, exp: &str, prompt: String) -
     if let Some(v) = &outcome.init_violation {
         ops::event(ws, "init_violation", json!({"role": role, "violation": v}))?;
         ops::notify_level(crate::slackfmt::Level::Ping, &format!("hk {}: worker killed", ws.slug), &format!("{role} failed the fail-closed check: {v}"));
+    }
+    // Paused so the user's apps had memory: not a result; the next tick runs the role again.
+    if let Some(p) = &outcome.preempted {
+        ops::event(ws, "worker_preempted", json!({"role": role, "reason": p}))?;
+        bail!("{role} was paused ({p}); it runs again on a later tick");
     }
     Ok(RoleRun { ctx, outcome })
 }
@@ -726,7 +733,7 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
     }
     // Public artifacts (EnsembleAllowed): on day 1, then daily.
     if !crate::provenance::ideas_only(comp) && ost.last_ingest.map(|t| now() - t > CDuration::hours(24)).unwrap_or(true) {
-        match crate::objective::ingest(ws, comp, &kg, &[], 5, &[], true).await {
+        match crate::objective::ingest(ws, comp, &kg, &[], 5, &[]).await {
             Ok(r) => println!("public ingest: {} source(s), {} refused, kernel {:?}", r.sources.len(), r.refused.len(), r.kaggle_verify),
             Err(e) => {
                 println!("public ingest failed: {e:#}");

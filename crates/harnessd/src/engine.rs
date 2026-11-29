@@ -85,6 +85,10 @@ pub struct WorkerOutcome {
     pub usage_limited: bool,
     /// The call ran on extra usage (overage) and was killed (G07).
     pub overage: bool,
+    /// The adaptive controller evicted the worker so the user's apps had memory (or the GPU),
+    /// or an OOM kill outside the worker's own fault (oomd): checkpoint and requeue, never a
+    /// failure and no debug round.
+    pub preempted: Option<String>,
 }
 
 /// Env vars copied from the hk process into the jail (if set). Everything else is dropped,
@@ -287,8 +291,12 @@ pub fn settings_json(spec: &WorkerSpec) -> Value {
     }
     // Re-read refusal, loop detection and web/paper read budgets (token-efficiency P0).
     hooks.insert("PreToolUse".into(), json!([crate::mcp::pretool_hook_entry(&spec.hook_exe, &spec.socket)]));
+    // Local is light: the Bash tool's timeouts are pinned here (settings come only from the
+    // harness: `--setting-sources ""`), so a command can't ask for more than the budget.
+    let lb = crate::limits::load().map(|c| c.local).unwrap_or_default();
     json!({
         "permissions": { "defaultMode": "dontAsk", "allow": allow, "deny": deny },
+        "env": { "BASH_DEFAULT_TIMEOUT_MS": lb.bash_default_ms.to_string(), "BASH_MAX_TIMEOUT_MS": lb.bash_max_ms.to_string() },
         "hooks": hooks,
         "autoMemoryEnabled": false,
         "includeGitInstructions": false,
@@ -656,64 +664,87 @@ fn note(path: &std::path::Path, msg: &str) {
     }
 }
 
-/// Enforces what cgroups can't, every 15 s: live profile switches (CPU/RAM; a switch that turns
-/// the GPU off kills the worker's GPU processes), the VRAM cap (kills the offending processes),
-/// and the disk cap on writable dirs (kills the whole worker).
+/// Processes of the jail the CPU-seconds budget never kills: claude itself, the hk MCP
+/// server and hooks, and the wrappers (bwrap, choom, nice, systemd-run).
+fn exempt_comm(c: &str) -> bool {
+    matches!(c, "claude" | "hk" | "bwrap" | "choom" | "nice" | "systemd-run" | "prlimit")
+}
+
+/// utime + stime of a pid, seconds (USER_HZ = 100).
+fn proc_cpu_s(pid: u32) -> f64 {
+    let Ok(s) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return 0.0 };
+    let Some(rest) = s.rsplit_once(')').map(|x| x.1) else { return 0.0 };
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    // After "pid (comm)": state is field 0, utime 11, stime 12.
+    let g = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    (g(11) + g(12)) as f64 / 100.0
+}
+
+fn comm(pid: u32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+/// The CPU-seconds the worker's own tools used: the scope's total minus claude's (and hk's)
+/// own CPU. Pure over its inputs.
+pub fn tool_cpu_s(scope_usage_usec: u64, exempt_cpu_s: f64) -> f64 {
+    (scope_usage_usec as f64 / 1e6 - exempt_cpu_s).max(0.0)
+}
+
+/// Enforces what cgroups can't, every 15 s: the VRAM cap (kills the offending processes;
+/// nvidia-smi only when the GPU is allowed and the dGPU is awake, F9), the per-run CPU-seconds
+/// budget of the worker's tools (local is light: background jobs included), and the disk cap
+/// on writable dirs (kills the whole worker). The profile itself is owned by the adaptive
+/// controller on the harness slice.
 async fn watchdog(
     unit: String,
-    mut profile: String,
-    mut lim: crate::limits::Limits,
+    lim: crate::limits::Limits,
     writable: Vec<PathBuf>,
     log: PathBuf,
     root_pid: Option<u32>,
     kill: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 ) {
     use crate::limits;
+    let cpu_budget = limits::load().map(|c| c.local.worker_cpu_s).unwrap_or(600) as f64;
+    let pci = crate::pressure::Roots::real().pci;
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     tick.tick().await;
+    let mut over_noted = false;
     loop {
         tick.tick().await;
-        // 1. Time-of-day profile switch, applied live. Memory is lowered only down to the
-        //    worker's current use plus a margin, then further each tick as it shrinks (G29).
-        if let Ok(cfg) = limits::load() {
-            let (name, want) = limits::active_now(&cfg);
-            if want != lim {
-                let cur = match limits::scope_cgroup(&unit).await {
-                    Some(cg) => limits::mem_current(&cg),
-                    None => None,
-                };
-                let mut l = want.clone();
-                l.memory_gb = limits::soft_mem_gb(want.memory_gb, lim.memory_gb, cur);
-                if l != lim {
-                    match limits::apply_live(&unit, &l).await {
-                        Ok(()) => {
-                            let soft = if l.memory_gb > want.memory_gb { format!(" (memory held at {:.2} GB until the worker shrinks to the profile's {:.2} GB)", l.memory_gb, want.memory_gb) } else { String::new() };
-                            note(&log, &format!("profile '{profile}' -> '{name}': {}{soft}", limits::describe(&l)))
-                        }
-                        Err(e) => note(&log, &format!("live update to '{name}' failed: {e:#}")),
-                    }
-                    if lim.gpu && !l.gpu {
-                        note(&log, "GPU now disallowed: GPU processes will be killed");
-                    }
-                    profile = name;
-                    lim = l;
-                }
-            }
-        }
         let Some(cg) = limits::scope_cgroup(&unit).await else { continue };
         let pids = limits::scope_pids(&cg);
-        // 2. VRAM.
-        if lim.gpu_mem_mb.is_some() || !lim.gpu {
+        // 1. VRAM (the jail has no GPU nodes when the GPU is off: nothing to ask then). A
+        //    profile switch that turns the GPU off mid-run (a window, the battery) kills the
+        //    worker's GPU processes; the controller owns CPU and memory on the slice.
+        let gpu_now = limits::load().map(|c| limits::active_now(&c).1.gpu).unwrap_or(lim.gpu);
+        if lim.gpu && (lim.gpu_mem_mb.is_some() || !gpu_now) && crate::pressure::gpu_awake(&pci) {
             let usage: Vec<(u32, u64)> = limits::gpu_mem_by_pid().await.into_iter().filter(|(p, _)| pids.contains(p)).collect();
             let total: u64 = usage.iter().map(|(_, m)| m).sum();
-            let over = if !lim.gpu { total > 0 } else { lim.gpu_mem_mb.map(|cap| total > cap).unwrap_or(false) };
-            if over {
+            if (!gpu_now && total > 0) || lim.gpu_mem_mb.map(|cap| total > cap).unwrap_or(false) {
                 for (p, m) in &usage {
                     if Some(*p) != root_pid {
                         let _ = Command::new("kill").args(["-KILL", &p.to_string()]).status().await;
                         note(&log, &format!("killed pid {p} using {m} MiB VRAM (worker total {total} MiB, cap {:?})", lim.gpu_mem_mb));
                     }
                 }
+            }
+        }
+        // 2. CPU-seconds of the worker's tools this run (claude's own CPU excluded).
+        let (usage, _) = limits::scope_usage(&cg);
+        let exempt: f64 = pids.iter().filter(|p| exempt_comm(&comm(**p))).map(|p| proc_cpu_s(*p)).sum();
+        let used = tool_cpu_s(usage, exempt);
+        if used > cpu_budget {
+            let mut killed = vec![];
+            for p in &pids {
+                if Some(*p) != root_pid && !exempt_comm(&comm(*p)) {
+                    let _ = Command::new("kill").args(["-KILL", &p.to_string()]).status().await;
+                    killed.push(*p);
+                }
+            }
+            if !killed.is_empty() || !over_noted {
+                note(&log, &format!("local_budget_exceeded: the worker's tools used {used:.0} CPU-s > {cpu_budget:.0} per run; killed {killed:?}. Full runs belong in the build kernel."));
+                crate::serve::log("WARN", None, &format!("local_budget_exceeded {unit}: {used:.0} CPU-s (budget {cpu_budget:.0}), killed {killed:?}"));
+                over_noted = true;
             }
         }
         // 3. Disk.
@@ -773,6 +804,15 @@ async fn run_worker_inner(spec: &WorkerSpec) -> Result<WorkerOutcome> {
     if spec_l.limits.is_none() {
         spec_l.limits = Some(crate::limits::active_now(&cfg));
     }
+    // GPU rule: while the user uses the GPU, new local runs start without it (no GPU nodes).
+    let gpu_note = if crate::adaptive::gpu_held() {
+        if let Some((_, l)) = spec_l.limits.as_mut() {
+            l.gpu = false;
+        }
+        "GPU in use by you: this run starts without the GPU\n"
+    } else {
+        ""
+    };
     let spec = &spec_l;
     let (profile, lim) = spec.limits.clone().expect("limits resolved");
     let unit = crate::limits::unit_name(&spec.role);
@@ -785,7 +825,7 @@ async fn run_worker_inner(spec: &WorkerSpec) -> Result<WorkerOutcome> {
     let (prog, args) = crate::limits::wrap(&unit, &lim, &bprog, &bargs);
     let _ = std::fs::write(
         spec.run_dir.join("limits.txt"),
-        format!("unit {unit}\nprofile {profile}: {}\n", crate::limits::describe(&lim)),
+        format!("unit {unit} (slice {})\nprofile {profile}: {} (the whole harness's share)\n{gpu_note}", crate::paths::hk_slice(), crate::limits::describe(&lim)),
     );
     let transcript = spec.run_dir.join("transcript.jsonl");
     let mut out = WorkerOutcome {
@@ -805,6 +845,7 @@ async fn run_worker_inner(spec: &WorkerSpec) -> Result<WorkerOutcome> {
         .kill_on_drop(true);
     let mut child = cmd.spawn().with_context(|| format!("spawn {prog}"))?;
     let deadline = Instant::now() + spec.timeout;
+    let throttled0 = crate::adaptive::throttled_secs();
 
     // Fail closed: no verified limits, no worker.
     if let Err(e) = crate::limits::verify(&unit, &lim).await {
@@ -812,10 +853,11 @@ async fn run_worker_inner(spec: &WorkerSpec) -> Result<WorkerOutcome> {
         crate::limits::stop(&unit).await;
         anyhow::bail!("local compute limits could not be enforced, worker not started: {e:#}");
     }
+    let cg = crate::limits::scope_cgroup(&unit).await;
+    let reg = crate::adaptive::register(&unit, crate::adaptive::Kind::Claude, &spec.role, lim.gpu, cg.clone());
     let limit_kill: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
     let watchdog = tokio::spawn(watchdog(
         unit.clone(),
-        profile.clone(),
         lim.clone(),
         spec.writable.clone(),
         spec.run_dir.join("limits.txt"),
@@ -861,6 +903,13 @@ async fn run_worker_inner(spec: &WorkerSpec) -> Result<WorkerOutcome> {
     loop {
         let line = match tokio::time::timeout_at(wait_until, lines.next_line()).await {
             Err(_) => {
+                // A worker slowed down because the user was busy gets half that time back
+                // (capped at +30 min), so it doesn't time out for the user's sake.
+                let ext = Duration::from_secs_f64(((crate::adaptive::throttled_secs() - throttled0) * 0.5).clamp(0.0, 1800.0));
+                if !got_result && deadline + ext > Instant::now() + Duration::from_secs(1) {
+                    wait_until = deadline + ext;
+                    continue;
+                }
                 if !got_result {
                     timed_out = true;
                 }
@@ -948,12 +997,24 @@ async fn run_worker_inner(spec: &WorkerSpec) -> Result<WorkerOutcome> {
         .unwrap_or_default();
 
     watchdog.abort();
+    // Before the scope goes: what it peaked at (admission estimates) and whether something in
+    // it was OOM-killed (oomd, or claude at its own cap).
+    let oom_kills = cg.as_ref().map(|c| crate::limits::mem_events_oom_kill(c)).unwrap_or(0);
+    reg.finish(cg.as_ref().and_then(|c| crate::limits::memory_peak(c)));
     crate::limits::stop(&unit).await;
     out.ended_at = Some(chrono::Utc::now());
+    let preempted = reg.preempted();
+    drop(reg);
     if out.is_error && (crate::usage::limit_text(&out.result_text) || crate::usage::limit_text(&stderr_tail)) {
         out.usage_limited = true;
     }
-    if out.overage {
+    if let Some(why) = preempted {
+        out.is_error = true;
+        out.subtype = "preempted".into();
+        out.result_text = format!("paused: {why}; requeued from a checkpoint");
+        note(&spec.run_dir.join("limits.txt"), &format!("preempted: {why}; requeued"));
+        out.preempted = Some(why);
+    } else if out.overage {
         out.is_error = true;
         out.subtype = "overage".into();
         out.result_text = "killed: the call ran on extra usage (overage); every dispatch is stopped".into();
@@ -974,6 +1035,13 @@ async fn run_worker_inner(spec: &WorkerSpec) -> Result<WorkerOutcome> {
         out.is_error = true;
         out.subtype = "timeout".into();
         out.result_text = format!("worker killed after {:?}\n{}", spec.timeout, stderr_tail);
+    } else if !got_result && oom_kills > 0 {
+        // Claude died to an OOM kill (oomd, or the CLI at its own cap): a requeue from a
+        // checkpoint, not the idea's failure.
+        out.is_error = true;
+        out.subtype = "preempted".into();
+        out.result_text = format!("out of memory: {oom_kills} OOM kill(s) in the worker's scope; requeued\n{stderr_tail}");
+        out.preempted = Some(format!("out of memory ({oom_kills} OOM kill(s) in the scope)"));
     } else if !got_result {
         out.is_error = true;
         out.subtype = "no_result".into();
@@ -1170,6 +1238,10 @@ mod tests {
             ])
         );
         assert_eq!(mcp_json(&spec(&["Bash"], &[])), json!({"mcpServers":{}}));
+        // Local is light: the Bash tool's timeouts are pinned by the harness.
+        let env = &v["env"];
+        assert_eq!(env["BASH_DEFAULT_TIMEOUT_MS"], json!("120000"));
+        assert_eq!(env["BASH_MAX_TIMEOUT_MS"], json!("300000"));
     }
 
     #[test]
@@ -1208,6 +1280,23 @@ mod tests {
         )));
         assert!(!deny.contains(&format!("{}/**", w.display())));
         assert!(!deny.contains(&format!("Read(/{}/**)", h.display())));
+    }
+
+    /// The CPU-seconds budget counts the worker's tools only: claude, hk and the jail's
+    /// wrappers are never killed and their own CPU is not counted.
+    #[test]
+    fn cpu_budget_counts_tools_not_claude() {
+        for c in ["claude", "hk", "bwrap", "choom", "nice", "systemd-run", "prlimit"] {
+            assert!(exempt_comm(c), "{c}");
+        }
+        for c in ["python3", "node", "sh", "nohup", "make"] {
+            assert!(!exempt_comm(c), "{c}");
+        }
+        // 700 CPU-s in the scope, 150 of them claude's: 550 for the tools (under 600).
+        assert_eq!(tool_cpu_s(700_000_000, 150.0), 550.0);
+        assert!(tool_cpu_s(800_000_000, 150.0) > 600.0, "a background burner pushes it over");
+        assert_eq!(tool_cpu_s(1_000_000, 5.0), 0.0);
+        assert!(proc_cpu_s(std::process::id()) >= 0.0);
     }
 
     #[test]

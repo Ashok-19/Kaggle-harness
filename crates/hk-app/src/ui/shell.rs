@@ -274,14 +274,22 @@ fn sidebar(app: &App) -> El<'_> {
         tip(tk, b, km.tip(label_s, act), iced::widget::tooltip::Position::Right)
     };
     let gates = app.vm.total_open_gates();
-    let nav = column![
+    let mut nav = column![
         nav_row(Icon::Dashboard, "Overview", Route::Overview, None, "nav.overview"),
         nav_row(Icon::Inbox, "Inbox", Route::Inbox, Some(gates), "nav.inbox"),
         nav_row(Icon::Lightbulb, "Ideas", Route::Ideas, None, "nav.ideas"),
         nav_row(Icon::Cpu, "Compute", Route::Compute, None, "nav.compute"),
-        nav_row(Icon::Settings, "Settings", Route::Settings, None, "nav.settings"),
     ]
     .spacing(2);
+    // The adaptive controller's state under Compute ("Throttled: you're busy"), static text
+    // updated by `limits.adaptive` events: no timer, no frames while idle.
+    if let Some(a) = super::compute_view::adaptive(app) {
+        if let Some(short) = crate::compute::adaptive_short(&a.line) {
+            let l = button(container(row![text(short).font(tk.ui).size(tk.small).color(tk.warn)].align_y(Alignment::Center)).center_y(Length::Fill)).width(Length::Fill).height(nav_h - 8.0).padding(pad(0.0, 10.0, 0.0, 36.0)).style(theme::row_style(tk, false, false)).on_press(Msg::Nav(Route::Compute));
+            nav = nav.push(tip(tk, l, a.line.clone(), iced::widget::tooltip::Position::Right));
+        }
+    }
+    let nav = nav.push(nav_row(Icon::Settings, "Settings", Route::Settings, None, "nav.settings"));
 
     let mut list = column![].spacing(2);
     let active = app.vm.sorted(false);

@@ -117,9 +117,53 @@ fn limit_inputs<'a>(
     grid.wrap().vertical_spacing(10.0).into()
 }
 
+/// The adaptive controller's state: this screen's live `limits.status` read while it is on
+/// screen, else the last `limits.adaptive` event / `limits.get` (the app never polls for it).
+pub fn adaptive(app: &App) -> Option<&hk_proto::AdaptiveStatus> {
+    let on = app.route == crate::app::Route::Compute || app.right_pane() == Some(crate::app::Pane::Compute);
+    if on {
+        if let Some(Got::LimitsStatus(st)) = app.r.got.get(&Key::LimitsStatus) {
+            if let Some(a) = &st.adaptive {
+                return Some(a);
+            }
+        }
+    }
+    app.vm.adaptive.as_ref()
+}
+
+/// The banner ("Throttled: you're busy. …") and the effective caps against the ceiling.
+fn adaptive_rows<'a>(app: &'a App, compact: bool) -> Option<El<'a>> {
+    let tk = &app.tk;
+    let a = adaptive(app)?;
+    let ceil = app.vm.limits.as_ref().map(|l| l.active.clone())?;
+    let mut col = column![].spacing(6);
+    if !a.line.is_empty() {
+        col = col.push(callout(tk, tk.warn, small(tk, a.line.clone()).color(tk.text)));
+    }
+    if a.active || !a.line.is_empty() {
+        let w = if compact { 110.0 } else { 180.0 };
+        let frac = |e: f64, c: f64| if c > 0.0 { e / c } else { 1.0 };
+        col = col.push(
+            row![
+                small(tk, format!("Effective now ('{}' is the ceiling)", a.ceiling_name)).color(tk.text).width(if compact { 120 } else { 220 }),
+                bar(tk, frac(a.effective.cpus, ceil.cpus), 2.0, w, Some(frac(a.effective.cpus, ceil.cpus))),
+                bar(tk, frac(a.effective.memory_gb, ceil.memory_gb), 2.0, w, Some(frac(a.effective.memory_gb, ceil.memory_gb))),
+                num(tk, compute::effective_text(&a.effective, &ceil)).size(tk.label).color(tk.muted),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+        if !compact {
+            col = col.push(small(tk, format!("{} · {} · you use {:.1} cores, {:.1} GB RAM free · {} eviction(s) in the last hour", a.cpu_level, a.mem_level, a.user_cores, a.mem_avail_gb, a.evictions_1h)));
+        }
+    }
+    Some(col.into())
+}
+
 fn meters<'a>(app: &'a App, compact: bool) -> El<'a> {
     let tk = &app.tk;
     let active = app.vm.limits.as_ref().map(|l| l.active.clone());
+    let eff_mark = adaptive(app).filter(|a| a.active).and_then(|a| active.as_ref().map(|c| (a.effective.cpus / c.cpus.max(0.1), a.effective.memory_gb / c.memory_gb.max(0.1))));
     let cur = app.r.status_cur.as_ref();
     let list = match cur {
         Some((now, t)) => compute::meters(
@@ -133,6 +177,14 @@ fn meters<'a>(app: &'a App, compact: bool) -> El<'a> {
         None => vec![],
     };
     let mut col = column![].spacing(8);
+    if let Some(a) = adaptive_rows(app, compact) {
+        col = col.push(a);
+    }
+    if let Some(Got::LimitsStatus(st)) = app.r.got.get(&Key::LimitsStatus) {
+        if st.home_bytes > 0 || st.disk_free_bytes > 0 {
+            col = col.push(small(tk, format!("Harness home {} · {} free on its disk", compute::bytes_text(st.home_bytes), compute::bytes_text(st.disk_free_bytes))));
+        }
+    }
     match app.r.status(&Key::LimitsStatus) {
         st @ Status::Failed(..) => {
             if let Some(l) = super::ledger_view::status_line(tk, st, "the worker scopes") {
@@ -163,12 +215,12 @@ fn meters<'a>(app: &'a App, compact: bool) -> El<'a> {
                 small(tk, compute::unit_label(&m.unit))
                     .color(tk.text)
                     .width(if compact { 120 } else { 220 }),
-                bar(tk, m.cores.unwrap_or(0.0) / cpus.max(0.1), 0.9, w, None),
+                bar(tk, m.cores.unwrap_or(0.0) / cpus.max(0.1), 0.9, w, eff_mark.map(|e| e.0)),
                 num(tk, cores)
                     .size(tk.label)
                     .color(tk.muted)
                     .width(118),
-                bar(tk, m.memory_gb / mem.max(0.1), 0.85, w, None),
+                bar(tk, m.memory_gb / mem.max(0.1), 0.85, w, eff_mark.map(|e| e.1)),
                 num(
                     tk,
                     format!("{:.2} / {} GB", m.memory_gb, compute::trim_num(mem))

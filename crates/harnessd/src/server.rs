@@ -1685,6 +1685,24 @@ fn exp_files_digest(ctx: &ServerCtx) -> String {
     store::sha256_hex(states.iter().map(|f| format!("{}:{}", f.path, f.sha)).collect::<Vec<_>>().join(",").as_bytes())[..12].to_string()
 }
 
+/// A local check run heavier than smoke with 1 worker (`run_local.py … --mode full`, `--full`,
+/// `--workers N` with N > 1): the refusal text, else None. Pure.
+pub fn heavy_local_check(cmd: &str) -> Option<String> {
+    static RE: std::sync::OnceLock<(regex::Regex, regex::Regex, regex::Regex)> = std::sync::OnceLock::new();
+    let (rl, full, workers) = RE.get_or_init(|| {
+        (
+            regex::Regex::new(r"run_local(?:_objective)?\.py").unwrap(),
+            regex::Regex::new(r"--mode(?:\s+|=)['\x22]?full\b|--full\b").unwrap(),
+            regex::Regex::new(r"--workers(?:\s+|=)['\x22]?(\d+)").unwrap(),
+        )
+    });
+    if !rl.is_match(cmd) {
+        return None;
+    }
+    let many = workers.captures_iter(cmd).any(|c| c[1].parse::<u32>().map(|n| n > 1).unwrap_or(true));
+    (full.is_match(cmd) || many).then(|| "local checks are smoke-only and use 1 worker; full verification runs on Kaggle after submit (local is light)".to_string())
+}
+
 /// PreToolUse decision as JSON: {"decision": "allow"|"deny"|"note", "reason": "..."}.
 /// Args: session_id, tool_name, tool_input, sha (sha256 of a Read target, computed by the hook).
 pub fn hook_pretool(ctx: &ServerCtx, args: &Value) -> Value {
@@ -1717,6 +1735,11 @@ pub fn hook_pretool(ctx: &ServerCtx, args: &Value) -> Value {
             let cmd = norm_cmd(input.get("command").and_then(|v| v.as_str()).unwrap_or(""));
             if cmd.is_empty() {
                 return json!({"decision": "allow"});
+            }
+            // Local is light: an early refusal on top of the code limits (the Bash timeout, the
+            // CPU-seconds watchdog and run_local's own check are the enforcement).
+            if let Some(why) = heavy_local_check(&cmd) {
+                return json!({"decision": "deny", "reason": why});
             }
             let digest = exp_files_digest(ctx);
             let h = store::sha256_hex(format!("{cmd}\u{0}{digest}").as_bytes());
@@ -2301,6 +2324,26 @@ mod tests {
         assert!(ok && c.contains("ticket prefix helps"), "{c}");
         assert!(paginate(&"line\n".repeat(5000), 1, 7000).starts_with("[part 1 of 4; call again with part=2"));
         assert_eq!(paginate("short", 1, 7000), "short");
+    }
+
+    #[test]
+    fn pretool_denies_heavy_local_checks() {
+        let (_h, ex) = ctx_for("experimenter", "e0008");
+        let bash = |c: &str| hook_pretool(&ex, &json!({"session_id": "s9", "tool_name": "Bash", "tool_input": {"command": c}}));
+        for c in [
+            "$HK_PY _sample/run_local.py e0008/solution.py --task invsqrt --mode full",
+            "$HK_PY _sample/run_local.py e0008/solution.py --mode=full --workers 1",
+            "cd /w && python3 _sample/run_local.py e0008/solution.py --full",
+            "$HK_PY _sample/run_local.py e0008/solution.py --task invsqrt --mode smoke --workers 4",
+            "nohup $HK_PY _sample/run_local.py e0008/solution.py --workers=2 &",
+        ] {
+            let d = bash(c);
+            assert_eq!(d["decision"], "deny", "{c}");
+            assert!(d["reason"].as_str().unwrap().contains("smoke-only and use 1 worker"), "{d}");
+        }
+        for c in ["$HK_PY _sample/run_local.py e0008/solution.py --task invsqrt --mode smoke --workers 1", "python3 other.py --mode full --workers 8"] {
+            assert_eq!(bash(c)["decision"], "allow", "{c}");
+        }
     }
 
     #[test]

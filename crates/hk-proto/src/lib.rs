@@ -238,6 +238,8 @@ pub mod kinds {
     pub const IDEA_CHANGED: &str = "idea.changed";
     pub const DIRECTION_CHANGED: &str = "direction.changed";
     pub const LIMITS_CHANGED: &str = "limits.changed";
+    /// `data`: [`super::AdaptiveStatus`] (topic `limits`), on controller transitions only.
+    pub const LIMITS_ADAPTIVE: &str = "limits.adaptive";
     pub const USAGE_CHANGED: &str = "usage.changed";
     pub const SECRETS_CHANGED: &str = "secrets.changed";
     pub const HOLD: &str = "hold";
@@ -703,6 +705,13 @@ pub struct CompSettings {
     /// At most this many automatic LB probes a day. On `set`, 0 removes the limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_probes_per_day: Option<u32>,
+    /// From this UTC hour (0–23) until the daily reset the reserve opens to automatic probes.
+    /// On `set`, 24 removes it (the reserve stays yours all day).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_opens_utc_hour: Option<u32>,
+    /// Kaggle GPU hours a week this competition may use (0 = CPU only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_hours_week: Option<f64>,
     /// ideas_only | ensemble_allowed
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_code_policy: Option<String>,
@@ -2718,6 +2727,10 @@ pub struct LimitsView {
     /// One-line description of `active`.
     pub active_text: String,
     pub rev: String,
+    /// The adaptive controller now (the app's "Throttled: you're busy" line on connect;
+    /// `limits.adaptive` events keep it current). None from older services.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive: Option<AdaptiveStatus>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2792,6 +2805,51 @@ pub struct ScopeUsage {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LimitsStatus {
     pub scopes: Vec<ScopeUsage>,
+    /// The adaptive controller (docs/adaptive-compute.md Part B). None from older services.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive: Option<AdaptiveStatus>,
+    /// Harness home size and free disk on its filesystem, bytes.
+    #[serde(default)]
+    pub home_bytes: u64,
+    #[serde(default)]
+    pub disk_free_bytes: u64,
+}
+
+/// What the adaptive controller is doing: levels, why, and the effective caps (≤ the profile).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AdaptiveStatus {
+    pub enabled: bool,
+    /// Local workers run or wait (the controller samples only then).
+    pub active: bool,
+    /// "C0 normal" .. "C3 saturated".
+    pub cpu_level: String,
+    /// "M0 normal" .. "M3 emergency".
+    pub mem_level: String,
+    /// New local runs start without the GPU (the user is using it).
+    pub gpu_held: bool,
+    pub reason: String,
+    /// RFC 3339, when the current levels began.
+    #[serde(default)]
+    pub since: Option<String>,
+    /// The caps in force now for the whole harness (≤ the ceiling on every axis).
+    pub effective: Limits,
+    /// The profile that is the ceiling.
+    pub ceiling_name: String,
+    /// Non-harness logical CPUs in use.
+    pub user_cores: f64,
+    pub mem_avail_gb: f64,
+    /// Share of time the user's apps stalled on memory, percent.
+    pub user_mem_psi: f64,
+    pub held_admissions: u32,
+    pub evictions_1h: u32,
+    /// Scopes being evicted right now (frozen for milliseconds, then stopped).
+    #[serde(default)]
+    pub frozen: Vec<String>,
+    /// The banner line ("Throttled: you're busy. ..."), empty when there is nothing to say.
+    #[serde(default)]
+    pub line: String,
+    #[serde(default)]
+    pub local_jobs: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

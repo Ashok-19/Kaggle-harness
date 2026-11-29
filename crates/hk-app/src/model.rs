@@ -193,6 +193,9 @@ pub struct Vm {
     pub fetch_err: BTreeMap<Fetch, String>,
     /// `app.presence` (G47): Slack posts held while the app is in use.
     pub presence: Option<p::Presence>,
+    /// The adaptive controller (docs/adaptive-compute.md): from `limits.get` on connect, then
+    /// `limits.adaptive` events (transitions only) and `limits.status` reads. No polling.
+    pub adaptive: Option<p::AdaptiveStatus>,
 }
 
 impl Vm {
@@ -526,6 +529,12 @@ impl Model {
                     _ => {}
                 }
             }
+            topics::LIMITS if e.kind == kinds::LIMITS_ADAPTIVE => {
+                // The controller's state rides on the event itself: no fetch, no timer.
+                if let Ok(a) = serde_json::from_value::<p::AdaptiveStatus>(d.clone()) {
+                    self.vm.adaptive = Some(a);
+                }
+            }
             topics::LIMITS => {
                 r.fetch.insert(Fetch::Limits);
             }
@@ -641,6 +650,9 @@ impl Model {
             }
             Fetch::Limits => {
                 let Some(l) = de::<p::LimitsView>(v) else { return false };
+                if l.adaptive.is_some() {
+                    self.vm.adaptive = l.adaptive.clone();
+                }
                 self.vm.limits = Some(l);
             }
             Fetch::Secrets => {
@@ -784,6 +796,21 @@ mod tests {
         assert!(r.fetch.contains(&Fetch::Exps("titanic".into())));
         assert_eq!(m.vm.exps["titanic"][0].exp, "e0009");
         assert_eq!(m.vm.comps[0].experiments, 1);
+    }
+
+    /// The adaptive line rides on `limits.adaptive` events (transitions only): no fetch, no
+    /// timer; other limits events still re-read the profiles.
+    #[test]
+    fn adaptive_event_sets_the_line_without_a_fetch() {
+        let mut m = Model::new();
+        let a = p::AdaptiveStatus { enabled: true, active: true, cpu_level: "C1 busy".into(), mem_level: "M0 normal".into(), line: "Throttled: you're busy. Workers yield CPU (you: 9.1 of 16 cores; harness 2 of 4).".into(), ..Default::default() };
+        let e = p::Event { seq: 3, ts: "x".into(), topic: topics::LIMITS.into(), kind: kinds::LIMITS_ADAPTIVE.into(), slug: None, data: serde_json::to_value(&a).unwrap() };
+        let r = m.apply_event(&e);
+        assert!(r.fetch.is_empty(), "{:?}", r.fetch);
+        assert_eq!(m.vm.adaptive.as_ref().unwrap().cpu_level, "C1 busy");
+        assert_eq!(crate::compute::adaptive_short(&m.vm.adaptive.as_ref().unwrap().line), Some("Throttled: you're busy"));
+        let e = p::Event { seq: 4, ts: "x".into(), topic: topics::LIMITS.into(), kind: kinds::LIMITS_CHANGED.into(), slug: None, data: json!({}) };
+        assert!(m.apply_event(&e).fetch.contains(&Fetch::Limits));
     }
 
     #[test]

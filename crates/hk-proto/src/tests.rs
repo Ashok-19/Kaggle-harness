@@ -291,13 +291,22 @@ fn limits_usage_types_round_trip() {
     let patch = LimitsPatch { cpus: Some(2.0), gpu_mem_mb: Some(None), ..Default::default() };
     rt(patch.clone());
     let w = LimitsWindow { name: "night".into(), days: vec!["mon".into()], start: "22:00".into(), end: "07:00".into(), limits: limits() };
-    rt(LimitsView { default: limits(), windows: vec![w], override_: Some(LimitsOverride { profile: Some("night".into()), limits: limits(), expires_at: "t".into(), set_via: "app".into() }), battery: Some(limits()), battery_derived: true, battery_off: false, on_battery: false, active_name: "default".into(), active: limits(), active_text: "4 cpus".into(), rev: "r".into() });
+    rt(LimitsView { default: limits(), windows: vec![w], override_: Some(LimitsOverride { profile: Some("night".into()), limits: limits(), expires_at: "t".into(), set_via: "app".into() }), battery: Some(limits()), battery_derived: true, battery_off: false, on_battery: false, active_name: "default".into(), active: limits(), active_text: "4 cpus".into(), rev: "r".into(), adaptive: None });
     rt(LimitsSetParams { limits: patch.clone(), m: m() });
     rt(WindowUpsertParams { name: "night".into(), days: vec!["mon-fri".into()], start: "22:00".into(), end: "07:00".into(), limits: patch.clone(), m: m() });
     rt(WindowRmParams { name: "night".into(), m: m() });
     rt(OverrideParams { profile: None, limits: Some(patch.clone()), expires_at: None, for_s: Some(7200), clear: false, m: m() });
     rt(BatteryParams { limits: Some(patch), off: false, derived: false, m: m() });
-    rt(LimitsStatus { scopes: vec![ScopeUsage { unit: "hk-x.scope".into(), cpu_s: 1.0, memory_gb: 0.5, procs: 3 }] });
+    rt(LimitsStatus { scopes: vec![ScopeUsage { unit: "hk-x.scope".into(), cpu_s: 1.0, memory_gb: 0.5, procs: 3 }], ..Default::default() });
+    rt(LimitsStatus {
+        adaptive: Some(AdaptiveStatus { enabled: true, active: true, cpu_level: "C1 busy".into(), mem_level: "M0 normal".into(), line: "Throttled: you're busy.".into(), effective: Limits { cpus: 2.0, memory_gb: 4.0, ..Default::default() }, ..Default::default() }),
+        home_bytes: 5,
+        disk_free_bytes: 7,
+        ..Default::default()
+    });
+    // An older service's reply (no adaptive block) still parses.
+    let old: LimitsStatus = serde_json::from_str(r#"{"scopes":[]}"#).unwrap();
+    assert!(old.adaptive.is_none());
     rt(UsageView { cfg: UsageCfg { seven_day_share: 0.65, five_hour_cap: 0.8, floor: 0.03, windows: vec![] }, reading: Some(UsageReading { status: "allowed".into(), five_hour: Some(0.2), seven_day: Some(0.4), resets_at: Some(1), seven_day_resets_at: None }), decision: Some("go".into()), rev: "r".into(), reading_ts: Some("2026-11-29T00:00:00Z".into()), overage_stop: None });
     rt(UsageSetParams { seven_day_share: Some(0.7), five_hour_cap: None, clear_overage: true, m: m() });
     rt(TokensParams { slug: "t".into(), save_baseline: true, check: true });

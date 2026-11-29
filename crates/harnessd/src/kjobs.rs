@@ -542,6 +542,53 @@ enum Retry {
     SafeOnly,
 }
 
+// ---------- the download gate (local is light, docs/adaptive-compute.md A4) ----------
+
+/// RLIMIT_FSIZE of kaggle CLI calls that are not downloads (pull, push, lists): MB.
+const DEFAULT_FSIZE_MB: u64 = 64;
+
+fn home_used_cached(home: &Path) -> u64 {
+    static C: std::sync::Mutex<Option<(Instant, PathBuf, u64)>> = std::sync::Mutex::new(None);
+    let mut g = C.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, p, v)) = g.as_ref() {
+        if p == home && t.elapsed() < Duration::from_secs(60) {
+            return *v;
+        }
+    }
+    let v = crate::limits::dir_size(home);
+    *g = Some((Instant::now(), home.to_path_buf(), v));
+    v
+}
+
+/// The one gate before every local download of `kind` ("comp_mirror", "artifact",
+/// "public_output", "kernel_output", "paper"): the per-kind cap (`limits.json` → `local`),
+/// the free-disk floor max(10 GB, 10 %) after the download and the harness-home cap. With an
+/// unknown size the cap itself is the expected size. Returns the RLIMIT_FSIZE (bytes) to run
+/// the download under; an `Err` says why it was refused and points at attaching the data to a
+/// kernel instead.
+pub fn local_download(kind: &str, expected: Option<u64>, dest: &Path) -> Result<u64> {
+    let b = crate::limits::load().map(|c| c.local).unwrap_or_default();
+    let cap_mb = match kind {
+        "comp_mirror" => b.comp_mirror_total_mb,
+        "artifact" => b.artifact_mb.max(b.public_output_mb),
+        "public_output" => b.public_output_mb,
+        "kernel_output" => b.kernel_output_mb,
+        "paper" => b.paper_mb,
+        _ => DEFAULT_FSIZE_MB,
+    };
+    let want = expected.unwrap_or(0);
+    let home = crate::paths::hk_home();
+    let (free, total) = crate::limits::fs_space(dest).or_else(|| crate::limits::fs_space(&home)).unwrap_or((u64::MAX / 4, u64::MAX / 4));
+    let used = if dest.starts_with(&home) { home_used_cached(&home) } else { 0 };
+    crate::limits::download_ok(&b, kind, want, cap_mb, free, total, used).map_err(|e| anyhow!(e))?;
+    Ok(cap_mb * 1024 * 1024)
+}
+
+fn log_download(kind: &str, dest: &Path) {
+    let bytes = crate::limits::dir_size(dest);
+    crate::serve::log("INFO", None, &format!("local_download {}", json!({"kind": kind, "bytes": bytes, "dest": dest.display().to_string()})));
+}
+
 // ---------- the shared session governor (sessions.rs: lock files across processes) ----------
 
 pub use crate::sessions::{governor, Governor};
@@ -552,6 +599,7 @@ fn call_sem() -> Arc<Semaphore> {
     S.get_or_init(|| Arc::new(Semaphore::new(4))).clone()
 }
 
+#[derive(Debug)]
 struct ExecOut {
     stdout: String,
     stderr: String,
@@ -628,10 +676,16 @@ impl Kaggle {
     }
 
     async fn exec_with(&self, args: &[&str], timeout: Duration, retry: Retry) -> Result<ExecOut> {
+        self.exec_capped(args, timeout, retry, DEFAULT_FSIZE_MB * 1024 * 1024).await
+    }
+
+    /// `exec_with` with RLIMIT_FSIZE = `fsize` bytes on the kaggle CLI: a write past the cap fails
+    /// (SIGXFSZ) while downloading, so an oversized output never fills the disk (A4).
+    async fn exec_capped(&self, args: &[&str], timeout: Duration, retry: Retry, fsize: u64) -> Result<ExecOut> {
         check_allowed(args)?;
         let mut attempt = 0usize;
         loop {
-            let res = self.exec_once(args, timeout).await;
+            let res = self.exec_once(args, timeout, fsize).await;
             let err = match res {
                 Ok(o) => return Ok(o),
                 Err(e) => e,
@@ -654,10 +708,11 @@ impl Kaggle {
         }
     }
 
-    async fn exec_once(&self, args: &[&str], timeout: Duration) -> std::result::Result<ExecOut, KError> {
+    async fn exec_once(&self, args: &[&str], timeout: Duration, fsize: u64) -> std::result::Result<ExecOut, KError> {
         let _permit = self.sem.acquire().await.map_err(|e| KError::Permanent(e.to_string()))?;
         crate::serve::beat();
-        let mut cmd = tokio::process::Command::new(&self.bin);
+        let mut cmd = tokio::process::Command::new("prlimit");
+        cmd.arg(format!("--fsize={fsize}")).arg("--").arg(&self.bin);
         cmd.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
         let fut = cmd.output();
         let out = match tokio::time::timeout(timeout, fut).await {
@@ -669,6 +724,17 @@ impl Kaggle {
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
         if out.status.success() {
             return Ok(ExecOut { stdout, stderr });
+        }
+        {
+            use std::os::unix::process::ExitStatusExt;
+            // SIGXFSZ (25), or Python's OSError EFBIG: the download passed the local cap.
+            if out.status.signal() == Some(25) || stderr.contains("File too large") || stderr.contains("File size limit exceeded") || stderr.contains("EFBIG") {
+                return Err(KError::Permanent(format!(
+                    "download refused (local is light): a file of `kaggle {}` passed the local cap of {} MB and was cut off; attach the data to a Kaggle kernel instead",
+                    args.iter().take(2).copied().collect::<Vec<_>>().join(" "),
+                    fsize / (1024 * 1024)
+                )));
+            }
         }
         let combined = format!("{}\n{}", stderr.trim(), stdout.trim());
         let msg = tail(combined.trim(), 600);
@@ -864,12 +930,15 @@ impl Kaggle {
         alts.push(r"[^/]*\.log".to_string());
         let pattern = format!("^(?:.*/)?(?:{})$", alts.join("|"));
         let d = dest.to_string_lossy().to_string();
-        self.exec_with(
+        let cap = local_download("kernel_output", None, dest)?;
+        self.exec_capped(
             &["kernels", "output", kernel_ref, "-p", &d, "--file-pattern", &pattern, "-q"],
             Duration::from_secs(300),
             Retry::Always,
+            cap,
         )
         .await?;
+        log_download("kernel_output", dest);
         let (log, files) = prune_output(dest, allow)?;
         let text = match log {
             Some(p) => log_json_to_text(&std::fs::read_to_string(p).unwrap_or_default()),
@@ -885,7 +954,9 @@ impl Kaggle {
         std::fs::create_dir_all(dest)?;
         let full = format!("(?:{pattern})|(?:^(?:.*/)?[^/]*\\.log$)");
         let d = dest.to_string_lossy().to_string();
-        self.exec_with(&["kernels", "output", kernel_ref, "-p", &d, "--file-pattern", &full, "-q"], Duration::from_secs(900), Retry::Always).await?;
+        let cap = local_download("artifact", None, dest)?;
+        self.exec_capped(&["kernels", "output", kernel_ref, "-p", &d, "--file-pattern", &full, "-q"], Duration::from_secs(900), Retry::Always, cap).await?;
+        log_download("artifact", dest);
         let mut all = Vec::new();
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             if let Ok(rd) = std::fs::read_dir(dir) {
@@ -934,10 +1005,14 @@ impl Kaggle {
     }
 
     /// Download one competition file into `dest` (the CLI may wrap it in a zip).
-    pub async fn comp_download(&self, competition: &str, file: &str, dest: &Path) -> Result<()> {
+    /// `expected` is the listed size: refused before downloading when it is over the mirror cap
+    /// or would break the free-disk floor; RLIMIT_FSIZE holds the CLI to the cap meanwhile.
+    pub async fn comp_download(&self, competition: &str, file: &str, dest: &Path, expected: u64) -> Result<()> {
         std::fs::create_dir_all(dest)?;
         let d = dest.to_string_lossy().to_string();
-        self.exec_with(&["competitions", "download", competition, "-f", file, "-p", &d, "-q"], Duration::from_secs(1800), Retry::Always).await?;
+        let cap = local_download("comp_mirror", Some(expected), dest)?;
+        self.exec_capped(&["competitions", "download", competition, "-f", file, "-p", &d, "-q"], Duration::from_secs(1800), Retry::Always, cap).await?;
+        log_download("comp_mirror", dest);
         Ok(())
     }
 
@@ -1866,6 +1941,31 @@ esac
         assert!(is_capacity_err(&e), "{e:#}");
         assert_eq!(gov.effective_cap(crate::sessions::Kind::Gpu, chrono::Utc::now()), 1);
         assert_eq!(gov.in_use(), (0, 0), "a refused push holds nothing");
+    }
+
+    /// RLIMIT_FSIZE on the kaggle CLI: an oversized download fails while it is written (it
+    /// never fills the disk first), with a refusal that names the cap and the kernel route.
+    #[tokio::test]
+    async fn fsize_cap_cuts_off_an_oversized_download() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let script = d.path().join("fake-kaggle");
+        std::fs::write(&script, "#!/bin/sh\nhead -c 3000000 /dev/zero > \"$5/big.bin\" || exit 1\necho done\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let k = Kaggle::with_bin("u", script.to_str().unwrap());
+        let out = d.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let o = out.to_string_lossy().to_string();
+        let e = k.exec_capped(&["kernels", "output", "u/x", "-p", &o, "-q"], Duration::from_secs(30), Retry::SafeOnly, 1024 * 1024).await.unwrap_err();
+        let m = format!("{e:#}");
+        assert!(m.contains("download refused") && m.contains("1 MB") && m.contains("attach the data to a Kaggle kernel"), "{m}");
+        assert!(std::fs::metadata(out.join("big.bin")).map(|m| m.len()).unwrap_or(0) <= 1024 * 1024, "cut off at the cap");
+        // Under the cap it succeeds.
+        assert!(k.exec_capped(&["kernels", "output", "u/x", "-p", &o, "-q"], Duration::from_secs(30), Retry::SafeOnly, 8 * 1024 * 1024).await.is_ok());
+        // The gate itself: a known size over the mirror cap is refused before downloading.
+        let e = local_download("comp_mirror", Some(300 * 1024 * 1024), d.path()).unwrap_err();
+        assert!(e.to_string().contains("over the local comp_mirror cap of 200 MB"), "{e}");
+        assert_eq!(local_download("artifact", None, d.path()).unwrap(), 100 * 1024 * 1024);
     }
 
     #[test]

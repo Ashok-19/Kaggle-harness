@@ -811,6 +811,12 @@ pub(crate) fn save_rate(ws: &Ws, wc: &mut WorkerCtx) -> Result<()> {
     Ok(())
 }
 
+/// What an eviction by the adaptive controller ends a worker phase with: an interruption
+/// (the idea is requeued), never a failure. Pure.
+pub(crate) fn preempt_end(why: &str) -> WorkerEnd {
+    WorkerEnd::Interrupted(format!("paused: {why}; requeued from a checkpoint"))
+}
+
 pub(crate) enum WorkerEnd {
     /// A lint- and provenance-clean submit: the solution source to ship (with the hklib preamble).
     Submitted(String),
@@ -891,6 +897,22 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, wc: &mut WorkerCt
         if wo.usage_limited {
             ops::event(ws, "worker_usage_limited", json!({"exp": exp, "overage": wo.overage, "subtype": wo.subtype}))?;
             return Ok(WorkerEnd::Interrupted(format!("stopped by the Claude usage limit ({})", wo.subtype)));
+        }
+        // Evicted by the adaptive controller: a harness-side checkpoint (mined from the
+        // transcript, the worker need not be alive), then requeue. Not a failure, no debug
+        // round, `wc.loops` untouched; the next run resumes or restarts from the checkpoint.
+        if let Some(why) = &wo.preempted {
+            let info = crate::checkpoint::OutcomeInfo {
+                reason: format!("preempted: {why}"),
+                transcript: Some(wo.transcript.clone()),
+                history: wc.history.clone(),
+                kernel_errors: wc.kernel_errors.clone(),
+                budgets_left: server::budgets_left(ctx),
+                context_tokens: wo.last_context_tokens,
+            };
+            let cp = crate::checkpoint::write(ws, &exp, wc.round, &info)?;
+            ops::event(ws, "worker_preempted", json!({"exp": exp, "reason": why, "checkpoint": cp.file_name().map(|f| f.to_string_lossy().to_string())}))?;
+            return Ok(preempt_end(why));
         }
         if let Some(v) = &wo.init_violation {
             ops::event(ws, "init_violation", json!({"exp": exp, "violation": v}))?;

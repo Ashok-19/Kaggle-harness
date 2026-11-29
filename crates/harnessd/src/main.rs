@@ -1,6 +1,8 @@
 //! `hk`: the Kaggle harness CLI (M1 thin slice). See docs/m1-thin-slice.md.
 
 mod accept;
+mod adaptive;
+mod pressure;
 mod logfile;
 mod presence;
 mod retention;
@@ -675,8 +677,8 @@ enum ObjectiveCmd {
         top: usize,
         #[arg(long = "task")]
         tasks: Vec<String>,
-        /// Also push the Kaggle ingest kernel (Kaggle-verified tasks, zip-only sources).
-        #[arg(long)]
+        /// Accepted for compatibility: ingest always runs in the Kaggle ingest kernel (local is light).
+        #[arg(long, hide = true)]
         kaggle: bool,
     },
     /// Collect finished ingest kernels (blocking).
@@ -971,7 +973,7 @@ async fn run(cli: Cli) -> Result<()> {
                     out_of_scope: vec![],
                     roles: Roles { experimenter: RoleCfg { model, effort, max_turns }, ..Roles::default() },
                     approved: false,
-                    autonomy: Autonomy { auto_lb_probe: !no_auto_lb_probe, submission_reserve, max_probes_per_day: None },
+                    autonomy: Autonomy { auto_lb_probe: !no_auto_lb_probe, submission_reserve, max_probes_per_day: None, reserve_opens_utc_hour: None },
                     entry_deadline,
                     merger_deadline,
                     final_deadline,
@@ -1490,11 +1492,11 @@ async fn objective_cmd(cmd: ObjectiveCmd) -> Result<()> {
             let c = objstep::finish_blocking(&ws, &comp, &kg, &exp).await?;
             println!("{} {:?} overall {}", c.row.exp, c.row.status, c.row.holdout.map(|h| format!("{h:.5}")).unwrap_or("-".into()));
         }
-        ObjectiveCmd::Ingest { slug, refs, top, tasks, kaggle } => {
+        ObjectiveCmd::Ingest { slug, refs, top, tasks, kaggle: _ } => {
             let (ws, comp) = open(&slug)?;
             let kg = kjobs::Kaggle::new()?;
             let t0 = std::time::Instant::now();
-            let rep = objective::ingest(&ws, &comp, &kg, &refs, top, &tasks, kaggle).await?;
+            let rep = objective::ingest(&ws, &comp, &kg, &refs, top, &tasks).await?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
             println!("ingest took {:.0} s", t0.elapsed().as_secs_f64());
         }
@@ -1574,7 +1576,13 @@ async fn limits_cmd(cmd: LimitsCmd) -> Result<()> {
             } else {
                 println!("battery{}: {}{}", if cfg.battery.is_some() { "" } else { " (derived)" }, limits::describe(&limits::battery_limits(&cfg)), if limits::on_battery(&limits::power_supply_dir()) { " ← on battery now" } else { "" });
             }
-            println!("active now: {name} ({})", limits::describe(&l));
+            println!("active now: {name} ({}), the whole harness's share", limits::describe(&l));
+            let b = &cfg.local;
+            println!(
+                "local is light: helpers 1 core; worker Bash ≤ {} s per command, ≤ {} CPU-s per run; verify/extract/train never local; downloads ≤ {} MB per artifact, mirror ≤ {} MB, free disk ≥ max({} GB, {} %), home ≤ {} GB",
+                b.bash_max_ms / 1000, b.worker_cpu_s, b.artifact_mb, b.comp_mirror_total_mb, b.free_floor_gb, b.free_floor_pct, b.home_cap_gb
+            );
+            println!("{}", crate::adaptive::summary_line());
             println!("config: {} (hidden from workers)", limits::cfg_path().display());
         }
         LimitsCmd::Set { l } => {

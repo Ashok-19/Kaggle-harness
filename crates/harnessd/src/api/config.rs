@@ -32,6 +32,8 @@ fn settings_of(c: &Comp) -> p::CompSettings {
         submission_reserve: Some(c.autonomy.submission_reserve),
         auto_lb_probe: Some(c.autonomy.auto_lb_probe),
         max_probes_per_day: c.autonomy.max_probes_per_day,
+        reserve_opens_utc_hour: c.autonomy.reserve_opens_utc_hour,
+        gpu_hours_week: Some(c.gpu_hours_week),
         public_code_policy: policy_s(c.public_code_policy),
         workspace_cap_gb: Some(c.workspace_cap_gb),
         deadline: c.deadline.clone(),
@@ -75,6 +77,13 @@ pub fn settings_raises(old: &Comp, new: &Comp) -> Vec<String> {
     if new.autonomy.auto_lb_probe && probes(new) > probes(old) {
         let s = |c: &Comp| c.autonomy.max_probes_per_day.map(|m| m.to_string()).unwrap_or_else(|| "no limit".into());
         v.push(format!("automatic probe limit {} → {}", s(old), s(new)));
+    }
+    let opens = |c: &Comp| c.autonomy.reserve_opens_utc_hour.unwrap_or(24);
+    if new.autonomy.auto_lb_probe && opens(new) < opens(old) {
+        v.push(format!("reserve opens to automatic probes from {:02}:00 UTC", opens(new)));
+    }
+    if new.gpu_hours_week > old.gpu_hours_week {
+        v.push(format!("GPU {} → {} h/week", old.gpu_hours_week, new.gpu_hours_week));
     }
     if new.autonomy.submission_reserve < old.autonomy.submission_reserve {
         v.push(format!("submission reserve {} → {}", old.autonomy.submission_reserve, new.autonomy.submission_reserve));
@@ -120,6 +129,18 @@ pub async fn settings_set(api: &Arc<Api>, pp: p::SettingsSetParams) -> R<p::Sett
     }
     if let Some(v) = s.max_probes_per_day {
         c.autonomy.max_probes_per_day = (v > 0).then_some(v);
+    }
+    if let Some(v) = s.reserve_opens_utc_hour {
+        if v > 24 {
+            return Err(bad("reserve_opens_utc_hour must be 0..23 (24 removes it)"));
+        }
+        c.autonomy.reserve_opens_utc_hour = (v < 24).then_some(v);
+    }
+    if let Some(v) = s.gpu_hours_week {
+        if !(0.0..=100.0).contains(&v) {
+            return Err(bad("gpu_hours_week must be 0..100"));
+        }
+        c.gpu_hours_week = v;
     }
     if let Some(v) = &s.public_code_policy {
         c.public_code_policy = Some(match v.replace('-', "_").as_str() {
@@ -272,6 +293,7 @@ pub fn limits_get(api: &Arc<Api>) -> R<p::LimitsView> {
         active_text: limits::describe(&l),
         active: pl(&l),
         rev: super::rev_file(&limits_path(&api.home)),
+        adaptive: crate::adaptive::status(),
     })
 }
 

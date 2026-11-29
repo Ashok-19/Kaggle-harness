@@ -479,21 +479,42 @@ def kernel_main(cfg, evaluator_src):
                 cc["zip"] = zp
                 cc["sha256"] = c["sha256"]
                 cands.append(cc)
-        # Re-verification of banked artifacts held in our own kernels' outputs (data drift).
+        # Re-verification of banked artifacts held in attached kernel outputs (data drift). A
+        # file that is missing, or whose bytes no longer match the bank (a public author replaced
+        # the output), is reported in "skipped" and not verified; the harness marks the row
+        # local-only. "@extract" re-extracts the task from a public kernel's loose output files.
+        skipped = []
         for a in cfg.get("artifacts") or []:
             hit = None
-            for cand in (os.path.join(root, a["slug"], a["file"]), os.path.join(root, "notebooks", a.get("owner", ""), a["slug"], a["file"])):
-                if os.path.isfile(cand):
-                    hit = cand
-                    break
-            if hit is None:
-                for d, dirs, files in os.walk(root):
-                    p = os.path.join(d, os.path.basename(a["file"]))
-                    if os.path.isfile(p) and p.endswith(a["file"]) and a["slug"] in p:
-                        hit = p
+            if a["file"] == "@extract":
+                src = None
+                for cand in (os.path.join(root, a["slug"]), os.path.join(root, "notebooks", a.get("owner", ""), a["slug"])):
+                    if os.path.isdir(cand):
+                        src = cand
                         break
+                if src is not None:
+                    dest = os.path.join(work, "hk_reextract", a["id"].replace(":", "_"))
+                    m = extract(src, dest, [a["task"]])
+                    t = m["tasks"].get(a["task"])
+                    if t:
+                        hit = os.path.join(dest, t["zip"])
+                        if t.get("sha256") != a["sha256"]:
+                            skipped.append({"id": a["id"], "sha256": a["sha256"], "why": "the public output changed (sha %s)" % str(t.get("sha256"))[:12]})
+                            continue
+            else:
+                for cand in (os.path.join(root, a["slug"], a["file"]), os.path.join(root, "notebooks", a.get("owner", ""), a["slug"], a["file"])):
+                    if os.path.isfile(cand):
+                        hit = cand
+                        break
+                if hit is None:
+                    for d, dirs, files in os.walk(root):
+                        p = os.path.join(d, os.path.basename(a["file"]))
+                        if os.path.isfile(p) and p.endswith(a["file"]) and a["slug"] in p:
+                            hit = p
+                            break
             if hit is None:
-                raise FileNotFoundError("%s (%s) is not attached" % (a["file"], a["slug"]))
+                skipped.append({"id": a["id"], "sha256": a["sha256"], "why": "%s (%s) is not attached" % (a["file"], a["slug"])})
+                continue
             cands.append({"id": a["id"], "task": a["task"], "zip": hit, "sha256": a["sha256"],
                           "champion": a.get("champion"), "audit_salts": a.get("audit_salts")})
         pub_out = os.path.join(work, "hk_artifacts")
@@ -532,7 +553,7 @@ def kernel_main(cfg, evaluator_src):
         plan["candidates"] = cands
         doc = verify(plan, os.path.join(work, "hk_verify.json"))
         res["components"] = {"results": doc["results"], "public": pubman if cfg.get("public") else None,
-                             "reference_smoke": doc.get("reference_smoke")}
+                             "reference_smoke": doc.get("reference_smoke"), "skipped": skipped}
         res["data_sha"] = doc.get("data_sha")
         if not doc["ok"]:
             raise RuntimeError(doc.get("error") or "verify failed")

@@ -849,7 +849,9 @@ async fn scope_parents(unit: &str) -> Vec<(u32, String)> {
     crate::limits::scope_pids(&cg).into_iter().filter_map(ppid_of).map(|pp| (pp, comm_of(pp))).collect()
 }
 
-/// At start: stop `hk-*.scope` units left by a dead supervisor or dev loop.
+/// At start: stop `hk-*.scope` units left by a dead supervisor or dev loop (systemd thaws a
+/// frozen unit before stopping it, so no scope stays frozen), then the harness slice when it is
+/// empty (its runtime properties are re-applied when the first scope starts).
 pub async fn stop_stale_scopes() -> Vec<String> {
     let mut stopped = vec![];
     for u in scope_units().await {
@@ -860,7 +862,33 @@ pub async fn stop_stale_scopes() -> Vec<String> {
             stopped.push(u);
         }
     }
+    if scope_units().await.is_empty() {
+        let _ = tokio::process::Command::new("systemctl").args(["--user", "stop", &paths::hk_slice()]).stderr(std::process::Stdio::null()).status().await;
+    }
     stopped
+}
+
+/// Run `objective::migrate_local_is_light` for every exact_objective workspace in `home`.
+/// Returns (slug, changes) for the workspaces it changed. Errors are logged, never fatal.
+pub fn migrate_local_is_light(home: &Path) -> Vec<(String, Vec<String>)> {
+    let mut out = vec![];
+    let Ok(rd) = std::fs::read_dir(home.join("comps")) else { return out };
+    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.join("comp.json").is_file()).collect();
+    dirs.sort();
+    for d in dirs {
+        let slug = d.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+        let objective = read_json(&d.join("comp.json")).map(|c| c.get("scorer").and_then(|v| v.as_str()) == Some("exact_objective")).unwrap_or(false);
+        if !objective {
+            continue;
+        }
+        let ws = Ws { slug: slug.clone(), root: d.clone() };
+        match crate::objective::migrate_local_is_light(&ws) {
+            Ok(n) if !n.is_empty() => out.push((slug, n)),
+            Ok(_) => {}
+            Err(e) => log("WARN", Some(&slug), &format!("local-is-light migration failed: {e:#}")),
+        }
+    }
+    out
 }
 
 /// SIGINT the workers this process started (scopes whose processes we parent).
@@ -1123,6 +1151,11 @@ pub async fn main_cli(hold: bool) -> Result<()> {
     if !stale.is_empty() {
         log("WARN", None, &format!("stopped {} orphan worker scope(s): {}", stale.len(), stale.join(", ")));
     }
+    // Local is light (docs/adaptive-compute.md A2): the one-time, idempotent migration of
+    // exact_objective workspaces (verify on Kaggle; bank rows pointed back at their kernels).
+    for (slug, notes) in migrate_local_is_light(&home) {
+        log("INFO", Some(&slug), &format!("local-is-light migration: {}", notes.join("; ")));
+    }
 
     let sup = Supervisor::new(SupCfg::real(home.clone()), real_runner(), real_pinger(), Arc::new(SysClock));
     *sup.hook_exe.lock().unwrap() = Some(exe);
@@ -1168,6 +1201,8 @@ pub async fn main_cli(hold: bool) -> Result<()> {
         tokio::spawn(net_task(sup.clone(), stop_rx.clone())),
         tokio::spawn(auth_task(sup.clone(), stop_rx.clone())),
         tokio::spawn(upkeep_task(sup.clone(), stop_rx.clone())),
+        // The adaptive controller: parks until a local scope runs (no ticks while idle).
+        tokio::spawn(crate::adaptive::task(stop_rx.clone())),
         tokio::spawn({
             let s = sup.clone();
             crate::wire::timers_all(move || if s.held() { vec![] } else { s.active_slugs() }, stop_rx.clone())

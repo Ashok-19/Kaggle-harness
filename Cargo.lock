@@ -1083,6 +1083,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hk-proto",
+ "libc",
  "regex",
  "rustls",
  "serde",

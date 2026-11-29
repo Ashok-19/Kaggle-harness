@@ -32,8 +32,8 @@ An experiment is one task and one generator. `build(out_dir)` is either a constr
    - Timeout: up to the session limit; the build checkpoints using `hk.time_left()`.
 2. **Verify job** (harness code only, on the downloaded artifacts; their sha256 is checked against the manifest):
    - **Where it runs:**
-     - invsqrt and dfthcsos are verified on the desktop, inside the local compute-limits scope. Agent code never runs there, and the kmb files are treated as untrusted data.
-     - dqi is verified in a Kaggle CPU verify kernel (`hk-<slug>-<exp>-verify`).
+     - Every task is verified in a Kaggle CPU verify kernel (`hk-<slug>-<exp>-verify`, 4 verifier workers, the build kernel attached). Local is light ([adaptive-compute.md](adaptive-compute.md)): nothing is verified on the desktop, and `run_tool` refuses `verify` before spawning. `desktop_tasks` defaults to `[]`, and older workspaces are migrated at serve start.
+     - The artifacts stay in the build kernel's output (`kaggle:<build kref>:hk_artifacts/<zip>` in the bank); zip assembly fetches champions on demand, within the local download cap.
    - **In order:**
      - smoke-verify every candidate;
      - full verification only if the smoke cost is below 1.02 × the task champion;
@@ -45,11 +45,13 @@ An experiment is one task and one generator. `build(out_dir)` is either a constr
 
    Every verified artifact is banked, promoted or not.
 
-**Lanes and concurrency.** There are N build lanes and 1 reserved verify lane, so verifications never wait behind long searches. Kaggle's binding limits are concurrent sessions and the 12 h session cap; CPU time is not.
+**Lanes and concurrency.** There are N build lanes and `verify_lanes` (default 2) verify lanes shared by verify, ingest and re-verify kernels, so verifications never wait behind long searches. The session governor bounds the total (2 build + 2 verify ≤ 4 CPU sessions). Kaggle's binding limits are concurrent sessions and the 12 h session cap; CPU time is not.
+
+**Local checks.** Workers check locally with `run_local.py --mode smoke --workers 1` only: the PreToolUse hook and `run_local.py` refuse `--mode full` and more workers, the Bash tool stops a command after 5 min, and the watchdog ends a run's tools past 600 CPU-seconds. Full shots belong to the verify kernel.
 
 ## Submissions
 
-- **Assembly.** `submission.zip` is built on the desktop from the per-task champions. A zip is only built in a kernel when explicitly asked for.
+- **Assembly.** `submission.zip` is built on the desktop from the per-task champions (a light, budgeted helper job; artifacts over 100 MB stay on Kaggle). A zip is only built in a kernel when explicitly asked for.
 - **Validation.** Before upload, the evaluator's file checks run on the exact zip bytes (glob uniqueness, nlink, register limits, npz headers).
 - **Probes.** Each probe changes exactly one task relative to the last zip that scored. A Kaggle error therefore points at one task, and one rare failure can't zero the whole submission unnoticed.
 - **Limits.** At most one probe per new task champion. Keep a reserve of 2 submissions a day.
@@ -59,7 +61,7 @@ An experiment is one task and one generator. `build(out_dir)` is either a constr
 
 ## Public artifacts (`EnsembleAllowed`)
 
-- **Ingest.** On day 1 and then daily, the harness pulls the outputs of the top public notebooks. It snapshots their code, version, licence and artifacts into the workspace, because authors can delete versions. It verifies them per task and banks them.
+- **Ingest.** On day 1 and then daily, the harness snapshots the code, version and licence of the top public notebooks into the workspace (authors can delete versions). One Kaggle ingest kernel attaches their outputs, extracts one artifact per task and verifies it; the harness banks the results with the kernel's output as the artifact's home. Nothing is downloaded or verified locally.
   - Expected first result: from 1.0 to about 33.3, confirmed by one LB calibration probe (expect ±0.5%).
 - **Licences.** Kaggle's default licence is Apache 2.0, which is compatible with the winners' licence. Anything else is refused.
 - **Credits.** Attribution is recorded for the writeup.
@@ -78,7 +80,9 @@ An experiment is one task and one generator. `build(out_dir)` is either a constr
 
 ## Data drift
 
-If `data_sha` changes (for example kickmix moving to PyPI), every banked cost becomes void. The harness then re-verifies the bank automatically and blocks probes until that's done. `find_comp_dir` must handle the new layout.
+If `data_sha` changes (for example kickmix moving to PyPI), every banked cost becomes void. The harness then re-verifies the bank automatically in Kaggle re-verify kernels (one per task, attaching the kernels that hold its artifacts; a public artifact is re-extracted from its source and its sha256 checked) and blocks probes until that's done. A row no kernel serves any more is marked `local_only`: it is never verified locally, and a `local_only_drift` user gate asks the user to leave it void. `find_comp_dir` must handle the new layout.
+
+**The desktop mirror** (`data/comp/`) is slim: only the evaluator's marker dirs (`sample_submission/`, `verifiers/`) and `kickmix/`, at most 200 MB. That is what zip assembly, the workers' smoke checks and `data_sha` read. Never `dqi.kmb`.
 
 ## Order of work
 
@@ -86,7 +90,7 @@ If `data_sha` changes (for example kickmix moving to PyPI), every banked cost be
 1. Per-task bank and champion pointers, with the geomean computed on read.
 2. Ingestion and per-task verification of public artifacts.
 3. One LB calibration probe.
-4. Desktop zip assembly and rules validation.
+4. Desktop zip assembly and rules validation (the only objective work that stays local).
 5. Hidden audit salts and the worst-salt promotion rule.
 6. Docker image pin.
 7. Python 3.13 in the jail, exposed as `HK_PY` (uv's cpython-3.13, read-only).

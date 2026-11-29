@@ -50,9 +50,12 @@ pub async fn run(sample: &std::path::Path, code: &str) -> Result<String> {
     let mut args = jail_args(sample, &home, &crate::paths::home_ro_allowlist());
     // -E: ignore PYTHON* variables; -P: never prepend the cwd to sys.path (user site stays on).
     args.extend(["--".into(), "python3".into(), "-E".into(), "-P".into(), "-c".into(), code.to_string()]);
-    let mut cmd = tokio::process::Command::new("bwrap");
-    cmd.args(&args).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    // A budgeted helper scope (Analysis: 1 core, 1 GB, 90 CPU-s): bwrap alone had no cgroup.
+    let mut cmd = crate::limits::job_command_async(crate::limits::JobClass::Analysis, "bwrap", &args)?;
+    cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let t0 = std::time::Instant::now();
     let out = tokio::time::timeout(TIMEOUT, cmd.output()).await.map_err(|_| anyhow::anyhow!("analysis timed out after {} s", TIMEOUT.as_secs()))?.context("run bwrap")?;
+    crate::limits::check_job(crate::limits::JobClass::Analysis, "analysis_run", &out.status, t0.elapsed())?;
     let mut s = String::from_utf8_lossy(&out.stdout).to_string();
     let err = String::from_utf8_lossy(&out.stderr);
     if !err.trim().is_empty() {

@@ -247,14 +247,11 @@ fn run_python(mode: &str, paths: &[PathBuf]) -> Result<Vec<Norm>> {
     if paths.is_empty() {
         return Ok(vec![]);
     }
-    let out = std::process::Command::new("python3")
-        .arg("-I")
-        .arg("-c")
-        .arg(NORM_PY)
-        .arg(mode)
-        .args(paths)
-        .output()
-        .context("run python3 for provenance normalisation")?;
+    let mut args: Vec<String> = vec!["-I".into(), "-c".into(), NORM_PY.into(), mode.into()];
+    args.extend(paths.iter().map(|p| p.to_string_lossy().to_string()));
+    let t0 = std::time::Instant::now();
+    let out = crate::limits::job_command(crate::limits::JobClass::Ast, "python3", &args)?.output().context("run python3 for provenance normalisation")?;
+    crate::limits::check_job(crate::limits::JobClass::Ast, "provenance normalisation", &out.status, t0.elapsed())?;
     if !out.status.success() {
         bail!("normaliser failed: {}", store::tail(&String::from_utf8_lossy(&out.stderr), 500));
     }

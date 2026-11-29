@@ -306,6 +306,25 @@ pub fn sweep(home: &Path, now: SystemTime) -> Report {
     let s = sweep_sessions(home, &crate::paths::home_dir().join(".claude/projects"), &keep, &pol, now);
     total.sessions += s.sessions;
     total.freed += s.freed;
+    // Local is light: the harness home is held under `local.home_cap_gb`. Local copies of
+    // non-champion artifacts that a Kaggle kernel still serves go first, oldest first.
+    let cap = (crate::limits::load().map(|c| c.local.home_cap_gb).unwrap_or(5.0) * 1024.0 * 1024.0 * 1024.0) as u64;
+    let used = crate::limits::dir_size(home);
+    if used > cap {
+        let mut need = used - cap;
+        for e in std::fs::read_dir(home.join("comps")).into_iter().flatten().flatten() {
+            let ws = Ws { slug: e.file_name().to_string_lossy().to_string(), root: e.path() };
+            if need == 0 || !ws.comp_json().exists() {
+                continue;
+            }
+            let n = crate::objective::evict_local_copies(&ws, need);
+            if n > 0 {
+                let _ = crate::ops::event(&ws, "home_cap_evicted", serde_json::json!({"freed": n, "home_bytes": used, "cap_bytes": cap}));
+            }
+            need = need.saturating_sub(n);
+            total.freed += n;
+        }
+    }
     total
 }
 

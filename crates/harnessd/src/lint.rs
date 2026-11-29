@@ -2,7 +2,6 @@
 //! The checks run in python3 on the AST, so comments and docstrings are never flagged.
 
 use std::path::Path;
-use std::process::Command;
 
 #[derive(Clone, Debug, Default)]
 pub struct LintReport {
@@ -155,16 +154,17 @@ fn run_lint(path: &Path, mode: &str) -> LintReport {
     if !path.is_file() {
         return fail(format!("{} does not exist", path.display()));
     }
-    let out = Command::new("python3")
-        .args(["-I", "-B", "-c", LINT_PY])
-        .arg(path)
-        .arg(mode)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .output();
+    // A budgeted helper job (local is light: 1 core, 30 s, 512 MB).
+    let t0 = std::time::Instant::now();
+    let out = crate::limits::job_command(crate::limits::JobClass::Ast, "python3", &["-I".into(), "-B".into(), "-c".into(), LINT_PY.into(), path.to_string_lossy().into(), mode.into()])
+        .and_then(|mut c| Ok(c.env("PYTHONDONTWRITEBYTECODE", "1").output()?));
     let out = match out {
         Ok(o) => o,
         Err(e) => return fail(format!("could not run python3: {e}")),
     };
+    if let Err(e) = crate::limits::check_job(crate::limits::JobClass::Ast, "lint", &out.status, t0.elapsed()) {
+        return fail(format!("{e:#}"));
+    }
     match serde_json::from_slice::<Vec<String>>(&out.stdout) {
         Ok(problems) => LintReport { ok: problems.is_empty(), problems },
         Err(_) => fail(format!("lint failed to run: {}", String::from_utf8_lossy(&out.stderr).trim())),

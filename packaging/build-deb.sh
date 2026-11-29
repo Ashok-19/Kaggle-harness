@@ -22,10 +22,17 @@ OUT=$ROOT/target/debian
 STAGE=$OUT/stage/${PKG}_${VERSION}_${ARCH}
 DEB=$OUT/${PKG}_${VERSION}_${ARCH}.deb
 
+BIN=$ROOT/target/release
 if [ -z "${NO_BUILD:-}" ]; then
+  # No build paths in the shipped binaries (the last matching prefix wins: the checkout last): remap them (panic locations, debug info) and mark
+  # the build as packaged (no source checkout baked in for `hk service upgrade`). A separate
+  # target dir keeps these flags from invalidating the normal release build.
+  export CARGO_TARGET_DIR=$ROOT/target/pkg
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home/build --remap-path-prefix=$ROOT=/src --cfg hk_packaged"
   cargo build --release -p harnessd -p hk-app
+  BIN=$CARGO_TARGET_DIR/release
 fi
-for b in hk hk-app; do [ -x "target/release/$b" ] || { echo "missing target/release/$b"; exit 1; }; done
+for b in hk hk-app; do [ -x "$BIN/$b" ] || { echo "missing $BIN/$b"; exit 1; }; done
 
 # Icons: re-render the PNGs from the SVG when it is newer (ffmpeg's librsvg decoder).
 ICONS=packaging/icons
@@ -39,7 +46,7 @@ fi
 
 rm -rf "$STAGE"
 install -d "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/share/applications" "$STAGE/usr/lib/systemd/user" "$STAGE/usr/share/doc/$PKG" "$STAGE/usr/share/icons"
-install -m 0755 target/release/hk target/release/hk-app "$STAGE/usr/bin/"
+install -m 0755 "$BIN/hk" "$BIN/hk-app" "$STAGE/usr/bin/"
 strip --strip-unneeded "$STAGE/usr/bin/hk" "$STAGE/usr/bin/hk-app"
 install -m 0644 packaging/kaggle-harness.desktop "$STAGE/usr/share/applications/"
 cp -r "$ICONS/hicolor" "$STAGE/usr/share/icons/"

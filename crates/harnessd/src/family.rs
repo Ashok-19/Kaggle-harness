@@ -198,7 +198,9 @@ pub fn rep_hash(columns: &[String], transforms: &[String]) -> String {
 
 /// Compute the family of a solution file.
 pub fn compute(solution: &Path) -> Result<FamilyInfo> {
-    let out = std::process::Command::new("python3").arg("-I").arg("-c").arg(FAMILY_PY).arg(solution).output().context("run python3 for family analysis")?;
+    let t0 = std::time::Instant::now();
+    let out = crate::limits::job_command(crate::limits::JobClass::Ast, "python3", &["-I".into(), "-c".into(), FAMILY_PY.into(), solution.to_string_lossy().into()])?.output().context("run python3 for family analysis")?;
+    crate::limits::check_job(crate::limits::JobClass::Ast, "family analysis", &out.status, t0.elapsed())?;
     if !out.status.success() {
         bail!("family analysis failed: {}", store::tail(&String::from_utf8_lossy(&out.stderr), 400));
     }

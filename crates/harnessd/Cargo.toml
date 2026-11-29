@@ -17,6 +17,7 @@ clap = { version = "4", features = ["derive"] }
 flate2 = "1"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 hex = "0.4"
+libc = "0.2"
 regex = "1"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
@@ -28,3 +29,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints.rust]
+# `--cfg hk_packaged`: set by packaging/build-deb.sh for the .deb build.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(hk_packaged)"] }

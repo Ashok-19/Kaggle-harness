@@ -219,7 +219,7 @@ fn probe_env() -> String {
     let script = format!(
         "import sys, importlib.util as u\nm={PROBE_PKGS:?}\nprint(sys.version.split()[0])\nprint(' '.join(x for x in m if u.find_spec(x)))\nprint(' '.join(x for x in m if not u.find_spec(x)))"
     );
-    let out = std::process::Command::new(&py).args(["-I", "-c", &script]).output();
+    let out = crate::limits::job_command(crate::limits::JobClass::Ast, &py, &["-I".into(), "-c".into(), script.clone()]).and_then(|mut c| Ok(c.output()?));
     let (ver, have, miss) = match out {
         Ok(o) if o.status.success() => {
             let t = String::from_utf8_lossy(&o.stdout).to_string();
@@ -445,7 +445,9 @@ impl Outline {
 /// methods with line ranges, engineered column names (string subscripts assigned to, `.assign`
 /// keywords) and imported top-level modules.
 pub fn py_outline(path: &std::path::Path) -> Result<Outline> {
-    let out = std::process::Command::new("python3").arg("-I").arg("-c").arg(OUTLINE_PY).arg(path).output()?;
+    let t0 = std::time::Instant::now();
+    let out = crate::limits::job_command(crate::limits::JobClass::Ast, "python3", &["-I".into(), "-c".into(), OUTLINE_PY.into(), path.to_string_lossy().into()])?.output()?;
+    crate::limits::check_job(crate::limits::JobClass::Ast, "outline", &out.status, t0.elapsed())?;
     anyhow::ensure!(out.status.success(), "outline failed: {}", String::from_utf8_lossy(&out.stderr).chars().take(300).collect::<String>());
     Ok(serde_json::from_slice(&out.stdout)?)
 }

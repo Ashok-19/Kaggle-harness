@@ -137,7 +137,7 @@ pub fn mission_md(c: &Comp) -> String {
         nf = c.n_folds,
         seed = c.seed,
         cap = c.daily_submission_cap,
-        probe = if c.autonomy.auto_lb_probe { format!("ON: audited new champions are submitted without asking, up to {} a day (cap minus reserve {}{})", c.autonomy.max_probes_per_day.map(|m| m.min(c.daily_submission_cap.saturating_sub(c.autonomy.submission_reserve))).unwrap_or(c.daily_submission_cap.saturating_sub(c.autonomy.submission_reserve)), c.autonomy.submission_reserve, c.autonomy.max_probes_per_day.map(|m| format!(", probe limit {m}")).unwrap_or_default()) } else { "off: every LB probe is a submit gate".to_string() },
+        probe = if c.autonomy.auto_lb_probe { format!("ON: audited new champions are submitted without asking, up to {} a day (cap minus reserve {}{})", c.autonomy.max_probes_per_day.map(|m| m.min(c.daily_submission_cap.saturating_sub(c.autonomy.submission_reserve))).unwrap_or(c.daily_submission_cap.saturating_sub(c.autonomy.submission_reserve)), c.autonomy.submission_reserve, c.autonomy.max_probes_per_day.map(|m| format!(", probe limit {m}")).unwrap_or_default()) + &c.autonomy.reserve_opens_utc_hour.map(|h| format!("; from {h:02}:00 UTC until the daily reset the reserve opens to automatic probes")).unwrap_or_default() } else { "off: every LB probe is a submit gate".to_string() },
         deadline = c.deadline.as_deref().unwrap_or("not set"),
         em = c.roles.experimenter.model,
         ee = c.roles.experimenter.effort,
@@ -350,6 +350,11 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
             crate::cv::approve_change(ws, &g)?;
             println!("CV change approved: a new split epoch starts once the experiments in flight finish");
         }
+        // Local-only bank rows after a data change (local is light): acknowledged; they stay void.
+        "local_only_drift" => {
+            crate::objective::ack_local_only(ws, &g)?;
+            decide(ws, &g, GateStatus::Approved, g.data.clone())?;
+        }
         // A user direction the auditor says was violated: acknowledged by the user.
         "direction_drift" => decide(ws, &g, GateStatus::Approved, g.data.clone())?,
         // Research lane: L3 priors diff after the post-close sweep; licence user gate.
@@ -529,14 +534,15 @@ pub async fn auto_probe(ws: &Ws, exp: &str) -> Result<Probe> {
     let kg = Kaggle::new().ok();
     let used = used_today(ws, &comp, kg.as_ref()).await?;
     let limit = probe_limit_reached(ws, &comp)?;
-    let auto_ok = comp.autonomy.auto_lb_probe && limit.is_none() && budget_allows(comp.daily_submission_cap, comp.autonomy.submission_reserve, used, 1, true);
+    let reserve = auto_reserve(&comp, now());
+    let auto_ok = comp.autonomy.auto_lb_probe && limit.is_none() && budget_allows(comp.daily_submission_cap, reserve, used, 1, true);
     if !auto_ok {
         let why = if !comp.autonomy.auto_lb_probe {
             "automatic LB probes are off".to_string()
         } else if let Some(l) = limit {
             l
         } else {
-            format!("daily budget: {used} used of {} (reserve {})", comp.daily_submission_cap, comp.autonomy.submission_reserve)
+            format!("daily budget: {used} used of {} (reserve {reserve})", comp.daily_submission_cap)
         };
         let id = open_gate(ws, "submit", &summary, data)?;
         return Ok(Probe::Gate { gate: id, why });
@@ -647,6 +653,24 @@ pub fn reserve_for(comp: &Comp) -> u32 {
     }
 }
 
+/// The late window: from `reserve_opens_utc_hour` until the daily reset at 00:00 UTC.
+pub fn late_window_open(comp: &Comp, now: chrono::DateTime<chrono::Utc>) -> bool {
+    use chrono::Timelike;
+    comp.autonomy.reserve_opens_utc_hour.map(|h| now.hour() >= h.min(23)).unwrap_or(false)
+}
+
+/// The reserve automatic probes keep free right now. In the late window it opens (the slots
+/// would be lost at the reset otherwise; an automatic probe only ever fires for a new
+/// champion or promotion, so whatever takes them beats the day's earlier probes). The last
+/// two days before the final deadline always keep 2 free for the finals.
+pub fn auto_reserve(comp: &Comp, now: chrono::DateTime<chrono::Utc>) -> u32 {
+    let mut r = if late_window_open(comp, now) { 0 } else { reserve_for(comp) };
+    if crate::daemon::final_deadline(comp).map(|d| d - now <= chrono::Duration::hours(48)).unwrap_or(false) {
+        r = r.max(2);
+    }
+    r
+}
+
 /// Automatic one-task-delta probe for exact-objective competitions after a task promotion:
 /// only once a calibration probe has scored, within (cap - 2); otherwise the gate waits for you.
 pub async fn auto_probe_objective(ws: &Ws) -> Result<Probe> {
@@ -659,9 +683,10 @@ pub async fn auto_probe_objective(ws: &Ws) -> Result<Probe> {
     };
     let used = used_today(ws, &comp, Some(&kg)).await?;
     let limit = probe_limit_reached(ws, &comp)?;
-    let auto_ok = calibrated && comp.autonomy.auto_lb_probe && limit.is_none() && budget_allows(comp.daily_submission_cap, reserve_for(&comp), used, 1, true);
+    let reserve = auto_reserve(&comp, now());
+    let auto_ok = calibrated && comp.autonomy.auto_lb_probe && limit.is_none() && budget_allows(comp.daily_submission_cap, reserve, used, 1, true);
     if !auto_ok {
-        let why = if !calibrated { "the first probe is an LB calibration probe and needs your go-ahead".to_string() } else if !comp.autonomy.auto_lb_probe { "automatic LB probes are off".into() } else if let Some(l) = limit { l } else { format!("daily budget: {used} used of {} (reserve {})", comp.daily_submission_cap, reserve_for(&comp)) };
+        let why = if !calibrated { "the first probe is an LB calibration probe and needs your go-ahead".to_string() } else if !comp.autonomy.auto_lb_probe { "automatic LB probes are off".into() } else if let Some(l) = limit { l } else { format!("daily budget: {used} used of {} (reserve {reserve})", comp.daily_submission_cap) };
         return Ok(Probe::Gate { gate, why });
     }
     let g = gates(ws)?.get(&gate).cloned().context("gate vanished")?;

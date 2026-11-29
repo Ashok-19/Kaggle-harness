@@ -192,9 +192,14 @@ pub struct ObjectiveCfg {
     /// Docker image of the official metric kernel (digest form); every objective kernel pins it.
     #[serde(default)]
     pub docker_image: Option<String>,
-    /// Tasks verified on the desktop (inside a local compute-limits scope); the rest on Kaggle.
-    #[serde(default = "desktop_tasks_default")]
+    /// Legacy (local is light): every task is verified in a Kaggle CPU kernel. Old workspaces
+    /// listing tasks here are migrated to `[]` at serve start (`objective::migrate_local_is_light`).
+    #[serde(default)]
     pub desktop_tasks: Vec<String>,
+    /// Verify, ingest and re-verify kernels at once (Kaggle CPU sessions; the session governor
+    /// still bounds the total with the build lanes).
+    #[serde(default = "two")]
+    pub verify_lanes: u32,
     /// Concurrent build kernels (one more Kaggle session is reserved for verification).
     #[serde(default = "two")]
     pub build_lanes: u32,
@@ -212,10 +217,11 @@ pub struct ObjectiveCfg {
     /// Build kernel timeout and `hk.time_left()` budget, seconds (Kaggle's session cap is 12 h).
     #[serde(default = "build_budget_default")]
     pub build_budget_s: u64,
-    /// Verifier worker processes on the desktop (None = from the active limits profile).
+    /// Legacy: verification never runs on the desktop any more (kept so old files load).
     #[serde(default)]
     pub desktop_workers: Option<u32>,
-    /// Largest artifact zip the desktop may download (MB). Larger ones stay on Kaggle.
+    /// Largest artifact zip the desktop may download (MB). Larger ones stay on Kaggle. The
+    /// download gate also applies `limits.json` → `local.artifact_mb` (the lower one wins).
     #[serde(default = "desktop_cap_default")]
     pub desktop_artifact_cap_mb: u64,
     /// Best known cost per task beyond our bank (public tables, the frontier, rough lower
@@ -224,9 +230,6 @@ pub struct ObjectiveCfg {
     pub targets: std::collections::BTreeMap<String, f64>,
 }
 
-fn desktop_tasks_default() -> Vec<String> {
-    vec!["invsqrt".into(), "dfthcsos".into()]
-}
 fn two() -> u32 {
     2
 }
@@ -246,7 +249,7 @@ fn build_budget_default() -> u64 {
     11 * 3600
 }
 fn desktop_cap_default() -> u64 {
-    300
+    100
 }
 
 fn default_cap_gb() -> f64 {
@@ -314,6 +317,11 @@ pub struct Autonomy {
     /// At most this many automatic LB probes a day (on top of cap - reserve). None = no extra limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_probes_per_day: Option<u32>,
+    /// From this UTC hour until Kaggle's daily reset (00:00 UTC) the reserve opens to automatic
+    /// probes, so held-back slots are not wasted at the reset. None = the reserve stays the
+    /// user's all day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_opens_utc_hour: Option<u32>,
 }
 
 fn yes() -> bool {
@@ -325,7 +333,7 @@ fn one() -> u32 {
 
 impl Default for Autonomy {
     fn default() -> Self {
-        Autonomy { auto_lb_probe: true, submission_reserve: 1, max_probes_per_day: None }
+        Autonomy { auto_lb_probe: true, submission_reserve: 1, max_probes_per_day: None, reserve_opens_utc_hour: None }
     }
 }
 
@@ -953,6 +961,11 @@ pub struct TaskBankRec {
     /// Public sources: ref, version, author, licence, code snapshot sha (for the writeup).
     #[serde(default)]
     pub attribution: Option<Value>,
+    /// Held only on the desktop: no Kaggle kernel serves these exact bytes any more (a public
+    /// author replaced the output). Kept for zip assembly; never re-verified locally (a drift
+    /// re-verify raises a user gate instead).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
 }
 
 /// `champions.json`: per task, a pointer into the bank (the overall score is computed on read).

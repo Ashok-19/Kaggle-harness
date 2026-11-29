@@ -427,3 +427,98 @@ fn auto_probe_fallback_is_a_user_gate() {
     ops::decide(&ws, &g, GateStatus::Approved, g.data.clone()).unwrap();
     assert_eq!(ops::auto_probes_today(&ws).unwrap(), 0, "a user-approved fallback is not an auto probe");
 }
+
+/// The late window: the reserve opens to automatic probes from `reserve_opens_utc_hour` until
+/// the daily reset, so held-back slots are not lost; the last two days keep 2 for the finals.
+#[test]
+fn reserve_opens_in_the_late_window() {
+    use chrono::TimeZone;
+    let at = |h: u32| chrono::Utc.with_ymd_and_hms(2026, 12, 1, h, 0, 0).unwrap();
+    let mut comp = Comp { daily_submission_cap: 5, ..Default::default() };
+    comp.autonomy.submission_reserve = 2;
+    assert_eq!(ops::auto_reserve(&comp, at(21)), 2, "no window: the reserve is the user's all day");
+    comp.autonomy.reserve_opens_utc_hour = Some(20);
+    assert_eq!(ops::auto_reserve(&comp, at(10)), 2);
+    assert!(ops::budget_allows(5, ops::auto_reserve(&comp, at(10)), 3, 1, true) == false, "3 used in the day: the 4th waits");
+    assert_eq!(ops::auto_reserve(&comp, at(20)), 0);
+    assert!(ops::budget_allows(5, ops::auto_reserve(&comp, at(21)), 3, 1, true), "late: the reserve opens");
+    assert!(!ops::budget_allows(5, ops::auto_reserve(&comp, at(23)), 5, 1, true), "never over the cap");
+    comp.final_deadline = Some("2026-12-02".into());
+    assert_eq!(ops::auto_reserve(&comp, at(21)), 2, "the last two days keep 2 for the finals");
+}
+
+// ---------- local is light and the adaptive layer (docs/adaptive-compute.md) ----------
+
+/// The harnessd sources (non-test parts), for grep-style invariants.
+fn sources() -> Vec<(String, String)> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut out = vec![];
+    let mut stack = vec![root.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().map(|x| x == "rs").unwrap_or(false) {
+                let name = p.strip_prefix(&root).unwrap().to_string_lossy().to_string();
+                let text = std::fs::read_to_string(&p).unwrap();
+                // Everything from the first test module on is test code.
+                let body = text.split("#[cfg(test)]").next().unwrap_or("").to_string();
+                out.push((name, body));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn f1_scopes_continue_after_a_child_oom_and_live_in_the_slice() {
+    let l = crate::limits::Limits::default();
+    assert!(crate::limits::scope_props(&l).contains(&"OOMPolicy=continue".to_string()), "F1");
+    let (_, a) = crate::limits::wrap("hk-x.scope", &l, "bwrap", &[]);
+    let j = a.join(" ");
+    assert!(j.contains("--slice=") && j.contains("choom -n 1000"), "{j}");
+    let (_, a) = crate::limits::wrap_job_scoped(crate::limits::JobClass::Assemble, &crate::limits::LocalBudget::default(), "python3", &[], true).unwrap();
+    let j = a.join(" ");
+    assert!(j.contains("--slice=") && j.contains("choom -n 1000") && j.contains("OOMPolicy=continue") && j.contains("RuntimeMaxSec="), "{j}");
+}
+
+#[test]
+fn every_python_spawn_goes_through_the_limits() {
+    // A python3 process outside tests is started by limits::job_command / wrap only.
+    for (name, body) in sources() {
+        // py.rs: the one-time Python 3.13 setup (`hk py setup`, user-initiated) is exempt.
+        if name == "py.rs" {
+            continue;
+        }
+        for (i, line) in body.lines().enumerate() {
+            let l = line.trim_start();
+            if l.starts_with("//") {
+                continue;
+            }
+            for bad in ["Command::new(\"python3\")", "Command::new(\"python\")", "Command::new(\"bwrap\")", "Command::new(&py)", "Command::new(py)"] {
+                assert!(!l.contains(bad), "{name}:{}: `{bad}` outside limits (use limits::job_command): {line}", i + 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn no_local_verification_remains() {
+    // The desktop verify path is gone; `run_tool` refuses verify/extract before spawning.
+    for (name, body) in sources() {
+        assert!(!body.contains("fn verify_desktop") && !body.contains("verify_desktop("), "{name} still verifies on the desktop");
+        assert!(!body.contains("HK_OBJ_NO_SCOPE"), "{name}: no unscoped local verify switch");
+        assert!(!body.contains("fn desktop_workers"), "{name}");
+    }
+    assert!(crate::limits::JobClass::of_tool("verify").unwrap().never_local());
+    assert!(crate::limits::JobClass::of_tool("extract").unwrap().never_local());
+}
+
+#[test]
+fn the_kaggle_cli_always_runs_under_rlimit_fsize() {
+    let kj = sources().into_iter().find(|(n, _)| n == "kjobs.rs").unwrap().1;
+    let once = kj.split("async fn exec_once").nth(1).unwrap();
+    let once = &once[..once.find("\n    }\n").unwrap()];
+    assert!(once.contains("Command::new(\"prlimit\")") && once.contains("--fsize="), "exec_once must wrap the CLI in prlimit --fsize");
+}

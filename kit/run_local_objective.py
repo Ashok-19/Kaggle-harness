@@ -1,7 +1,7 @@
 """Local check of an exact_objective solution: build() then an evaluation of what it built.
 
 Usage, from work/ (with the harness's Python 3.13, which the jail exposes as $HK_PY):
-    $HK_PY _sample/run_local.py <exp>/solution.py [--task dfthcsos] [--mode smoke|full] [--workers 1] [--keep DIR]
+    $HK_PY _sample/run_local.py <exp>/solution.py [--task dfthcsos] [--mode smoke] [--workers 1] [--keep DIR]
 
 Expects next to this file: hk.py (the kit), hk_config.json, evaluator.py (the harness evaluator), and
 the competition data at hk_config.json's comp_dir (read-only; sample_submission/dqi.kmb is not in
@@ -9,8 +9,8 @@ the local mirror, so dqi's reference artifact is unavailable locally). Every can
 wrote (out_dir itself, or out_dir/c0..c2) is checked; tasks it did not build are scored from the
 reference costs (or the champion's, when the harness put them in hk_config.json's "fallback").
 Costs are under the competition's score salt only (the harness's audit salts are never available
-here). Smoke shots by default; --mode full runs the full shot counts (invsqrt takes many minutes on
-a few cores; dqi needs several GB of RAM per worker and does not fit the local limits).
+here). Local is light: the check is smoke-only with 1 verifier worker. Full shots (many minutes
+per task) run in the harness's Kaggle verify kernel after `experiment_submit`.
 """
 import argparse
 import importlib.util
@@ -47,12 +47,14 @@ def main():
     ap.add_argument("solution")
     ap.add_argument("--task", "--tasks", dest="tasks", default=None,
                     help="task(s) to ask build() for, comma-separated (default: hk.TARGET_TASKS)")
-    ap.add_argument("--mode", default="smoke", choices=("smoke", "full"))
-    ap.add_argument("--full", action="store_true", help="same as --mode full")
-    ap.add_argument("--workers", type=int, default=1, help="verifier worker processes (default 1)")
+    ap.add_argument("--mode", default="smoke", help="smoke only (local is light)")
+    ap.add_argument("--full", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--workers", type=int, default=1, help="must be 1 (local is light)")
     ap.add_argument("--keep", default=None, help="copy the built artifacts to this directory")
     a = ap.parse_args()
-    mode = "full" if a.full else a.mode
+    if a.full or a.mode != "smoke" or a.workers != 1:
+        fail("local checks are smoke-only and use 1 worker (local is light); full verification runs on Kaggle after experiment_submit")
+    mode = "smoke"
 
     import hk  # noqa: E402
     spec = importlib.util.spec_from_file_location("hk_evaluator", os.path.join(HERE, "evaluator.py"))

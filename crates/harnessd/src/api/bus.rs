@@ -175,6 +175,12 @@ pub fn register_global(bus: &Arc<Bus>) {
                 b.publish(topics::KICKOFF, kind, Some(slug), data.clone());
             });
         }));
+        // Adaptive controller transitions (only those: never one per sample).
+        crate::adaptive::subscribe(Box::new(|data| {
+            each_bus(|b| {
+                b.publish(topics::LIMITS, kinds::LIMITS_ADAPTIVE, None, data.clone());
+            });
+        }));
     });
 }
 

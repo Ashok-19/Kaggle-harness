@@ -516,8 +516,21 @@ pub async fn logs(slug: Option<String>, follow: bool, lines: usize) -> Result<()
     Ok(())
 }
 
-fn source_dir() -> PathBuf {
-    std::env::var_os("HK_SRC").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+/// The source checkout `upgrade` builds from: `$HK_SRC`, else (a source build) the checkout it
+/// was built in. A packaged build (.deb, `--cfg hk_packaged`) embeds no build path: it is
+/// upgraded by installing the newer package, or from a checkout named by `$HK_SRC`.
+fn source_dir() -> Result<PathBuf> {
+    if let Some(s) = std::env::var_os("HK_SRC") {
+        return Ok(PathBuf::from(s));
+    }
+    #[cfg(hk_packaged)]
+    {
+        bail!("this hk was installed from the .deb: install the newer kaggle-harness package (or set HK_SRC to a source checkout)")
+    }
+    #[cfg(not(hk_packaged))]
+    {
+        Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+    }
 }
 
 /// Where the app's builds live (a separate dir: `prune_builds` keeps per-dir counts).
@@ -533,7 +546,7 @@ pub fn app_link() -> PathBuf {
 /// (G13). The app picks up its new binary on its next start; `hello.build` tells it the
 /// service changed.
 pub async fn upgrade(grace_s: u64) -> Result<()> {
-    let src = source_dir();
+    let src = source_dir()?;
     println!("building hk and hk-app in {} …", src.display());
     let st = tokio::process::Command::new("cargo").args(["build", "--release", "-p", "harnessd", "-p", "hk-app"]).current_dir(&src).status().await.context("cargo build")?;
     if !st.success() {

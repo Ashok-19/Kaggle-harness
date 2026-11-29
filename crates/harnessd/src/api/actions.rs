@@ -515,13 +515,12 @@ pub async fn objective(api: &Arc<Api>, method: &str, op: p::ObjectiveParams) -> 
             })
         }
         m::OBJECTIVE_INGEST => {
-            if op.kaggle {
-                confirm_tier(&op.m, Some(spends("Ingest public artifacts with a Kaggle kernel")))?;
-            }
-            let (refs, top, tasks, kaggle) = (op.refs.clone(), op.top.unwrap_or(5), op.tasks.clone(), op.kaggle);
+            // Local is light: ingest always runs in a Kaggle ingest kernel (`kaggle` is ignored).
+            confirm_tier(&op.m, Some(spends("Ingest public artifacts with a Kaggle kernel")))?;
+            let (refs, top, tasks) = (op.refs.clone(), op.top.unwrap_or(5), op.tasks.clone());
             Box::pin(async move {
                 let kg = crate::kjobs::Kaggle::new()?;
-                wrap(crate::objective::ingest(&ws, &comp, &kg, &refs, top, &tasks, kaggle).await)
+                wrap(crate::objective::ingest(&ws, &comp, &kg, &refs, top, &tasks).await)
             })
         }
         m::OBJECTIVE_INGEST_COLLECT => Box::pin(async move {
@@ -617,7 +616,10 @@ pub async fn limits_status() -> p::LimitsStatus {
             }
         }
     }
-    p::LimitsStatus { scopes }
+    let home = crate::paths::hk_home();
+    let home_bytes = tokio::task::spawn_blocking(move || crate::limits::dir_size(&home)).await.unwrap_or(0);
+    let disk_free_bytes = crate::limits::fs_space(&crate::paths::hk_home()).map(|f| f.0).unwrap_or(0);
+    p::LimitsStatus { scopes, adaptive: crate::adaptive::status(), home_bytes, disk_free_bytes }
 }
 
 pub async fn py_setup(api: &Arc<Api>, pp: p::PySetupParams) -> R<Value> {

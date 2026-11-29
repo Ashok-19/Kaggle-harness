@@ -79,6 +79,29 @@ pub fn scope_prefix() -> String {
     }
 }
 
+/// The user slice every worker and helper scope of this instance runs in: `hk.slice`, or
+/// `hkx-<instance>.slice` (a test instance; tests use `hkx-cargotest.slice`). It holds the
+/// whole harness's share (docs/adaptive-compute.md §1.1).
+pub fn hk_slice() -> String {
+    match instance() {
+        Some(i) => format!("hkx-{i}.slice"),
+        None if cfg!(test) => "hkx-cargotest.slice".to_string(),
+        None => "hk.slice".to_string(),
+    }
+}
+
+/// The cgroup path of a user slice under `user@<uid>.service` (a dash nests: `a-b.slice` lives
+/// in `a.slice/a-b.slice`). Relative to the cgroup root. Pure.
+pub fn slice_rel(uid: u32, slice: &str) -> PathBuf {
+    let mut p = PathBuf::from(format!("user.slice/user-{uid}.slice/user@{uid}.service"));
+    let stem = slice.trim_end_matches(".slice");
+    let parts: Vec<&str> = stem.split('-').collect();
+    for i in 1..=parts.len() {
+        p.push(format!("{}.slice", parts[..i].join("-")));
+    }
+    p
+}
+
 /// The glob for this instance's worker scopes.
 pub fn scope_glob() -> String {
     format!("{}*.scope", scope_prefix())

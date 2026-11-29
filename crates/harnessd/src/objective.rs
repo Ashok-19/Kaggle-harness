@@ -1,12 +1,12 @@
 //! exact_objective competitions (docs/quantum-integration.md): the per-task bank, champion
 //! pointers, the overall score computed on read, hidden audit salts, deterministic per-task
-//! acceptance, harness-side verification (desktop in a limits scope, or a Kaggle verify kernel),
-//! desktop zip assembly with the evaluator's file rules, one-task-delta LB probes, public-artifact
-//! ingestion (`EnsembleAllowed`) and data_sha drift.
+//! acceptance, harness-side verification (always in a Kaggle CPU verify kernel: local is light,
+//! docs/adaptive-compute.md Part A), desktop zip assembly with the evaluator's file rules,
+//! one-task-delta LB probes, public-artifact ingestion (`EnsembleAllowed`) and data_sha drift.
 //!
 //! Workspace files (all harness-only; workers see none of them):
 //! - `evaluator/evaluator.py`  the pinned evaluator (sha in comp.json), `evaluator/objective_tool.py`
-//! - `data/comp/`              desktop mirror of the competition data (no `sample_submission/dqi.kmb`)
+//! - `data/comp/`              slim desktop mirror: `sample_submission/*` only, ≤ the local mirror cap
 //! - `bank_tasks.jsonl`        one row per verified artifact (latest per (task, sha256) wins)
 //! - `champions.json`          per task: a pointer (sha256) into the bank
 //! - `ledger_tasks.jsonl`      per-experiment per-task log-ratios (the ledger's extension)
@@ -34,6 +34,8 @@ use std::time::Duration;
 pub const DEFAULT_LICENCE: &str = "kaggle-default (Apache-2.0)";
 pub const LICENCE_NOTE: &str = "the Kaggle CLI exposes no notebook licence; Kaggle's default for public notebooks (Apache 2.0) is assumed; refused if the code or metadata states another licence";
 const VERIFY_KERNEL_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
+/// Verifier processes in a Kaggle CPU verify kernel (a CPU session has 4 cores and ~30 GB RAM).
+pub const KAGGLE_VERIFY_WORKERS: u32 = 4;
 
 pub fn cfg(comp: &Comp) -> Result<&ObjectiveCfg> {
     comp.objective.as_ref().context("not an exact_objective competition (comp.json has no objective config)")
@@ -457,6 +459,7 @@ pub fn bank_rec(comp: &Comp, r: &CandResult, source: TaskSource, licence: &str, 
         status: TaskBankStatus::Verified,
         note: r.gate.clone(),
         attribution,
+        local_only: false,
     })
 }
 
@@ -543,7 +546,9 @@ pub struct Described {
 }
 
 pub fn describe(evaluator_path: &Path) -> Result<Described> {
-    let out = std::process::Command::new("python3").arg("-I").arg(evaluator_path).arg("--describe").output()?;
+    let t0 = std::time::Instant::now();
+    let out = crate::limits::job_command(crate::limits::JobClass::Ast, "python3", &["-I".into(), evaluator_path.to_string_lossy().into(), "--describe".into()])?.output()?;
+    crate::limits::check_job(crate::limits::JobClass::Ast, "evaluator --describe", &out.status, t0.elapsed())?;
     if !out.status.success() {
         bail!("{} --describe failed: {}", evaluator_path.display(), String::from_utf8_lossy(&out.stderr));
     }
@@ -620,35 +625,40 @@ pub async fn onboard(ws: &Ws, kg: Option<&Kaggle>, ob: &Onboard) -> Result<Vec<S
     Ok(notes)
 }
 
-/// Run the objective tool; `scoped` wraps it in a local compute-limits scope (systemd-run).
-pub async fn run_tool(ws: &Ws, comp: &Comp, args: &[String], scoped: bool, timeout: Duration) -> Result<(bool, String)> {
+/// Run the objective tool as a local helper job (local is light). The job class comes from the
+/// sub-command: `verify`/`extract` are refused before anything is spawned (they run in Kaggle
+/// kernels); `sha`/`datasha` and `assemble` run in a budgeted helper scope (wall-clock, CPU
+/// seconds, 1 core, RAM). A helper killed over its budget is an error naming the budget and the
+/// Kaggle route, logged as `local_budget_exceeded`.
+pub async fn run_tool(ws: &Ws, comp: &Comp, args: &[String]) -> Result<(bool, String)> {
+    use crate::limits::JobClass;
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
+    let class = JobClass::of_tool(cmd).with_context(|| format!("unknown objective tool command {cmd:?}"))?;
+    if class.never_local() {
+        let why = crate::limits::refusal(class, cmd);
+        ops::event(ws, "local_refused", json!({"tool": cmd, "class": class.name()}))?;
+        bail!("{why}");
+    }
     let py = std::env::var("HK_OBJ_PY").map(PathBuf::from).or_else(|_| python_for(comp))?;
     let tool = tool_path(ws)?;
     let mut full: Vec<String> = vec!["-I".into(), tool.to_string_lossy().into(), "--evaluator".into(), evaluator_path(ws).to_string_lossy().into()];
     full.extend(args.iter().cloned());
-    let (prog, argv) = if scoped {
-        let (name, l) = crate::limits::active_now(&crate::limits::load()?);
-        let unit = crate::limits::unit_name("verify");
-        println!("  verify scope {unit} (limits profile '{name}': {})", crate::limits::describe(&l));
-        crate::limits::wrap(&unit, &l, &py.to_string_lossy(), &full)
-    } else {
-        (py.to_string_lossy().to_string(), full)
-    };
-    let mut cmd = tokio::process::Command::new(&prog);
-    cmd.args(&argv).current_dir(evaluator_dir(ws)).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let budget = crate::limits::load().map(|c| c.local).unwrap_or_default();
+    let wall = budget.budget(class).map(|b| b.wall_s).unwrap_or(60);
+    let _admitted = crate::adaptive::admit_helper(cmd).await;
+    let mut cmd_ = crate::limits::job_command_async(class, &py.to_string_lossy(), &full)?;
+    cmd_.current_dir(evaluator_dir(ws)).stdin(std::process::Stdio::null()).kill_on_drop(true);
     // The verifiers read nothing from the environment; keep it minimal.
-    cmd.env_remove("PYTHONPATH").env("PYTHONDONTWRITEBYTECODE", "1");
-    let out = tokio::time::timeout(timeout, cmd.output()).await.context("verify tool timed out")??;
+    cmd_.env_remove("PYTHONPATH").env("PYTHONDONTWRITEBYTECODE", "1");
+    let t0 = std::time::Instant::now();
+    // RuntimeMaxSec ends the scope at the budget; this is the backstop for the spawn itself.
+    let out = tokio::time::timeout(Duration::from_secs(wall + 15), cmd_.output()).await.with_context(|| format!("{cmd} exceeded the local {} budget ({wall} s wall-clock): run it in a kernel", class.name()))??;
+    if let Err(e) = crate::limits::check_job(class, cmd, &out.status, t0.elapsed()) {
+        ops::event(ws, "local_budget_exceeded", json!({"tool": cmd, "class": class.name(), "why": format!("{e:#}"), "seconds": t0.elapsed().as_secs_f64()}))?;
+        return Err(e);
+    }
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     Ok((out.status.success(), text))
-}
-
-fn desktop_workers(comp: &Comp) -> u32 {
-    if let Some(w) = comp.objective.as_ref().and_then(|o| o.desktop_workers) {
-        return w.max(1);
-    }
-    let l = crate::limits::load().map(|c| crate::limits::active_now(&c).1).unwrap_or_default();
-    (l.cpus.floor() as u32).max(1)
 }
 
 /// Champion facts a verify plan needs per task (the reference when no artifact is champion).
@@ -660,63 +670,6 @@ pub fn champion_info(ws: &Ws, comp: &Comp, task: &str) -> Result<Value> {
             json!({"cost_score": cfg(comp)?.reference_costs.get(task), "cost_smoke": st.reference_smoke.get(task), "source": "reference"})
         }
     })
-}
-
-/// One artifact to verify.
-#[derive(Clone, Debug)]
-pub struct VerifyInput {
-    pub id: String,
-    pub task: String,
-    pub zip: PathBuf,
-    pub sha256: Option<String>,
-}
-
-/// Verify artifacts on the desktop (harness code only, inside a local compute-limits scope):
-/// smoke all, full when the smoke cost is below the gate, fresh hidden audit salts for improvers.
-pub async fn verify_desktop(ws: &Ws, comp: &Comp, inputs: &[VerifyInput], job_dir: &Path) -> Result<VerifyDoc> {
-    let o = cfg(comp)?;
-    evaluator_src(ws, comp)?;
-    paths::ensure_dir(job_dir)?;
-    let mut cands = vec![];
-    let mut salt_ids = vec![];
-    for i in inputs {
-        let salts = fresh_salts(ws, o.audit_salts.max(8), &format!("desktop verify {}", i.id))?;
-        salt_ids.extend(salts.iter().map(|s| s.id.clone()));
-        cands.push(json!({"id": i.id, "task": i.task, "zip": i.zip, "sha256": i.sha256, "champion": champion_info(ws, comp, &i.task)?,
-            "audit_salts": salts.iter().map(|s| json!({"id": s.id, "salt": s.salt})).collect::<Vec<_>>()}));
-    }
-    let st = load_state(ws)?;
-    let comp_dir = data_dir(ws);
-    let plan = json!({
-        "evaluator": evaluator_path(ws), "evaluator_sha": o.evaluator_sha,
-        "comp_dir": if comp_dir.exists() { Some(comp_dir) } else { None },
-        "workers": desktop_workers(comp), "score_salt": o.score_salt, "smoke_gate": o.smoke_gate, "min_rel_gain": o.min_rel_gain,
-        "candidates": cands, "reference_smoke": st.reference_smoke,
-    });
-    let plan_path = job_dir.join("plan.json");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(&plan_path, serde_json::to_vec_pretty(&plan)?)?;
-        std::fs::set_permissions(&plan_path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    let out = job_dir.join("verify.json");
-    let _ = std::fs::remove_file(&out);
-    let scoped = std::env::var("HK_OBJ_NO_SCOPE").is_err();
-    let t0 = std::time::Instant::now();
-    let (ok, text) = run_tool(ws, comp, &["verify".into(), plan_path.to_string_lossy().into(), out.to_string_lossy().into()], scoped, Duration::from_secs(12 * 3600)).await?;
-    // The plan holds salts: drop it once the job is done.
-    let _ = std::fs::remove_file(&plan_path);
-    std::fs::write(job_dir.join("verify.log"), store::tail(&text, 200_000))?;
-    let doc: VerifyDoc = match store::load_json(&out) {
-        Ok(d) => d,
-        Err(e) => bail!("desktop verify produced no result ({e:#}): {}", store::tail(&text, 1500)),
-    };
-    if !ok && doc.error.is_none() {
-        bail!("desktop verify failed: {}", store::tail(&text, 1500));
-    }
-    remember_reference_smoke(ws, &doc)?;
-    ops::event(ws, "verify_desktop", json!({"job": job_dir.file_name().map(|f| f.to_string_lossy().to_string()), "n": doc.results.len(), "seconds": t0.elapsed().as_secs_f64(), "salt_ids": salt_ids.len()}))?;
-    Ok(doc)
 }
 
 fn remember_reference_smoke(ws: &Ws, doc: &VerifyDoc) -> Result<()> {
@@ -777,7 +730,7 @@ pub fn kaggle_verify_cfg(ws: &Ws, comp: &Comp, exp: &str, cands: &[BuildCand]) -
     }
     Ok((
         json!({"exp": exp, "build_exp": exp, "kit_sha": crate::kernel::build_kit_sha(), "evaluator_sha": o.evaluator_sha,
-            "plan": {"score_salt": o.score_salt, "smoke_gate": o.smoke_gate, "min_rel_gain": o.min_rel_gain, "workers": null, "candidates": list,
+            "plan": {"score_salt": o.score_salt, "smoke_gate": o.smoke_gate, "min_rel_gain": o.min_rel_gain, "workers": KAGGLE_VERIFY_WORKERS, "candidates": list,
                      "reference_smoke": st.reference_smoke, "evaluator_sha": o.evaluator_sha}}),
         ids,
     ))
@@ -873,7 +826,7 @@ pub async fn check_drift(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<Str
 }
 
 pub async fn local_data_sha(ws: &Ws, comp: &Comp) -> Result<String> {
-    let (ok, text) = run_tool(ws, comp, &["datasha".into(), data_dir(ws).to_string_lossy().into()], false, Duration::from_secs(600)).await?;
+    let (ok, text) = run_tool(ws, comp, &["datasha".into(), data_dir(ws).to_string_lossy().into()]).await?;
     if !ok {
         bail!("datasha failed: {}", store::tail(&text, 800));
     }
@@ -881,10 +834,18 @@ pub async fn local_data_sha(ws: &Ws, comp: &Comp) -> Result<String> {
     Ok(v["data_sha"].as_str().context("no data_sha")?.to_string())
 }
 
-/// Files the desktop mirror never holds: the 886 MB reference dqi circuit (dqi is verified on
-/// Kaggle) and documents.
-pub fn mirror_skips(name: &str, size: u64) -> bool {
-    name == "sample_submission/dqi.kmb" || name.ends_with(".pdf") || size > 400 * 1024 * 1024
+/// Files the slim desktop mirror never holds (local is light). It keeps only what light local
+/// jobs read: the top-level dirs the evaluator declares as the data root's markers
+/// (`comp_markers`: for gq `sample_submission/` for reference artifacts in zip assembly and
+/// `verifiers/` for workers' smoke checks and `data_sha`) plus the `kickmix/` simulator. Never the
+/// 886 MB reference dqi circuit, documents, or a file over the local artifact cap. The whole
+/// mirror is also held to `local.comp_mirror_total_mb`. Full verification reads the data in
+/// Kaggle kernels through `competition_sources`.
+pub fn mirror_skips(o: &ObjectiveCfg, name: &str, size: u64) -> bool {
+    let cap = crate::limits::load().map(|c| c.local.artifact_mb).unwrap_or(100) * 1024 * 1024;
+    let top = name.split('/').next().unwrap_or("");
+    let keep_top = if o.comp_markers.is_empty() { top == "sample_submission" } else { o.comp_markers.iter().any(|m| m == top) || top == "kickmix" };
+    !keep_top || !name.contains('/') || name == "sample_submission/dqi.kmb" || name.ends_with(".pdf") || size > cap
 }
 
 /// Build `data/comp/` (from a local copy, or from Kaggle one file at a time), without dqi.kmb.
@@ -911,10 +872,14 @@ pub async fn mirror(ws: &Ws, comp: &Comp, kg: &Kaggle, from: Option<&Path>) -> R
             }
             let mut rels = vec![];
             walk(src, src, &mut rels);
+            let total_cap = crate::limits::load().map(|c| c.local.comp_mirror_total_mb).unwrap_or(200) * 1024 * 1024;
             for r in rels {
                 let size = std::fs::metadata(src.join(&r))?.len();
-                if mirror_skips(&r.to_string_lossy(), size) {
+                if mirror_skips(cfg(comp)?, &r.to_string_lossy(), size) {
                     continue;
+                }
+                if bytes + size > total_cap {
+                    bail!("mirror refused: more than the local mirror cap of {} MB (local is light); kernels read the competition data through competition_sources", total_cap / (1024 * 1024));
                 }
                 let d = tmp.join(&r);
                 paths::ensure_dir(d.parent().unwrap())?;
@@ -924,17 +889,23 @@ pub async fn mirror(ws: &Ws, comp: &Comp, kg: &Kaggle, from: Option<&Path>) -> R
             }
         }
         None => {
-            for (name, size, _) in kg.comp_files(&comp.competition).await? {
-                if mirror_skips(&name, size) || name.contains("..") || name.starts_with('/') {
-                    continue;
-                }
+            let files: Vec<(String, u64, String)> = kg.comp_files(&comp.competition).await?.into_iter().filter(|(name, size, _)| !(mirror_skips(cfg(comp).unwrap(), name, *size) || name.contains("..") || name.starts_with('/'))).collect();
+            // The listed total is checked before anything is downloaded.
+            let total: u64 = files.iter().map(|f| f.1).sum();
+            let total_cap = crate::limits::load().map(|c| c.local.comp_mirror_total_mb).unwrap_or(200) * 1024 * 1024;
+            if total > total_cap {
+                bail!("mirror refused: {:.0} MB of mirrored files is over the local mirror cap of {} MB (local is light); kernels read the competition data through competition_sources", total as f64 / 1048576.0, total_cap / (1024 * 1024));
+            }
+            for (name, size, _) in files {
                 let d = tmp.join(&name);
                 let parent = d.parent().unwrap().to_path_buf();
-                kg.comp_download(&comp.competition, &name, &parent).await?;
+                kg.comp_download(&comp.competition, &name, &parent, size).await?;
                 let base = Path::new(&name).file_name().unwrap().to_string_lossy().to_string();
                 let zipped = parent.join(format!("{base}.zip"));
                 if !d.exists() && zipped.exists() {
-                    let st = std::process::Command::new("python3").args(["-I", "-c", "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])"]).arg(&zipped).arg(&parent).status()?;
+                    let t0 = std::time::Instant::now();
+                    let st = crate::limits::job_command(crate::limits::JobClass::Assemble, "python3", &["-I".into(), "-c".into(), "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])".into(), zipped.to_string_lossy().into(), parent.to_string_lossy().into()])?.status()?;
+                    crate::limits::check_job(crate::limits::JobClass::Assemble, "unzip", &st, t0.elapsed())?;
                     if !st.success() {
                         bail!("could not unzip {}", zipped.display());
                     }
@@ -952,83 +923,54 @@ pub async fn mirror(ws: &Ws, comp: &Comp, kg: &Kaggle, from: Option<&Path>) -> R
     paths::ensure_dir(dest.parent().unwrap())?;
     std::fs::rename(&tmp, &dest)?;
     ops::event(ws, "data_mirror", json!({"files": n, "bytes": bytes, "from": from.map(|p| p.display().to_string())}))?;
-    Ok(format!("mirrored {n} files ({:.1} MB) into {} (no sample_submission/dqi.kmb)", bytes as f64 / 1e6, dest.display()))
+    Ok(format!("mirrored {n} files ({:.1} MB) into {} (slim mirror: no dqi.kmb, no other data)", bytes as f64 / 1e6, dest.display()))
 }
 
-/// Re-verify the bank after a data_sha change: per task, every artifact we still hold (desktop
-/// tasks locally; Kaggle-held ones are listed for a verify kernel), re-bank under the new data,
-/// re-point champions at the best accepted, and lift the probe block when every task is done.
+/// Re-verify the bank after a data_sha change: per task, one Kaggle re-verify kernel attaching
+/// the kernels that hold its artifacts (local is light: nothing is verified on the desktop).
+/// Rows held only locally (`local_only`, or a path no migration could point at a kernel) are
+/// never verified locally: they raise one user gate per task instead. The probe block lifts
+/// when every task is done.
 pub async fn reverify_bank(ws: &Ws, comp: &Comp, kg: Option<&Kaggle>) -> Result<String> {
     let o = cfg(comp)?;
     let mut st = load_state(ws)?;
     let Some(drift) = st.drift.clone() else { return Ok("no data drift".into()) };
+    // Old local-only rows first get their Kaggle origin back (idempotent).
+    rebase_bank_paths(ws)?;
     let void: Vec<TaskBankRec> = bank_latest(ws)?.into_iter().filter(|r| r.status == TaskBankStatus::Void).collect();
     let mut notes = vec![];
     for task in &o.tasks {
         if drift.done_tasks.contains(task) {
             continue;
         }
-        let recs: Vec<&TaskBankRec> = void.iter().filter(|r| &r.task == task).collect();
-        if !o.desktop_tasks.contains(task) {
-            // Kaggle-held artifacts: one re-verify kernel attaching the kernels that hold them.
-            if recs.is_empty() {
+        let all: Vec<&TaskBankRec> = void.iter().filter(|r| &r.task == task).collect();
+        let (recs, local): (Vec<&TaskBankRec>, Vec<&TaskBankRec>) = all.into_iter().partition(|r| r.path.starts_with("kaggle:") && !r.local_only);
+        if !local.is_empty() {
+            let open = ops::gates(ws)?.values().any(|g| g.kind == "local_only_drift" && g.status == GateStatus::Open && g.data["task"] == json!(task));
+            if !open {
+                let shas: Vec<String> = local.iter().map(|r| r.sha256.clone()).collect();
+                let g = ops::open_gate(ws, "local_only_drift", &format!("{task}: {} banked artifact(s) are held only on this machine and cannot be re-verified on Kaggle after the data change; approve to leave them void", shas.len()), json!({"task": task, "shas": shas}))?;
+                notes.push(format!("{task}: {} local-only artifact(s): user gate {g} (never verified locally)", local.len()));
+            }
+        }
+        if recs.is_empty() {
+            if local.is_empty() {
                 st.drift.as_mut().unwrap().done_tasks.push(task.clone());
                 save_state(ws, &st)?;
-                continue;
-            }
-            let pending = crate::step::pending_latest(ws)?.into_iter().any(|p| p.mode == "reverify" && p.status == PendingStatus::Pending && p.exp == format!("_reverify/{task}"));
-            if !pending {
-                if let Some(kg) = kg {
-                    let k = push_reverify_kernel(ws, comp, kg, task, &recs).await?;
-                    notes.push(format!("{task}: re-verify kernel {k} pushed for {} artifact(s)", recs.len()));
-                } else {
-                    notes.push(format!("{task}: {} artifact(s) need a Kaggle re-verify kernel", recs.len()));
-                }
-            } else {
-                notes.push(format!("{task}: re-verify kernel running"));
             }
             continue;
         }
-        let inputs: Vec<VerifyInput> = recs
-            .iter()
-            .filter(|r| Path::new(&r.path).exists())
-            .map(|r| VerifyInput { id: format!("reverify:{}:{}", r.task, short(&r.sha256)), task: r.task.clone(), zip: PathBuf::from(&r.path), sha256: Some(r.sha256.clone()) })
-            .collect();
-        if !inputs.is_empty() {
-            // Champions are void: verify against the reference so every artifact goes to full + audit.
-            let saved = champions(ws)?;
-            let mut cs = saved.clone();
-            cs.remove(task);
-            store::save_json(&champions_path(ws), &cs)?;
-            let job = ws.jobs_dir().join("_reverify").join(task);
-            let doc = verify_desktop(ws, comp, &inputs, &job).await;
-            store::save_json(&champions_path(ws), &saved)?;
-            let doc = doc?;
-            let by_sha: BTreeMap<String, TaskBankRec> = recs.iter().map(|r| (r.sha256.clone(), (*r).clone())).collect();
-            // Re-bank as verified under the new data; then the best accepted becomes champion.
-            let mut best: Option<TaskBankRec> = None;
-            for r in &doc.results {
-                let Some(old) = r.sha256.as_ref().and_then(|s| by_sha.get(s)) else { continue };
-                if let Some(rec) = bank_rec(comp, r, old.source.clone(), &old.licence, &old.path, old.bytes, doc.data_sha.clone(), old.attribution.clone()) {
-                    bank_add(ws, &rec)?;
-                    if accept_task(o, r, None, o.reference_costs[task]).accept && best.as_ref().map(|b| rec.cost_audit_worst < b.cost_audit_worst).unwrap_or(true) {
-                        best = Some(rec);
-                    }
-                }
+        let pending = crate::step::pending_latest(ws)?.into_iter().any(|p| p.mode == "reverify" && p.status == PendingStatus::Pending && p.exp == format!("_reverify/{task}"));
+        if !pending {
+            if let Some(kg) = kg {
+                let k = push_reverify_kernel(ws, comp, kg, task, &recs).await?;
+                notes.push(format!("{task}: re-verify kernel {k} pushed for {} artifact(s)", recs.len()));
+            } else {
+                notes.push(format!("{task}: {} artifact(s) need a Kaggle re-verify kernel", recs.len()));
             }
-            match best {
-                Some(b) => promote(ws, &b, "re-verified after a data_sha change")?,
-                None => {
-                    let mut cs = champions(ws)?;
-                    cs.remove(task);
-                    store::save_json(&champions_path(ws), &cs)?;
-                }
-            }
+        } else {
+            notes.push(format!("{task}: re-verify kernel running"));
         }
-        st = load_state(ws)?;
-        st.drift.as_mut().unwrap().done_tasks.push(task.clone());
-        save_state(ws, &st)?;
-        notes.push(format!("{task}: {} artifact(s) re-verified", inputs.len()));
     }
     st = load_state(ws)?;
     let all_done = o.tasks.iter().all(|t| st.drift.as_ref().map(|d| d.done_tasks.contains(t)).unwrap_or(true));
@@ -1045,6 +987,118 @@ pub async fn reverify_bank(ws: &Ws, comp: &Comp, kg: Option<&Kaggle>) -> Result<
     }
     save_state(ws, &st)?;
     Ok(notes.join("\n"))
+}
+
+/// The user acknowledged a `local_only_drift` gate: those rows stay void; the task counts as
+/// re-verified once its kernel rows (if any) are done.
+pub fn ack_local_only(ws: &Ws, g: &Gate) -> Result<()> {
+    let task = g.data["task"].as_str().context("gate has no task")?.to_string();
+    let mut st = load_state(ws)?;
+    let kernel_pending = crate::step::pending_latest(ws)?.into_iter().any(|p| p.mode == "reverify" && p.status == PendingStatus::Pending && p.exp == format!("_reverify/{task}"));
+    if let Some(d) = st.drift.as_mut() {
+        if !kernel_pending && !d.done_tasks.contains(&task) {
+            d.done_tasks.push(task.clone());
+        }
+    }
+    save_state(ws, &st)?;
+    ops::event(ws, "local_only_acknowledged", json!({"task": task, "gate": g.id}))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- local is light: migration
+
+/// Where a bank row's bytes live on Kaggle, from its source (None = no known kernel serves them).
+/// Own experiments: the build kernel's `hk_artifacts/<zip>` (the zip name from the experiment's
+/// meta). Public artifacts: an ingest kernel of ours that extracted the task from the same
+/// public source (`hk_artifacts/<label>/<task>.zip`), else the public kernel itself, extracted
+/// in the re-verify kernel (`@extract`); the sha256 check happens there.
+pub fn kaggle_origin(ws: &Ws, r: &TaskBankRec) -> Option<String> {
+    match r.source.kind.as_str() {
+        "exp" => {
+            let exp = r.source.exp.as_deref()?;
+            let cand = r.source.cand.as_deref()?;
+            let kref = r.source.kernel_ref.clone().or_else(|| crate::step::load_meta(ws, exp).ok().and_then(|m| m.obj.and_then(|o| o.build_kref)))?;
+            let zip = crate::step::load_meta(ws, exp)
+                .ok()
+                .and_then(|m| m.obj)
+                .and_then(|o| o.candidates.into_iter().find(|c| c.cand == cand && c.task == r.task).map(|c| c.zip))
+                .unwrap_or_else(|| format!("{}-{cand}.zip", r.task));
+            Some(format!("kaggle:{kref}:hk_artifacts/{zip}"))
+        }
+        "public" => {
+            let pref = r.source.public_ref.as_deref()?;
+            if let Ok(rd) = std::fs::read_dir(ws.jobs_dir().join("_ingest")) {
+                let mut names: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+                names.sort();
+                for d in names {
+                    let Ok(info) = store::load_json::<Value>(&d.join("sources.json")) else { continue };
+                    let Some(k) = info["kernel_ref"].as_str() else { continue };
+                    let has_task = info["tasks"].as_array().map(|a| a.iter().any(|t| t.as_str() == Some(r.task.as_str()))).unwrap_or(false);
+                    let label = info["sources"].as_array().and_then(|a| a.iter().find(|s| s["kref"].as_str() == Some(pref))).and_then(|s| s["label"].as_str());
+                    if let (true, Some(label)) = (has_task, label) {
+                        return Some(format!("kaggle:{k}:hk_artifacts/{label}/{}.zip", r.task));
+                    }
+                }
+            }
+            Some(format!("kaggle:{pref}:@extract"))
+        }
+        _ => None,
+    }
+}
+
+/// Point bank rows held only on the desktop back at the Kaggle kernels they came from (a new
+/// row per artifact, same bytes and costs; the local copy in `artifacts/` stays for zip
+/// assembly). Rows with no Kaggle origin become `local_only`. Idempotent. Returns the changes.
+pub fn rebase_bank_paths(ws: &Ws) -> Result<Vec<String>> {
+    let mut changed = vec![];
+    for r in bank_latest(ws)? {
+        if r.path.starts_with("kaggle:") || r.local_only {
+            continue;
+        }
+        let mut n = r.clone();
+        n.ts = now();
+        match kaggle_origin(ws, &r) {
+            Some(path) => {
+                // Keep the local copy where `local_artifact` looks for it first.
+                let keep = artifact_store(ws, &r.task, &r.sha256);
+                if !keep.exists() && Path::new(&r.path).is_file() {
+                    paths::ensure_dir(keep.parent().unwrap())?;
+                    std::fs::copy(&r.path, &keep)?;
+                }
+                n.note = Some(format!("rebased from {} (local is light)", r.path));
+                changed.push(format!("{} {}: {} -> {}", r.task, short(&r.sha256), r.path, path));
+                n.path = path;
+            }
+            None => {
+                n.local_only = true;
+                n.note = Some("local only: no Kaggle kernel holds these bytes".into());
+                changed.push(format!("{} {}: local only", r.task, short(&r.sha256)));
+            }
+        }
+        store::append_jsonl(&bank_path(ws), &n)?;
+    }
+    Ok(changed)
+}
+
+/// One-time migration to "local is light", run at serve start for every exact_objective
+/// workspace (idempotent; logged as one `local_is_light_migration` event when it changed
+/// anything): `desktop_tasks` becomes `[]` (every task is verified on Kaggle) and bank rows
+/// held only locally are pointed back at their Kaggle kernels.
+pub fn migrate_local_is_light(ws: &Ws) -> Result<Vec<String>> {
+    let mut comp = ops::load_comp(ws)?;
+    let Some(o) = comp.objective.as_mut() else { return Ok(vec![]) };
+    let mut notes = vec![];
+    if !o.desktop_tasks.is_empty() {
+        notes.push(format!("desktop_tasks {:?} -> [] (verify runs in Kaggle CPU kernels)", o.desktop_tasks));
+        o.desktop_tasks.clear();
+        o.desktop_workers = None;
+        store::save_json(&ws.comp_json(), &comp)?;
+    }
+    notes.extend(rebase_bank_paths(ws)?);
+    if !notes.is_empty() {
+        ops::event(ws, "local_is_light_migration", json!({"changes": notes}))?;
+    }
+    Ok(notes)
 }
 
 /// Push a Kaggle kernel that re-verifies a task's Kaggle-held bank artifacts under the new data.
@@ -1067,7 +1121,7 @@ pub async fn push_reverify_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, task: &str,
     }
     let st = load_state(ws)?;
     let cfgv = json!({"exp": format!("reverify-{task}"), "kit_sha": crate::kernel::build_kit_sha(), "evaluator_sha": o.evaluator_sha, "artifacts": arts,
-        "plan": {"score_salt": o.score_salt, "smoke_gate": o.smoke_gate, "min_rel_gain": o.min_rel_gain, "workers": null, "candidates": [], "reference_smoke": st.reference_smoke, "evaluator_sha": o.evaluator_sha}});
+        "plan": {"score_salt": o.score_salt, "smoke_gate": o.smoke_gate, "min_rel_gain": o.min_rel_gain, "workers": KAGGLE_VERIFY_WORKERS, "candidates": [], "reference_smoke": st.reference_smoke, "evaluator_sha": o.evaluator_sha}});
     let code = crate::kernel::assemble_verify(&ev, &cfgv)?;
     // Public sources among them (ingested artifacts kept in an ingest kernel are ours).
     let public: Vec<String> = sources.iter().filter(|k| !k.starts_with(&format!("{}/hk-{}-", kg.username(), ws.slug))).cloned().collect();
@@ -1128,15 +1182,39 @@ pub async fn collect_reverify(ws: &Ws, comp: &Comp, kg: &Kaggle, task: &str, blo
             store::save_json(&champions_path(ws), &cs)?;
         }
     }
+    // Rows the kernel could not find, or whose bytes changed on Kaggle: local only from now on,
+    // never re-verified locally; the user decides (gate).
+    let skipped: Vec<(String, String)> = res
+        .components
+        .as_ref()
+        .and_then(|c| c.get("skipped"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| Some((x["sha256"].as_str()?.to_string(), x["why"].as_str().unwrap_or("").to_string()))).collect())
+        .unwrap_or_default();
+    let mut local = vec![];
+    for (sha, why) in &skipped {
+        if let Some(old) = void.get(sha) {
+            let mut r = old.clone();
+            r.ts = now();
+            r.local_only = true;
+            r.note = Some(format!("local only: {why}"));
+            store::append_jsonl(&bank_path(ws), &r)?;
+            local.push(sha.clone());
+        }
+    }
+    if !local.is_empty() {
+        let g = ops::open_gate(ws, "local_only_drift", &format!("{task}: {} banked artifact(s) are no longer served by a Kaggle kernel and cannot be re-verified after the data change; approve to leave them void", local.len()), json!({"task": task, "shas": local}))?;
+        ops::event(ws, "reverify_local_only", json!({"task": task, "shas": local, "gate": g}))?;
+    }
     let mut st = load_state(ws)?;
     if let Some(d) = st.drift.as_mut() {
-        if !d.done_tasks.iter().any(|t| t == task) {
+        if local.is_empty() && !d.done_tasks.iter().any(|t| t == task) {
             d.done_tasks.push(task.into());
         }
     }
     save_state(ws, &st)?;
     mark(true)?;
-    Ok(Some(format!("{task}: {n} artifact(s) re-verified on Kaggle")))
+    Ok(Some(format!("{task}: {n} artifact(s) re-verified on Kaggle{}", if local.is_empty() { String::new() } else { format!("; {} local only (user gate)", local.len()) })))
 }
 
 // ---------------------------------------------------------------- artifacts on disk
@@ -1155,9 +1233,13 @@ pub async fn local_artifact(ws: &Ws, comp: &Comp, kg: &Kaggle, rec: &TaskBankRec
     if dest.exists() {
         return Ok(dest);
     }
+    let cap = o.desktop_artifact_cap_mb.min(crate::limits::load().map(|c| c.local.artifact_mb).unwrap_or(100));
     let mb = rec.bytes / (1024 * 1024);
-    if mb > o.desktop_artifact_cap_mb {
-        bail!("{} artifact is {mb} MB, above the desktop cap of {} MB: it stays on Kaggle", rec.task, o.desktop_artifact_cap_mb);
+    if mb > cap {
+        bail!("{} artifact is {mb} MB, above the local artifact cap of {cap} MB: it stays on Kaggle (attach it to a kernel instead)", rec.task);
+    }
+    if rec.local_only {
+        bail!("{} artifact {} is held only locally and its copy is missing", rec.task, short(&rec.sha256));
     }
     let rest = &rec.path["kaggle:".len()..];
     let (kref, file) = rest.rsplit_once(':').context("bad kaggle artifact path")?;
@@ -1167,11 +1249,11 @@ pub async fn local_artifact(ws: &Ws, comp: &Comp, kg: &Kaggle, rec: &TaskBankRec
     let (_, files) = kg.output_matching(kref, &tmp, &pat).await?;
     let f = files.first().with_context(|| format!("{kref} has no output {file}"))?;
     let got = std::fs::metadata(f)?.len();
-    if got / (1024 * 1024) > o.desktop_artifact_cap_mb {
+    if got / (1024 * 1024) > cap {
         let _ = std::fs::remove_dir_all(&tmp);
-        bail!("downloaded {} is {} MB, above the cap; deleted", file, got / (1024 * 1024));
+        bail!("downloaded {} is {} MB, above the local cap of {cap} MB; deleted", file, got / (1024 * 1024));
     }
-    let (ok, text) = run_tool(ws, comp, &["sha".into(), f.to_string_lossy().into(), rec.task.clone()], false, Duration::from_secs(900)).await?;
+    let (ok, text) = run_tool(ws, comp, &["sha".into(), f.to_string_lossy().into(), rec.task.clone()]).await?;
     let sha = text.lines().last().unwrap_or("").trim().to_string();
     if !ok || sha != rec.sha256 {
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1181,6 +1263,37 @@ pub async fn local_artifact(ws: &Ws, comp: &Comp, kg: &Kaggle, rec: &TaskBankRec
     std::fs::rename(f, &dest)?;
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(dest)
+}
+
+/// Free up to `need` bytes of `artifacts/`: local copies of non-champion artifacts whose bank
+/// row points at a Kaggle kernel (re-fetchable on demand), oldest first. Returns bytes freed.
+pub fn evict_local_copies(ws: &Ws, need: u64) -> u64 {
+    let champs: std::collections::HashSet<String> = champions(ws).map(|m| m.values().map(|c| c.sha256.clone()).collect()).unwrap_or_default();
+    let remote: std::collections::HashSet<String> = bank_latest(ws).unwrap_or_default().into_iter().filter(|r| r.path.starts_with("kaggle:") && !r.local_only).map(|r| r.sha256).collect();
+    let mut files: Vec<(std::time::SystemTime, PathBuf, u64)> = vec![];
+    for t in std::fs::read_dir(ws.root.join("artifacts")).into_iter().flatten().flatten() {
+        for f in std::fs::read_dir(t.path()).into_iter().flatten().flatten() {
+            let p = f.path();
+            let sha = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            if champs.contains(&sha) || !remote.contains(&sha) {
+                continue;
+            }
+            if let Ok(m) = f.metadata() {
+                files.push((m.modified().unwrap_or(std::time::UNIX_EPOCH), p, m.len()));
+            }
+        }
+    }
+    files.sort();
+    let mut freed = 0;
+    for (_, p, n) in files {
+        if freed >= need {
+            break;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            freed += n;
+        }
+    }
+    freed
 }
 
 // ---------------------------------------------------------------- submission zips and probes
@@ -1236,12 +1349,11 @@ pub async fn assemble_zip(ws: &Ws, comp: &Comp, kg: &Kaggle, picks: &BTreeMap<St
                 }
                 paths::ensure_dir(&tmpd)?;
                 let z = tmpd.join(format!("{t}.zip"));
-                let st = std::process::Command::new("python3")
-                    .args(["-I", "-c", "import sys, zipfile, os\nz = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED)\nfor r in sys.argv[3:]:\n    z.write(os.path.join(sys.argv[2], r), r)\nz.close()"])
-                    .arg(&z)
-                    .arg(&base)
-                    .args(&rels)
-                    .status()?;
+                let mut pa: Vec<String> = vec!["-I".into(), "-c".into(), "import sys, zipfile, os\nz = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED)\nfor r in sys.argv[3:]:\n    z.write(os.path.join(sys.argv[2], r), r)\nz.close()".into(), z.to_string_lossy().into(), base.to_string_lossy().into()];
+                pa.extend(rels.iter().cloned());
+                let t0 = std::time::Instant::now();
+                let st = crate::limits::job_command(crate::limits::JobClass::Assemble, "python3", &pa)?.status()?;
+                crate::limits::check_job(crate::limits::JobClass::Assemble, "reference zip", &st, t0.elapsed())?;
                 if !st.success() {
                     bail!("could not pack the {t} reference");
                 }
@@ -1258,7 +1370,7 @@ pub async fn assemble_zip(ws: &Ws, comp: &Comp, kg: &Kaggle, picks: &BTreeMap<St
     if data_dir(ws).exists() {
         args.push(format!("--comp-dir={}", data_dir(ws).display()));
     }
-    let (_, text) = run_tool(ws, comp, &args, false, Duration::from_secs(3600)).await?;
+    let (_, text) = run_tool(ws, comp, &args).await?;
     let _ = std::fs::remove_dir_all(&tmpd);
     let v: Value = text.lines().rev().find_map(|l| serde_json::from_str(l).ok()).with_context(|| format!("assemble printed no JSON: {}", store::tail(&text, 800)))?;
     let valid = v["valid"].as_bool().unwrap_or(false);
@@ -1472,24 +1584,11 @@ pub struct IngestReport {
     pub notes: Vec<String>,
 }
 
-/// Regex of the loose desktop-task files of a public kernel output.
-fn loose_pattern(o: &ObjectiveCfg, tasks: &[String]) -> String {
-    let mut alts = vec![];
-    for t in tasks {
-        for p in o.layout.get(t).cloned().unwrap_or_default() {
-            let name = p.rsplit('/').next().unwrap_or(&p).to_string();
-            alts.push(regex::escape(&name).replace("\\*", "[0-9]+"));
-        }
-    }
-    format!("^(?:.*/)?(?:{})$", alts.join("|"))
-}
-
-/// Ingest public artifacts: snapshot each source (code, version, licence), fetch its desktop-task
-/// files (loose files only, never a zip that may hold the large dqi circuit), extract one artifact
-/// per task, re-verify with the same pipeline as our own candidates, and bank with attribution.
-/// Kaggle-verified tasks (dqi) and zip-only sources go through one Kaggle ingest kernel that
-/// attaches the public outputs (`kaggle` = true).
-pub async fn ingest(ws: &Ws, comp: &Comp, kg: &Kaggle, refs: &[String], top: usize, tasks: &[String], kaggle: bool) -> Result<IngestReport> {
+/// Ingest public artifacts: snapshot each source (code, version, licence), then one Kaggle
+/// ingest kernel attaches the public outputs, extracts one artifact per task, verifies it with
+/// the same pipeline as our own candidates, and `collect_ingest` banks with attribution (the
+/// artifacts stay in that kernel's output: local is light).
+pub async fn ingest(ws: &Ws, comp: &Comp, kg: &Kaggle, refs: &[String], top: usize, tasks: &[String]) -> Result<IngestReport> {
     let o = cfg(comp)?;
     if crate::provenance::ideas_only(comp) {
         bail!("public artifacts are ingested only under the EnsembleAllowed policy");
@@ -1535,8 +1634,6 @@ pub async fn ingest(ws: &Ws, comp: &Comp, kg: &Kaggle, refs: &[String], top: usi
     };
     chosen.dedup_by(|a, b| a.kref == b.kref);
     let tasks: Vec<String> = if tasks.is_empty() { o.tasks.clone() } else { tasks.to_vec() };
-    let desk: Vec<String> = tasks.iter().filter(|t| o.desktop_tasks.contains(t)).cloned().collect();
-    let kag: Vec<String> = tasks.iter().filter(|t| !o.desktop_tasks.contains(t)).cloned().collect();
     let mut rep = IngestReport::default();
     let mut snaps = vec![];
     for e in &chosen {
@@ -1548,81 +1645,11 @@ pub async fn ingest(ws: &Ws, comp: &Comp, kg: &Kaggle, refs: &[String], top: usi
             }
         }
     }
-    // Desktop tasks: loose files, downloaded one source at a time.
-    let mut inputs = vec![];
-    let mut origin: BTreeMap<String, (PublicSnapshot, PathBuf, u64)> = BTreeMap::new();
-    let mut zip_only = vec![];
-    for s in &snaps {
-        if desk.is_empty() {
-            break;
-        }
-        let dl = public_dir(ws).join(crate::corpus::name_for(&s.kref)).join("dl").join(&s.label);
-        let _ = std::fs::remove_dir_all(&dl);
-        let got = kg.output_matching(&s.kref, &dl.join("raw"), &loose_pattern(o, &desk)).await;
-        let n = got.as_ref().map(|g| g.1.len()).unwrap_or(0);
-        if n == 0 {
-            zip_only.push(s.clone());
-            rep.notes.push(format!("{}: no loose {} files{}", s.kref, desk.join("/"), got.err().map(|e| format!(" ({e:#})")).unwrap_or_default()));
-            let _ = std::fs::remove_dir_all(&dl);
-            continue;
-        }
-        let bytes: u64 = got.as_ref().unwrap().1.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
-        if bytes / (1024 * 1024) > o.desktop_artifact_cap_mb {
-            rep.notes.push(format!("{}: {} MB of loose files, above the desktop cap; deleted", s.kref, bytes / (1024 * 1024)));
-            let _ = std::fs::remove_dir_all(&dl);
-            continue;
-        }
-        let ext = dl.join("ext");
-        let (ok, text) = run_tool(ws, comp, &["extract".into(), dl.join("raw").to_string_lossy().into(), ext.to_string_lossy().into(), desk.join(",")], false, Duration::from_secs(1800)).await?;
-        let _ = std::fs::remove_dir_all(dl.join("raw"));
-        if !ok {
-            rep.notes.push(format!("{}: extract failed: {}", s.kref, store::tail(&text, 400)));
-            continue;
-        }
-        let man: Value = store::load_json(&ext.join("manifest.json"))?;
-        rep.sources.push(json!({"ref": s.kref, "version": s.version, "licence": s.licence, "downloaded_bytes": bytes, "tasks": man["tasks"], "errors": man["errors"]}));
-        for t in &desk {
-            let Some(a) = man["tasks"].get(t) else { continue };
-            let sha = a["sha256"].as_str().unwrap_or("").to_string();
-            let zip = ext.join(a["zip"].as_str().unwrap_or(""));
-            let keep = artifact_store(ws, t, &sha);
-            paths::ensure_dir(keep.parent().unwrap())?;
-            if !keep.exists() {
-                std::fs::copy(&zip, &keep)?;
-            }
-            if bank_find(ws, t, &sha)?.map(|r| r.status == TaskBankStatus::Verified && r.data_sha == o.data_sha).unwrap_or(false) {
-                rep.notes.push(format!("{}: {t} {} already banked; not re-verified", s.kref, short(&sha)));
-                continue;
-            }
-            let id = format!("{}:{t}", s.label);
-            if origin.contains_key(&id) || inputs.iter().any(|i: &VerifyInput| i.sha256.as_deref() == Some(sha.as_str())) {
-                continue;
-            }
-            origin.insert(id.clone(), (s.clone(), keep.clone(), a["bytes"].as_u64().unwrap_or(0)));
-            inputs.push(VerifyInput { id, task: t.clone(), zip: keep, sha256: Some(sha) });
-        }
-        // The per-task zips live in artifacts/ now; the download area goes.
-        let _ = std::fs::remove_dir_all(&dl);
-    }
-    if !inputs.is_empty() {
-        let job = ws.jobs_dir().join("_ingest").join(now().format("%Y%m%dT%H%M%S").to_string());
-        let t0 = std::time::Instant::now();
-        let doc = verify_desktop(ws, comp, &inputs, &job).await?;
-        rep.notes.push(format!("desktop verify of {} public artifact(s): {:.0} s", inputs.len(), t0.elapsed().as_secs_f64()));
-        let place = |r: &CandResult| {
-            let (s, path, bytes) = origin.get(&r.id)?.clone();
-            Some((TaskSource { kind: "public".into(), public_ref: Some(s.kref.clone()), version: s.version.clone(), author: Some(s.author.clone()), ..Default::default() }, s.licence.clone(), path.to_string_lossy().to_string(), bytes, Some(attribution(&s))))
-        };
-        let applied = apply_results(ws, comp, &doc, &place)?;
-        rep.applied = Some(applied);
-    }
-    // Kaggle tasks (and zip-only sources): one ingest kernel attaching the public outputs.
-    let kag_sources: Vec<PublicSnapshot> = if kag.is_empty() { zip_only.clone() } else { snaps.clone() };
-    if kaggle && !kag_sources.is_empty() {
-        let kref = push_ingest_kernel(ws, comp, kg, &kag_sources, &tasks, &kag).await?;
+    // Local is light: every task's public artifacts are extracted and verified in one Kaggle
+    // ingest kernel that attaches the public outputs; nothing is downloaded or verified here.
+    if !snaps.is_empty() {
+        let kref = push_ingest_kernel(ws, comp, kg, &snaps, &tasks, &tasks).await?;
         rep.kaggle_verify = Some(kref);
-    } else if !kag.is_empty() || !zip_only.is_empty() {
-        rep.notes.push(format!("{} source(s) need the Kaggle ingest kernel (tasks {:?}); rerun with --kaggle", kag_sources.len(), if kag.is_empty() { &desk } else { &kag }));
     }
     let mut st = load_state(ws)?;
     st.last_ingest = Some(now());
@@ -1650,7 +1677,7 @@ pub async fn push_ingest_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, snaps: &[Publ
     let cfgv = json!({"exp": "ingest", "kit_sha": crate::kernel::build_kit_sha(), "evaluator_sha": o.evaluator_sha,
         "public": snaps.iter().map(|s| json!({"ref": s.kref, "label": s.label})).collect::<Vec<_>>(),
         "tasks": tasks, "verify_tasks": verify_tasks, "champions": champs, "known_shas": known, "public_salts": public_salts,
-        "plan": {"score_salt": o.score_salt, "smoke_gate": o.smoke_gate, "min_rel_gain": o.min_rel_gain, "workers": null, "candidates": [], "reference_smoke": st.reference_smoke, "evaluator_sha": o.evaluator_sha}});
+        "plan": {"score_salt": o.score_salt, "smoke_gate": o.smoke_gate, "min_rel_gain": o.min_rel_gain, "workers": KAGGLE_VERIFY_WORKERS, "candidates": [], "reference_smoke": st.reference_smoke, "evaluator_sha": o.evaluator_sha}});
     let code = crate::kernel::assemble_verify(&ev, &cfgv)?;
     let refs: Vec<String> = snaps.iter().map(|s| s.kref.clone()).collect();
     let what = format!("ing-{}", &store::sha256_hex(refs.join(",").as_bytes())[..8]);
@@ -1663,10 +1690,10 @@ pub async fn push_ingest_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, snaps: &[Publ
     Ok(k)
 }
 
-/// Collect a finished ingest kernel: bank its Kaggle-verified results (artifacts stay in its
-/// output) and verify the desktop tasks' extracted artifacts locally. `block` waits for it.
+/// Collect a finished ingest kernel: bank its Kaggle-verified results (the artifacts stay in its
+/// output; zip assembly fetches them on demand under the local download cap). `block` waits.
 pub async fn collect_ingest(ws: &Ws, comp: &Comp, kg: &Kaggle, job_name: &str, block: bool) -> Result<Option<IngestReport>> {
-    let o = cfg(comp)?;
+    cfg(comp)?;
     let job = ws.jobs_dir().join("_ingest").join(job_name);
     let info: Value = store::load_json(&job.join("sources.json"))?;
     let kref = info["kernel_ref"].as_str().context("no kernel_ref")?.to_string();
@@ -1677,16 +1704,9 @@ pub async fn collect_ingest(ws: &Ws, comp: &Comp, kg: &Kaggle, job_name: &str, b
         }
     }
     let snaps: Vec<PublicSnapshot> = serde_json::from_value(info["sources"].clone())?;
-    let desk: Vec<String> = serde_json::from_value::<Vec<String>>(info["tasks"].clone())?.into_iter().filter(|t| o.desktop_tasks.contains(t)).collect();
     let out = job.join("out");
     let _ = std::fs::remove_dir_all(&out);
-    let mut allow: Vec<String> = vec!["hk_verify.json".into(), "manifest.json".into()];
-    for t in &desk {
-        allow.push(format!("{t}.zip"));
-    }
-    let pat = format!("^(?:.*/)?(?:{})$", allow.iter().map(|a| regex::escape(a)).collect::<Vec<_>>().join("|"));
-    let o2 = kg.collect(&kref, &out, VERIFY_KERNEL_TIMEOUT, &[]).await?;
-    let (_, _files) = kg.output_matching(&kref, &out, &pat).await?;
+    let o2 = kg.collect(&kref, &out, VERIFY_KERNEL_TIMEOUT, &["hk_verify.json"]).await?;
     let res = crate::kernel::parse_result(&o2.log_text).context("ingest kernel printed no HK_RESULT")?;
     let mark = |status: PendingStatus, ok: bool| store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_ingest/{job_name}"), mode: "ingest".into(), kernel_ref: kref.clone(), idea_id: None, status, ok: Some(ok), score: None, note: None, accel: None, timeout_s: None });
     if !res.ok || o2.status != KStatus::Complete {
@@ -1708,42 +1728,7 @@ pub async fn collect_ingest(ws: &Ws, comp: &Comp, kg: &Kaggle, job_name: &str, b
     };
     let applied = apply_results(ws, comp, &doc, &place)?;
     rep.sources = pubman["sources"].as_object().map(|m| m.values().cloned().collect()).unwrap_or_default();
-    // Desktop tasks extracted by the kernel: verify locally.
-    let mut inputs = vec![];
-    let mut origin: BTreeMap<String, (PublicSnapshot, PathBuf, u64)> = BTreeMap::new();
-    for (label, s) in &by_label {
-        for t in &desk {
-            let Some(a) = pubman["sources"][label]["manifest"]["tasks"].get(t) else { continue };
-            let sha = a["sha256"].as_str().unwrap_or("").to_string();
-            let z = out.join("hk_artifacts").join(label).join(format!("{t}.zip"));
-            if !z.exists() {
-                continue;
-            }
-            let keep = artifact_store(ws, t, &sha);
-            paths::ensure_dir(keep.parent().unwrap())?;
-            if !keep.exists() {
-                std::fs::copy(&z, &keep)?;
-            }
-            if bank_find(ws, t, &sha)?.map(|r| r.status == TaskBankStatus::Verified && r.data_sha == o.data_sha).unwrap_or(false) {
-                continue;
-            }
-            let id = format!("{label}:{t}");
-            origin.insert(id.clone(), (s.clone(), keep.clone(), a["bytes"].as_u64().unwrap_or(0)));
-            inputs.push(VerifyInput { id, task: t.clone(), zip: keep, sha256: Some(sha) });
-        }
-    }
-    let mut all = applied;
-    if !inputs.is_empty() {
-        let doc = verify_desktop(ws, comp, &inputs, &job.join("desktop")).await?;
-        let place = |r: &CandResult| {
-            let (s, path, bytes) = origin.get(&r.id)?.clone();
-            Some((TaskSource { kind: "public".into(), public_ref: Some(s.kref.clone()), version: s.version.clone(), author: Some(s.author.clone()), ..Default::default() }, s.licence.clone(), path.to_string_lossy().to_string(), bytes, Some(attribution(&s))))
-        };
-        let a2 = apply_results(ws, comp, &doc, &place)?;
-        all.banked.extend(a2.banked);
-        all.promoted.extend(a2.promoted);
-        all.decisions.extend(a2.decisions);
-    }
+    let all = applied;
     let _ = std::fs::remove_dir_all(out.join("hk_artifacts"));
     mark(PendingStatus::Done, true)?;
     rep.applied = Some(all);
@@ -1866,6 +1851,7 @@ pub(crate) mod tests {
             status: TaskBankStatus::Verified,
             note: None,
             attribution: None,
+            local_only: false,
         }
     }
 
@@ -2021,11 +2007,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn home_cap_evicts_refetchable_non_champions_oldest_first() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, _) = ws_with(d.path());
+        let mk = |sha: &str, kaggle: bool, champ: bool| {
+            let mut r = rec("a", sha, 5.0, Some(5.0), "exp");
+            r.path = if kaggle { format!("kaggle:u/k:hk_artifacts/{sha}.zip") } else { "/x".into() };
+            bank_add(&ws, &r).unwrap();
+            if champ {
+                promote(&ws, &r, "t").unwrap();
+            }
+            let p = artifact_store(&ws, "a", sha);
+            paths::ensure_dir(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, vec![0u8; 1000]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            p
+        };
+        let old = mk(&"1".repeat(64), true, false);
+        let newer = mk(&"2".repeat(64), true, false);
+        let champ = mk(&"3".repeat(64), true, true);
+        let local = mk(&"4".repeat(64), false, false);
+        assert_eq!(evict_local_copies(&ws, 500), 1000);
+        assert!(!old.exists() && newer.exists(), "oldest first, only what is needed");
+        assert_eq!(evict_local_copies(&ws, 1_000_000), 1000);
+        assert!(champ.exists() && local.exists(), "champions and local-only copies are kept");
+    }
+
+    /// Local is light: `verify` and `extract` are refused before anything is spawned (the
+    /// interpreter does not even exist here), with the Kaggle route; logged as `local_refused`.
+    #[tokio::test]
+    async fn run_tool_refuses_heavy_work_before_spawning() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, comp) = ws_with(d.path());
+        for cmd in ["verify", "extract", "train"] {
+            let e = run_tool(&ws, &comp, &[cmd.into(), "plan.json".into()]).await.unwrap_err().to_string();
+            assert!(e.contains("not run locally") && e.contains("Kaggle verify kernel"), "{e}");
+        }
+        assert!(run_tool(&ws, &comp, &["frobnicate".into()]).await.unwrap_err().to_string().contains("unknown objective tool command"));
+        let evs = crate::events::read_all::<Event>(&ws);
+        assert_eq!(evs.iter().filter(|e| e.kind == "local_refused").count(), 3);
+    }
+
+    #[test]
     fn files_fingerprint_is_order_free() {
         let a = vec![("x".to_string(), 1u64, "d".to_string()), ("y".to_string(), 2, "e".to_string())];
         let b = vec![a[1].clone(), a[0].clone()];
         assert_eq!(files_fingerprint(&a), files_fingerprint(&b));
-        assert!(mirror_skips("sample_submission/dqi.kmb", 10) && mirror_skips("paper.pdf", 1) && !mirror_skips("verifiers/x.py", 1));
+        // The slim mirror (local is light): only the evaluator's marker dirs and the simulator.
+        let o = ObjectiveCfg { comp_markers: vec!["verifiers".into(), "sample_submission".into()], ..obj_cfg() };
+        assert!(mirror_skips(&o, "sample_submission/dqi.kmb", 10) && mirror_skips(&o, "docs/paper.pdf", 1) && mirror_skips(&o, "paper.pdf", 1));
+        assert!(!mirror_skips(&o, "verifiers/x.py", 1) && !mirror_skips(&o, "sample_submission/invsqrt.kmb", 1) && !mirror_skips(&o, "kickmix/kickmix.so", 1));
+        assert!(mirror_skips(&o, "train/big.parquet", 1), "data outside the markers stays on Kaggle");
+        assert!(mirror_skips(&o, "sample_submission/huge.kmb", 101 * 1024 * 1024), "over the local artifact cap");
     }
 
     #[test]

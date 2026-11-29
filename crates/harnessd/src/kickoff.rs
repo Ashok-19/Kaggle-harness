@@ -442,6 +442,9 @@ async fn run_no_tool(ws: &Ws, role: &str, model: &str, effort: &str, system: &st
     if let Some(v) = &o.init_violation {
         bail!("{role} failed the fail-closed init check: {v}");
     }
+    if let Some(p) = &o.preempted {
+        bail!("{role} was paused so your apps had memory ({p}); the kickoff continues on retry (press Resume or wait for the service)");
+    }
     if o.is_error && o.result_text.trim().is_empty() {
         bail!("{role} ended with {} and no reply", o.subtype);
     }
@@ -1019,7 +1022,7 @@ pub fn comp_from_draft(d: &Draft) -> Result<Comp> {
         entry_deadline: date("entry_deadline"),
         merger_deadline: date("merger_deadline"),
         out_of_scope: c.get("no_gos").map(|f| vec![f.str()]).unwrap_or_default(),
-        autonomy: Autonomy { auto_lb_probe: c.get("auto_lb_probe").and_then(|f| f.value.as_bool()).unwrap_or(true), submission_reserve: num("submission_reserve", 1.0) as u32, max_probes_per_day: c.get("max_probes_per_day").and_then(|f| f.value.as_u64()).map(|n| n as u32) },
+        autonomy: Autonomy { auto_lb_probe: c.get("auto_lb_probe").and_then(|f| f.value.as_bool()).unwrap_or(true), submission_reserve: num("submission_reserve", 1.0) as u32, max_probes_per_day: c.get("max_probes_per_day").and_then(|f| f.value.as_u64()).map(|n| n as u32), reserve_opens_utc_hour: None },
         public_code_policy: Some(policy),
         gpu_hours_week: num("gpu_hours_week", 0.0).max(0.0),
         cv: cv_from_contract(c),

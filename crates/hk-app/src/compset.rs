@@ -22,6 +22,8 @@ pub fn current(s: &p::CompSettings, key: &str) -> String {
         "submission_reserve" => s.submission_reserve.map(|v| v.to_string()).unwrap_or_default(),
         "auto_lb_probe" => s.auto_lb_probe.unwrap_or(false).to_string(),
         "max_probes_per_day" => s.max_probes_per_day.map(|v| v.to_string()).unwrap_or_default(),
+        "reserve_opens_utc_hour" => s.reserve_opens_utc_hour.map(|v| v.to_string()).unwrap_or_default(),
+        "gpu_hours_week" => s.gpu_hours_week.map(fmt_gb).unwrap_or_default(),
         "public_code_policy" => opt(&s.public_code_policy),
         "workspace_cap_gb" => s.workspace_cap_gb.map(fmt_gb).unwrap_or_default(),
         "deadline" => opt(&s.deadline),
@@ -94,6 +96,15 @@ pub fn patch(s: &p::CompSettings, edits: &BTreeMap<String, String>) -> Result<p:
                     return Err(format!("public code policy: {}", POLICIES.join(" | ")));
                 }
                 out.public_code_policy = Some(v.clone());
+            }
+            // Empty: the reserve stays yours all day (the service takes 24 as "remove").
+            "reserve_opens_utc_hour" => out.reserve_opens_utc_hour = Some(if v.trim().is_empty() { 24 } else { int(k, v, 0, 23)? }),
+            "gpu_hours_week" => {
+                let g: f64 = if v.trim().is_empty() { 0.0 } else { v.trim().parse().map_err(|_| "GPU hours a week: a number".to_string())? };
+                if !(0.0..=100.0).contains(&g) {
+                    return Err("GPU hours a week: 0–100".into());
+                }
+                out.gpu_hours_week = Some(g);
             }
             "workspace_cap_gb" => {
                 let g: f64 = v.trim().parse().map_err(|_| "workspace disk cap: a number of GB".to_string())?;
@@ -186,6 +197,8 @@ pub fn label(key: &str) -> String {
         "submission_reserve" => "Submission reserve".into(),
         "auto_lb_probe" => "Automatic LB probes".into(),
         "max_probes_per_day" => "Probe limit per day".into(),
+        "reserve_opens_utc_hour" => "Reserve opens at (UTC)".into(),
+        "gpu_hours_week" => "Kaggle GPU hours a week".into(),
         "public_code_policy" => "Public code".into(),
         "workspace_cap_gb" => "Workspace disk cap".into(),
         "out_of_scope" => "Out of scope".into(),
@@ -209,6 +222,17 @@ mod tests {
 
     fn ed(kv: &[(&str, &str)]) -> BTreeMap<String, String> {
         kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// The late window and the GPU budget: typed values, empty meaning "never" / CPU only.
+    #[test]
+    fn late_window_and_gpu_fields() {
+        let s = p::CompSettings { reserve_opens_utc_hour: Some(20), gpu_hours_week: Some(0.0), ..Default::default() };
+        assert_eq!(current(&s, "reserve_opens_utc_hour"), "20");
+        let pt = patch(&s, &ed(&[("reserve_opens_utc_hour", ""), ("gpu_hours_week", "20")])).unwrap();
+        assert_eq!((pt.reserve_opens_utc_hour, pt.gpu_hours_week), (Some(24), Some(20.0)), "empty removes the window");
+        assert!(patch(&s, &ed(&[("reserve_opens_utc_hour", "25")])).is_err());
+        assert!(patch(&s, &ed(&[("gpu_hours_week", "-1")])).is_err());
     }
 
     #[test]

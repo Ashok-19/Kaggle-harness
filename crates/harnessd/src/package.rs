@@ -843,11 +843,8 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>
                 return Ok(Some(format!("package {}: {why}", job.exp)));
             }
             let used = ops::submissions_used_today(ws, comp, Some(kg)).await?;
-            let mut reserve = ops::reserve_for(comp);
-            // The last two days: 2 slots stay free for the finals.
-            if crate::daemon::final_deadline(comp).map(|d| d - now() <= chrono::Duration::hours(48)).unwrap_or(false) {
-                reserve = reserve.max(2);
-            }
+            // The reserve, opened in the late window; the last two days keep 2 for the finals.
+            let reserve = ops::auto_reserve(comp, now());
             // G03: the same policy as file submissions. An automatic LB probe within the auto
             // budget self-approves (gate `via: auto`); anything else waits for a submit gate.
             let gate = match submit_auth(&job, comp, used, reserve, ops::auto_probes_today(ws).unwrap_or(0)) {

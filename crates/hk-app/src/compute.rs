@@ -326,9 +326,63 @@ pub fn field_text(l: &Limits, key: &str) -> String {
     }
 }
 
+/// The sidebar's short form of the adaptive controller's banner line (None when idle). Pure.
+pub fn adaptive_short(line: &str) -> Option<&'static str> {
+    let l = line.trim();
+    if l.is_empty() {
+        None
+    } else if l.starts_with("Throttled") {
+        Some("Throttled: you're busy")
+    } else if l.starts_with("Paused") {
+        Some("Evicted, waiting to resume")
+    } else if l.starts_with("Holding") {
+        Some("Holding new local work")
+    } else if l.starts_with("GPU") {
+        Some("GPU in use by you")
+    } else {
+        Some("Adapting to your load")
+    }
+}
+
+/// "2 of 4 cores · 3.1 of 4 GB · GPU off" for the effective caps against the ceiling. Pure.
+pub fn effective_text(eff: &Limits, ceil: &Limits) -> String {
+    format!(
+        "{} of {} cores · {} of {} GB · GPU {}",
+        trim_num(eff.cpus),
+        trim_num(ceil.cpus),
+        trim_num((eff.memory_gb * 10.0).round() / 10.0),
+        trim_num(ceil.memory_gb),
+        if eff.gpu { "on" } else if ceil.gpu { "held (in use by you)" } else { "off" }
+    )
+}
+
+/// Bytes as "563 MB" / "48.2 GB". Pure.
+pub fn bytes_text(b: u64) -> String {
+    let gb = b as f64 / (1024.0 * 1024.0 * 1024.0);
+    if gb >= 1.0 {
+        format!("{gb:.1} GB")
+    } else {
+        format!("{:.0} MB", b as f64 / (1024.0 * 1024.0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_lines() {
+        assert_eq!(adaptive_short(""), None);
+        assert_eq!(adaptive_short("Throttled: you're busy. Workers yield CPU (you: 9.1 of 16 cores; harness 1.5 of 4)."), Some("Throttled: you're busy"));
+        assert_eq!(adaptive_short("Paused 1 local worker(s) to free memory. Requeued, they resume automatically."), Some("Evicted, waiting to resume"));
+        assert_eq!(adaptive_short("Holding new local work: 2.6 GB RAM free (needs 3.0)."), Some("Holding new local work"));
+        assert_eq!(adaptive_short("GPU in use by you. New local runs start without GPU."), Some("GPU in use by you"));
+        let ceil = Limits { cpus: 4.0, memory_gb: 4.0, gpu: true, ..Default::default() };
+        let eff = Limits { cpus: 1.5, memory_gb: 3.14, gpu: false, ..Default::default() };
+        assert_eq!(effective_text(&eff, &ceil), "1.5 of 4 cores · 3.1 of 4 GB · GPU held (in use by you)");
+        assert_eq!(bytes_text(563 * 1024 * 1024), "563 MB");
+        assert_eq!(bytes_text(48 * 1024 * 1024 * 1024), "48.0 GB");
+    }
 
     fn w(name: &str, days: &[&str], s: &str, e: &str) -> LimitsWindow {
         LimitsWindow {

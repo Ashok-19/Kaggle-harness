@@ -296,7 +296,7 @@ pub async fn run_researcher(ws: &Ws, comp: &Comp, q: &Question) -> Result<RunRec
     };
     // A run that never finished (killed by a stop or upgrade, the usage limit, the CLI dying)
     // and produced nothing is interrupted, not empty: two empties would close the question.
-    let interrupted = (outcome.subtype == "no_result" || outcome.usage_limited) && produced.ideas.is_empty() && produced.records.is_empty();
+    let interrupted = (outcome.subtype == "no_result" || outcome.usage_limited || outcome.preempted.is_some()) && produced.ideas.is_empty() && produced.records.is_empty();
     let result = if interrupted { "interrupted" } else { contract(&produced, &q.trigger) };
     let (frac, est) = run_fraction(before.as_ref(), outcome.rate_limit.as_ref());
     let rec = RunRec {

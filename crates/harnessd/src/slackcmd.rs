@@ -633,6 +633,7 @@ fn limits_show() -> Reply {
     }
     let profiles: Vec<String> = std::iter::once("default".to_string()).chain(c.windows.iter().map(|w| w.name.clone())).collect();
     lines.push(format!("Profiles: {}", f::esc(&profiles.join(", "))));
+    lines.push(f::esc(&crate::adaptive::summary_line()));
     Reply::list(&format!("Limits now: {} ({})", f::esc(&name), f::esc(&limits::describe(&l))), &lines, &[])
 }
 

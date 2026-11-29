@@ -1,12 +1,12 @@
 //! exact_objective experiments (docs/quantum-integration.md "The cycle for one experiment"):
 //! one task + one generator. worker → lint → build kernel (agent code only, per-experiment slug
 //! `hk-<slug>-<exp>-build`, docker image pinned) → artifacts downloaded and checked against the
-//! manifest's sha256 → verify (desktop tasks inside a local limits scope; the others in a Kaggle
-//! verify kernel `hk-<slug>-<exp>-verify`) → deterministic per-task acceptance → every verified
-//! artifact banked → ledger row (+ `ledger_tasks.jsonl`).
+//! manifest's sha256 → verify in a Kaggle CPU verify kernel `hk-<slug>-<exp>-verify` (every
+//! task: local is light, docs/adaptive-compute.md Part A) → deterministic per-task acceptance →
+//! every verified artifact banked → ledger row (+ `ledger_tasks.jsonl`).
 //!
 //! The state lives in `jobs/<exp>/meta.json` (`ExpMeta.obj`), so the daemon can run N builds at once
-//! (build lanes) and one verify kernel at a time (the verify lane), and a restarted harness can pick
+//! (build lanes) and `verify_lanes` verify kernels at a time, and a restarted harness can pick
 //! every experiment up where it was (`advance_all`).
 
 use crate::engine;
@@ -14,7 +14,7 @@ use crate::kernel;
 use crate::kjobs::{self, KStatus, Kaggle};
 use crate::lint;
 use crate::model::*;
-use crate::objective::{self as obj, CandResult, VerifyDoc, VerifyInput};
+use crate::objective::{self as obj, CandResult, VerifyDoc};
 use crate::ops;
 use crate::paths::{self, Ws};
 use crate::server::{self, ServerCtx};
@@ -22,7 +22,7 @@ use crate::step::{self, Committed};
 use crate::store;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -188,6 +188,18 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: Strin
             step::save_meta_pub(ws, meta)?;
             anyhow::bail!("{exp}: stopped by the Claude usage limit ({}); the idea is requeued", wo.subtype);
         }
+        // Evicted by the adaptive controller (the user needed the memory): like the usage
+        // limit, not a failure and no debug round; the session resumes on the next run.
+        if let Some(p) = &wo.preempted {
+            ops::event(ws, "worker_preempted", json!({"exp": exp, "reason": p}))?;
+            if !wo.session_id.is_empty() {
+                if let Some(o) = meta.obj.as_mut() {
+                    o.session = Some(wo.session_id.clone());
+                }
+            }
+            step::save_meta_pub(ws, meta)?;
+            anyhow::bail!("{exp}: paused: {p}; the idea is requeued");
+        }
         if let Some(v) = &wo.init_violation {
             ops::event(ws, "init_violation", json!({"exp": exp, "violation": v}))?;
             return Ok(WorkerEnd::Failed(step::base_row_pub(meta, ExpStatus::WorkerFailed, Some(format!("fail-closed init check: {v}")))));
@@ -307,38 +319,12 @@ async fn collect_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, kr
     Ok(Ok(()))
 }
 
-/// Download the desktop candidates' zips (within the cap), each checked against the manifest.
-async fn fetch_desktop(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &ExpMeta, cands: &[BuildCand]) -> Result<Vec<(BuildCand, PathBuf)>> {
-    let o = obj::cfg(comp)?;
-    let exp = &meta.exp;
-    let kref = meta.obj.as_ref().and_then(|x| x.build_kref.clone()).context("no build kernel")?;
-    let dir = ws.jobs_dir().join(exp).join("build").join("artifacts");
-    let mut out = vec![];
-    let mut want = vec![];
-    for c in cands {
-        if c.zip_bytes / (1024 * 1024) > o.desktop_artifact_cap_mb {
-            bail!("{} candidate {} is {} MB, above the desktop cap of {} MB", c.task, c.cand, c.zip_bytes / (1024 * 1024), o.desktop_artifact_cap_mb);
-        }
-        want.push(regex::escape(&c.zip));
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-    let pat = format!("^(?:.*/)?(?:{})$", want.join("|"));
-    let (_, files) = kg.output_matching(&kref, &dir, &pat).await?;
-    for c in cands {
-        let f = files.iter().find(|p| p.file_name().map(|n| n.to_string_lossy() == c.zip).unwrap_or(false)).with_context(|| format!("build output has no {}", c.zip))?;
-        let bytes = std::fs::read(f)?;
-        let sha = store::sha256_hex(&bytes);
-        if sha != c.zip_sha256 {
-            bail!("{} does not match the manifest (zip sha256 {} vs {})", c.zip, &sha[..12], &c.zip_sha256[..12.min(c.zip_sha256.len())]);
-        }
-        out.push((c.clone(), f.clone()));
-    }
-    Ok(out)
-}
-
-/// Is a verify kernel of another experiment still running (the verify lane is one kernel)?
-fn verify_lane_busy(ws: &Ws, except: &str) -> Result<bool> {
-    Ok(step::pending_latest(ws)?.iter().any(|p| p.status == PendingStatus::Pending && matches!(p.mode.as_str(), "verify" | "ingest" | "reverify") && p.exp != except))
+/// Are all `verify_lanes` taken by verify, ingest or re-verify kernels of other jobs? (The
+/// session governor still bounds the total with the build lanes.)
+fn verify_lane_busy(ws: &Ws, comp: &Comp, except: &str) -> Result<bool> {
+    let lanes = obj::cfg(comp)?.verify_lanes.max(1) as usize;
+    let busy = step::pending_latest(ws)?.iter().filter(|p| p.status == PendingStatus::Pending && matches!(p.mode.as_str(), "verify" | "ingest" | "reverify") && p.exp != except).count();
+    Ok(busy >= lanes)
 }
 
 // ---------------------------------------------------------------- the state machine
@@ -467,38 +453,17 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                 }
             }
             "verify" => {
-                let o = obj::cfg(comp)?;
-                let (desk, kag): (Vec<BuildCand>, Vec<BuildCand>) = ob.candidates.iter().cloned().partition(|c| o.desktop_tasks.contains(&c.task));
+                // Every task is verified in a Kaggle CPU kernel (local is light). A
+                // `verify_desktop.json` of an experiment verified before the switch still counts.
                 let dpath = ws.jobs_dir().join(exp).join("verify_desktop.json");
                 let kpath = ws.jobs_dir().join(exp).join("verify_kaggle.json");
-                if !desk.is_empty() && !dpath.exists() {
-                    let files = fetch_desktop(ws, comp, kg, &meta, &desk).await?;
-                    let inputs: Vec<VerifyInput> = files.iter().map(|(c, f)| VerifyInput { id: format!("{}:{}", c.cand, c.task), task: c.task.clone(), zip: f.clone(), sha256: Some(c.sha256.clone()) }).collect();
-                    let t0 = std::time::Instant::now();
-                    println!("  {exp}: verifying {} candidate(s) on the desktop ...", inputs.len());
-                    let doc = obj::verify_desktop(ws, comp, &inputs, &ws.jobs_dir().join(exp).join("verify")).await?;
-                    // Keep local copies of what may be banked.
-                    for (c, f) in &files {
-                        let keep = obj::artifact_store(ws, &c.task, &c.sha256);
-                        if doc.results.iter().any(|r| r.id == format!("{}:{}", c.cand, c.task) && r.cost_score.is_some()) && !keep.exists() {
-                            paths::ensure_dir(keep.parent().unwrap())?;
-                            std::fs::copy(f, &keep)?;
-                        }
-                    }
-                    let _ = std::fs::remove_dir_all(ws.jobs_dir().join(exp).join("build").join("artifacts"));
-                    store::save_json(&dpath, &doc)?;
-                    let mut m2 = step::load_meta(ws, exp)?;
-                    if let Some(x) = m2.obj.as_mut() {
-                        x.verify_seconds = Some(x.verify_seconds.unwrap_or(0.0) + t0.elapsed().as_secs_f64());
-                    }
-                    step::save_meta_pub(ws, &m2)?;
-                    continue;
-                }
+                let done_local: Vec<String> = if dpath.exists() { store::load_json::<VerifyDoc>(&dpath)?.results.into_iter().map(|r| r.id).collect() } else { vec![] };
+                let kag: Vec<BuildCand> = ob.candidates.iter().filter(|c| !done_local.contains(&format!("{}:{}", c.cand, c.task))).cloned().collect();
                 if !kag.is_empty() && !kpath.exists() {
                     let job = ob.verify.iter().find(|v| v.kind == "kaggle").cloned();
                     match job.and_then(|j| j.kernel_ref) {
                         None => {
-                            if verify_lane_busy(ws, exp)? && !block {
+                            if verify_lane_busy(ws, comp, exp)? && !block {
                                 return Ok(None);
                             }
                             let ev = obj::evaluator_src(ws, comp)?;
@@ -628,11 +593,7 @@ fn finish(ws: &Ws, comp: &Comp, meta: &ExpMeta, docs: &[VerifyDoc]) -> Result<(L
     let place = |r: &CandResult| {
         let (cand, t) = r.id.split_once(':')?;
         let c = cands.iter().find(|c| c.cand == cand && c.task == t)?;
-        let path = if o.desktop_tasks.contains(&c.task) {
-            obj::artifact_store(ws, &c.task, &c.sha256).to_string_lossy().to_string()
-        } else {
-            format!("kaggle:{kref}:hk_artifacts/{}", c.zip)
-        };
+        let path = format!("kaggle:{kref}:hk_artifacts/{}", c.zip);
         Some((TaskSource { kind: "exp".into(), exp: Some(exp.into()), cand: Some(cand.into()), kernel_ref: Some(kref.clone()), ..Default::default() }, "own".to_string(), path, c.zip_bytes, None))
     };
     let mut applied = obj::Applied::default();
@@ -854,37 +815,31 @@ def validate_zip(zip_path, comp_dir=None):
             "zip_sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
 "#;
 
-    /// Fake kaggle CLI: per-experiment build kernels; e0001's completed (manifest + zip), e0002's
-    /// errored. Outputs are routed by kernel slug, so concurrent experiments can't be mixed up.
-    fn fake_kaggle(dir: &Path, zip_for_e1: &Path, man_e1: &str) -> PathBuf {
+    /// Fake kaggle CLI routed by kernel slug: `fx/<slug>/STATUS` is the kernel status (RUNNING
+    /// when absent), `fx/<slug>/out/` its output; pushes are recorded in `fx/pushes` (their
+    /// metadata in `fx/meta-<slug>.json`), outputs fetched in `fx/outputs`.
+    fn fake_cli(dir: &Path) -> std::path::PathBuf {
         let fx = dir.join("fx");
-        std::fs::create_dir_all(fx.join("e0001/hk_artifacts")).unwrap();
-        std::fs::create_dir_all(fx.join("e0002")).unwrap();
-        std::fs::copy(zip_for_e1, fx.join("e0001/hk_artifacts/a-c0.zip")).unwrap();
-        std::fs::write(fx.join("e0001/hk_artifacts/manifest.json"), man_e1).unwrap();
-        let res = json!({"exp": "e0001", "mode": "build", "ok": true, "error": null, "holdout_score": null, "pred_hash": "p", "n_holdout": null, "n_test": null, "runtime_s": 3.0, "kit_sha": "k"});
-        std::fs::write(fx.join("e0001/hk-gq-e0001-build.log"), json!([{"stream_name": "stdout", "time": 1.0, "data": format!("HK_RESULT {res}\n")}]).to_string()).unwrap();
-        let bad = json!({"exp": "e0002", "mode": "build", "ok": false, "error": "Traceback: ValueError boom", "holdout_score": null, "pred_hash": null, "n_holdout": null, "n_test": null, "runtime_s": 3.0, "kit_sha": "k"});
-        std::fs::write(fx.join("e0002/hk-gq-e0002-build.log"), json!([{"stream_name": "stdout", "time": 1.0, "data": format!("HK_RESULT {bad}\n")}]).to_string()).unwrap();
+        std::fs::create_dir_all(&fx).unwrap();
         let script = dir.join("fake-kaggle");
         std::fs::write(
             &script,
             format!(
                 r#"#!/bin/sh
 F={fx}
+slug() {{ echo "$1" | sed 's|.*/||'; }}
 case "$1 $2" in
 "kernels status")
-  case "$3" in
-    *e0001-build) echo "$3 has status \"KernelWorkerStatus.COMPLETE\"" ;;
-    *e0002-build) echo "$3 has status \"KernelWorkerStatus.ERROR\"" ;;
-    *) echo "$3 has status \"KernelWorkerStatus.RUNNING\"" ;;
-  esac ;;
+  s=$(slug "$3"); st=$(cat "$F/$s/STATUS" 2>/dev/null || echo RUNNING)
+  echo "$3 has status \"KernelWorkerStatus.$st\"" ;;
 "kernels output")
-  echo "$3" >> "$F/outputs"
-  case "$3" in
-    *e0001-build) cp -r "$F"/e0001/* "$5"/ ;;
-    *e0002-build) cp -r "$F"/e0002/* "$5"/ ;;
-  esac ;;
+  echo "$3" >> "$F/outputs"; s=$(slug "$3")
+  if [ -d "$F/$s/out" ]; then cp -r "$F/$s/out/." "$5"/; fi ;;
+"kernels push")
+  s=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['id'].split('/')[1])" "$4/kernel-metadata.json")
+  echo "$s" >> "$F/pushes"; cp "$4/kernel-metadata.json" "$F/meta-$s.json"
+  echo "Kernel version 1 successfully pushed." ;;
+"kernels pull") echo '{{"is_private": true}}' > "$6/kernel-metadata.json" ;;
 *) echo "unexpected: $*" >&2; exit 1 ;;
 esac
 "#,
@@ -894,6 +849,32 @@ esac
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         script
+    }
+
+    /// A kernel's finished state for the fake CLI: status, an HK_RESULT log, extra output files.
+    fn fake_kernel(dir: &Path, slug: &str, status: &str, result: Option<&Value>, files: &[(&str, &Path)]) {
+        let k = dir.join("fx").join(slug);
+        std::fs::create_dir_all(k.join("out")).unwrap();
+        std::fs::write(k.join("STATUS"), status).unwrap();
+        if let Some(r) = result {
+            std::fs::write(k.join("out").join(format!("{slug}.log")), json!([{"stream_name": "stdout", "time": 1.0, "data": format!("HK_RESULT {r}\n")}]).to_string()).unwrap();
+        }
+        for (rel, src) in files {
+            let d = k.join("out").join(rel);
+            std::fs::create_dir_all(d.parent().unwrap()).unwrap();
+            std::fs::copy(src, d).unwrap();
+        }
+    }
+
+    fn test_kaggle(dir: &Path) -> Kaggle {
+        let gov: &'static crate::sessions::Governor = Box::leak(Box::new(crate::sessions::Governor::new_in(dir.join("sessions"), 2, 4)));
+        Kaggle::with_bin("u", fake_cli(dir).to_str().unwrap()).with_governor(gov)
+    }
+
+    /// The verify kernel's HK_RESULT for one audited candidate.
+    fn verify_result(exp: &str, id: &str, task: &str, sha: &str, cost: f64) -> Value {
+        json!({"exp": exp, "mode": "verify", "ok": true, "error": null, "holdout_score": null, "pred_hash": null, "n_holdout": null, "n_test": null, "runtime_s": 9.0, "kit_sha": "k", "data_sha": "d1",
+            "components": {"results": [{"id": id, "task": task, "ok": true, "level": "audit", "sha256": sha, "cost_smoke": cost * 1.5, "cost_score": cost, "salts_passed": 8, "salts_total": 8, "cost_audit_worst": cost, "spread": 0.0}], "reference_smoke": {}, "skipped": []}})
     }
 
     fn py_zip(zip: &Path, name: &str, body: &str) {
@@ -1004,10 +985,11 @@ esac
         assert!(matches!(obj::probe(&ws, &comp, &kg).await.unwrap(), obj::ProbeOutcome::Nothing(w) if w.contains("blocked")));
     }
 
-    /// data_sha drift: the bank is voided, probes are blocked, the desktop artifacts are
-    /// re-verified automatically under the new data, champions re-pointed, and the block lifts.
+    /// data_sha drift (local is light): the bank is voided and probes are blocked; the
+    /// Kaggle-held artifact is re-verified in a re-verify kernel, the local-only one is never
+    /// verified locally but raises a user gate; once both are settled the block lifts.
     #[tokio::test]
-    async fn data_sha_drift_reverifies_bank_and_unblocks() {
+    async fn data_sha_drift_reverifies_on_kaggle_and_gates_local_only() {
         let d = tempfile::tempdir().unwrap();
         let (ws, mut comp) = ws_with(&d.path().join("ws"));
         std::fs::create_dir_all(obj::evaluator_dir(&ws)).unwrap();
@@ -1015,29 +997,102 @@ esac
         comp.objective.as_mut().unwrap().evaluator_sha = kernel::sha256_hex(FAKE_EV);
         comp.objective.as_mut().unwrap().data_sha = Some("d0".into());
         store::save_json(&ws.comp_json(), &comp).unwrap();
-        std::env::set_var("HK_OBJ_PY", "python3");
-        std::env::set_var("HK_OBJ_NO_SCOPE", "1");
+        // a: held only here (no Kaggle origin). b: in e0001's build kernel output.
         let a1 = bank_local(&ws, d.path(), "a", "50");
         obj::promote(&ws, &a1, "t").unwrap();
-        // The fake evaluator's data is "d1": observing it voids the bank.
+        let mut b1 = crate::objective::tests::rec("b", &"b".repeat(64), 500.0, Some(500.0), "exp");
+        b1.path = "kaggle:u/hk-gq-e0001-build:hk_artifacts/b-c0.zip".into();
+        b1.data_sha = Some("d0".into());
+        obj::bank_add(&ws, &b1).unwrap();
+        obj::promote(&ws, &b1, "t").unwrap();
         assert!(obj::observe_data_sha(&ws, &comp, "d1", "test").unwrap());
         assert!(obj::bank_latest(&ws).unwrap().iter().all(|r| r.status == TaskBankStatus::Void));
-        assert_eq!(obj::overall(&ws, &comp).unwrap().0, 1.0, "void champions don't count");
-        let kg = Kaggle::with_bin("u", "/bin/false");
+        let kg = test_kaggle(d.path());
         assert!(matches!(obj::probe(&ws, &comp, &kg).await.unwrap(), obj::ProbeOutcome::Nothing(w) if w.contains("blocked")));
-        let msg = obj::reverify_bank(&ws, &comp, None).await.unwrap();
+        let msg = obj::reverify_bank(&ws, &comp, Some(&kg)).await.unwrap();
+        assert!(msg.contains("b: re-verify kernel u/hk-gq-reverify-b pushed"), "{msg}");
+        assert!(msg.contains("a: 1 local-only artifact(s): user gate"), "{msg}");
+        let rows = obj::bank_latest(&ws).unwrap();
+        assert!(rows.iter().any(|r| r.task == "a" && r.local_only), "no Kaggle origin: local only");
+        let pushes = std::fs::read_to_string(d.path().join("fx/pushes")).unwrap();
+        assert_eq!(pushes.trim(), "hk-gq-reverify-b", "one kernel, nothing local");
+        let meta: Value = store::load_json(&d.path().join("fx/meta-hk-gq-reverify-b.json")).unwrap();
+        assert_eq!(meta["kernel_sources"], json!(["u/hk-gq-e0001-build"]));
+        assert!(!crate::events::read_all::<Event>(&ws).iter().any(|e| e.kind == "verify_desktop" || e.kind == "local_budget_exceeded"));
+        // A second pass changes nothing (one gate, the kernel already runs).
+        let msg = obj::reverify_bank(&ws, &comp, Some(&kg)).await.unwrap();
+        assert!(msg.contains("re-verify kernel running") && !msg.contains("user gate"), "{msg}");
+        assert_eq!(ops::gates(&ws).unwrap().values().filter(|g| g.kind == "local_only_drift").count(), 1);
+        // The kernel finishes: b is re-banked under the new data.
+        fake_kernel(d.path(), "hk-gq-reverify-b", "COMPLETE", Some(&verify_result("reverify-b", &format!("rv:{}", b1.sha256), "b", &b1.sha256, 450.0)), &[]);
+        let out = obj::collect_reverify(&ws, &comp, &kg, "b", false).await.unwrap().unwrap();
+        assert!(out.contains("1 artifact(s) re-verified on Kaggle"), "{out}");
+        let b2 = obj::champion(&ws, "b").unwrap().unwrap();
+        assert_eq!((b2.status, b2.data_sha.as_deref()), (TaskBankStatus::Verified, Some("d1")));
+        // Still blocked until the user settles the local-only gate.
+        assert!(obj::load_state(&ws).unwrap().drift.is_some());
+        let g = ops::gates(&ws).unwrap().values().find(|g| g.kind == "local_only_drift").cloned().unwrap();
+        obj::ack_local_only(&ws, &g).unwrap();
+        let msg = obj::reverify_bank(&ws, &comp, Some(&kg)).await.unwrap();
         assert!(msg.contains("unblocked"), "{msg}");
-        let st = obj::load_state(&ws).unwrap();
-        assert!(st.drift.is_none());
-        let c = obj::champion(&ws, "a").unwrap().unwrap();
-        assert_eq!((c.status, c.data_sha.as_deref(), c.salts_passed), (TaskBankStatus::Verified, Some("d1"), 8));
+        assert!(obj::load_state(&ws).unwrap().drift.is_none());
         assert_eq!(ops::load_comp(&ws).unwrap().objective.unwrap().data_sha.as_deref(), Some("d1"));
-        assert!((obj::overall(&ws, &comp).unwrap().0 - 2.0f64.powf(1.0 / 3.0)).abs() < 1e-9);
+    }
+
+    /// The one-time migration: desktop_tasks emptied; local rows of our build kernels and of
+    /// public sources pointed back at Kaggle (an ingest kernel of ours, else the public kernel
+    /// with re-extraction); rows without an origin become local only. Idempotent, one event.
+    #[test]
+    fn migration_rebases_local_rows_once() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, mut comp) = ws_with(&d.path().join("ws"));
+        comp.objective.as_mut().unwrap().desktop_tasks = vec!["a".into(), "c".into()];
+        store::save_json(&ws.comp_json(), &comp).unwrap();
+        // Own experiment e0001 (zip name from its meta), a public source extracted by an ingest
+        // kernel of ours (task a), the same source's task c that the kernel did not extract.
+        step::save_meta_pub(&ws, &ExpMeta { exp: "e0001".into(), obj: Some(ObjMeta { task: "b".into(), stage: "done".into(), build_kref: Some("u/hk-gq-e0001-build".into()),
+            candidates: vec![BuildCand { cand: "c0".into(), task: "b".into(), zip: "b-c0.zip".into(), ..Default::default() }], ..Default::default() }), ..Default::default() }).unwrap();
+        let ing = ws.jobs_dir().join("_ingest/ing-1");
+        std::fs::create_dir_all(&ing).unwrap();
+        store::save_json(&ing.join("sources.json"), &json!({"kernel_ref": "u/hk-gq-ing-1", "tasks": ["a", "b"], "verify_tasks": ["b"], "sources": [{"kref": "pub/sota", "label": "p1"}]})).unwrap();
+        let mut own = crate::objective::tests::rec("b", &"1".repeat(64), 5.0, Some(5.0), "exp");
+        own.source.cand = Some("c0".into());
+        own.path = d.path().join("own.zip").to_string_lossy().into();
+        std::fs::write(&own.path, "zip").unwrap();
+        let mut pa = crate::objective::tests::rec("a", &"2".repeat(64), 5.0, Some(5.0), "public");
+        pa.source = TaskSource { kind: "public".into(), public_ref: Some("pub/sota".into()), ..Default::default() };
+        let mut pc = pa.clone();
+        pc.task = "c".into();
+        pc.sha256 = "3".repeat(64);
+        let mut none = crate::objective::tests::rec("c", &"4".repeat(64), 5.0, Some(5.0), "reference");
+        none.source = TaskSource { kind: "reference".into(), ..Default::default() };
+        let mut kag = crate::objective::tests::rec("a", &"5".repeat(64), 5.0, Some(5.0), "exp");
+        kag.path = "kaggle:u/k:hk_artifacts/a.zip".into();
+        for r in [&own, &pa, &pc, &none, &kag] {
+            obj::bank_add(&ws, r).unwrap();
+        }
+        let notes = obj::migrate_local_is_light(&ws).unwrap();
+        assert_eq!(notes.len(), 5, "{notes:?}");
+        assert!(ops::load_comp(&ws).unwrap().objective.unwrap().desktop_tasks.is_empty());
+        let by: std::collections::BTreeMap<String, TaskBankRec> = obj::bank_latest(&ws).unwrap().into_iter().map(|r| (r.sha256[..1].to_string(), r)).collect();
+        assert_eq!(by["1"].path, "kaggle:u/hk-gq-e0001-build:hk_artifacts/b-c0.zip");
+        assert!(obj::artifact_store(&ws, "b", &own.sha256).exists(), "the local copy stays for zip assembly");
+        assert_eq!(by["2"].path, "kaggle:u/hk-gq-ing-1:hk_artifacts/p1/a.zip");
+        assert_eq!(by["3"].path, "kaggle:pub/sota:@extract");
+        assert!(by["4"].local_only && !by["4"].path.starts_with("kaggle:"));
+        assert_eq!(by["5"].path, kag.path, "already on Kaggle: untouched");
+        let evs = crate::events::read_all::<Event>(&ws);
+        assert_eq!(evs.iter().filter(|e| e.kind == "local_is_light_migration").count(), 1);
+        // Idempotent: nothing more to do, no second event.
+        assert!(obj::migrate_local_is_light(&ws).unwrap().is_empty());
+        let evs = crate::events::read_all::<Event>(&ws);
+        assert_eq!(evs.iter().filter(|e| e.kind == "local_is_light_migration").count(), 1);
     }
 
     /// Reconcile after a restart with two experiments' builds in flight under per-experiment
-    /// slugs: e0001's output is verified (desktop, fake evaluator), banked and promoted; e0002's
-    /// failed build becomes a failed row and its idea is requeued-or-closed; nothing is collected twice.
+    /// slugs: e0001's output is verified in a Kaggle verify kernel (never on the desktop, local
+    /// is light), banked with its Kaggle path and promoted; e0002's failed build becomes a failed
+    /// row; nothing is collected twice.
     #[tokio::test]
     async fn reconcile_routes_per_experiment_build_slugs() {
         let d = tempfile::tempdir().unwrap();
@@ -1046,16 +1101,22 @@ esac
         std::fs::write(obj::evaluator_path(&ws), FAKE_EV).unwrap();
         let mut comp = comp;
         comp.objective.as_mut().unwrap().evaluator_sha = kernel::sha256_hex(FAKE_EV);
+        // Even a workspace that still lists desktop tasks verifies on Kaggle.
+        assert_eq!(comp.objective.as_ref().unwrap().desktop_tasks, vec!["a".to_string(), "c".to_string()]);
         store::save_json(&ws.comp_json(), &comp).unwrap();
         // The candidate: task a at cost 40 (reference 100).
         let z = d.path().join("a.zip");
         py_zip(&z, "a.txt", "40");
         let zbytes = std::fs::read(&z).unwrap();
         let sha = task_sha("a.txt", "40");
-        let man = json!({"exp": "e0001", "kind": "build", "candidates": [{"cand": "c0", "task": "a", "sha256": sha, "zip": "a-c0.zip",
-            "zip_sha256": store::sha256_hex(&zbytes), "zip_bytes": zbytes.len(), "files": ["a.txt"], "bytes": 2, "proxy_cost": 39.0}]}).to_string();
-        let bin = fake_kaggle(d.path(), &z, &man);
-        let kg = Kaggle::with_bin("u", bin.to_str().unwrap());
+        let man = d.path().join("manifest.json");
+        std::fs::write(&man, json!({"exp": "e0001", "kind": "build", "candidates": [{"cand": "c0", "task": "a", "sha256": sha, "zip": "a-c0.zip",
+            "zip_sha256": store::sha256_hex(&zbytes), "zip_bytes": zbytes.len(), "files": ["a.txt"], "bytes": 2, "proxy_cost": 39.0}]}).to_string()).unwrap();
+        let ok = json!({"exp": "e0001", "mode": "build", "ok": true, "error": null, "holdout_score": null, "pred_hash": "p", "n_holdout": null, "n_test": null, "runtime_s": 3.0, "kit_sha": "k"});
+        fake_kernel(d.path(), "hk-gq-e0001-build", "COMPLETE", Some(&ok), &[("hk_artifacts/a-c0.zip", &z), ("hk_artifacts/manifest.json", &man)]);
+        let bad = json!({"exp": "e0002", "mode": "build", "ok": false, "error": "Traceback: ValueError boom", "holdout_score": null, "pred_hash": null, "n_holdout": null, "n_test": null, "runtime_s": 3.0, "kit_sha": "k"});
+        fake_kernel(d.path(), "hk-gq-e0002-build", "ERROR", Some(&bad), &[]);
+        let kg = test_kaggle(d.path());
         let a = crate::ideas::add(&ws, IdeaDraft { text: "constructive a circuit".into(), ..Default::default() }, IdeaSource::User).unwrap().unwrap();
         let b = crate::ideas::add(&ws, IdeaDraft { text: "a totally different b search".into(), ..Default::default() }, IdeaSource::User).unwrap().unwrap();
         for (idea, exp, task) in [(&a, "e0001", "a"), (&b, "e0002", "b")] {
@@ -1067,10 +1128,19 @@ esac
                 obj: Some(ObjMeta { task: task.into(), stage: "build".into(), build_kref: Some(kref.clone()), ..Default::default() }), ..Default::default() }).unwrap();
             append_pending(&ws, exp, "build", &kref, Some(&idea.id), PendingStatus::Pending, None, None).unwrap();
         }
-        std::env::set_var("HK_OBJ_NO_SCOPE", "1");
-        std::env::set_var("HK_OBJ_PY", "python3");
+        // 1st pass: e0002's failure is committed; e0001's verify kernel is pushed.
         let r = step::reconcile_with(&ws, &kg).await.unwrap();
-        assert_eq!(r.iter().filter(|x| x.committed.is_some()).count(), 2, "{r:?}");
+        assert_eq!(r.iter().filter(|x| x.committed.is_some()).count(), 1, "{r:?}");
+        let pushes = std::fs::read_to_string(d.path().join("fx/pushes")).unwrap();
+        assert_eq!(pushes.trim(), "hk-gq-e0001-verify");
+        let meta: Value = store::load_json(&d.path().join("fx/meta-hk-gq-e0001-verify.json")).unwrap();
+        assert_eq!(meta["kernel_sources"], json!(["u/hk-gq-e0001-build"]), "the build output is attached");
+        assert!(!meta.to_string().contains("enable_gpu\":true"), "a CPU kernel");
+        assert!(!ws.jobs_dir().join("e0001/kverify/push/main.py").exists(), "the pushed script holds salts: no copy kept");
+        // 2nd pass: the verify kernel finished; banked and promoted from its result.
+        fake_kernel(d.path(), "hk-gq-e0001-verify", "COMPLETE", Some(&verify_result("e0001", "c0:a", "a", &sha, 40.0)), &[]);
+        let r = step::reconcile_with(&ws, &kg).await.unwrap();
+        assert_eq!(r.iter().filter(|x| x.committed.is_some()).count(), 1, "{r:?}");
         let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger()).unwrap();
         let r1 = rows.iter().find(|r| r.exp == "e0001").unwrap();
         assert_eq!(r1.status, ExpStatus::Scored);
@@ -1083,22 +1153,25 @@ esac
         assert!(r2.failure.as_deref().unwrap().contains("boom"));
         let c = obj::champion(&ws, "a").unwrap().unwrap();
         assert_eq!((c.sha256.as_str(), c.salts_passed, c.cost_audit_worst), (sha.as_str(), 8, Some(40.0)));
-        assert!(Path::new(&c.path).exists() && c.path.contains("artifacts/a/"));
+        assert_eq!(c.path, "kaggle:u/hk-gq-e0001-build:hk_artifacts/a-c0.zip", "the artifact stays on Kaggle");
         let lt: Vec<LedgerTaskRow> = store::read_jsonl(&obj::ledger_tasks_path(&ws)).unwrap();
         assert!((lt.iter().find(|x| x.exp == "e0001").unwrap().log_ratios["a"] - 2.5f64.ln()).abs() < 1e-12);
         assert_eq!(crate::ideas::get(&ws, &a.id).unwrap().unwrap().status, IdeaStatus::Done);
-        // The card names no salt; the plan with salts was removed after the job.
+        // The card names no salt.
         let card = std::fs::read_to_string(ws.cards_dir().join("e0001.json")).unwrap();
         for s in obj::all_salts(&ws).unwrap() {
             assert!(!card.contains(&s.salt));
         }
-        assert!(!ws.jobs_dir().join("e0001/verify/plan.json").exists());
-        // A second reconcile finds nothing; each build output was fetched exactly as needed.
+        // Nothing ran on the desktop.
+        let evs = crate::events::read_all::<Event>(&ws);
+        assert!(!evs.iter().any(|e| e.kind == "verify_desktop" || e.kind == "local_refused"), "no local verify was even attempted");
+        assert!(!ws.jobs_dir().join("e0001/verify_desktop.json").exists());
+        // A third reconcile finds nothing; each output was fetched exactly as needed.
         let r = step::reconcile_with(&ws, &kg).await.unwrap();
         assert!(r.iter().all(|x| x.committed.is_none()), "{r:?}");
         assert_eq!(store::read_jsonl::<LedgerRow>(&ws.ledger()).unwrap().len(), 2);
         let outs = std::fs::read_to_string(d.path().join("fx/outputs")).unwrap();
-        assert!(outs.lines().all(|l| l.ends_with("-build")));
         assert_eq!(outs.lines().filter(|l| l.contains("e0002")).count(), 1, "{outs}");
+        assert_eq!(outs.lines().filter(|l| l.ends_with("e0001-verify")).count(), 1, "{outs}");
     }
 }
