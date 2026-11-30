@@ -540,6 +540,20 @@ fn record_champion_used(ws: &Ws, meta: &mut ExpMeta, used: Option<Value>) -> Res
     Ok(())
 }
 
+/// Record a pushed Kaggle verify kernel. A retry fills the existing job (keeping its attempt
+/// count), so `find(kind == "kaggle")` always sees the latest push: appending a second job left
+/// the first one without a kernel and pushed the verify again on every pass.
+fn set_kaggle_verify(o: &mut ObjMeta, kref: String, salt_ids: Vec<String>, t: chrono::DateTime<chrono::Utc>) {
+    match o.verify.iter_mut().find(|v| v.kind == "kaggle") {
+        Some(j) => {
+            j.kernel_ref = Some(kref);
+            j.started = Some(t);
+            j.salt_ids = salt_ids;
+        }
+        None => o.verify.push(VerifyJob { kind: "kaggle".into(), kernel_ref: Some(kref), started: Some(t), salt_ids, ..Default::default() }),
+    }
+}
+
 /// Are all `verify_lanes` taken by verify, ingest or re-verify kernels of other jobs? (The
 /// session governor still bounds the total with the build lanes.)
 fn verify_lane_busy(ws: &Ws, comp: &Comp, except: &str) -> Result<bool> {
@@ -703,11 +717,10 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                             let spec = obj::harness_spec(ws, comp, kg, &verify_what(exp), code, vec![build_ref], vec![], &[])?;
                             let dir = ws.jobs_dir().join(exp).join("kverify");
                             println!("  {exp}: verify kernel {} pushing ...", spec.slug);
-                            let k = kg.push_timed(&spec, &dir.join("push"), VERIFY_TIMEOUT).await?;
-                            // The pushed script holds audit salts: keep no copy of it on disk.
-                            let _ = std::fs::remove_file(dir.join("push").join("main.py"));
+                            // The pushed script holds audit salts: no copy of it stays on disk.
+                            let k = kg.push_salted(&spec, &dir.join("push"), VERIFY_TIMEOUT).await?;
                             append_pending(ws, exp, "verify", &k, meta.idea_id.as_deref(), PendingStatus::Pending, None, None)?;
-                            meta.obj.as_mut().unwrap().verify.push(VerifyJob { kind: "kaggle".into(), kernel_ref: Some(k), started: Some(now()), salt_ids: ids, ..Default::default() });
+                            set_kaggle_verify(meta.obj.as_mut().unwrap(), k, ids, now());
                             step::save_meta_pub(ws, &meta)?;
                             if !block {
                                 return Ok(None);
@@ -1078,6 +1091,28 @@ mod tests {
     use super::*;
     use crate::objective::tests::{obj_cfg, ws_with};
     use std::os::unix::fs::PermissionsExt;
+
+    /// A verify retry fills the one Kaggle job (the 0.1.3 bug appended a new job, left the first
+    /// without a kernel and re-pushed the verify on every pass: 47 pushes for e0014).
+    #[test]
+    fn verify_retry_fills_the_existing_job() {
+        let t = now();
+        let mut o = ObjMeta::default();
+        set_kaggle_verify(&mut o, "u/k".into(), vec!["s1".into()], t);
+        assert_eq!(o.verify.len(), 1);
+        // The retry path: count the attempt, clear the ref.
+        let j = o.verify.iter_mut().find(|v| v.kind == "kaggle").unwrap();
+        j.attempts += 1;
+        j.kernel_ref = None;
+        set_kaggle_verify(&mut o, "u/k".into(), vec!["s2".into()], t);
+        assert_eq!(o.verify.len(), 1, "no second job");
+        let j = o.verify.iter().find(|v| v.kind == "kaggle").unwrap();
+        assert_eq!((j.kernel_ref.as_deref(), j.attempts, j.salt_ids.clone()), (Some("u/k"), 1, vec!["s2".to_string()]), "the next pass sees the new kernel; the attempt cap still counts");
+        // A desktop job before it is left alone.
+        let mut o = ObjMeta { verify: vec![VerifyJob { kind: "desktop".into(), ..Default::default() }], ..Default::default() };
+        set_kaggle_verify(&mut o, "u/k".into(), vec![], t);
+        assert_eq!(o.verify.iter().map(|v| v.kind.as_str()).collect::<Vec<_>>(), ["desktop", "kaggle"]);
+    }
 
     #[test]
     fn target_task_from_override_refs_text() {

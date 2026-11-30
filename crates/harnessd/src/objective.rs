@@ -1625,8 +1625,7 @@ pub async fn push_reverify_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, task: &str,
     let public: Vec<String> = sources.iter().filter(|k| !k.starts_with(&format!("{}/hk-{}-", kg.username(), ws.slug))).cloned().collect();
     let spec = harness_spec(ws, comp, kg, &format!("reverify-{task}"), code, sources.clone(), datasets.clone(), &public)?;
     let job = ws.jobs_dir().join("_reverify").join(task);
-    let k = kg.push_timed(&spec, &job.join("push"), VERIFY_KERNEL_TIMEOUT).await?;
-    let _ = std::fs::remove_file(job.join("push").join("main.py"));
+    let k = kg.push_salted(&spec, &job.join("push"), VERIFY_KERNEL_TIMEOUT).await?;
     store::save_json(&job.join("reverify.json"), &json!({"kernel_ref": k, "shas": recs.iter().map(|r| r.sha256.clone()).collect::<Vec<_>>()}))?;
     store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_reverify/{task}"), mode: "reverify".into(), kernel_ref: k.clone(), idea_id: None, status: PendingStatus::Pending, ok: None, score: None, note: None, accel: None, timeout_s: None })?;
     ops::event(ws, "reverify_kernel", json!({"task": task, "kernel_ref": k, "artifacts": recs.len()}))?;
@@ -2207,7 +2206,8 @@ pub async fn push_ingest_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, snaps: &[Publ
     let what = format!("ing-{}", &store::sha256_hex(refs.join(",").as_bytes())[..8]);
     let spec = harness_spec(ws, comp, kg, &what, code, refs.clone(), vec![], &refs)?;
     let job = ws.jobs_dir().join("_ingest").join(&what);
-    let k = kg.push_timed(&spec, &job.join("build"), VERIFY_KERNEL_TIMEOUT).await?;
+    // The ingest script holds audit salts: no copy of it stays on disk.
+    let k = kg.push_salted(&spec, &job.join("build"), VERIFY_KERNEL_TIMEOUT).await?;
     store::save_json(&job.join("sources.json"), &json!({"kernel_ref": k, "sources": snaps, "tasks": tasks, "verify_tasks": verify_tasks}))?;
     store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_ingest/{what}"), mode: "ingest".into(), kernel_ref: k.clone(), idea_id: None, status: PendingStatus::Pending, ok: None, score: None, note: None, accel: None, timeout_s: None })?;
     ops::event(ws, "ingest_kernel", json!({"kernel_ref": k, "sources": refs}))?;

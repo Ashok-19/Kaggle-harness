@@ -868,14 +868,31 @@ impl Kaggle {
     async fn push_inner(&self, spec: &JobSpec, build_dir: &Path, kernel_timeout: Option<u64>) -> Result<(String, Option<String>, Option<u32>)> {
         validate_slug(&spec.slug)?;
         std::fs::create_dir_all(build_dir)?;
-        std::fs::write(build_dir.join("main.py"), &spec.code)?;
-        let meta = build_metadata(&self.username, spec);
-        std::fs::write(build_dir.join("kernel-metadata.json"), serde_json::to_string_pretty(&meta)?)?;
         let kref = format!("{}/{}", self.username, spec.slug);
+        // A kernel that still holds a session is not pushed again: the new version would run
+        // beside the old one, and waiting for a slot it holds itself can deadlock the loop that
+        // would collect it. A finished one gives its session back first.
+        if self.gov().held_refs().iter().any(|r| r == &kref) {
+            match self.status(&kref).await {
+                Ok(s) if s.is_terminal() || matches!(s, KStatus::Unknown(_)) => {
+                    self.gov().release(&kref);
+                }
+                Err(e) if !is_transient_err(&e) => {
+                    self.gov().release(&kref);
+                }
+                Ok(s) => bail!("kernel {kref} is still {s:?} on Kaggle: collect it before pushing it again"),
+                Err(e) => bail!("kernel {kref} holds a session and its status is unreadable ({e:#}): not pushing it again"),
+            }
+        }
         // A session of the shared (cross-process) governor, before anything reaches Kaggle.
         let comp = spec.competition_sources.first().cloned().unwrap_or_else(|| spec.slug.clone());
         let kind = spec.accel.session_kind();
         let session = self.gov().acquire(kind, &comp).await;
+        // The script is written only once a session is held, so a salted script doesn't sit on
+        // disk while the push waits.
+        std::fs::write(build_dir.join("main.py"), &spec.code)?;
+        let meta = build_metadata(&self.username, spec);
+        std::fs::write(build_dir.join("kernel-metadata.json"), serde_json::to_string_pretty(&meta)?)?;
 
         let dir = build_dir.to_string_lossy().to_string();
         let mut args: Vec<String> = vec!["kernels".into(), "push".into(), "-p".into(), dir];
@@ -1239,6 +1256,14 @@ impl Kaggle {
     /// right after this returns (crash recovery), then call `collect`.
     pub async fn push_timed(&self, spec: &JobSpec, build_dir: &Path, timeout: Duration) -> Result<String> {
         Ok(self.push_inner(spec, build_dir, Some(timeout.as_secs())).await?.0)
+    }
+
+    /// `push_timed` for a script that holds audit salts (verify, re-verify, ingest): the local
+    /// copy of the script is removed after the push, whether it succeeded or not.
+    pub async fn push_salted(&self, spec: &JobSpec, build_dir: &Path, timeout: Duration) -> Result<String> {
+        let r = self.push_timed(spec, build_dir, timeout).await;
+        let _ = std::fs::remove_file(build_dir.join("main.py"));
+        r
     }
 
     /// `push_timed` that also returns the kernel version (None when the CLI didn't print it).
@@ -2237,6 +2262,56 @@ esac
         assert!(is_capacity_err(&e), "{e:#}");
         assert_eq!(gov.effective_cap(crate::sessions::Kind::Gpu, chrono::Utc::now()), 1);
         assert_eq!(gov.in_use(), (0, 0), "a refused push holds nothing");
+    }
+
+    /// A kernel that still holds a session is never pushed again (the 0.1.3 deadlock: a verify
+    /// re-push waited for a fifth slot while its own running kernel held one of the four). A
+    /// finished one gives its slot back and is pushed. Salted scripts never stay on disk.
+    #[tokio::test]
+    async fn running_kernel_is_not_repushed_and_salted_scripts_are_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let gov: &'static Governor = Box::leak(Box::new(Governor::new_in(d.path().join("sessions"), 2, 4)));
+        let script = d.path().join("fake-kaggle");
+        let mode = d.path().join("mode");
+        std::fs::write(&mode, "running").unwrap();
+        std::fs::write(&script, format!(r#"#!/bin/sh
+M=$(cat {m})
+case "$1 $2" in
+"kernels push")
+  if [ "$M" = "busy" ]; then echo "Maximum batch GPU session count of 2 reached." >&2; exit 1; fi
+  echo "Kernel version 1 successfully pushed." ;;
+"kernels pull") echo '{{"id": "u/hk-t-e0001-verify", "is_private": true}}' > "$6/kernel-metadata.json" ;;
+"kernels status")
+  if [ "$M" = "running" ]; then echo "$3 has status \"KernelWorkerStatus.RUNNING\""; else echo "$3 has status \"KernelWorkerStatus.COMPLETE\""; fi ;;
+*) echo "unexpected $*" >&2; exit 1 ;;
+esac
+"#, m = mode.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let k = Kaggle::with_bin("u", script.to_str().unwrap()).with_governor(gov);
+        let mut sp = spec();
+        sp.slug = "hk-t-e0001-verify".into();
+        sp.dataset_sources.clear();
+        let b1 = d.path().join("b1");
+        let kref = k.push_salted(&sp, &b1, Duration::from_secs(600)).await.unwrap();
+        assert!(!b1.join("main.py").exists(), "salted script removed after the push");
+        assert_eq!(gov.in_use(), (1, 0));
+        // Still running: refused before any script is written or slot taken.
+        let b2 = d.path().join("b2");
+        let e = k.push_salted(&sp, &b2, Duration::from_secs(600)).await.unwrap_err();
+        assert!(format!("{e:#}").contains("still") && format!("{e:#}").contains(&kref), "{e:#}");
+        assert!(!b2.join("main.py").exists());
+        assert_eq!(gov.in_use(), (1, 0), "no second slot for the same kernel");
+        // Finished: its slot is given back and the push goes ahead.
+        std::fs::write(&mode, "complete").unwrap();
+        k.push_salted(&sp, &b2, Duration::from_secs(600)).await.unwrap();
+        assert_eq!(gov.in_use(), (1, 0), "one slot, now for the new version");
+        // A failed salted push leaves no script either.
+        assert!(k.status(&kref).await.unwrap().is_terminal());
+        std::fs::write(&mode, "busy").unwrap();
+        let b3 = d.path().join("b3");
+        assert!(k.push_salted(&sp, &b3, Duration::from_secs(600)).await.is_err());
+        assert!(!b3.join("main.py").exists(), "removed after a failed push too");
     }
 
     /// RLIMIT_FSIZE on the kaggle CLI: an oversized download fails while it is written (it

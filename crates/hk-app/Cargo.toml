@@ -1,6 +1,6 @@
 [package]
 name = "hk-app"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 publish = false
 description = "The hk desktop app (iced 0.14): a thin client of the hk serve control socket."

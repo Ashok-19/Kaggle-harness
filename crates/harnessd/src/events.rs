@@ -164,8 +164,11 @@ pub fn read_since<T: DeserializeOwned>(ws: &Ws, since: DateTime<Utc>) -> Vec<T> 
     }
     let day = since.format("%Y-%m-%d").to_string();
     let idx: BTreeMap<String, u64> = store::load_json(&idx_path(ws)).unwrap_or_default();
-    // The offset of the first indexed day at or after `since` (the index may be missing).
-    let off = if out.is_empty() { idx.range(day..).next().map(|(_, o)| *o).unwrap_or(0) } else { 0 };
+    // The offset of the first indexed day at or after `since`, only when the index reaches back
+    // to `since`. An index that starts later (rows written before it, or by a writer that
+    // doesn't index) would skip those rows, so the file is read from the start.
+    let covered = idx.range(..=day.clone()).next_back().is_some();
+    let off = if out.is_empty() && covered { idx.range(day..).next().map(|(_, o)| *o).unwrap_or(0) } else { 0 };
     let len = std::fs::metadata(ws.events()).map(|m| m.len()).unwrap_or(0);
     out.extend(read_file::<T>(&ws.events(), if off <= len { off } else { 0 }));
     out
@@ -207,5 +210,18 @@ mod tests {
         // Since late October: the archive is read too.
         let wide: Vec<Event> = read_since(&ws, oct);
         assert_eq!(wide.len(), 4);
+    }
+
+    /// An index that starts after `since` (rows written before it, or without it) doesn't skip
+    /// those rows. The digest test failed before 07:00 UTC because of this.
+    #[test]
+    fn index_starting_after_since_reads_the_earlier_rows() {
+        let (_d, ws) = ws();
+        let nov2 = Utc.with_ymd_and_hms(2026, 11, 2, 20, 0, 0).unwrap();
+        let nov3 = Utc.with_ymd_and_hms(2026, 11, 3, 2, 0, 0).unwrap();
+        store::append_jsonl(&ws.events(), &ev(nov2, "raw")).unwrap();
+        append(&ws, &ev(nov3, "indexed")).unwrap();
+        let got: Vec<Event> = read_since(&ws, Utc.with_ymd_and_hms(2026, 11, 2, 6, 0, 0).unwrap());
+        assert_eq!(got.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), vec!["raw", "indexed"]);
     }
 }
