@@ -69,6 +69,77 @@ pub fn rescore(metric: &str, id_col: &str, targets: &[String], preds_csv: &Path,
     Ok(total / targets.len() as f64)
 }
 
+/// The holdout score of a run under label isolation, where the harness is the only scorer: the
+/// same metrics as the kernel's score cell (`kit/score_cell.py`), including multiclass logloss
+/// (one probability column per class, rows normalised) and binary metrics on string labels (the
+/// larger label is positive). `subset`: the predictions may cover part of the holdout (smoke).
+pub fn score_holdout(metric: &str, id_col: &str, targets: &[String], preds_csv: &Path, labels_csv: &Path, subset: bool) -> Result<f64> {
+    let (ph, prows) = read_csv(preds_csv)?;
+    let (lh, lrows) = read_csv(labels_csv)?;
+    let pid = col(&ph, id_col)?;
+    let lid = col(&lh, id_col)?;
+    if prows.is_empty() {
+        bail!("no holdout predictions");
+    }
+    let check_n = |n: usize| -> Result<()> {
+        if !subset && n != lrows.len() {
+            bail!("{n} predictions for {} holdout rows", lrows.len());
+        }
+        Ok(())
+    };
+    // Multiclass logloss: the prediction columns are the classes.
+    if metric == "logloss" && targets.len() == 1 && !ph.iter().any(|h| h == &targets[0]) {
+        let lc = col(&lh, &targets[0])?;
+        let labels: HashMap<String, String> = lrows.iter().map(|r| (id_key(&r[lid]), id_key(&r[lc]))).collect();
+        let classes: Vec<(usize, String)> = ph.iter().enumerate().filter(|(i, _)| *i != pid).map(|(i, h)| (i, id_key(h))).collect();
+        let eps = 1e-15;
+        let mut total = 0.0;
+        for r in &prows {
+            let k = id_key(&r[pid]);
+            let Some(y) = labels.get(&k) else { bail!("prediction for unknown id {k}") };
+            let q: Vec<f64> = classes.iter().map(|(i, _)| num(&r[*i]).map(|v| v.clamp(eps, 1.0 - eps))).collect::<Result<_>>()?;
+            let sum: f64 = q.iter().sum();
+            let j = classes.iter().position(|(_, c)| c == y).with_context(|| format!("label '{y}' has no prediction column"))?;
+            total += -(q[j] / sum).ln();
+        }
+        check_n(prows.len())?;
+        return Ok(total / prows.len() as f64);
+    }
+    let one = if metric == "mcrmse" { "rmse" } else { metric };
+    let mut total = 0.0;
+    for t in targets {
+        let pc = col(&ph, t)?;
+        let lc = col(&lh, t)?;
+        let labels: HashMap<String, String> = lrows.iter().map(|r| (id_key(&r[lid]), r[lc].clone())).collect();
+        let mut y = vec![];
+        let mut p = vec![];
+        for r in &prows {
+            let k = id_key(&r[pid]);
+            let Some(l) = labels.get(&k) else { bail!("prediction for unknown id {k}") };
+            y.push(l.clone());
+            p.push(r[pc].clone());
+        }
+        check_n(y.len())?;
+        // Binary metrics on string labels: the larger label is positive, as in the kernel.
+        if matches!(one, "auc" | "logloss" | "f1") && y.iter().any(|v| num(&norm_bool(v)).is_err()) {
+            let mut u: Vec<String> = lrows.iter().map(|r| r[lc].clone()).collect();
+            u.sort();
+            u.dedup();
+            if u.len() != 2 {
+                bail!("binary metric needs 2 classes in holdout labels, got {}", u.len());
+            }
+            let pos = u[1].clone();
+            let map = |v: &String| if *v == pos { "1".to_string() } else if num(&norm_bool(v)).is_ok() { v.clone() } else { "0".to_string() };
+            y = y.iter().map(map).collect();
+            if one == "f1" {
+                p = p.iter().map(map).collect();
+            }
+        }
+        total += score_one(one, &y, &p)?;
+    }
+    Ok(total / targets.len() as f64)
+}
+
 /// Boolean labels as numbers, like the kit's Python scorer: "True"/"False" (any case) → 1/0,
 /// so a `True`/`False` label column matches 0/1 predictions.
 pub fn norm_bool(v: &str) -> String {

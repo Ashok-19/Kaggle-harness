@@ -28,6 +28,7 @@ mod gitsync;
 mod ideas;
 mod limits;
 mod kernel;
+mod isolate;
 mod kjobs;
 mod sessions;
 mod cv;

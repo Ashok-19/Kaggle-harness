@@ -563,6 +563,17 @@ pub(crate) async fn try_colab(ws: &Ws, comp: &Comp, split: &kernel::Split, lane:
     if m.is_gpu() {
         opts.device = "cuda".into();
     }
+    // Label isolation (isolate.rs): the VM downloads the data kernel's output, never the
+    // competition (whose train file holds the holdout labels).
+    let data = if comp.scorer == crate::model::ScorerType::Holdout {
+        match crate::isolate::ensure(ws, comp, &Kaggle::new()?, split).await? {
+            crate::isolate::Data::Ready(k) => Some(k),
+            crate::isolate::Data::Building(why) => return Ok(ColabTry::NotNow(format!("label isolation: {why}"))),
+        }
+    } else {
+        None
+    };
+    opts.isolated = data.is_some();
     let code = kernel::assemble_experiment_with(comp, split, &lane.exp, Mode::Full, sol, &opts)?;
     let req = crate::colab_job::StartReq {
         slug: &ws.slug,
@@ -571,9 +582,9 @@ pub(crate) async fn try_colab(ws: &Ws, comp: &Comp, split: &kernel::Split, lane:
         machine: m.clone(),
         code: &code,
         timeout_s,
-        competition: Some(comp.competition.clone()),
+        competition: if data.is_some() { None } else { Some(comp.competition.clone()) },
         datasets: vec![],
-        kernels: vec![],
+        kernels: data.into_iter().collect(),
         allow: vec!["hk_holdout_preds.csv".into(), "submission.csv".into(), "hk_model/manifest.json".into()],
     };
     match crate::colab_job::reserve(req).await? {
@@ -620,14 +631,20 @@ pub(crate) async fn poll_colab(ws: &Ws, exp: &str, p: &Pushed, idea_id: Option<&
         }
         crate::colab_job::State::Done { exit, error, log, elapsed_s } => {
             std::fs::write(job_dir.join("log.txt"), store::tail(&log, 200_000))?;
-            let result = kernel::parse_result(&log);
-            let (ok, err) = match (&result, exit, &error) {
+            let mut result = kernel::parse_result(&log);
+            let (mut ok, mut err) = match (&result, exit, &error) {
                 (_, _, Some(e)) => (false, format!("Colab bootstrap: {e}")),
                 (Some(r), Some(0), _) if r.ok => (true, String::new()),
                 (Some(r), _, _) if !r.ok => (false, r.error.clone().unwrap_or_else(|| "score cell reported failure".into())),
                 (None, Some(0), _) => (false, "Colab job finished but printed no HK_RESULT line".into()),
                 (_, x, _) => (false, format!("Colab job exited with {x:?}")),
             };
+            if ok {
+                if let Err(e) = step::score_locally(ws, Mode::Full, &out, result.as_mut()) {
+                    ok = false;
+                    err = format!("{e:#}");
+                }
+            }
             let score = result.as_ref().and_then(|r| r.holdout_score);
             step::append_pending_pub(ws, exp, Mode::Full, &p.kref, idea_id, PendingStatus::Done, Some(ok), score, if ok { None } else { Some(store::tail(&err, 300)) })?;
             store::append_jsonl(&ws.jobs(), &JobRecord { ts: now(), exp: Some(exp.into()), kind: "full".into(), kernel_ref: p.kref.clone(), status: if ok { "Complete".into() } else { "Error".into() }, elapsed_s: Some(elapsed_s), accel: p.accel.clone() })?;
@@ -1193,6 +1210,7 @@ mod tests {
         std::fs::write(ws.split_dir().join("holdout_labels.csv"), "id,y\n1,1\n2,0\n3,1\n4,0\n5,1\n6,0\n7,1\n8,0\n").unwrap();
         let split = json!({"holdout_ids": ["1","2","3","4","5","6","7","8"], "folds": {"9": 0, "10": 1}, "seed": 1});
         store::save_json(&ws.split_dir().join("split.json"), &split).unwrap();
+        crate::isolate::mark_ready_for_tests(&ws, "u/hk-test-data");
         (ws, comp)
     }
 

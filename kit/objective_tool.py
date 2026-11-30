@@ -18,7 +18,7 @@ Commands (python objective_tool.py <cmd> ...):
 
 The plan of `verify`:
     {"evaluator": path, "comp_dir": dir|null, "workers": int|null, "score_salt": str,
-     "audit_salts": [{"id": str, "salt": str}], "smoke_gate": 1.02, "min_rel_gain": 1e-4,
+     "audit_salts": [{"id": str, "salt": str}], "smoke_gate": 1.02, "min_rel_gain": 1e-9,
      "candidates": [{"id", "task", "zip", "sha256" (expected, optional),
                      "champion": {"cost_score", "cost_smoke", "source"} | null}],
      "reference_smoke": {task: cost}}

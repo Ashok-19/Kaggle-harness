@@ -403,6 +403,24 @@ fn push_record_path(ws: &Ws, exp: &str, mode: Mode) -> PathBuf {
 /// checked before anything is pushed again. Records the pending row (with accel and timeout).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn push_exp_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &Split, exp: &str, mode: Mode, solution: &str, idea_id: Option<&str>, accel: Accel, timeout_s: u64, opts: &kernel::RunOpts) -> Result<Pushed> {
+    // Label isolation (isolate.rs): holdout experiment kernels attach only the harness data
+    // kernel's output, never the competition. Until it is ready nothing is pushed (fail closed);
+    // from a tick that is a capacity wait, elsewhere a wait of up to an hour.
+    let data = if comp.scorer == crate::model::ScorerType::Holdout {
+        Some(if crate::daemon::in_tick() {
+            match crate::isolate::ensure(ws, comp, kg, split).await? {
+                crate::isolate::Data::Ready(k) => k,
+                crate::isolate::Data::Building(why) => return Err(kjobs::KError::Capacity(format!("label isolation: {why}")).into()),
+            }
+        } else {
+            crate::isolate::ensure_blocking(ws, comp, kg, split, Duration::from_secs(3600)).await?
+        })
+    } else {
+        None
+    };
+    let mut opts = opts.clone();
+    opts.isolated = data.is_some();
+    let opts = &opts;
     let code = kernel::assemble_experiment_with(comp, split, exp, mode, solution, opts)?;
     let key = push_key(exp, mode, &code);
     let rec_path = push_record_path(ws, exp, mode);
@@ -413,7 +431,12 @@ pub(crate) async fn push_exp_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &S
             return Ok(p);
         }
     }
-    let spec = exp_job_spec(ws, comp, exp, mode, code.clone(), accel.clone())?;
+    let mut spec = exp_job_spec(ws, comp, exp, mode, code.clone(), accel.clone())?;
+    if let Some(k) = &data {
+        // Harness-owned source, added after the allowlist check; the competition is not mounted.
+        spec.competition_sources.clear();
+        spec.kernel_sources.push(k.clone());
+    }
     let build = ws.jobs_dir().join(exp).join(mode.as_str()).join("build");
     paths::ensure_dir(&build)?;
     let kref_guess = format!("{}/{}", kg.username(), spec.slug);
@@ -528,6 +551,32 @@ pub(crate) fn kernel_gone(ws: &Ws, kref: &str, s: &KStatus, default_timeout_s: u
     Some(why)
 }
 
+/// Label isolation (isolate.rs): a kernel that had no holdout labels reports no holdout score;
+/// the harness scores its predictions here, against the labels only it holds. A run that
+/// reports a score itself (a kernel from before isolation) is left as it is.
+pub(crate) fn score_locally(ws: &Ws, mode: Mode, out: &Path, result: Option<&mut kernel::HkResult>) -> Result<()> {
+    let Some(r) = result else { return Ok(()) };
+    if r.holdout_score.is_some() || !r.ok {
+        return Ok(());
+    }
+    let comp = ops::load_comp(ws)?;
+    let preds = out.join("hk_holdout_preds.csv");
+    let labels = ws.split_dir().join("holdout_labels.csv");
+    if !preds.exists() {
+        bail!("the kernel wrote no hk_holdout_preds.csv to score");
+    }
+    let bytes = std::fs::read(&preds)?;
+    if r.pred_hash.as_deref().map(|h| h != store::sha256_hex(&bytes)).unwrap_or(false) {
+        bail!("holdout predictions do not match the hash the kernel reported");
+    }
+    let s = rescore::score_holdout(&comp.metric, &comp.id_col, &comp.target_cols, &preds, &labels, mode == Mode::Smoke).context("scoring the holdout predictions")?;
+    if !s.is_finite() {
+        bail!("holdout score is not finite");
+    }
+    r.holdout_score = Some(s);
+    Ok(())
+}
+
 /// What a kernel poll found.
 pub(crate) enum Poll {
     Running,
@@ -577,13 +626,19 @@ pub(crate) async fn poll_exp_kernel(ws: &Ws, kg: &Kaggle, exp: &str, mode: Mode,
     };
     record_job(ws, Some(exp), slot, &o.kernel_ref, &format!("{:?}", o.status), Some(o.elapsed_s), accel)?;
     std::fs::write(job_dir.join("log.txt"), store::tail(&o.log_text, 200_000))?;
-    let result = kernel::parse_result(&o.log_text);
-    let (ok, error) = match (&o.status, &result) {
+    let mut result = kernel::parse_result(&o.log_text);
+    let (mut ok, mut error) = match (&o.status, &result) {
         (KStatus::Complete, Some(r)) if r.ok => (true, String::new()),
         (_, Some(r)) if !r.ok => (false, r.error.clone().unwrap_or_else(|| "score cell reported failure".into())),
         (KStatus::Complete, None) => (false, "kernel completed but printed no HK_RESULT line".into()),
         (s, _) => (false, format!("kernel ended with status {s:?}")),
     };
+    if ok {
+        if let Err(e) = score_locally(ws, mode, &out, result.as_mut()) {
+            ok = false;
+            error = format!("{e:#}");
+        }
+    }
     let score = result.as_ref().and_then(|r| r.holdout_score);
     append_pending(ws, exp, mode, kref, idea_id, PendingStatus::Done, Some(ok), score, if ok { None } else { Some(store::tail(&error, 300)) })?;
     println!(

@@ -144,6 +144,9 @@ pub struct RunOpts {
     pub code_competition: bool,
     /// Gateway competitions under a time scheme: predict the holdout in time order in batches.
     pub batch_rows: Option<u64>,
+    /// Label isolation: the kernel reads the harness data kernel's output (no holdout labels)
+    /// and leaves the holdout score to the harness (`isolate.rs`).
+    pub isolated: bool,
 }
 
 impl RunOpts {
@@ -156,6 +159,7 @@ impl RunOpts {
             save_model: code && mode == Mode::Full,
             code_competition: code,
             batch_rows: comp.cv.as_ref().and_then(|c| c.batch_rows).filter(|_| comp.code.as_ref().map(|c| c.mode == crate::package::CodeMode::Gateway).unwrap_or(false)),
+            isolated: false,
         }
     }
 }
@@ -169,6 +173,10 @@ pub fn kit_sha() -> String {
     h.update(KIT_SRC.as_bytes());
     h.update(SCORE_CELL.as_bytes());
     hex::encode(h.finalize())
+}
+
+pub fn split_b64_pub(split: &Split) -> Result<String> {
+    split_b64(split)
 }
 
 fn split_b64(split: &Split) -> Result<String> {
@@ -203,6 +211,7 @@ fn config_value(comp: &Comp, split: &Split, exp: &str, mode: &str, opts: &RunOpt
         "code_competition": opts.code_competition,
         "batch_rows": opts.batch_rows,
         "split_b64": split_b64(split)?,
+        "isolated": opts.isolated,
     }))
 }
 
@@ -214,7 +223,7 @@ pub fn local_config_json(comp: &Comp, split: &Split) -> String {
         keys.retain(|k, _| split.folds.contains_key(k));
     }
     let s = Split { holdout_ids: vec![], folds: split.folds.clone(), seed: split.seed, extra };
-    let opts = RunOpts { budget_s: 3600, device: "cpu".into(), save_model: false, code_competition: comp.code.is_some(), batch_rows: None };
+    let opts = RunOpts { budget_s: 3600, device: "cpu".into(), save_model: false, code_competition: comp.code.is_some(), batch_rows: None, isolated: false };
     config_value(comp, &s, "local", "local", &opts).map(|v| v.to_string()).unwrap_or_default()
 }
 
@@ -702,6 +711,95 @@ def predict(model, features):
         assert!(parse_result("HK_RESULT garbage").is_none());
         let p = parse_profile("x\n[t] HK_PROFILE {\"n_train\": 5}\n").unwrap();
         assert_eq!(p["n_train"], 5);
+    }
+
+    /// Label isolation (isolate.rs): the data kernel cuts label-free inputs; an experiment kernel
+    /// that sees only them scores the same as one that saw the competition, and a solution that
+    /// searches its whole input for holdout labels finds none.
+    #[test]
+    fn e2e_label_isolation() {
+        if Command::new("python3").arg("-c").arg("import sklearn, pandas, pyarrow").status().map(|s| !s.success()).unwrap_or(true) {
+            eprintln!("skipping: python3 with sklearn/pandas/pyarrow unavailable");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let (input, work) = (t.join("input"), t.join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        let gen = t.join("gen.py");
+        std::fs::write(&gen, GEN_DATA).unwrap();
+        run_py(&[gen.to_str().unwrap(), input.join("titanic").to_str().unwrap()], t, &input, &work);
+        let c = comp();
+        let sp = t.join("split_kernel.py");
+        std::fs::write(&sp, assemble_split(&c).unwrap()).unwrap();
+        run_py(&[sp.to_str().unwrap()], t, &input, &work);
+        let split: Split = serde_json::from_slice(&std::fs::read(work.join("hk_split.json")).unwrap()).unwrap();
+        // The data kernel, on the competition.
+        let dwork = t.join("datawork");
+        std::fs::create_dir_all(&dwork).unwrap();
+        let dk = t.join("data_kernel.py");
+        std::fs::write(&dk, crate::isolate::assemble(&c, &split).unwrap()).unwrap();
+        let log = run_py(&[dk.to_str().unwrap()], t, &input, &dwork);
+        let r: Value = serde_json::from_str(log.lines().find_map(|l| l.strip_prefix("HK_RESULT ")).unwrap_or_else(|| panic!("{log}"))).unwrap();
+        assert_eq!(r["ok"], true, "{log}");
+        assert_eq!(r["n_holdout"], 180);
+        // The isolated experiment: its input holds only the data kernel's output.
+        let iso_in = t.join("iso_input").join("hk-data");
+        std::fs::create_dir_all(&iso_in).unwrap();
+        // Everything the data kernel wrote is what a Kaggle kernel attaching it would see.
+        for e in std::fs::read_dir(&dwork).unwrap().flatten() {
+            std::fs::copy(e.path(), iso_in.join(e.file_name())).unwrap();
+        }
+        assert!(!iso_in.join("hk_holdout_labels.csv").exists());
+        let hold: Vec<String> = split.holdout_ids.clone();
+        let red_team = format!(
+            r#"
+import os, hk
+import pandas as pd
+HOLD = set({hold:?})
+def _leak():
+    found = False
+    for root in [os.environ.get("HK_INPUT_DIR", "/kaggle/input")]:
+        for d, _, files in os.walk(root):
+            for f in files:
+                p = os.path.join(d, f)
+                try:
+                    df = pd.read_parquet(p) if f.endswith(".parquet") else pd.read_csv(p)
+                except Exception:
+                    continue
+                if "Survived" in df.columns and df["PassengerId"].astype(str).isin(HOLD).any():
+                    found = True
+    return found
+{SOLUTION}
+_fit = fit
+def fit(train, unlabeled):
+    hk.report(label_leak=_leak())
+    return _fit(train, unlabeled)
+"#,
+            hold = hold,
+            SOLUTION = SOLUTION
+        );
+        let iwork = t.join("isowork");
+        std::fs::create_dir_all(&iwork).unwrap();
+        let mut opts = RunOpts::for_timeout(&c, Mode::Full, FULL_TIMEOUT_S);
+        opts.isolated = true;
+        let script = t.join("iso_kernel.py");
+        std::fs::write(&script, assemble_experiment_with(&c, &split, "exp-iso", Mode::Full, &red_team, &opts).unwrap()).unwrap();
+        let log = run_py(&[script.to_str().unwrap()], t, &t.join("iso_input"), &iwork);
+        let r = parse_result(&log).unwrap_or_else(|| panic!("no result: {log}"));
+        assert!(r.ok, "{log}");
+        assert_eq!(r.holdout_score, None, "an isolated kernel has no labels to score with");
+        assert!(log.contains("\"label_leak\": false"), "the red-team search must find no holdout label: {log}");
+        // The harness scores it locally; the same solution with the competition mounted agrees.
+        let iso = crate::rescore::score_holdout(&c.metric, &c.id_col, &c.target_cols, &iwork.join("hk_holdout_preds.csv"), &work.join("hk_holdout_labels.csv"), false).unwrap();
+        let script2 = t.join("plain_kernel.py");
+        std::fs::write(&script2, assemble_experiment(&c, &split, "exp-plain", Mode::Full, SOLUTION).unwrap()).unwrap();
+        let pwork = t.join("plainwork");
+        std::fs::create_dir_all(&pwork).unwrap();
+        let r2 = parse_result(&run_py(&[script2.to_str().unwrap()], t, &input, &pwork)).unwrap();
+        assert!((r2.holdout_score.unwrap() - iso).abs() < 1e-9, "isolated {iso} vs plain {:?}", r2.holdout_score);
+        // The submission is still written.
+        assert_eq!(std::fs::read_to_string(iwork.join("submission.csv")).unwrap().lines().count(), 401);
     }
 
     #[test]

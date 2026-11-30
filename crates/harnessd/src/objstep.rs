@@ -380,6 +380,51 @@ pub fn is_requeue_error(e: &anyhow::Error) -> bool {
     t.contains("supervisor is stopping") || t.contains("usage limit") || t.contains(": paused: ")
 }
 
+/// Worker rounds resumed after restarts, per experiment; past this the experiment fails as before.
+pub const MAX_RESTART_RESUMES: u32 = 2;
+
+/// The nudge a resumed session gets after a restart cut it off.
+const RESTART_NUDGE: &str = "The harness restarted while you were working; your files are as you left them. Continue the task from where you stopped and finish with experiment_submit.";
+
+/// The session id and last activity of a worker round, from its transcript (the engine writes
+/// it as the stream arrives, so it survives a kill). None when the round never started.
+pub(crate) fn transcript_session(path: &Path) -> Option<(String, chrono::DateTime<chrono::Utc>)> {
+    use std::io::BufRead;
+    let f = std::fs::File::open(path).ok()?;
+    let sid = std::io::BufReader::new(f).lines().take(50).map_while(|l| l.ok()).find_map(|l| serde_json::from_str::<Value>(&l).ok().and_then(|v| v.get("session_id").and_then(|s| s.as_str()).map(String::from)))?;
+    let t: chrono::DateTime<chrono::Utc> = std::fs::metadata(path).and_then(|m| m.modified()).ok()?.into();
+    Some((sid, t))
+}
+
+/// How to continue a worker round a restart cut off: the prompt for the next round (the
+/// session, when warm and small, is set in `meta`), or None when the resumes are used up.
+fn restart_resume(ws: &Ws, exp: &str, meta: &mut ExpMeta) -> Result<Option<String>> {
+    let round = meta.debug_rounds;
+    let tr = ws.runs_dir().join(exp).join(format!("r{round}")).join("transcript.jsonl");
+    let Some(o) = meta.obj.as_mut() else { return Ok(None) };
+    if o.restarts >= MAX_RESTART_RESUMES {
+        return Ok(None);
+    }
+    let Some(original) = o.worker_prompt.clone().filter(|p| !p.is_empty()) else { return Ok(None) };
+    o.restarts += 1;
+    match transcript_session(&tr) {
+        Some((sid, last)) => {
+            let age = (chrono::Utc::now() - last).to_std().unwrap_or_default();
+            if crate::checkpoint::should_resume(age, o.session_tokens.unwrap_or(0)) {
+                o.session = Some(sid);
+                o.session_ended = Some(last);
+                return Ok(Some(RESTART_NUDGE.into()));
+            }
+            o.session = None;
+            Ok(Some(format!("(A harness restart cut your last session off; the files you wrote are still in your folder.)\n\n{original}")))
+        }
+        None => {
+            o.session = None;
+            Ok(Some(original))
+        }
+    }
+}
+
 /// Pivots after a refutation or a block, per experiment (each resumes the warm session).
 pub const MAX_PIVOTS: u32 = 3;
 
@@ -1207,7 +1252,18 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                 return Ok(None);
             }
             "worker" => {
-                // No live task: the round was cut off by a restart.
+                // No live task: the round was cut off by a restart. Resume it in this experiment
+                // (the session if it is still warm, else a fresh start on the same prompt)
+                // instead of failing the experiment and requeueing the idea (research item 1:
+                // 18% of gq's rows were restart failures).
+                if let Some(prompt) = restart_resume(ws, exp, &mut meta)? {
+                    if let Some(o) = meta.obj.as_mut() {
+                        o.worker_prompt = Some(prompt);
+                    }
+                    mark_stage(ws, &mut meta, "worker_pending")?;
+                    ops::event(ws, "worker_restart_resumed", json!({"exp": exp, "session": meta.obj.as_ref().and_then(|o| o.session.clone())}))?;
+                    continue;
+                }
                 let row = step::base_row_pub(&meta, ExpStatus::WorkerFailed, Some("interrupted by a harness restart during the worker phase".into()));
                 mark_stage(ws, &mut meta, "failed")?;
                 let c = commit(ws, comp, row, &meta, None)?;
@@ -1821,6 +1877,23 @@ mod tests {
     use super::*;
     use crate::objective::tests::{obj_cfg, ws_with};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_restart_resumes_the_round_instead_of_failing_it() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, _comp) = ws_with(d.path());
+        let mut meta = ExpMeta { exp: "e0007".into(), obj: Some(ObjMeta { stage: "worker".into(), worker_prompt: Some("TASK".into()), ..Default::default() }), ..Default::default() };
+        // Never started: the same prompt again, no session.
+        assert_eq!(restart_resume(&ws, "e0007", &mut meta).unwrap().as_deref(), Some("TASK"));
+        // Started: the transcript names the session; warm, so it is resumed with the nudge.
+        let tr = ws.runs_dir().join("e0007").join("r0");
+        std::fs::create_dir_all(&tr).unwrap();
+        std::fs::write(tr.join("transcript.jsonl"), "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"S1\"}\n").unwrap();
+        assert_eq!(restart_resume(&ws, "e0007", &mut meta).unwrap().as_deref(), Some(RESTART_NUDGE));
+        assert_eq!(meta.obj.as_ref().unwrap().session.as_deref(), Some("S1"));
+        // Resumes are bounded: past the cap the experiment fails as before.
+        assert!(restart_resume(&ws, "e0007", &mut meta).unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn an_interrupted_push_is_adopted_not_repeated() {

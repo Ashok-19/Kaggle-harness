@@ -208,7 +208,9 @@ pub struct ObjectiveCfg {
     /// Hidden audit salts per improving candidate (drawn fresh each time, >= 8).
     #[serde(default = "eight")]
     pub audit_salts: u32,
-    /// Worst-salt cost must beat the champion by more than this, relative.
+    /// Worst-salt cost must beat the champion by more than this, relative. Scores are exact and
+    /// deterministic, so any real gain is LB progress: the default only absorbs float rounding,
+    /// and the salt-spread rule (`accept_task`) guards salt-dependent tasks.
     #[serde(default = "min_rel_default")]
     pub min_rel_gain: f64,
     /// Shard kernels per audit (the audit salts split across them; 0 = audit inside the verify
@@ -247,7 +249,7 @@ fn audit_shards_default() -> u32 {
     2
 }
 fn min_rel_default() -> f64 {
-    1e-4
+    1e-9
 }
 fn smoke_gate_default() -> f64 {
     1.02
@@ -925,6 +927,9 @@ pub struct ObjMeta {
     /// Pivots after a refutation or a block in this experiment (persistence, docs/persistence.md).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub pivots: u32,
+    /// Worker rounds resumed after a harness restart cut them off (at most `MAX_RESTART_RESUMES`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub restarts: u32,
     /// Audit salts split across shard kernels, per task (docs/speed-2.md).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub audits: std::collections::BTreeMap<String, AuditRun>,

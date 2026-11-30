@@ -275,25 +275,38 @@ def _run(sol, res):
     code = bool(cfg.get("code_competition"))
     idc, targets, seed = cfg["id_col"], cfg["target_cols"], int(cfg["seed"])
 
-    d = _find_dir(root, cfg["train_file"], cfg["test_file"])
-    train = _read(os.path.join(d, cfg["train_file"]))
-    test = _read(os.path.join(d, cfg["test_file"]))
-
-    ids = train[idc].astype(str)
-    hmask = ids.isin(_HOLDOUT).to_numpy()
-    dmask = ids.isin(_DROPPED).to_numpy() & ~hmask
-    res["n_dropped_gap"] = int(dmask.sum())
-    fit_df = train[~hmask & ~dmask].reset_index(drop=True)
-    hold = train[hmask].reset_index(drop=True)
+    isolated = bool(cfg.get("isolated"))
+    if isolated:
+        # Label isolation: only the harness data kernel's output is attached (fit side,
+        # holdout features without targets, test). No holdout label is on this machine; the
+        # harness scores the holdout predictions locally.
+        d = _find_dir(root, "hk_data_fit.parquet", "hk_data_holdout_x.parquet")
+        with open(os.path.join(d, "hk_data_meta.json")) as f:
+            dmeta = json.load(f)
+        fit_df = pd.read_parquet(os.path.join(d, "hk_data_fit.parquet"))
+        hold = pd.read_parquet(os.path.join(d, "hk_data_holdout_x.parquet"))
+        test = pd.read_parquet(os.path.join(d, "hk_data_test.parquet"))
+        res["n_dropped_gap"] = int(dmeta.get("n_dropped", 0))
+        classes = dmeta.get("classes") if cfg["task"] != "regression" else None
+    else:
+        d = _find_dir(root, cfg["train_file"], cfg["test_file"])
+        train = _read(os.path.join(d, cfg["train_file"]))
+        test = _read(os.path.join(d, cfg["test_file"]))
+        ids = train[idc].astype(str)
+        hmask = ids.isin(_HOLDOUT).to_numpy()
+        dmask = ids.isin(_DROPPED).to_numpy() & ~hmask
+        res["n_dropped_gap"] = int(dmask.sum())
+        fit_df = train[~hmask & ~dmask].reset_index(drop=True)
+        hold = train[hmask].reset_index(drop=True)
+        classes = sorted(np.unique(train[targets[0]].to_numpy()).tolist()) if cfg["task"] != "regression" else None
     if len(hold) == 0:
         raise ValueError("no holdout rows found in train; split does not match data")
-    classes = sorted(np.unique(train[targets[0]].to_numpy()).tolist()) if cfg["task"] != "regression" else None
     if smoke:
         fit_df = fit_df.sample(n=min(int(cfg["smoke_rows"]), len(fit_df)), random_state=seed).reset_index(drop=True)
         hold = hold.sample(n=min(300, len(hold)), random_state=seed).reset_index(drop=True)
         test = test.sample(n=min(200, len(test)), random_state=seed).reset_index(drop=True)
 
-    x_hold = hold.drop(columns=targets)
+    x_hold = hold.drop(columns=[c for c in targets if c in hold.columns])
     x_test = test.drop(columns=[c for c in targets if c in test.columns])
     # Code competitions: the hidden test isn't there at fit time, so fit() sees only the
     # holdout's unlabeled features; anything that uses test rows belongs in predict().
@@ -318,10 +331,12 @@ def _run(sol, res):
     if cfg.get("save_model") and not smoke:
         _save_model(sol, model, work, res)
 
-    y = hold[targets[0]].to_numpy() if len(targets) == 1 else hold[targets].to_numpy()
-    s = _metric(cfg["metric"], y, p_hold, classes)
-    if not np.isfinite(s):
-        raise ValueError("holdout score is not finite")
+    s = None
+    if not isolated:
+        y = hold[targets[0]].to_numpy() if len(targets) == 1 else hold[targets].to_numpy()
+        s = _metric(cfg["metric"], y, p_hold, classes)
+        if not np.isfinite(s):
+            raise ValueError("holdout score is not finite")
 
     cols = [str(c) for c in classes] if multi_proba else list(targets)
     out = os.path.join(work, "hk_holdout_preds.csv")
@@ -333,7 +348,7 @@ def _run(sol, res):
     res["n_test"] = int(len(test))
 
     if not smoke:
-        sample = pd.read_csv(os.path.join(d, cfg["sample_submission"]))
+        sample = pd.read_csv(os.path.join(d, os.path.basename(cfg["sample_submission"]) if isolated else cfg["sample_submission"]))
         sid = idc if idc in sample.columns else sample.columns[0]
         pcols = [c for c in sample.columns if c != sid]
         if len(pcols) != (1 if np.ndim(p_test) == 1 else p_test.shape[1]):
