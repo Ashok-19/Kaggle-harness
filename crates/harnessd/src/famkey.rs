@@ -10,7 +10,7 @@
 //!   refuses new ideas for it unless the idea cites one of its experiments;
 //! - `pick_next` orders strategist ideas by fewest informative runs on their key, then priority.
 
-use crate::model::{Comp, ExpStatus, LedgerRow, ScorerType};
+use crate::model::{Comp, LedgerRow, ScorerType};
 use crate::paths::Ws;
 use std::collections::{BTreeMap, HashSet};
 
