@@ -524,6 +524,9 @@ pub(crate) async fn try_colab(ws: &Ws, comp: &Comp, split: &kernel::Split, lane:
     if !cfg.enabled {
         return Ok(ColabTry::NotNow("the Colab lane is off".into()));
     }
+    if comp.scorer == crate::model::ScorerType::Adapter {
+        return Ok(ColabTry::NotNow("the Colab lane does not run adapter competitions yet".into()));
+    }
     if lane.colab_runs >= 1 {
         return Ok(ColabTry::NotNow("this experiment already had its Colab run".into()));
     }

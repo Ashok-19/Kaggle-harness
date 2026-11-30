@@ -1135,6 +1135,14 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     if !ws.split_dir().join("split.json").exists() && comp.scorer == ScorerType::Holdout {
         step::split(ws).await?;
     }
+    // Adapter competitions split only once you approved the adapter (it defines the units).
+    if !ws.split_dir().join("split.json").exists() && comp.scorer == ScorerType::Adapter {
+        if comp.adapter.is_none() {
+            println!("waiting for the adapter (`hk adapter draft {}`, then approve its gate)", ws.slug);
+            return Ok(1800);
+        }
+        step::split(ws).await?;
+    }
     // Anything still pending or Running at the start of a tick was interrupted.
     reconcile(ws).await?;
     apply_due_plan_diffs(ws)?;

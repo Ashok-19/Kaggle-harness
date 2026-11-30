@@ -1,6 +1,6 @@
 # Adaptive validation: any competition type, one set of rules
 
-Status: reviewed (Opus critique, 30 Nov 2026). The revisions below supersede the first draft where they differ. Step 0 is built (0.1.16).
+Status: reviewed (Opus critique, 30 Nov 2026). The revisions below supersede the first draft where they differ. Step 0 is built (0.1.16). Steps 1-3 are built in 0.1.19: `adapter.rs`, `kit/adapter_*.py`, `hk adapter enable|draft|selftest|gate|show`. Steps 4-6 are partly built: unit-score acceptance with grouped bootstrap and the 30-group guard is in `accept::paired_bootstrap_units`; the comparison-count bar, the finals vault and the LB interval check are not built yet.
 
 ## Problem
 

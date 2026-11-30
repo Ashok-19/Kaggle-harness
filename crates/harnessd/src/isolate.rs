@@ -91,13 +91,15 @@ pub async fn ensure(ws: &Ws, comp: &crate::model::Comp, kg: &Kaggle, split: &cra
             let out = ws.split_dir().join("data_kernel_out");
             let _ = std::fs::remove_dir_all(&out);
             crate::paths::ensure_dir(&out)?;
-            let jo = kg.collect(&rec.kref, &out, DATA_TIMEOUT, &["hk_data_meta.json"]).await?;
-            let res = crate::kernel::parse_result(&jo.log_text);
-            let meta: Option<serde_json::Value> = store::load_json(&out.join("hk_data_meta.json")).ok();
+            let marker = if comp.scorer == crate::model::ScorerType::Adapter { "hk_adapter_data.json" } else { "hk_data_meta.json" };
+            let jo = kg.collect(&rec.kref, &out, DATA_TIMEOUT, &[marker]).await?;
+            // The data job's result is not an experiment's (no exp; mode "data"): read it as JSON.
+            let res = data_result(&jo.log_text);
+            let meta: Option<serde_json::Value> = store::load_json(&out.join(marker)).ok();
             let n = meta.as_ref().and_then(|m| m["n_holdout"].as_u64());
-            let ok = s == KStatus::Complete && res.as_ref().map(|r| r.ok).unwrap_or(false) && n == Some(split.holdout_ids.len() as u64);
+            let ok = s == KStatus::Complete && res.as_ref().and_then(|r| r["ok"].as_bool()).unwrap_or(false) && n == Some(split.holdout_ids.len() as u64);
             if !ok {
-                let why = res.and_then(|r| r.error).unwrap_or_else(|| format!("status {s:?}, holdout rows {n:?} of {}", split.holdout_ids.len()));
+                let why = res.as_ref().and_then(|r| r["error"].as_str().map(String::from)).unwrap_or_else(|| format!("status {s:?}, holdout rows {n:?} of {}", split.holdout_ids.len()));
                 return fail(ws, &mut rec, store::tail(&why, 400));
             }
             rec.status = "ready".into();
@@ -110,7 +112,12 @@ pub async fn ensure(ws: &Ws, comp: &crate::model::Comp, kg: &Kaggle, split: &cra
         _ => {}
     }
     // Push (first build, a new split epoch, or a retry after a failure).
-    let code = assemble(comp, split)?;
+    let code = if comp.scorer == crate::model::ScorerType::Adapter {
+        let src = crate::adapter::pinned(ws, comp)?;
+        crate::adapter::assemble_job(comp, &src, "data", serde_json::json!({"split_b64": crate::kernel::split_b64_pub(split)?}), None)?
+    } else {
+        assemble(comp, split)?
+    };
     let slug = crate::objective::kernel_slug(ws, &format!("data-{}", &sha[..8]));
     let spec = JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: vec![], accel: Accel::Cpu, internet: false, docker_image: None };
     let dir = ws.split_dir().join("data_kernel_push");
@@ -124,6 +131,11 @@ pub async fn ensure(ws: &Ws, comp: &crate::model::Comp, kg: &Kaggle, split: &cra
     save(ws, &rec)?;
     println!("label isolation: data kernel {k} pushed");
     Ok(Data::Building(format!("data kernel {k} pushed")))
+}
+
+/// The last `HK_RESULT {json}` line of a data job's log, as JSON. Pure.
+pub fn data_result(log: &str) -> Option<serde_json::Value> {
+    log.lines().rev().find_map(|l| l.strip_prefix("HK_RESULT ")).and_then(|j| serde_json::from_str(j).ok())
 }
 
 fn fail(ws: &Ws, rec: &mut DataKernel, why: String) -> Result<Data> {
@@ -175,4 +187,15 @@ pub async fn ensure_blocking(ws: &Ws, comp: &crate::model::Comp, kg: &Kaggle, sp
 pub fn mark_ready_for_tests(ws: &Ws, kref: &str) {
     let split = crate::step::load_split(ws).unwrap();
     save(ws, &DataKernel { kref: kref.into(), split_sha: split_sha(&split), status: "ready".into(), ..Default::default() }).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn data_job_results_parse_without_an_experiment_id() {
+        let log = "x\nHK_RESULT {\"ok\": true, \"mode\": \"data\", \"n_holdout\": 180}\n";
+        assert!(crate::kernel::parse_result(log).is_none(), "the typed experiment result can't read it");
+        assert_eq!(super::data_result(log).unwrap()["n_holdout"], 180);
+        assert_eq!(super::data_result("HK_RESULT {\"ok\": false, \"mode\": \"adapter_data\", \"error\": \"boom\"}").unwrap()["error"], "boom");
+    }
 }

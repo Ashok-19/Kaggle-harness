@@ -92,6 +92,9 @@ pub async fn split(ws: &Ws) -> Result<()> {
     let kg = Kaggle::new()?;
     // Entry check first: a competition we have not joined can't be submitted to.
     ops::entry_check(ws, &comp, &kg).await?;
+    if comp.scorer == ScorerType::Adapter {
+        return split_adapter(ws, &comp, &kg).await;
+    }
     let code = kernel::assemble_split(&comp)?;
     let spec = job_spec(ws, &comp, "split", code)?;
     let job_dir = ws.jobs_dir().join("split");
@@ -143,6 +146,48 @@ pub async fn split(ws: &Ws) -> Result<()> {
         split.folds.len(),
         &sha[..12]
     );
+    Ok(())
+}
+
+/// The split of an adapter competition: the pinned adapter's units and keys, a grouped holdout
+/// with no dedup key across the line, and the holdout labels (harness-only).
+async fn split_adapter(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<()> {
+    let src = crate::adapter::pinned(ws, comp)?;
+    let code = crate::adapter::assemble_job(comp, &src, "split", json!({}), None)?;
+    let spec = job_spec(ws, comp, "split", code)?;
+    let job_dir = ws.jobs_dir().join("split");
+    let (build, out) = (job_dir.join("build"), job_dir.join("out"));
+    let _ = std::fs::remove_dir_all(&out);
+    paths::ensure_dir(&build)?;
+    paths::ensure_dir(&out)?;
+    let allow = ["hk_split.json", "hk_holdout_labels.json"];
+    println!("pushing adapter split kernel {} ...", spec.slug);
+    let o = kg.run(&spec, &build, &out, SMOKE_TIMEOUT, &allow).await?;
+    record_job(ws, None, "split", &o.kernel_ref, &format!("{:?}", o.status), Some(o.elapsed_s), &Accel::Cpu)?;
+    std::fs::write(ws.raw_dir().join("split.log"), store::tail(&o.log_text, 200_000))?;
+    let res = kernel::parse_result(&o.log_text);
+    if o.status != KStatus::Complete || allow.iter().any(|f| !out.join(f).exists()) {
+        bail!("adapter split kernel ended {:?}: {}", o.status, res.and_then(|r| r.error).unwrap_or_else(|| o.log_tail.clone()));
+    }
+    let split_bytes = std::fs::read(out.join("hk_split.json"))?;
+    let split: Split = serde_json::from_slice(&split_bytes).context("parse hk_split.json")?;
+    let sd = ws.split_dir();
+    paths::ensure_dir(&sd)?;
+    std::fs::write(sd.join("split.json"), &split_bytes)?;
+    std::fs::copy(out.join("hk_holdout_labels.json"), sd.join("holdout_labels.json"))?;
+    let sha = store::sha256_hex(&split_bytes);
+    let mut ep = crate::cv::load_epoch(ws)?;
+    ep.split_sha = Some(sha.clone());
+    ep.started.get_or_insert_with(now);
+    crate::cv::save_epoch(ws, &ep)?;
+    crate::context::update_state(ws, |st| {
+        st.split_sha = Some(sha.clone());
+        if st.phase == "onboard" {
+            st.phase = "explore".into();
+        }
+    })?;
+    ops::event(ws, "split_done", json!({"sha": sha, "holdout": split.holdout_ids.len(), "folds_rows": split.folds.len(), "adapter": true, "epoch": ep.epoch}))?;
+    println!("adapter split installed: {} holdout units, {} fit units, sha {}", split.holdout_ids.len(), split.folds.values().filter(|v| **v >= 0).count(), &sha[..12]);
     Ok(())
 }
 
@@ -406,7 +451,7 @@ pub(crate) async fn push_exp_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &S
     // Label isolation (isolate.rs): holdout experiment kernels attach only the harness data
     // kernel's output, never the competition. Until it is ready nothing is pushed (fail closed);
     // from a tick that is a capacity wait, elsewhere a wait of up to an hour.
-    let data = if comp.scorer == crate::model::ScorerType::Holdout {
+    let data = if matches!(comp.scorer, crate::model::ScorerType::Holdout | crate::model::ScorerType::Adapter) {
         Some(if crate::daemon::in_tick() {
             match crate::isolate::ensure(ws, comp, kg, split).await? {
                 crate::isolate::Data::Ready(k) => k,
@@ -421,7 +466,12 @@ pub(crate) async fn push_exp_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &S
     let mut opts = opts.clone();
     opts.isolated = data.is_some();
     let opts = &opts;
-    let code = kernel::assemble_experiment_with(comp, split, exp, mode, solution, opts)?;
+    let code = if comp.scorer == crate::model::ScorerType::Adapter {
+        let src = crate::adapter::pinned(ws, comp)?;
+        crate::adapter::assemble_job(comp, &src, "experiment", json!({"exp": exp, "mode": mode.as_str(), "kit_sha": kernel::kit_sha(), "time_budget_s": opts.budget_s}), Some(solution))?
+    } else {
+        kernel::assemble_experiment_with(comp, split, exp, mode, solution, opts)?
+    };
     let key = push_key(exp, mode, &code);
     let rec_path = push_record_path(ws, exp, mode);
     if let Ok(p) = store::load_json::<Pushed>(&rec_path) {
@@ -568,6 +618,15 @@ pub(crate) fn score_locally(ws: &Ws, mode: Mode, out: &Path, result: Option<&mut
     let bytes = std::fs::read(&preds)?;
     if r.pred_hash.as_deref().map(|h| h != store::sha256_hex(&bytes)).unwrap_or(false) {
         bail!("holdout predictions do not match the hash the kernel reported");
+    }
+    if comp.scorer == ScorerType::Adapter {
+        // The pinned adapter's metric, run by the harness (never next to worker code).
+        let (s, units) = crate::adapter::score_preds(ws, &comp, &preds)?;
+        if let Some(u) = units {
+            store::save_json(&out.join("hk_unit_scores.json"), &u)?;
+        }
+        r.holdout_score = Some(s);
+        return Ok(());
     }
     let s = rescore::score_holdout(&comp.metric, &comp.id_col, &comp.target_cols, &preds, &labels, mode == Mode::Smoke).context("scoring the holdout predictions")?;
     if !s.is_finite() {
@@ -1275,6 +1334,15 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
                             detail: format!("bootstrap unavailable ({e}); not promoted"),
                         }
                     }
+                }
+            }
+            ScorerType::Adapter => {
+                let load = |e: &str| store::load_json::<std::collections::BTreeMap<String, f64>>(&ws.jobs_dir().join(e).join("full").join("out").join("hk_unit_scores.json")).ok();
+                let groups: Option<std::collections::HashMap<String, String>> = load_split(ws).ok().and_then(|s| s.extra.get("holdout_groups").and_then(|g| serde_json::from_value(g.clone()).ok()));
+                match (load(&meta.exp), load(&c.exp)) {
+                    (Some(cu), Some(hu)) => accept::paired_bootstrap_units(&cu, &hu, groups.as_ref(), comp.direction, context::MIN_EFFECT, min_p, accept::BOOTSTRAP_B, comp.seed).unwrap_or_else(|e| accept::Acceptance { accept: false, gain: comp.direction.gain(holdout, c.holdout), p_better: f64::NAN, ci_low: f64::NAN, ci_high: f64::NAN, detail: format!("unit bootstrap unavailable ({e}); not promoted") }),
+                    // A non-decomposable adapter metric: a relative gain, never a coin flip.
+                    _ => accept::deterministic(holdout, c.holdout, comp.direction, MIN_REL_EFFECT),
                 }
             }
             _ => accept::deterministic(holdout, c.holdout, comp.direction, MIN_REL_EFFECT),

@@ -375,6 +375,83 @@ def baseline_preds(lab, uids): return ["gpt" for _ in uids]
     }
 
     #[test]
+    fn adapter_pipeline_end_to_end_without_labels_in_the_experiment() {
+        if std::process::Command::new("python3").arg("-c").arg("import pandas, numpy").status().map(|s| !s.success()).unwrap_or(true) {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let comp_in = d.path().join("comp_input").join("ntl");
+        std::fs::create_dir_all(&comp_in).unwrap();
+        let models = ["gpt", "claude", "llama", "gemini"];
+        let mut train = String::from("id,prompt,text,model\n");
+        for i in 0..400 {
+            let m = models[(i * 7 + i / 3) % 4];
+            train.push_str(&format!("{i},p{},{} writes about {},{m}\n", i % 40, m, i % 13));
+        }
+        std::fs::write(comp_in.join("train.csv"), train).unwrap();
+        std::fs::write(comp_in.join("test.csv"), "id,prompt,text\n9001,q1,gpt writes about 1\n9002,q2,claude writes about 2\n").unwrap();
+        let comp = Comp { competition: "ntl".into(), slug: "ntl".into(), holdout_frac: 0.25, n_folds: 4, seed: 7, ..Default::default() };
+        let py = |script: &str, input: &std::path::Path, work: &std::path::Path| -> String {
+            let f = d.path().join(format!("{}.py", uuid::Uuid::new_v4()));
+            std::fs::write(&f, script).unwrap();
+            std::fs::create_dir_all(work).unwrap();
+            let o = std::process::Command::new("python3").arg(&f).env("HK_INPUT_DIR", input).env("HK_WORK_DIR", work).output().unwrap();
+            format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+        };
+        let result = |log: &str| -> Value { serde_json::from_str(log.lines().rev().find_map(|l| l.strip_prefix("HK_RESULT ")).unwrap_or_else(|| panic!("{log}"))).unwrap() };
+        // Split: grouped by prompt, labels kept for the harness.
+        let sw = d.path().join("split_out");
+        let r = result(&py(&assemble_job(&comp, TOY, "split", json!({}), None).unwrap(), &d.path().join("comp_input"), &sw));
+        assert_eq!(r["ok"], true, "{r}");
+        let split: crate::kernel::Split = serde_json::from_slice(&std::fs::read(sw.join("hk_split.json")).unwrap()).unwrap();
+        assert_eq!(r["n_holdout_groups"], 10, "a quarter of 40 prompts");
+        let hold: std::collections::HashSet<String> = split.holdout_ids.iter().cloned().collect();
+        assert!(split.folds.keys().all(|k| !hold.contains(k)));
+        // Dedup: texts repeat across prompts ("gpt writes about 1"), so fit units sharing one with the holdout are dropped.
+        assert!(r["n_dropped_dedup"].as_u64().unwrap() > 0);
+        // Data kernel: label-free inputs.
+        let dw = d.path().join("data_input").join("hk-data");
+        let r = result(&py(&assemble_job(&comp, TOY, "data", json!({"split_b64": crate::kernel::split_b64_pub(&split).unwrap()}), None).unwrap(), &d.path().join("comp_input"), &dw));
+        assert_eq!(r["ok"], true, "{r}");
+        // Experiment: only the data output is mounted; a red-team solution looks for labels.
+        let sol = r#"
+import os
+from collections import Counter
+def fit(train, unlabeled):
+    leak = False
+    for dd, _, files in os.walk(os.environ["HK_INPUT_DIR"]):
+        for f in files:
+            t = open(os.path.join(dd, f), errors="ignore").read()
+            if "holdout" in f and "model" in t.splitlines()[0]:
+                leak = True
+    print("LEAK", leak)
+    return {w.split()[0]: w.split()[0] for w in train["text"]}
+def predict(m, x):
+    return [t.split()[0] for t in x["text"]]
+"#;
+        let ew = d.path().join("exp_out");
+        let log = py(&assemble_job(&comp, TOY, "experiment", json!({"exp": "e0001", "mode": "full"}), Some(sol)).unwrap(), &d.path().join("data_input"), &ew);
+        let r = result(&log);
+        assert_eq!(r["ok"], true, "{log}");
+        assert!(log.contains("LEAK False"), "{log}");
+        assert!(r["holdout_score"].is_null(), "the kernel cannot score");
+        assert!(ew.join("submission.csv").exists());
+        // The harness's metric step.
+        let ms = d.path().join("metric.py");
+        std::fs::write(&ms, format!("ADAPTER_SRC = {}\n{}", serde_json::to_string(TOY).unwrap(), METRIC)).unwrap();
+        let o = std::process::Command::new("python3").arg(&ms).arg(sw.join("hk_holdout_labels.json")).arg(ew.join("hk_holdout_preds.csv")).output().unwrap();
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&o.stderr)));
+        assert_eq!(v["score"], 1.0, "the text names its model: a perfect solution");
+        let units: std::collections::BTreeMap<String, f64> = serde_json::from_value(v["units"].clone()).unwrap();
+        assert_eq!(units.len(), split.holdout_ids.len());
+        // Acceptance on unit scores against a constant champion, grouped by prompt.
+        let champ: std::collections::BTreeMap<String, f64> = units.keys().map(|k| (k.clone(), 0.25)).collect();
+        let groups: std::collections::HashMap<String, String> = serde_json::from_value(split.extra["holdout_groups"].clone()).unwrap();
+        let a = crate::accept::paired_bootstrap_units(&units, &champ, Some(&groups), crate::model::Direction::Max, 0.0, 0.8, 500, 1).unwrap();
+        assert!(a.accept && a.detail.contains("10 groups") && a.detail.contains("raised"), "{}", a.detail);
+    }
+
+    #[test]
     fn constants_are_read_from_top_level_lines_only() {
         let src = "NAME = \"mrr@25\"  # metric\nDIRECTION = 'max'\nHAS_LABELS = False\ndef f():\n    NAME = 'inner'\n";
         assert_eq!(py_const(src, "NAME").as_deref(), Some("mrr@25"));

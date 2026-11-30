@@ -704,6 +704,9 @@ enum AdapterCmd {
     Gate { slug: String },
     /// Show the adapter's state: sha, pin, last self-test.
     Show { slug: String },
+    /// Put a competition on the adapter path (before its first split; tabular competitions
+    /// keep the built-in path).
+    Enable { slug: String },
 }
 
 #[derive(Subcommand)]
@@ -1809,6 +1812,17 @@ async fn adapter_cmd(cmd: AdapterCmd) -> Result<()> {
             let ws = paths::Ws::open(&slug)?;
             let comp = ops::load_comp(&ws)?;
             println!("adapter gate {} opened", adapter::open_gate(&ws, &comp)?);
+        }
+        AdapterCmd::Enable { slug } => {
+            let ws = paths::Ws::open(&slug)?;
+            let mut comp = ops::load_comp(&ws)?;
+            if ws.split_dir().join("split.json").exists() && comp.scorer != model::ScorerType::Adapter {
+                anyhow::bail!("{slug} already has a tabular split; switching to an adapter needs a new competition workspace");
+            }
+            comp.scorer = model::ScorerType::Adapter;
+            store::save_json(&ws.comp_json(), &comp)?;
+            ops::event(&ws, "adapter_enabled", serde_json::json!({}))?;
+            println!("{slug} now uses an adapter: draft it with `hk adapter draft {slug}`; experiments wait until you approve it");
         }
         AdapterCmd::Show { slug } => {
             let ws = paths::Ws::open(&slug)?;

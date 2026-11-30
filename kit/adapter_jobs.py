@@ -28,10 +28,45 @@ WORK = os.environ.get("HK_WORK_DIR", "/kaggle/working")
 DATA_MARKER = "hk_adapter_data.json"
 
 
+_HK_DEFAULTS = r'''
+import json as _j
+def save_labels(lab, path):
+    with open(path, "w") as f:
+        _j.dump(lab, f)
+def load_labels(path):
+    with open(path) as f:
+        return _j.load(f)
+def save_preds(preds, uids, path):
+    import csv
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["uid", "pred"])
+        for u, p in zip(uids, preds):
+            w.writerow([str(u), _j.dumps(p, default=str)])
+def load_preds(path):
+    import csv
+    with open(path, newline="") as f:
+        rows = list(csv.reader(f))[1:]
+    return [r[0] for r in rows], [_j.loads(r[1]) for r in rows]
+def aggregate(scores):
+    return float(sum(scores) / max(1, len(scores)))
+'''
+
+
+def _with_defaults(ad):
+    import types as _t
+    base = _t.ModuleType("_hk_defaults")
+    exec(_HK_DEFAULTS, base.__dict__)
+    for name in ("save_labels", "load_labels", "save_preds", "load_preds", "aggregate"):
+        if not hasattr(ad, name):
+            setattr(ad, name, getattr(base, name))
+    return ad
+
+
 def load_adapter():
     ad = types.ModuleType("adapter")
     exec(compile(ADAPTER_SRC, "adapter.py", "exec"), ad.__dict__)  # noqa: F821
-    return ad
+    return _with_defaults(ad)
 
 
 def comp_root():
@@ -92,7 +127,11 @@ def run_split(ad):
     lab = ad.labels(root, hold)
     ad.save_labels(lab, os.path.join(WORK, "hk_holdout_labels.json"))
     with open(os.path.join(WORK, "hk_split.json"), "w") as f:
-        json.dump({"holdout_ids": hold, "folds": {k: int(v) for k, v in folds.items()}, "seed": int(CFG.get("seed", 42)), "adapter": True}, f)
+        hg = {}
+        if "group" in u.columns:
+            g = u.assign(uid=u["uid"].astype(str)).set_index("uid")["group"]
+            hg = {h: str(g.get(h)) for h in hold if g.get(h) is not None}
+        json.dump({"holdout_ids": hold, "folds": {k: int(v) for k, v in folds.items()}, "seed": int(CFG.get("seed", 42)), "adapter": True, "holdout_groups": hg}, f)
     tu = ad.test_units(root)
     stats.update({"n_units": int(len(u)), "n_holdout": len(hold), "n_test": None if tu is None else int(len(tu))})
     return dict(ok=True, mode="adapter_split", **stats)

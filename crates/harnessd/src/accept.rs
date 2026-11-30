@@ -203,6 +203,65 @@ fn resample(rng: &mut Rng, n: usize, blocks: Option<&[Vec<usize>]>, idx: &mut Ve
     }
 }
 
+/// Acceptance on per-unit scores (adapter competitions): the mean unit score over the units
+/// both runs scored, paired, bootstrapped by group (`groups`: uid -> group; units without one are
+/// their own group). With fewer than 30 groups the bar rises to P(better) >= 0.95, since a
+/// bootstrap over few groups is optimistic. Pure.
+#[allow(clippy::too_many_arguments)]
+pub fn paired_bootstrap_units(
+    cand: &std::collections::BTreeMap<String, f64>,
+    champ: &std::collections::BTreeMap<String, f64>,
+    groups: Option<&HashMap<String, String>>,
+    direction: Direction,
+    min_effect: f64,
+    min_p: f64,
+    b: usize,
+    seed: u64,
+) -> Result<Acceptance> {
+    let ids: Vec<String> = cand.keys().filter(|k| champ.contains_key(*k)).cloned().collect();
+    if ids.len() < 2 {
+        bail!("only {} unit(s) scored by both runs", ids.len());
+    }
+    let sign = if direction == Direction::Max { 1.0 } else { -1.0 };
+    let d: Vec<f64> = ids.iter().map(|k| sign * (cand[k] - champ[k])).collect();
+    let empty = HashMap::new();
+    let blocks = block_index(&ids, groups.unwrap_or(&empty));
+    let (sums, counts): (Vec<f64>, Vec<f64>) = blocks.iter().map(|bl| (bl.iter().map(|&i| d[i]).sum::<f64>(), bl.len() as f64)).unzip();
+    let total_n: f64 = counts.iter().sum();
+    let gain = d.iter().sum::<f64>() / total_n;
+    let few = blocks.len() < 30;
+    let need = if few { min_p.max(0.95) } else { min_p };
+    let mut rng = Rng(seed ^ 0xA11CE);
+    let mut draws = Vec::with_capacity(b);
+    for _ in 0..b {
+        let (mut s, mut n) = (0.0, 0.0);
+        for _ in 0..blocks.len() {
+            let j = rng.below(blocks.len());
+            s += sums[j];
+            n += counts[j];
+        }
+        draws.push(if n > 0.0 { s / n } else { 0.0 });
+    }
+    draws.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p_better = draws.iter().filter(|x| **x > 0.0).count() as f64 / b as f64;
+    let ci = |q: f64| draws[((q * (b - 1) as f64).round() as usize).min(b - 1)];
+    let accept = gain > min_effect && p_better >= need;
+    Ok(Acceptance {
+        accept,
+        gain,
+        p_better,
+        ci_low: ci(0.025),
+        ci_high: ci(0.975),
+        detail: format!(
+            "unit scores: gain {gain:+.6} over {} units in {} groups, P(better) {p_better:.3} (need >= {need:.2}{}){}",
+            ids.len(),
+            blocks.len(),
+            if few { ", raised: fewer than 30 groups" } else { "" },
+            if accept { ": accept" } else { ": reject" }
+        ),
+    })
+}
+
 /// Group row indices by block key (rows without a key are their own block). Pure.
 pub fn block_index(ids: &[String], blocks: &HashMap<String, String>) -> Vec<Vec<usize>> {
     let mut order: Vec<String> = vec![];
