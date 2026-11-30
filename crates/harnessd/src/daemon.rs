@@ -416,7 +416,7 @@ async fn run_role(ws: &Ws, comp: &Comp, role: &str, exp: &str, prompt: String) -
         resume: None,
         run_dir,
         // The adapter author waits on Kaggle probe and self-test kernels.
-        timeout: Duration::from_secs(if role == "adapter_author" { 150 * 60 } else { 40 * 60 }),
+        timeout: Duration::from_secs(if matches!(role, "adapter_author" | "prior_reader") { 240 * 60 } else { 120 * 60 }),
         hook_exe: crate::engine::hook_exe()?,
         limits: None,
     };

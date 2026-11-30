@@ -119,15 +119,15 @@ const fn r(name: &'static str, label: &'static str, help: &'static str, model: &
 }
 
 pub const ROLES: &[RoleDef] = &[
-    r("experimenter", "Experimenter", "Writes and debugs each experiment", "sonnet", "medium", Some(40), false, false, None),
+    r("experimenter", "Experimenter", "Writes and debugs each experiment", "sonnet", "medium", Some(300), false, false, None),
     r("experimenter_escalation", "Experimenter, escalated", "After a worker loops, its next round runs at least at this level (never below the experimenter's own)", "opus", "medium", None, false, false, None),
-    r("strategist", "Strategist", "Plans: proposes ideas and plan changes", "opus", "high", Some(40), false, false, None),
-    r("strategist_fresh", "Fresh-eyes strategist", "A strategist that sees only the mission and dead ends (unset: as the strategist)", "opus", "high", Some(40), false, false, Some("strategist")),
-    r("auditor", "Auditor", "Checks champions for leakage and false claims", "sonnet", "medium", Some(25), false, false, None),
-    r("adapter_author", "Adapter author", "Writes a non-tabular competition's adapter (unset: as the strategist)", "opus", "high", Some(40), false, false, Some("strategist")),
-    r("prior_reader", "Prior-work reader", "Distils your earlier work on a competition into checked claims (unset: as the strategist)", "opus", "high", Some(80), false, false, Some("strategist")),
-    r("researcher", "Researcher", "Answers research questions (papers, write-ups)", "opus", "medium", Some(25), false, false, None),
-    r("researcher_light", "Researcher, light", "Onboarding and sweep research runs", "sonnet", "medium", Some(25), false, false, None),
+    r("strategist", "Strategist", "Plans: proposes ideas and plan changes", "opus", "high", Some(150), false, false, None),
+    r("strategist_fresh", "Fresh-eyes strategist", "A strategist that sees only the mission and dead ends (unset: as the strategist)", "opus", "high", Some(150), false, false, Some("strategist")),
+    r("auditor", "Auditor", "Checks champions for leakage and false claims", "sonnet", "medium", Some(100), false, false, None),
+    r("adapter_author", "Adapter author", "Writes a non-tabular competition's adapter (unset: as the strategist)", "opus", "high", Some(300), false, false, Some("strategist")),
+    r("prior_reader", "Prior-work reader", "Distils your earlier work on a competition into checked claims (unset: as the strategist)", "opus", "high", Some(300), false, false, Some("strategist")),
+    r("researcher", "Researcher", "Answers research questions (papers, write-ups)", "opus", "medium", Some(150), false, false, None),
+    r("researcher_light", "Researcher, light", "Onboarding and sweep research runs", "sonnet", "medium", Some(100), false, false, None),
     r("digester", "Discussion digester", "Turns new forum posts into claims (3 turns, no tools)", "haiku", "low", Some(3), true, false, None),
     r("interviewer", "Kickoff interviewer", "Interviews you when a competition starts", "opus", "medium", Some(2), true, true, None),
     r("kickoff_helper", "Kickoff helpers", "Classify answers and extract facts during kickoff", "sonnet", "low", Some(2), true, true, None),

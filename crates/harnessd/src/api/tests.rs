@@ -311,8 +311,8 @@ async fn roles_are_checked_against_the_catalogue() {
     // Unknown models (no substring matches), unsupported efforts, out-of-range turns, fast mode.
     assert!(err(set(json!({"experimenter": {"model": "opus-ish"}}))).await.1.contains("unknown model"));
     assert!(err(set(json!({"experimenter": {"model": "claude-opus-4-6", "effort": "xhigh"}}))).await.1.contains("doesn't take effort xhigh"));
-    assert!(err(set(json!({"auditor": {"max_turns": 0}}))).await.1.contains("1–500"));
-    assert!(err(set(json!({"auditor": {"max_turns": 900}}))).await.1.contains("1–500"), "refused, not clamped");
+    assert!(err(set(json!({"auditor": {"max_turns": 0}}))).await.1.contains("1–2000"));
+    assert!(err(set(json!({"auditor": {"max_turns": 2500}}))).await.1.contains("1–2000"), "refused, not clamped");
     assert!(err(set(json!({"digester": {"max_turns": 9}}))).await.1.contains("fixed"));
     assert!(err(set(json!({"strategist": {"fast": true}}))).await.1.contains("zero extra spend"));
     assert!(err(set(json!({"interviewer": {"model": "haiku"}}))).await.1.contains("global"));

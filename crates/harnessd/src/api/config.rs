@@ -357,7 +357,7 @@ pub async fn settings_set(api: &Arc<Api>, pp: p::SettingsSetParams) -> R<p::Sett
     }
     apply_contract_fields(&mut c, s, crate::concurrency::load_in(&api.home).kaggle_cpu_sessions)?;
     // Roles: checked against the catalogue (exact ids and aliases; effort per model; max turns
-    // 1–500 refused, never clamped; fast mode locked), then stored as this competition's
+    // 1–2000 refused, never clamped; fast mode locked), then stored as this competition's
     // overrides (roles.rs).
     let g = crate::roles::load_global_in(&api.home);
     for (name, r) in &s.roles {

@@ -268,7 +268,7 @@ pub async fn run_researcher(ws: &Ws, comp: &Comp, q: &Question) -> Result<RunRec
         socket: socket.clone(),
         resume: None,
         run_dir,
-        timeout: Duration::from_secs(30 * 60),
+        timeout: Duration::from_secs(90 * 60),
         hook_exe: engine::hook_exe()?,
         limits: None,
     };

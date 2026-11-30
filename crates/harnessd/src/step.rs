@@ -32,7 +32,7 @@ use std::time::Duration;
 const MAX_DEBUG_ROUNDS: u32 = 3;
 /// Minimum relative gain for deterministic (exact-objective) scorers.
 const MIN_REL_EFFECT: f64 = 1e-4;
-const WORKER_TIMEOUT: Duration = Duration::from_secs(45 * 60);
+const WORKER_TIMEOUT: Duration = Duration::from_secs(180 * 60);
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(kernel::SMOKE_TIMEOUT_S);
 
 const EXPERIMENTER_TOOLS: &[&str] = &["Read", "Write", "Edit", "Bash", "Glob", "Grep"];

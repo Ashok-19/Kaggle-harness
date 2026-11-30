@@ -271,7 +271,7 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: Strin
         if !spec.mcp_tools.iter().any(|t| t == "kaggle_analyze") {
             spec.mcp_tools.push("kaggle_analyze".into());
         }
-        spec.timeout = std::time::Duration::from_secs(60 * 60);
+        spec.timeout = std::time::Duration::from_secs(180 * 60);
         // The data mirror and the champion views are visible read-only (local checks);
         // nothing else of the workspace is.
         spec.readonly.extend(objective_readonly(ws));
