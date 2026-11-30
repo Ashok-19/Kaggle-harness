@@ -182,3 +182,22 @@ def test_staged_verify_dedupes_and_audits_only_the_best(monkeypatch):
     assert out["p2:a"]["same_as"] == "p1:a" and out["p2:a"]["salts_passed"] == 8
     assert "not audited" in out["p4:a"]["gate"] and "pending_audit" not in out["p4:a"]
     assert out["p1:b"]["gate"] == "no gain"
+
+
+def test_defer_audit_leaves_the_best_pending(monkeypatch):
+    """Phase 1 of a sharded audit: nothing is audited; the would-be audits stay pending."""
+    calls = []
+
+    def fake(c, plan, cache, audit=True):
+        calls.append((c["id"], audit))
+        r = {"id": c["id"], "task": c["task"], "ok": True, "error": None, "sha256": c["sha256"], "cost_score": c["cost"],
+             "salts_total": 0, "salts_passed": 0, "gate": None}
+        if c["cost"] < 100:
+            r["pending_audit"] = True
+        return r
+
+    monkeypatch.setattr(T, "verify_candidate", fake)
+    cands = [{"id": "c0:a", "task": "a", "sha256": "s1", "cost": 90}, {"id": "c1:a", "task": "a", "sha256": "s2", "cost": 120}]
+    out = {r["id"]: r for r in T.verify_staged(cands, {"defer_audit": True}, {})}
+    assert [a for _, a in calls] == [False, False], "no audit in phase 1"
+    assert out["c0:a"].get("pending_audit") is True and not out["c1:a"].get("pending_audit")

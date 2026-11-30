@@ -211,6 +211,10 @@ pub struct ObjectiveCfg {
     /// Worst-salt cost must beat the champion by more than this, relative.
     #[serde(default = "min_rel_default")]
     pub min_rel_gain: f64,
+    /// Shard kernels per audit (the audit salts split across them; 0 = audit inside the verify
+    /// kernel, as before). docs/speed-2.md.
+    #[serde(default = "audit_shards_default")]
+    pub audit_shards: u32,
     /// Full verification only if the smoke cost is below this times the champion's smoke cost.
     #[serde(default = "smoke_gate_default")]
     pub smoke_gate: f64,
@@ -238,6 +242,9 @@ fn three() -> u32 {
 }
 fn eight() -> u32 {
     8
+}
+fn audit_shards_default() -> u32 {
+    2
 }
 fn min_rel_default() -> f64 {
     1e-4
@@ -904,6 +911,56 @@ pub struct ObjMeta {
     /// Builds that reproduced only banked bytes (the first one gets a debug round).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub no_change_rounds: u32,
+    /// A worker round run as a background task (docs/speed-2.md B): its prompt, what to do
+    /// when it ends ({"kind": "dispatch" | "no_change" | "debug", ...}) and a failure row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_ctx: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_failed: Option<serde_json::Value>,
+    /// Audit salts split across shard kernels, per task (docs/speed-2.md).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub audits: std::collections::BTreeMap<String, AuditRun>,
+}
+
+/// One candidate's audit, its salts split across shard kernels.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct AuditRun {
+    /// The candidate id ("c0:invsqrt") being audited.
+    pub cand: String,
+    pub sha256: String,
+    pub cost_score: f64,
+    pub shards: Vec<AuditShard>,
+    /// Candidates of this task already audited and failed (or re-gated out).
+    #[serde(default)]
+    pub tried: Vec<String>,
+    /// The merged result once every shard is settled.
+    #[serde(default)]
+    pub merged: Option<serde_json::Value>,
+    /// Every salt passed.
+    #[serde(default)]
+    pub passed: bool,
+    /// Nothing (left) to audit for this task.
+    #[serde(default)]
+    pub done: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct AuditShard {
+    /// Salts this shard runs.
+    pub n: u32,
+    #[serde(default)]
+    pub kernel_ref: Option<String>,
+    #[serde(default)]
+    pub salt_ids: Vec<String>,
+    #[serde(default)]
+    pub attempts: u32,
+    /// The shard's audit entries ({id, cost, error}) once collected.
+    #[serde(default)]
+    pub result: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub failed: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {

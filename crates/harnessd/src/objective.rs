@@ -403,6 +403,12 @@ pub struct CandResult {
     pub seconds: Option<f64>,
     #[serde(default)]
     pub champion_smoke: Option<f64>,
+    /// Phase 1 of a sharded audit: this candidate would be audited (docs/speed-2.md).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_audit: bool,
+    /// A duplicate artifact verified once: the id whose result this copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_as: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -773,6 +779,68 @@ pub fn kaggle_verify_cfg(ws: &Ws, comp: &Comp, exp: &str, cands: &[BuildCand]) -
                      "reference_smoke": st.reference_smoke, "evaluator_sha": o.evaluator_sha}}),
         ids,
     ))
+}
+
+/// Phase 1 of a sharded audit (docs/speed-2.md): the verify kernel config with no salts and
+/// `defer_audit`, so it stops after smoke, gate and full.
+pub fn kaggle_verify_cfg_phase1(ws: &Ws, comp: &Comp, exp: &str, cands: &[BuildCand]) -> Result<Value> {
+    let o = cfg(comp)?;
+    let st = load_state(ws)?;
+    let mut list = vec![];
+    for c in cands {
+        list.push(json!({"id": format!("{}:{}", c.cand, c.task), "task": c.task, "champion": champion_info(ws, comp, &c.task)?}));
+    }
+    Ok(json!({"exp": exp, "build_exp": exp, "kit_sha": crate::kernel::build_kit_sha(), "evaluator_sha": o.evaluator_sha,
+        "plan": {"score_salt": o.score_salt, "smoke_gate": o.smoke_gate, "min_rel_gain": o.min_rel_gain, "workers": KAGGLE_VERIFY_WORKERS, "candidates": list,
+                 "reference_smoke": st.reference_smoke, "evaluator_sha": o.evaluator_sha, "defer_audit": true}}))
+}
+
+/// One audit shard's kernel config: one candidate, `n` fresh salts, `audit_only`. Returns the
+/// config and the salt ids (the values stay in the secrets store and the pushed script only).
+pub fn kaggle_shard_cfg(ws: &Ws, comp: &Comp, exp: &str, cand_id: &str, task: &str, n: u32) -> Result<(Value, Vec<String>)> {
+    let o = cfg(comp)?;
+    let salts = fresh_salts(ws, n, &format!("audit shard {exp}:{cand_id}"))?;
+    let ids: Vec<String> = salts.iter().map(|s| s.id.clone()).collect();
+    Ok((
+        json!({"exp": exp, "build_exp": exp, "kit_sha": crate::kernel::build_kit_sha(), "evaluator_sha": o.evaluator_sha,
+            "plan": {"score_salt": o.score_salt, "workers": KAGGLE_VERIFY_WORKERS, "audit_only": true, "evaluator_sha": o.evaluator_sha,
+                     "candidates": [{"id": cand_id, "task": task, "audit_salts": salts.iter().map(|s| json!({"id": s.id, "salt": s.salt})).collect::<Vec<_>>()}]}}),
+        ids,
+    ))
+}
+
+/// Merge an audited candidate's shards into its phase-1 result, by the kit's own audit rules:
+/// level "audit"; salts_total = the planned count (a failed shard's salts count as errors);
+/// spread over [full cost] + the passed salt costs; cost_audit_worst only when every salt
+/// passed. Pure.
+pub fn merge_audit(p1: &CandResult, shards: &[AuditShard]) -> CandResult {
+    let mut r = p1.clone();
+    r.pending_audit = false;
+    r.level = Some("audit".into());
+    let mut audit = vec![];
+    for (i, s) in shards.iter().enumerate() {
+        match &s.result {
+            Some(entries) => audit.extend(entries.iter().cloned()),
+            None => {
+                let why = s.failed.clone().unwrap_or_else(|| "shard not run".into());
+                for k in 0..s.n {
+                    let id = s.salt_ids.get(k as usize).cloned().unwrap_or_else(|| format!("shard{i}-{k}"));
+                    audit.push(json!({"id": id, "cost": Value::Null, "error": format!("audit shard failed: {why}")}));
+                }
+            }
+        }
+    }
+    let total: u32 = shards.iter().map(|s| s.n).sum();
+    let passed: Vec<f64> = audit.iter().filter(|a| a["error"].is_null()).filter_map(|a| a["cost"].as_f64()).collect();
+    let mut costs: Vec<f64> = p1.cost_score.into_iter().collect();
+    costs.extend(passed.iter().copied());
+    r.salts_total = total;
+    r.salts_passed = passed.len() as u32;
+    r.audit = audit;
+    let (mx, mn) = (costs.iter().cloned().fold(f64::MIN, f64::max), costs.iter().cloned().fold(f64::MAX, f64::min));
+    r.spread = if costs.is_empty() { None } else { Some((mx - mn) / mn) };
+    r.cost_audit_worst = (r.salts_passed == total && total > 0).then_some(mx);
+    r
 }
 
 /// Parse a verify kernel's HK_RESULT components into a VerifyDoc (+ the public manifest).

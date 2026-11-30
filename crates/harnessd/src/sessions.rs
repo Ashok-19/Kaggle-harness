@@ -368,7 +368,8 @@ pub fn rebuild_from_pending(ws: &crate::paths::Ws) -> Result<usize> {
     let rows = crate::step::pending_latest(ws)?;
     let list: Vec<(String, Kind, String, DateTime<Utc>, Duration)> = rows
         .into_iter()
-        .filter(|p| p.status == crate::model::PendingStatus::Pending && !p.kernel_ref.is_empty())
+        // Colab jobs (`colab:` refs) hold no Kaggle session.
+        .filter(|p| p.status == crate::model::PendingStatus::Pending && !p.kernel_ref.is_empty() && !p.kernel_ref.starts_with("colab:"))
         .map(|p| {
             let kind = if p.accel.as_deref().map(|a| a != "Cpu" && !a.is_empty()).unwrap_or(false) { Kind::Gpu } else { Kind::Cpu };
             let ttl = Duration::from_secs(p.timeout_s.unwrap_or(12 * 3600) + 3600);

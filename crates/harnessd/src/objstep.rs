@@ -435,11 +435,13 @@ async fn push_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, wait:
     ob.candidates.clear();
     ob.known.clear();
     ob.verify.clear();
+    ob.audits.clear();
     ob.champion_base = base;
     ob.solution_sha = Some(store::sha256_hex(solution.as_bytes()));
     step::save_meta_pub(ws, meta)?;
     let _ = std::fs::remove_file(ws.jobs_dir().join(&exp).join("verify_desktop.json"));
     let _ = std::fs::remove_file(ws.jobs_dir().join(&exp).join("verify_kaggle.json"));
+    let _ = std::fs::remove_file(ws.jobs_dir().join(&exp).join("verify_phase1.json"));
     Ok(Some(kref))
 }
 
@@ -580,6 +582,224 @@ fn close_idea_with(ws: &Ws, idea_id: Option<&str>, row: &LedgerRow, stopping: bo
     Ok(())
 }
 
+/// The pending-row key of an audit shard (one row per shard: rows are keyed by exp + mode).
+pub fn shard_key(exp: &str, task: &str, i: usize) -> String {
+    format!("_audit/{exp}/{task}/{i}")
+}
+
+/// One step of a sharded audit (docs/speed-2.md). Returns the finished verify doc once every
+/// task's audit is settled, else None (shards still to push or running).
+async fn drive_audits(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, p1path: &Path, block: bool) -> Result<Option<VerifyDoc>> {
+    let o = obj::cfg(comp)?;
+    let exp = meta.exp.clone();
+    let p1: VerifyDoc = store::load_json(p1path)?;
+    let n_shards = o.audit_shards.max(1) as usize;
+    let n_salts = o.audit_salts.max(8);
+    let tasks: std::collections::BTreeSet<String> = p1.results.iter().filter(|r| r.pending_audit).map(|r| r.task.clone()).collect();
+    // Start (or move on) each task's run: the cheapest pending full cost not yet tried, if it
+    // still beats the current champion (another experiment may have promoted meanwhile).
+    let mut changed = false;
+    for task in &tasks {
+        let run = meta.obj.as_ref().unwrap().audits.get(task).cloned();
+        let need_new = match &run {
+            None => true,
+            Some(r) => !r.done && r.merged.is_some() && !r.passed,
+        };
+        if !need_new {
+            continue;
+        }
+        let mut tried = run.as_ref().map(|r| r.tried.clone()).unwrap_or_default();
+        if let Some(prev) = &run {
+            tried.push(prev.cand.clone());
+            // Keep the failed candidate's merged result for the final doc.
+            if let Some(m) = &prev.merged {
+                meta.obj.as_mut().unwrap().audits.insert(format!("{task}#{}", prev.cand), AuditRun { cand: prev.cand.clone(), merged: Some(m.clone()), done: true, ..Default::default() });
+            }
+        }
+        let champ = obj::champion(ws, task)?.filter(|c| c.status == TaskBankStatus::Verified);
+        let beats = |c: f64| champ.as_ref().map(|ch| c < ch.cost_score * (1.0 - o.min_rel_gain)).unwrap_or(true);
+        let mut pend: Vec<&CandResult> = p1.results.iter().filter(|r| r.pending_audit && &r.task == task && r.same_as.is_none() && !tried.contains(&r.id)).collect();
+        pend.sort_by(|a, b| a.cost_score.partial_cmp(&b.cost_score).unwrap_or(std::cmp::Ordering::Equal));
+        let newrun = match pend.into_iter().find(|r| r.cost_score.map(beats).unwrap_or(false)) {
+            Some(r) => AuditRun {
+                cand: r.id.clone(),
+                sha256: r.sha256.clone().unwrap_or_default(),
+                cost_score: r.cost_score.unwrap_or(f64::NAN),
+                shards: split_salts(n_salts, n_shards).into_iter().map(|n| AuditShard { n, ..Default::default() }).collect(),
+                tried,
+                ..Default::default()
+            },
+            None => AuditRun { done: true, tried, ..Default::default() },
+        };
+        meta.obj.as_mut().unwrap().audits.insert(task.clone(), newrun);
+        changed = true;
+    }
+    if changed {
+        step::save_meta_pub(ws, meta)?;
+    }
+    // Push, poll and collect the shards of every live run.
+    let builds_waiting = in_flight(ws)?.iter().any(|m| m.obj.as_ref().map(|o| o.stage == "push_build").unwrap_or(false));
+    let open = step::pending_latest(ws)?;
+    for task in &tasks {
+        let Some(run) = meta.obj.as_ref().unwrap().audits.get(task).cloned() else { continue };
+        if run.done || run.merged.is_some() {
+            continue;
+        }
+        for i in 0..run.shards.len() {
+            let sh = meta.obj.as_ref().unwrap().audits[task].shards[i].clone();
+            if sh.result.is_some() || sh.failed.is_some() {
+                continue;
+            }
+            let key = shard_key(&exp, task, i);
+            // A shard pushed just before a crash is adopted from its open row, never pushed twice.
+            let adopted = open.iter().find(|p| p.exp == key && p.mode == "audit" && p.status == PendingStatus::Pending).map(|p| p.kernel_ref.clone());
+            let kref = match sh.kernel_ref.clone().or(adopted) {
+                Some(k) => k,
+                None => {
+                    // Builds first; then only within the verify lanes.
+                    if !block && (builds_waiting || verify_busy_count(ws, "")? >= o.verify_lanes.max(1) as usize) {
+                        continue;
+                    }
+                    let ev = obj::evaluator_src(ws, comp)?;
+                    let (mut cfgv, ids) = obj::kaggle_shard_cfg(ws, comp, &exp, &run.cand, task, sh.n)?;
+                    let build_ref = meta.obj.as_ref().unwrap().build_kref.clone().context("no build kernel")?;
+                    obj::guard_verify_cfg(&mut cfgv, comp, std::slice::from_ref(&build_ref));
+                    let code = kernel::assemble_verify(&ev, &cfgv)?;
+                    let spec = obj::harness_spec(ws, comp, kg, &format!("{exp}-audit-{task}-{i}"), code, vec![build_ref], vec![], &[])?;
+                    let dir = ws.jobs_dir().join(&exp).join(format!("kaudit-{task}-{i}"));
+                    // The pushed script holds this shard's salts only; no copy stays on disk.
+                    let k = if block {
+                        kg.push_salted(&spec, &dir.join("push"), VERIFY_TIMEOUT).await?
+                    } else {
+                        match kg.try_push_salted(&spec, &dir.join("push"), VERIFY_TIMEOUT).await? {
+                            Some(k) => k,
+                            None => continue,
+                        }
+                    };
+                    println!("  {exp}: audit shard {} of {} for {} pushed ({k})", i + 1, run.shards.len(), run.cand);
+                    append_pending(ws, &key, "audit", &k, meta.idea_id.as_deref(), PendingStatus::Pending, None, None)?;
+                    let s = &mut meta.obj.as_mut().unwrap().audits.get_mut(task).unwrap().shards[i];
+                    s.kernel_ref = Some(k);
+                    s.salt_ids = ids;
+                    step::save_meta_pub(ws, meta)?;
+                    continue;
+                }
+            };
+            if sh.kernel_ref.is_none() {
+                meta.obj.as_mut().unwrap().audits.get_mut(task).unwrap().shards[i].kernel_ref = Some(kref.clone());
+            }
+            if !block {
+                match kg.status(&kref).await {
+                    Ok(s) if s.is_terminal() => {}
+                    Ok(KStatus::Unknown(_)) => {}
+                    Err(e) if !kjobs::is_transient_err(&e) => {}
+                    _ => continue,
+                }
+            }
+            let out = ws.jobs_dir().join(&exp).join(format!("kaudit-{task}-{i}")).join("out");
+            let _ = std::fs::remove_dir_all(&out);
+            let want_ids = meta.obj.as_ref().unwrap().audits[task].shards[i].salt_ids.clone();
+            let got: std::result::Result<Vec<Value>, String> = match kg.collect(&kref, &out, VERIFY_TIMEOUT, &["hk_verify.json"]).await {
+                Ok(jo) => match kernel::parse_result(&jo.log_text) {
+                    Some(res) => {
+                        let (d, _) = obj::doc_from_result(&res);
+                        if let (Some(ds), Some(p1ds)) = (&d.data_sha, &p1.data_sha) {
+                            if ds != p1ds {
+                                obj::observe_data_sha(ws, comp, ds, "audit shard")?;
+                            }
+                        }
+                        let r = d.results.iter().find(|r| r.id == run.cand).cloned();
+                        let ids_back: Vec<String> = r.as_ref().map(|r| r.audit.iter().filter_map(|a| a["id"].as_str().map(String::from)).collect()).unwrap_or_default();
+                        match r {
+                            None => Err(format!("no result for {} ({})", run.cand, store::tail(&d.error.clone().unwrap_or_default(), 300))),
+                            Some(r) if r.error.is_some() => Err(format!("shard error: {}", store::tail(r.error.as_deref().unwrap_or(""), 300))),
+                            Some(r) if r.sha256.as_deref() != Some(run.sha256.as_str()) => Err("the shard verified other bytes than phase 1".into()),
+                            Some(_) if d.data_sha != p1.data_sha => Err("the competition data changed between phase 1 and the audit".into()),
+                            Some(_) if !want_ids.is_empty() && ids_back != want_ids => Err("the shard reported other salts than it was given".into()),
+                            Some(r) => Ok(r.audit),
+                        }
+                    }
+                    None => Err(format!("shard kernel ended {:?} without HK_RESULT", jo.status)),
+                },
+                Err(e) if kjobs::is_transient_err(&e) => continue,
+                Err(e) => Err(format!("{e:#}")),
+            };
+            match got {
+                Ok(entries) => {
+                    append_pending(ws, &key, "audit", &kref, meta.idea_id.as_deref(), PendingStatus::Done, Some(true), None)?;
+                    meta.obj.as_mut().unwrap().audits.get_mut(task).unwrap().shards[i].result = Some(entries);
+                }
+                Err(why) => {
+                    append_pending(ws, &key, "audit", &kref, meta.idea_id.as_deref(), PendingStatus::Failed, Some(false), Some(store::tail(&why, 300)))?;
+                    let s = &mut meta.obj.as_mut().unwrap().audits.get_mut(task).unwrap().shards[i];
+                    s.attempts += 1;
+                    if s.attempts < 2 {
+                        // One retry, with fresh salts.
+                        s.kernel_ref = None;
+                        s.salt_ids.clear();
+                    } else {
+                        s.failed = Some(why);
+                    }
+                }
+            }
+            step::save_meta_pub(ws, meta)?;
+        }
+        // Every shard settled: merge by the kit's audit rules.
+        let run = meta.obj.as_ref().unwrap().audits[task].clone();
+        if run.shards.iter().all(|s| s.result.is_some() || s.failed.is_some()) {
+            let p1r = p1.results.iter().find(|r| r.id == run.cand).cloned().context("phase-1 result vanished")?;
+            let m = obj::merge_audit(&p1r, &run.shards);
+            let passed = m.salts_total > 0 && m.salts_passed == m.salts_total;
+            let r = meta.obj.as_mut().unwrap().audits.get_mut(task).unwrap();
+            r.merged = Some(serde_json::to_value(&m)?);
+            r.passed = passed;
+            r.done = passed;
+            step::save_meta_pub(ws, meta)?;
+        }
+    }
+    // Finished when every task's run is done (passed, or nothing left to try).
+    let audits = meta.obj.as_ref().unwrap().audits.clone();
+    if !tasks.iter().all(|t| audits.get(t).map(|r| r.done).unwrap_or(false)) {
+        return Ok(None);
+    }
+    Ok(Some(finalize_audits(&p1, &audits)))
+}
+
+/// Salts per shard: `n` split as evenly as possible over `k` shards. Pure.
+pub fn split_salts(n: u32, k: usize) -> Vec<u32> {
+    let k = k.clamp(1, n.max(1) as usize) as u32;
+    (0..k).map(|i| n / k + u32::from(i < n % k)).collect()
+}
+
+/// The final verify doc: merged results for audited candidates; the other pending ones get a
+/// gate saying why they weren't audited; copies (`same_as`) follow their original. Pure.
+pub fn finalize_audits(p1: &VerifyDoc, audits: &std::collections::BTreeMap<String, AuditRun>) -> VerifyDoc {
+    let mut merged: std::collections::BTreeMap<String, CandResult> = Default::default();
+    for r in audits.values() {
+        if let Some(m) = r.merged.as_ref().and_then(|m| serde_json::from_value::<CandResult>(m.clone()).ok()) {
+            merged.insert(m.id.clone(), m);
+        }
+    }
+    let winner = |task: &str| audits.get(task).filter(|r| r.passed).map(|r| r.cand.clone());
+    let mut doc = p1.clone();
+    for r in doc.results.iter_mut() {
+        let src = r.same_as.clone().unwrap_or_else(|| r.id.clone());
+        if let Some(m) = merged.get(&src) {
+            let (id, same_as) = (r.id.clone(), r.same_as.clone());
+            *r = m.clone();
+            r.id = id;
+            r.same_as = same_as;
+        } else if r.pending_audit {
+            r.pending_audit = false;
+            r.gate = Some(match winner(&r.task) {
+                Some(w) => format!("not audited: {w} is cheaper for {} and passed every audit salt", r.task),
+                None => "not audited: it no longer beats the champion, or a cheaper candidate was audited instead".into(),
+            });
+        }
+    }
+    doc
+}
+
 /// Record a pushed Kaggle verify kernel. A retry fills the existing job (keeping its attempt
 /// count), so `find(kind == "kaggle")` always sees the latest push: appending a second job left
 /// the first one without a kernel and pushed the verify again on every pass.
@@ -603,7 +823,7 @@ fn verify_lane_busy(ws: &Ws, comp: &Comp, except: &str) -> Result<bool> {
 
 /// Verify, ingest and re-verify kernels in flight (other than `except`'s).
 pub(crate) fn verify_busy_count(ws: &Ws, except: &str) -> Result<usize> {
-    Ok(step::pending_latest(ws)?.iter().filter(|p| p.status == PendingStatus::Pending && matches!(p.mode.as_str(), "verify" | "ingest" | "reverify") && p.exp != except).count())
+    Ok(step::pending_latest(ws)?.iter().filter(|p| p.status == PendingStatus::Pending && matches!(p.mode.as_str(), "verify" | "ingest" | "reverify" | "audit") && p.exp != except && !p.exp.starts_with(&format!("_audit/{except}/"))).count())
 }
 
 // ---------------------------------------------------------------- the state machine
@@ -640,6 +860,107 @@ pub async fn dispatch(ws: &Ws, comp: &Comp, kg: &Kaggle, idea: &str, parent: Opt
     }
     push_build(ws, comp, kg, &mut meta, false).await?;
     Ok((exp, None))
+}
+
+/// Start an experiment for the daemon: id, meta and brief now; the worker round runs as a
+/// background task from the next `drive` (docs/speed-2.md B). Returns the experiment id.
+pub async fn dispatch_start(ws: &Ws, comp: &Comp, idea: &str, parent: Option<&str>, idea_id: Option<&str>, task: &str) -> Result<String> {
+    let exp = step::next_exp_id(ws)?;
+    paths::ensure_dir(&ws.exp_dir(&exp))?;
+    let mut meta = ExpMeta {
+        exp: exp.clone(),
+        idea: idea.into(),
+        idea_id: idea_id.map(String::from),
+        parent: parent.map(String::from),
+        started: Some(now()),
+        obj: Some(ObjMeta { task: task.into(), stage: "worker_pending".into(), ..Default::default() }),
+        ..Default::default()
+    };
+    if let Some(id) = idea_id {
+        crate::ideas::set_status(ws, id, IdeaStatus::Running, Some(&exp), None)?;
+    }
+    ops::event(ws, "step_start", json!({"exp": exp, "idea": idea, "idea_id": idea_id, "parent": parent, "task": task}))?;
+    println!("{exp} [{task}]: {idea}");
+    let brief = objective_brief(ws, comp, &exp, idea, task, parent)?;
+    if let Some(o) = meta.obj.as_mut() {
+        o.worker_prompt = Some(brief);
+        o.worker_ctx = Some(json!({"kind": "dispatch"}));
+    }
+    step::save_meta_pub(ws, &meta)?;
+    Ok(exp)
+}
+
+/// Queue a worker round (debug after a build/verify end) for a background task.
+fn queue_worker(ws: &Ws, meta: &mut ExpMeta, prompt: String, ctx: Value) -> Result<()> {
+    if let Some(o) = meta.obj.as_mut() {
+        o.worker_prompt = Some(prompt);
+        o.worker_ctx = Some(ctx);
+        o.worker_failed = None;
+    }
+    mark_stage(ws, meta, "worker_pending")
+}
+
+/// The worker round itself: run the worker, record how it ended, stage `worker_done`. The
+/// next `drive` does the rest (push the build, skip identical code, or commit the failure).
+async fn run_worker_round(ws: &Ws, comp: &Comp, exp: &str) -> Result<()> {
+    let mut meta = step::load_meta(ws, exp)?;
+    let prompt = meta.obj.as_ref().and_then(|o| o.worker_prompt.clone()).unwrap_or_default();
+    let failed = match worker_phase(ws, comp, &mut meta, prompt).await {
+        Ok(WorkerEnd::Submitted) => None,
+        Ok(WorkerEnd::Failed(row)) => Some(row),
+        // The service is stopping: leave the stage "worker" (the restart path requeues it).
+        Err(e) if format!("{e:#}").contains("supervisor is stopping") => return Err(e),
+        Err(e) => Some(step::base_row_pub(&meta, ExpStatus::WorkerFailed, Some(format!("harness error in the worker phase: {e:#}")))),
+    };
+    let mut meta = step::load_meta(ws, exp).unwrap_or(meta);
+    if let Some(o) = meta.obj.as_mut() {
+        o.worker_failed = failed.map(|r| serde_json::to_value(r).unwrap_or_default());
+    }
+    mark_stage(ws, &mut meta, "worker_done")
+}
+
+fn worker_tasks() -> &'static std::sync::Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>> = std::sync::OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// A background worker round of this experiment is running (a finished one is forgotten).
+pub fn worker_task_running(ws: &Ws, exp: &str) -> bool {
+    let k = format!("{}/{exp}", ws.slug);
+    let mut t = worker_tasks().lock().unwrap();
+    match t.get(&k) {
+        Some(h) if !h.is_finished() => true,
+        Some(_) => {
+            t.remove(&k);
+            false
+        }
+        None => false,
+    }
+}
+
+fn spawn_worker_round(ws: &Ws, comp: &Comp, exp: &str, lock: step::ExpLockGuard) {
+    let (ws2, comp2, exp2) = (ws.clone(), comp.clone(), exp.to_string());
+    let h = tokio::spawn(async move {
+        let _lock = lock;
+        if let Err(e) = run_worker_round(&ws2, &comp2, &exp2).await {
+            println!("  {exp2}: worker round: {e:#}");
+        }
+        crate::lanes::wake().notify_one();
+    });
+    worker_tasks().lock().unwrap().insert(format!("{}/{exp}", ws.slug), h);
+}
+
+/// Wait for this competition's background worker rounds (`hk run --once`).
+pub async fn join_worker_tasks(ws: &Ws) {
+    let prefix = format!("{}/", ws.slug);
+    let hs: Vec<tokio::task::JoinHandle<()>> = {
+        let mut t = worker_tasks().lock().unwrap();
+        let keys: Vec<String> = t.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+        keys.into_iter().filter_map(|k| t.remove(&k)).collect()
+    };
+    for h in hs {
+        let _ = h.await;
+    }
 }
 
 /// A harness-run experiment (no worker): `solution` is used as is (e.g. a trivial generator).
@@ -685,7 +1006,7 @@ pub fn in_flight(ws: &Ws) -> Result<Vec<ExpMeta>> {
             continue;
         }
         if let Ok(m) = step::load_meta(ws, &name) {
-            if m.obj.as_ref().map(|o| matches!(o.stage.as_str(), "build" | "push_build" | "verify")).unwrap_or(false) && !step::ledger_has(ws, &m.exp)? {
+            if m.obj.as_ref().map(|o| matches!(o.stage.as_str(), "worker_pending" | "worker" | "worker_done" | "build" | "push_build" | "verify")).unwrap_or(false) && !step::ledger_has(ws, &m.exp)? {
                 v.push(m);
             }
         }
@@ -695,20 +1016,83 @@ pub fn in_flight(ws: &Ws) -> Result<Vec<ExpMeta>> {
 }
 
 pub fn builds_in_flight(ws: &Ws) -> Result<usize> {
-    Ok(in_flight(ws)?.iter().filter(|m| m.obj.as_ref().map(|o| o.stage == "build" || o.stage == "push_build").unwrap_or(false)).count())
+    // A worker round (pending, running or just done) holds the lane its build will need.
+    Ok(in_flight(ws)?.iter().filter(|m| m.obj.as_ref().map(|o| matches!(o.stage.as_str(), "worker_pending" | "worker" | "worker_done" | "build" | "push_build")).unwrap_or(false)).count())
 }
 
 /// Move one experiment forward. `block` waits on kernels; otherwise a running kernel returns
 /// None at once. Returns the committed row once the experiment is finished.
 pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) -> Result<Option<Committed>> {
-    if step::exp_locked_by_other_pub(ws, exp) {
+    if step::exp_locked_by_other_pub(ws, exp) || worker_task_running(ws, exp) {
+        // A background worker round holds this experiment (and its lock).
         return Ok(None);
     }
-    let _lock = step::lock_exp_pub(ws, exp)?;
+    let mut lock = Some(step::lock_exp_pub(ws, exp)?);
     loop {
         let mut meta = step::load_meta(ws, exp)?;
         let ob = meta.obj.clone().context("not an objective experiment")?;
         match ob.stage.as_str() {
+            "worker_pending" => {
+                if block {
+                    run_worker_round(ws, comp, exp).await?;
+                    continue;
+                }
+                // The worker round runs as a background task that owns the experiment's lock;
+                // the tick goes on (docs/speed-2.md B).
+                mark_stage(ws, &mut meta, "worker")?;
+                spawn_worker_round(ws, comp, exp, lock.take().context("lock taken twice")?);
+                return Ok(None);
+            }
+            "worker" => {
+                // No live task: the round was cut off by a restart.
+                let row = step::base_row_pub(&meta, ExpStatus::WorkerFailed, Some("interrupted by a harness restart during the worker phase".into()));
+                mark_stage(ws, &mut meta, "failed")?;
+                let c = commit(ws, comp, row, &meta, None)?;
+                if let Some(id) = &meta.idea_id {
+                    crate::ideas::set_status(ws, id, IdeaStatus::Queued, None, Some(&format!("requeued: {exp} was interrupted by a harness restart")))?;
+                }
+                return Ok(Some(c));
+            }
+            "worker_done" => {
+                let ctx = ob.worker_ctx.clone().unwrap_or_else(|| json!({"kind": "dispatch"}));
+                if let Some(o) = meta.obj.as_mut() {
+                    o.worker_prompt = None;
+                    o.worker_ctx = None;
+                }
+                if let Some(row) = meta.obj.as_mut().and_then(|o| o.worker_failed.take()).and_then(|v| serde_json::from_value::<LedgerRow>(v).ok()) {
+                    mark_stage(ws, &mut meta, "failed")?;
+                    let c = commit(ws, comp, row, &meta, None)?;
+                    close_idea(ws, meta.idea_id.as_deref(), &c.row)?;
+                    return Ok(Some(c));
+                }
+                let kind = ctx["kind"].as_str().unwrap_or("dispatch").to_string();
+                if kind != "dispatch" && same_solution(ws, &meta) {
+                    // Byte-identical code gives the same result: no second build kernel.
+                    ops::event(ws, "build_skipped_same_code", json!({"exp": meta.exp}))?;
+                    if kind == "no_change" {
+                        let (row, trow) = finish_no_change(ws, comp, &meta)?;
+                        mark_stage(ws, &mut meta, "done")?;
+                        let c = commit(ws, comp, row, &meta, Some(trow))?;
+                        if let Some(id) = &meta.idea_id {
+                            crate::ideas::set_status(ws, id, IdeaStatus::Done, Some(&meta.exp), Some(&step::outcome_text(&c.row)))?;
+                        }
+                        return Ok(Some(c));
+                    }
+                    let status: ExpStatus = serde_json::from_value(ctx["status"].clone()).unwrap_or(ExpStatus::RunFailed);
+                    mark_stage(ws, &mut meta, "failed")?;
+                    let mut row = step::base_row_pub(&meta, status, Some(store::tail(ctx["msg"].as_str().unwrap_or(""), 800)));
+                    row.kernel_ref = meta.obj.as_ref().and_then(|o| o.build_kref.clone());
+                    let c = commit(ws, comp, row, &meta, None)?;
+                    if let Some(id) = &meta.idea_id {
+                        crate::ideas::set_status(ws, id, IdeaStatus::Done, Some(&meta.exp), Some(&step::outcome_text(&c.row)))?;
+                    }
+                    return Ok(Some(c));
+                }
+                if push_build(ws, comp, kg, &mut meta, block).await?.is_none() {
+                    return Ok(None);
+                }
+                continue;
+            }
             "push_build" => {
                 if push_build(ws, comp, kg, &mut meta, block).await?.is_none() {
                     return Ok(None);
@@ -728,19 +1112,13 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                 match collect_build(ws, comp, kg, &mut meta, &kref).await? {
                     BuildEnd::Verify => continue,
                     BuildEnd::Failed(msg) => {
-                        if let Some(c) = debug_or_fail(ws, comp, kg, &mut meta, "build", &msg, ExpStatus::RunFailed).await? {
+                        if let Some(c) = debug_or_fail(ws, comp, kg, &mut meta, "build", &msg, ExpStatus::RunFailed, block).await? {
                             return Ok(Some(c));
-                        }
-                        if !block {
-                            return Ok(None);
                         }
                     }
                     BuildEnd::NoChange(msg) => {
-                        if let Some(c) = no_change(ws, comp, kg, &mut meta, &msg).await? {
+                        if let Some(c) = no_change(ws, comp, kg, &mut meta, &msg, block).await? {
                             return Ok(Some(c));
-                        }
-                        if !block {
-                            return Ok(None);
                         }
                     }
                 }
@@ -752,6 +1130,22 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                 let kpath = ws.jobs_dir().join(exp).join("verify_kaggle.json");
                 let done_local: Vec<String> = if dpath.exists() { store::load_json::<VerifyDoc>(&dpath)?.results.into_iter().map(|r| r.id).collect() } else { vec![] };
                 let kag: Vec<BuildCand> = ob.candidates.iter().filter(|c| !done_local.contains(&format!("{}:{}", c.cand, c.task))).cloned().collect();
+                let p1path = ws.jobs_dir().join(exp).join("verify_phase1.json");
+                let sharded = obj::cfg(comp)?.audit_shards > 0;
+                if !kag.is_empty() && !kpath.exists() && p1path.exists() {
+                    // Audit salts across shard kernels (docs/speed-2.md).
+                    match drive_audits(ws, comp, kg, &mut meta, &p1path, block).await? {
+                        Some(doc) => {
+                            store::save_json(&kpath, &doc)?;
+                            continue;
+                        }
+                        None if !block => return Ok(None),
+                        None => {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            continue;
+                        }
+                    }
+                }
                 if !kag.is_empty() && !kpath.exists() {
                     let job = ob.verify.iter().find(|v| v.kind == "kaggle").cloned();
                     match job.and_then(|j| j.kernel_ref) {
@@ -760,7 +1154,7 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                                 return Ok(None);
                             }
                             let ev = obj::evaluator_src(ws, comp)?;
-                            let (mut cfgv, ids) = obj::kaggle_verify_cfg(ws, comp, exp, &kag)?;
+                            let (mut cfgv, ids) = if sharded { (obj::kaggle_verify_cfg_phase1(ws, comp, exp, &kag)?, vec![]) } else { obj::kaggle_verify_cfg(ws, comp, exp, &kag)? };
                             let build_ref = ob.build_kref.clone().context("no build kernel")?;
                             obj::guard_verify_cfg(&mut cfgv, comp, std::slice::from_ref(&build_ref));
                             let code = kernel::assemble_verify(&ev, &cfgv)?;
@@ -813,7 +1207,14 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                                     continue;
                                 }
                             }
-                            store::save_json(&kpath, &doc)?;
+                            if sharded && doc.ok && doc.results.iter().any(|r| r.pending_audit) {
+                                // Phase 1 done: the best per task is audited in shard kernels.
+                                meta.obj.as_mut().unwrap().audits.clear();
+                                step::save_meta_pub(ws, &meta)?;
+                                store::save_json(&p1path, &doc)?;
+                            } else {
+                                store::save_json(&kpath, &doc)?;
+                            }
                             continue;
                         }
                     }
@@ -828,11 +1229,8 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                 let all_broken = docs.iter().flat_map(|d| d.results.iter()).all(|r| r.error.is_some()) || docs.iter().any(|d| !d.ok);
                 if all_broken {
                     let msg = docs.iter().flat_map(|d| d.error.iter().cloned().chain(d.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.id))))).collect::<Vec<_>>().join("\n");
-                    if let Some(c) = debug_or_fail(ws, comp, kg, &mut meta, "verify", &format!("every candidate failed verification:\n{msg}"), ExpStatus::SmokeFailed).await? {
+                    if let Some(c) = debug_or_fail(ws, comp, kg, &mut meta, "verify", &format!("every candidate failed verification:\n{msg}"), ExpStatus::SmokeFailed, block).await? {
                         return Ok(Some(c));
-                    }
-                    if !block {
-                        return Ok(None);
                     }
                     continue;
                 }
@@ -852,7 +1250,7 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
 /// A build that reproduced only banked bytes: the first time, with a resumable session and debug
 /// rounds left, the worker is resumed with that news; otherwise the experiment is committed as
 /// scored with no change (no verify kernel is spent). Returns the committed row when it ended.
-async fn no_change(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, msg: &str) -> Result<Option<Committed>> {
+async fn no_change(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, msg: &str, block: bool) -> Result<Option<Committed>> {
     let first = meta.obj.as_ref().map(|o| o.no_change_rounds == 0).unwrap_or(false);
     if let Some(o) = meta.obj.as_mut() {
         o.no_change_rounds += 1;
@@ -861,8 +1259,12 @@ async fn no_change(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, msg: &
     ops::event(ws, "build_no_change", json!({"exp": meta.exp, "known": meta.obj.as_ref().map(|o| o.known.iter().map(|c| obj::short(&c.sha256).to_string()).collect::<Vec<_>>()), "debug_round": can}))?;
     if can {
         meta.debug_rounds += 1;
-        mark_stage(ws, meta, "worker")?;
         let prompt = format!("The build kernel for `{}` finished, but {msg}", meta.exp);
+        if !block {
+            queue_worker(ws, meta, prompt, json!({"kind": "no_change", "msg": msg}))?;
+            return Ok(None);
+        }
+        mark_stage(ws, meta, "worker")?;
         match worker_phase(ws, comp, meta, prompt).await? {
             WorkerEnd::Submitted if same_solution(ws, meta) => {
                 // Byte-identical code gives the same result (deterministic objective): no second
@@ -948,11 +1350,15 @@ fn base_card(ws: &Ws, task: &str, base: Option<&Value>) -> Value {
 
 /// A failed build or verification: resume the worker with the error (bounded), re-lint and
 /// re-push the build; or write the failed row. Returns the committed row when it gave up.
-async fn debug_or_fail(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, stage: &str, msg: &str, status: ExpStatus) -> Result<Option<Committed>> {
+async fn debug_or_fail(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, stage: &str, msg: &str, status: ExpStatus, block: bool) -> Result<Option<Committed>> {
     let can = meta.debug_rounds < MAX_DEBUG_ROUNDS && meta.obj.as_ref().and_then(|o| o.session.clone()).is_some();
     if can {
         meta.debug_rounds += 1;
         let prompt = crate::context::debug_message(&meta.exp, stage, msg, "");
+        if !block {
+            queue_worker(ws, meta, prompt, json!({"kind": "debug", "stage": stage, "msg": msg, "status": status}))?;
+            return Ok(None);
+        }
         mark_stage(ws, meta, "worker")?;
         match worker_phase(ws, comp, meta, prompt).await? {
             WorkerEnd::Submitted if same_solution(ws, meta) => {
@@ -1122,6 +1528,15 @@ pub async fn advance_all(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Commit
                 println!("re-verify {task}: {e:#}");
                 ops::event(ws, "reverify_error", json!({"task": task, "error": format!("{e:#}")}))?;
             }
+        }
+    }
+    // Audit shard rows whose experiment is no longer in flight: nothing will collect them.
+    let flying: Vec<String> = in_flight(ws)?.into_iter().map(|m| m.exp).collect();
+    for p in step::pending_latest(ws)?.into_iter().filter(|p| p.mode == "audit" && p.status == PendingStatus::Pending) {
+        let owner = p.exp.trim_start_matches("_audit/").split('/').next().unwrap_or("").to_string();
+        if !flying.contains(&owner) {
+            kg.gov().release(&p.kernel_ref);
+            append_pending(ws, &p.exp, "audit", &p.kernel_ref, p.idea_id.as_deref(), PendingStatus::Failed, Some(false), Some("its experiment is no longer in flight".into()))?;
         }
     }
     // Ingest kernels (one past its kernel timeout + 1 h is given up: it would hold a lane).
@@ -1321,6 +1736,145 @@ esac
         let bi = crate::ideas::get(&ws, &b.id).unwrap().unwrap();
         assert_eq!(bi.status, IdeaStatus::Queued);
         assert!(bi.reason.unwrap_or_default().contains("harness shutdown"));
+    }
+
+    /// Background worker rounds (docs/speed-2.md B), the stage machine without a real worker:
+    /// a "worker" stage with no live task was cut off by a restart (committed, idea requeued);
+    /// "worker_done" with a failure row commits it; "worker_done" after a no-change with the
+    /// same code finishes as no change without a build; the stages hold a build lane.
+    #[tokio::test]
+    async fn background_worker_stages_finish_without_blocking_the_tick() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, comp) = fake_ws(d.path());
+        let kg = crate::carrier::tests::test_kaggle(d.path());
+        let mk = |exp: &str, stage: &str, f: &dyn Fn(&mut ObjMeta)| {
+            std::fs::create_dir_all(ws.exp_dir(exp)).unwrap();
+            std::fs::write(ws.exp_dir(exp).join("solution.py"), "def build(out_dir, tasks=None):\n    pass\n").unwrap();
+            let mut o = ObjMeta { task: "a".into(), stage: stage.into(), build_kref: Some(format!("u/hk-gq-{exp}-build")), ..Default::default() };
+            f(&mut o);
+            step::save_meta_pub(&ws, &ExpMeta { exp: exp.into(), idea: "x".into(), obj: Some(o), ..Default::default() }).unwrap();
+        };
+        let sol_sha = store::sha256_hex(b"def build(out_dir, tasks=None):\n    pass\n");
+        mk("e0001", "worker", &|_| {});
+        mk("e0002", "worker_done", &|o| o.worker_failed = Some(serde_json::to_value(step::base_row_pub(&ExpMeta { exp: "e0002".into(), ..Default::default() }, ExpStatus::WorkerFailed, Some("gave up".into()))).unwrap()));
+        mk("e0003", "worker_done", &|o| {
+            o.worker_ctx = Some(json!({"kind": "no_change", "msg": "only banked bytes"}));
+            o.solution_sha = Some(sol_sha.clone());
+        });
+        mk("e0004", "worker_pending", &|o| o.worker_ctx = Some(json!({"kind": "dispatch"})));
+        assert_eq!(builds_in_flight(&ws).unwrap(), 4, "every worker stage holds a build lane");
+        let c1 = drive(&ws, &comp, &kg, "e0001", false).await.unwrap().expect("interrupted round committed");
+        assert_eq!(c1.row.status, ExpStatus::WorkerFailed);
+        let c2 = drive(&ws, &comp, &kg, "e0002", false).await.unwrap().expect("failure committed");
+        assert_eq!(c2.row.status, ExpStatus::WorkerFailed);
+        let c3 = drive(&ws, &comp, &kg, "e0003", false).await.unwrap().expect("no change, no second build");
+        assert_eq!(step::load_meta(&ws, "e0003").unwrap().obj.unwrap().stage, "done");
+        assert!(c3.appended);
+        assert!(crate::events::read_all::<Event>(&ws).iter().any(|e| e.kind == "build_skipped_same_code"));
+        assert!(!d.path().join("fx/pushes").exists() || !std::fs::read_to_string(d.path().join("fx/pushes")).unwrap().contains("e0003"), "no build pushed for e0003");
+    }
+
+    /// A sharded audit end to end on the fake Kaggle CLI: phase 1 (no salts) leaves the
+    /// candidate pending; 2 shard kernels of 4 salts each are pushed (their scripts not kept);
+    /// shard results carrying the salts they were given are merged and the candidate is promoted
+    /// exactly as an in-kernel audit would be (8/8 salts, worst = the max cost).
+    #[tokio::test]
+    async fn sharded_audit_runs_end_to_end() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, mut comp) = ws_with(&d.path().join("ws"));
+        std::fs::create_dir_all(obj::evaluator_dir(&ws)).unwrap();
+        std::fs::write(obj::evaluator_path(&ws), FAKE_EV).unwrap();
+        {
+            let o = comp.objective.as_mut().unwrap();
+            o.evaluator_sha = kernel::sha256_hex(FAKE_EV);
+            o.audit_shards = 2;
+            o.verify_lanes = 2;
+            o.desktop_tasks.clear();
+        }
+        store::save_json(&ws.comp_json(), &comp).unwrap();
+        let z = d.path().join("a.zip");
+        py_zip(&z, "a.txt", "40");
+        let zbytes = std::fs::read(&z).unwrap();
+        let sha = task_sha("a.txt", "40");
+        let man = d.path().join("manifest.json");
+        std::fs::write(&man, json!({"exp": "e0001", "kind": "build", "candidates": [{"cand": "c0", "task": "a", "sha256": sha, "zip": "a-c0.zip",
+            "zip_sha256": store::sha256_hex(&zbytes), "zip_bytes": zbytes.len(), "files": ["a.txt"], "bytes": 2, "proxy_cost": 39.0}]}).to_string()).unwrap();
+        let ok = json!({"exp": "e0001", "mode": "build", "ok": true, "error": null, "holdout_score": null, "pred_hash": "p", "n_holdout": null, "n_test": null, "runtime_s": 3.0, "kit_sha": "k"});
+        fake_kernel(d.path(), "hk-gq-e0001-build", "COMPLETE", Some(&ok), &[("hk_artifacts/a-c0.zip", &z), ("hk_artifacts/manifest.json", &man)]);
+        let kg = test_kaggle(d.path());
+        std::fs::create_dir_all(ws.exp_dir("e0001")).unwrap();
+        std::fs::write(ws.exp_dir("e0001").join("solution.py"), "def build(o, t=None):\n    pass\n").unwrap();
+        step::save_meta_pub(&ws, &ExpMeta { exp: "e0001".into(), idea: "x".into(), obj: Some(ObjMeta { task: "a".into(), stage: "build".into(), build_kref: Some("u/hk-gq-e0001-build".into()), ..Default::default() }), ..Default::default() }).unwrap();
+        append_pending(&ws, "e0001", "build", "u/hk-gq-e0001-build", None, PendingStatus::Pending, None, None).unwrap();
+        // Build collected, phase-1 verify pushed: its plan carries no salt and defers the audit.
+        assert!(drive(&ws, &comp, &kg, "e0001", false).await.unwrap().is_none());
+        let pushes = std::fs::read_to_string(d.path().join("fx/pushes")).unwrap();
+        assert_eq!(pushes.trim(), "hk-gq-e0001-verify");
+        // Phase 1 finishes: smoke + full done, the audit pending.
+        let p1 = json!({"exp": "e0001", "mode": "verify", "ok": true, "error": null, "holdout_score": null, "pred_hash": null, "n_holdout": null, "n_test": null, "runtime_s": 9.0, "kit_sha": "k", "data_sha": "d1",
+            "components": {"results": [{"id": "c0:a", "task": "a", "ok": true, "level": "full", "sha256": sha, "cost_smoke": 60.0, "cost_score": 40.0, "salts_passed": 0, "salts_total": 0, "pending_audit": true}], "reference_smoke": {}, "skipped": []}});
+        fake_kernel(d.path(), "hk-gq-e0001-verify", "COMPLETE", Some(&p1), &[]);
+        assert!(drive(&ws, &comp, &kg, "e0001", false).await.unwrap().is_none(), "shards pushed, not finished");
+        let pushes = std::fs::read_to_string(d.path().join("fx/pushes")).unwrap();
+        assert!(pushes.contains("hk-gq-e0001-audit-a-0") && pushes.contains("hk-gq-e0001-audit-a-1"), "{pushes}");
+        assert!(!ws.jobs_dir().join("e0001/kaudit-a-0/push/main.py").exists(), "no salted script kept");
+        let run = step::load_meta(&ws, "e0001").unwrap().obj.unwrap().audits["a"].clone();
+        assert_eq!(run.shards.iter().map(|s| (s.n, s.salt_ids.len())).collect::<Vec<_>>(), vec![(4, 4), (4, 4)]);
+        assert!(!std::fs::read_to_string(ws.jobs_dir().join("e0001/meta.json")).unwrap().contains("\"salt\""), "salt values never in meta");
+        // Shards finish, each reporting the salts it was given.
+        for (i, sh) in run.shards.iter().enumerate() {
+            let audit: Vec<Value> = sh.salt_ids.iter().enumerate().map(|(k, id)| json!({"id": id, "cost": 40.0 + (i * 4 + k) as f64 * 0.1, "error": null})).collect();
+            let r = json!({"exp": "e0001", "mode": "verify", "ok": true, "error": null, "holdout_score": null, "pred_hash": null, "n_holdout": null, "n_test": null, "runtime_s": 9.0, "kit_sha": "k", "data_sha": "d1",
+                "components": {"results": [{"id": "c0:a", "task": "a", "ok": true, "level": "audit_shard", "sha256": sha, "audit": audit, "salts_passed": 4, "salts_total": 4}], "reference_smoke": {}, "skipped": []}});
+            fake_kernel(d.path(), &format!("hk-gq-e0001-audit-a-{i}"), "COMPLETE", Some(&r), &[]);
+        }
+        let c = drive(&ws, &comp, &kg, "e0001", false).await.unwrap().expect("finished after the shards");
+        assert_eq!(c.row.status, ExpStatus::Scored);
+        assert!(c.row.champion, "{:?}", c.row);
+        let champ = obj::champion(&ws, "a").unwrap().unwrap();
+        assert_eq!((champ.salts_passed, champ.salts_total), (8, 8));
+        assert!((champ.cost_audit_worst.unwrap() - 40.7).abs() < 1e-9, "{:?}", champ.cost_audit_worst);
+        assert!(!step::pending_latest(&ws).unwrap().iter().any(|p| p.mode == "audit" && p.status == PendingStatus::Pending));
+    }
+
+    /// Sharded audits (docs/speed-2.md): salts split evenly; the merge follows the kit's audit
+    /// loop (planned total, spread over full + passed costs, worst only when all passed, a
+    /// failed shard's salts as errors); finalize gives non-audited candidates a gate and copies
+    /// follow their original.
+    #[test]
+    fn sharded_audit_split_merge_and_finalize() {
+        assert_eq!(split_salts(8, 2), vec![4, 4]);
+        assert_eq!(split_salts(8, 3), vec![3, 3, 2]);
+        assert_eq!(split_salts(8, 20), vec![1; 8]);
+        let p1r = obj::CandResult { id: "c0:a".into(), task: "a".into(), ok: true, cost_score: Some(100.0), sha256: Some("s".into()), pending_audit: true, level: Some("full".into()), ..Default::default() };
+        let ok = |id: &str, c: f64| json!({"id": id, "cost": c, "error": Value::Null});
+        let shards = vec![
+            AuditShard { n: 2, salt_ids: vec!["x1".into(), "x2".into()], result: Some(vec![ok("x1", 101.0), ok("x2", 99.0)]), ..Default::default() },
+            AuditShard { n: 2, salt_ids: vec!["x3".into(), "x4".into()], result: Some(vec![ok("x3", 102.0), ok("x4", 100.5)]), ..Default::default() },
+        ];
+        let m = obj::merge_audit(&p1r, &shards);
+        assert_eq!((m.salts_passed, m.salts_total, m.level.as_deref(), m.pending_audit), (4, 4, Some("audit"), false));
+        assert_eq!(m.cost_audit_worst, Some(102.0));
+        assert!((m.spread.unwrap() - (102.0 - 99.0) / 99.0).abs() < 1e-12);
+        // A shard that failed twice: its salts count as errors; no worst cost.
+        let bad = vec![shards[0].clone(), AuditShard { n: 2, salt_ids: vec!["x3".into(), "x4".into()], failed: Some("kernel error".into()), ..Default::default() }];
+        let m2 = obj::merge_audit(&p1r, &bad);
+        assert_eq!((m2.salts_passed, m2.salts_total, m2.cost_audit_worst), (2, 4, None));
+        assert!(m2.audit.iter().filter(|a| a["error"].as_str().unwrap_or("").contains("kernel error")).count() == 2);
+        assert!((m2.spread.unwrap() - (101.0 - 99.0) / 99.0).abs() < 1e-12, "spread over full + passed only");
+        // Finalize: c0 passed; c1 pending but cheaper-than-champion loser; c2 a copy of c0.
+        let p1 = VerifyDoc { ok: true, results: vec![
+            p1r.clone(),
+            obj::CandResult { id: "c1:a".into(), task: "a".into(), ok: true, cost_score: Some(100.2), pending_audit: true, ..Default::default() },
+            obj::CandResult { id: "p9:a".into(), task: "a".into(), ok: true, cost_score: Some(100.0), pending_audit: true, same_as: Some("c0:a".into()), ..Default::default() },
+        ], ..Default::default() };
+        let mut audits = std::collections::BTreeMap::new();
+        audits.insert("a".to_string(), AuditRun { cand: "c0:a".into(), merged: Some(serde_json::to_value(&m).unwrap()), passed: true, done: true, ..Default::default() });
+        let d = finalize_audits(&p1, &audits);
+        assert_eq!(d.results[0].salts_passed, 4);
+        assert!(d.results[1].gate.as_deref().unwrap().contains("not audited: c0:a is cheaper"));
+        assert!(!d.results.iter().any(|r| r.pending_audit), "nothing stays pending");
+        assert_eq!((d.results[2].id.as_str(), d.results[2].salts_passed, d.results[2].same_as.as_deref()), ("p9:a", 4, Some("c0:a")));
     }
 
     /// A verify retry fills the one Kaggle job (the 0.1.3 bug appended a new job, left the first

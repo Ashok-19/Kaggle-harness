@@ -337,6 +337,54 @@ def verify_candidate(c, plan, ref_smoke_cache, audit=True):
 _STATE = {}
 
 
+def audit_shard(c, plan):
+    """One audit shard (docs/speed-2.md): only the given salts at full shots, after the same
+    file and sha checks as verify_candidate. Returns {id, task, sha256, audit: [{id, cost,
+    error}], salts_passed, salts_total}."""
+    t0 = time.time()
+    task = c["task"]
+    res = {"id": c["id"], "task": task, "ok": False, "error": None, "level": "audit_shard", "sha256": None,
+           "audit": [], "salts_passed": 0, "salts_total": 0, "seconds": None}
+    work = tempfile.mkdtemp(prefix="hk_shard_")
+    try:
+        root = os.path.join(work, "a")
+        os.makedirs(root)
+        if c.get("zip"):
+            safe_unzip(c["zip"], root)
+        elif c.get("dir"):
+            shutil.copytree(c["dir"], root, dirs_exist_ok=True)
+        sha, rels = task_sha(root, task)
+        res["sha256"] = sha
+        if not rels:
+            res["error"] = "no %s files in the artifact" % task
+            return res
+        if c.get("sha256") and c["sha256"] != sha:
+            res["error"] = "sha256 mismatch: manifest %s, artifact %s" % (c["sha256"][:12], sha[:12])
+            return res
+        errs = EV.check_files(root, [task], plan.get("comp_dir"))
+        if errs:
+            res["error"] = "; ".join(errs)[:2000]
+            return res
+        salts = c.get("audit_salts") or []
+        res["salts_total"] = len(salts)
+        for s in salts:
+            ac, aerr, _ = _one_run(task, root, s["salt"], False, plan.get("workers"), plan.get("comp_dir"))
+            res["audit"].append({"id": s["id"], "cost": ac, "error": aerr})
+            if aerr is None:
+                res["salts_passed"] += 1
+            if _STATE.get("doc") is not None:
+                _STATE["doc"]["current"] = res
+            _flush(plan)
+        res["ok"] = True
+        return res
+    except Exception:
+        res["error"] = "verify tool error: %s" % traceback.format_exc()[-1500:]
+        return res
+    finally:
+        res["seconds"] = round(time.time() - t0, 1)
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def verify_staged(cands, plan, cache):
     """Verify many candidates fast, with the same acceptance as one by one:
 
@@ -369,6 +417,10 @@ def verify_staged(cands, plan, cache):
         if r.get("pending_audit"):
             by_task.setdefault(r["task"], []).append(k)
     final = dict(staged)
+    if plan.get("defer_audit"):
+        # Phase 1 of an audit split across kernels (docs/speed-2.md): the harness audits the
+        # best per task in shard kernels; results keep `pending_audit`.
+        by_task = {}
     for task, keys in by_task.items():
         keys.sort(key=lambda k: staged[k]["cost_score"])
         won = None
@@ -386,7 +438,8 @@ def verify_staged(cands, plan, cache):
                 won = r["id"]
     for k in order:
         base = final[k]
-        base.pop("pending_audit", None)
+        if not plan.get("defer_audit"):
+            base.pop("pending_audit", None)
         for i, c in enumerate(groups[k]):
             if i == 0:
                 yield base
@@ -415,8 +468,13 @@ def verify(plan, out=None):
         plan["comp_dir"] = comp_dir
         doc["data_sha"] = EV.data_sha(comp_dir)
         cache = dict(plan.get("reference_smoke") or {})
-        for r in verify_staged(plan.get("candidates") or [], plan, cache):
-            doc["results"].append(r)
+        if plan.get("audit_only"):
+            for c in plan.get("candidates") or []:
+                doc["results"].append(audit_shard(c, plan))
+                _flush(plan)
+        else:
+            for r in verify_staged(plan.get("candidates") or [], plan, cache):
+                doc["results"].append(r)
         doc["reference_smoke"] = {k: v for k, v in cache.items() if v is not None}
         doc["ok"] = True
     except Exception:

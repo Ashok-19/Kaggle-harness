@@ -1459,7 +1459,7 @@ pub(crate) async fn reconcile_with(ws: &Ws, kg: &Kaggle) -> Result<Vec<Reconcile
         }
     }
     for p in &open {
-        if matches!(p.mode.as_str(), "build" | "verify" | "ingest" | "reverify" | "package" | "wheels") {
+        if matches!(p.mode.as_str(), "build" | "verify" | "ingest" | "reverify" | "audit" | "package" | "wheels") {
             continue;
         }
         // Lane experiments (the daemon's parallel lanes) recover through their own state.

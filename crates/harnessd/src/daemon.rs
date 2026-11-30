@@ -784,6 +784,9 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
     let queued = ideas::list(ws)?.into_iter().filter(|i| i.status == IdeaStatus::Queued).count();
     if queued >= lanes_n {
         spawn_planner(ws.clone(), comp.clone(), phase.to_string());
+    } else if crate::daemon::slots_in_use().0 >= crate::daemon::slots_in_use().1 {
+        // Every Claude slot is busy with workers: planning inline would wait in the tick.
+        spawn_planner(ws.clone(), comp.clone(), phase.to_string());
     } else if !PLANNER_BUSY.load(std::sync::atomic::Ordering::SeqCst) {
         if research_step(ws, comp, phase).await {
             return Ok(0);
@@ -826,12 +829,17 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
     };
     ideas::set_status(ws, &idea.id, IdeaStatus::Running, None, None)?;
     let text = idea_prompt_text(&idea);
-    match crate::objstep::dispatch(ws, comp, &kg, &text, idea.draft.parent.as_deref(), Some(&idea.id), &task).await {
+    // The worker round runs as a background task; the tick goes on (docs/speed-2.md B).
+    let started = match crate::objstep::dispatch_start(ws, comp, &text, idea.draft.parent.as_deref(), Some(&idea.id), &task).await {
+        Ok(exp) => crate::objstep::drive(ws, comp, &kg, &exp, false).await.map(|c| (exp, c)),
+        Err(e) => Err(e),
+    };
+    match started {
         Ok((_, Some(c))) => {
             crate::objstep::close_idea(ws, Some(&idea.id), &c.row)?;
             after_row(ws, comp, Some(&idea), &c, true).await?;
         }
-        Ok((exp, None)) => println!("{exp}: build pushed ({} of {lanes} lanes busy)", flying + 1),
+        Ok((exp, None)) => println!("{exp}: worker started ({} of {lanes} lanes busy)", flying + 1),
         Err(e) => {
             let exp = ideas::get(ws, &idea.id)?.and_then(|i| i.exp);
             let in_flight = match &exp {
@@ -1635,6 +1643,7 @@ pub async fn run_with(ws: &Ws, once: bool, ctl: LoopCtl) -> Result<()> {
         if once {
             // A worker dispatched into a lane keeps running until its phase ends.
             crate::lanes::join_tasks(ws).await;
+            crate::objstep::join_worker_tasks(ws).await;
             return Ok(());
         }
         ctl.beat_at(crate::serve::mono_secs() + sleep as i64);
