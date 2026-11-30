@@ -5,3 +5,6 @@
 140-comp-settings-contract-light|res|light|{"right_pane":"records","right_expanded":true}|--open comp:quantum --tab settings
 142-ledger-glyphs-light|res|light|{"right_pane":"ledger","right_expanded":true}|--open comp:titanic
 143-ledger-glyphs-dark|res|dark|{"right_pane":"ledger","right_expanded":true}|--open comp:titanic
+145-detail-stopped-light|res|light|{"right_pane":"ledger","right_expanded":true}|--open comp:titanic --show exp:e0006
+146-detail-stopped-dark|res|dark|{"right_pane":"ledger","right_expanded":true}|--open comp:titanic --show exp:e0006
+147-detail-champion-light|res|light|{"right_pane":"ledger","right_expanded":true}|--open comp:titanic --show exp:e0004

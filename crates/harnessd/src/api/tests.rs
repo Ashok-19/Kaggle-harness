@@ -344,6 +344,21 @@ async fn roles_are_checked_against_the_catalogue() {
     assert_eq!(code(&t, "roles.set", json!({"roles": {"strategist": {"model": "sonnet"}}, "expect_rev": "stale"})).await, p::codes::STALE_REV);
 }
 
+/// exp.get carries the experiment's checks: where it stopped, in order, by band.
+#[tokio::test]
+async fn exp_get_carries_its_checks() {
+    let t = setup(&["ck"]);
+    seed_ledger(&t, "ck");
+    let d: p::ExpDetail = serde_json::from_value(ok(&t, "exp.get", json!({"slug": "ck", "exp": "e0002"})).await).unwrap();
+    let first = d.checks.iter().find(|c| c.state == "fail").unwrap();
+    assert_eq!((first.stage.as_str(), first.detail.as_str()), ("lint", "boom"));
+    assert!(d.checks.iter().skip_while(|c| c.stage != "lint").skip(1).all(|c| c.state == "skip"));
+    // e0003: audited "suspect" → stops at the audit.
+    let d: p::ExpDetail = serde_json::from_value(ok(&t, "exp.get", json!({"slug": "ck", "exp": "e0003"})).await).unwrap();
+    assert!(d.checks.iter().any(|c| c.stage == "audit" && c.state == "fail"), "{:?}", d.checks.iter().map(|c| (&c.stage, &c.state)).collect::<Vec<_>>());
+    assert_eq!(d.checks.first().unwrap().band, "local");
+}
+
 // ---------- configuration guard rails (docs/app-visual.md "Configuration guard rails") ----------
 
 /// An exact-objective + code competition, with a score salt that must never reach the app.

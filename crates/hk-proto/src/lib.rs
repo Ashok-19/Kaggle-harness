@@ -1852,6 +1852,49 @@ pub struct ExpDetail {
     /// solution.py, when kept.
     #[serde(default)]
     pub solution: Option<String>,
+    /// "Where did it stop?": the experiment's checks in order, local → Kaggle → decision
+    /// (docs/app-visual.md (e)). Built by the service (`checks.rs`), never parsed from text.
+    #[serde(default)]
+    pub checks: Vec<Check>,
+}
+
+/// One check of an experiment's path. The first `fail` is where it stopped.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Check {
+    /// worker | lint | smoke | full | build | score | salts | audit | gain | p_better | accept | promoted | probe
+    pub stage: String,
+    pub label: String,
+    /// local | kaggle | decision
+    pub band: String,
+    /// pass | fail | skip | pending | running
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    /// How value compares to threshold to pass: "<=" | "<" | ">=" | ">" | "=".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// One sentence in words (the failing check's reason).
+    #[serde(default)]
+    pub detail: String,
+    /// The champion's number at the same check (the parallel path), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub champion_value: Option<f64>,
+    /// Salts: their index and pass/fail only (never a salt id or a per-salt cost).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<CheckItem>,
+    /// Exact-objective competitions: the task this check is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CheckItem {
+    pub index: u32,
+    pub ok: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

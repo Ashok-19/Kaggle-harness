@@ -61,6 +61,7 @@ mod store;
 mod wire;
 mod cards;
 mod charge;
+mod checks;
 mod checkpoint;
 mod facts;
 mod hklib;

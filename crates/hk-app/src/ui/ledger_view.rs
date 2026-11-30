@@ -398,6 +398,9 @@ fn detail<'a>(app: &'a App, slug: &'a str, exp: &'a str) -> El<'a> {
                 stats = stats.push(column![label(tk, "Audit"), row![icon_c(if flagged { Icon::Alert } else { Icon::Check }, 14.0, c), txt(tk, crate::fmt::cap(a)).color(c)].spacing(6).align_y(Alignment::Center)].spacing(2));
             }
             body = body.push(stats);
+            if !d.checks.is_empty() {
+                body = body.push(super::stop_view::stop_diagram(app, &d.checks));
+            }
             let commit = d.commit.clone().or(row_.commit.clone());
             let mut meta = column![].spacing(4);
             meta = meta.push(kv(

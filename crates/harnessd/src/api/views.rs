@@ -613,7 +613,8 @@ pub fn exp_get(api: &Arc<Api>, ep: p::ExpParams) -> R<p::ExpDetail> {
     let jobs = read_values(&ws.jobs()).into_iter().filter(|j| j["exp"].as_str() == Some(&ep.exp)).collect();
     let runs = runs_of(&ws).into_iter().filter(|r| r.exp.as_deref() == Some(&ep.exp)).collect();
     let card = crate::store::load_json::<Value>(&ws.cards_dir().join(format!("{}.json", ep.exp))).ok();
-    Ok(p::ExpDetail { commit: j.commit.get(&ep.exp).cloned(), row, card, idea, audits, analysis, jobs, runs, solution: solution_of(&ws, &ep.exp) })
+    let checks = crate::ops::load_comp(&ws).map(|c| crate::checks::for_exp(&ws, &c, &row, card.as_ref())).unwrap_or_default();
+    Ok(p::ExpDetail { commit: j.commit.get(&ep.exp).cloned(), row, card, idea, audits, analysis, jobs, runs, solution: solution_of(&ws, &ep.exp), checks })
 }
 
 /// A unified diff (LCS; 3 lines of context). Files over 4000 lines each are shown whole.

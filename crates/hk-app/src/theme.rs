@@ -458,6 +458,25 @@ pub fn callout(c: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style { border: Border { color: alpha(c, 0.40), width: 1.0, radius: radius::CARD.into() }, ..Default::default() }
 }
 
+/// A band of a visual (docs/app-visual.md: `bg.raised` at full strength plus hairline edges, so
+/// it still shows on the light theme's white).
+pub fn band(t: &Tokens) -> impl Fn(&Theme) -> container::Style {
+    let (b, h, w) = (t.raised, t.hairline, t.hair);
+    move |_| container::Style { background: Some(Background::Color(b)), border: Border { color: h, width: w, radius: radius::BTN.into() }, ..Default::default() }
+}
+
+/// A 1 px line (a path between two nodes).
+pub fn rule(t: &Tokens) -> impl Fn(&Theme) -> container::Style {
+    let c = t.line_strong;
+    move |_| container::Style { background: Some(Background::Color(c)), ..Default::default() }
+}
+
+/// The highlighted node of a visual: a 1.5 px outline in its status colour.
+pub fn outlined(t: &Tokens, c: Color) -> impl Fn(&Theme) -> container::Style {
+    let bg = t.bg;
+    move |_| container::Style { background: Some(Background::Color(bg)), border: Border { color: c, width: 1.5, radius: radius::BTN.into() }, ..Default::default() }
+}
+
 /// The one elevation: menus, palette, dialogs, toasts, tooltips.
 pub fn floating(t: &Tokens) -> impl Fn(&Theme) -> container::Style {
     let (b, h, sh, fg, w) = (t.popover, t.popover_line, t.shadow, t.text, t.hair);

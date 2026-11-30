@@ -3,13 +3,55 @@
 //! own layer) and reports it, so the app can show the item as text; a click reports it too.
 //! No animation, no timers: 0 frames when idle.
 
-use super::{c, glyph, ring, Status, VizStyle, GLYPH};
+use super::{c, draw_shape, glyph, ring, Shape, Status, VizStyle, GLYPH};
 use iced::advanced::graphics::mesh::Renderer as MeshRenderer;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{tree, Tree, Widget};
 use iced::advanced::{Clipboard, Shell};
 use iced::{mouse, Border, Color, Element, Event, Length, Point, Rectangle, Size};
+
+/// A row of fixed marks (shape and colour each), no interaction: a check's glyph, the salts of
+/// a candidate. One item is a single dot.
+pub struct Marks {
+    pub items: Vec<(Shape, [u8; 3])>,
+    pub style: VizStyle,
+    pub size: f32,
+    pub gap: f32,
+}
+
+pub fn marks(items: Vec<(Shape, [u8; 3])>, style: VizStyle) -> Marks {
+    Marks { items, style, size: GLYPH, gap: 3.0 }
+}
+
+impl Marks {
+    fn pitch(&self) -> f32 {
+        self.size.max(GLYPH) + self.gap + 4.0
+    }
+}
+
+impl<M, T, R: renderer::Renderer + MeshRenderer> Widget<M, T, R> for Marks {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.items.len().max(1) as f32 * self.pitch()), Length::Fixed(self.size.max(GLYPH) + 8.0))
+    }
+    fn layout(&mut self, _t: &mut Tree, _r: &R, limits: &layout::Limits) -> layout::Node {
+        let s = <Self as Widget<M, T, R>>::size(self);
+        layout::Node::new(limits.resolve(s.width, s.height, Size::ZERO))
+    }
+    fn draw(&self, _tree: &Tree, r: &mut R, _t: &T, _s: &renderer::Style, layout: Layout<'_>, _c: mouse::Cursor, _v: &Rectangle) {
+        let b = layout.bounds();
+        for (i, (shape, col)) in self.items.iter().enumerate() {
+            let at = Point::new(b.x + i as f32 * self.pitch() + self.pitch() / 2.0, b.y + b.height / 2.0);
+            draw_shape(r, *shape, c(*col), at, self.size, &self.style);
+        }
+    }
+}
+
+impl<'a, M: 'a, T: 'a, R: renderer::Renderer + MeshRenderer + 'a> From<Marks> for Element<'a, M, T, R> {
+    fn from(m: Marks) -> Self {
+        Element::new(m)
+    }
+}
 
 /// Which item of `n` glyphs, `pitch` apart from `x0`, the pointer x is over (pure).
 pub fn hit_index(n: usize, x0: f32, pitch: f32, size: f32, px: f32) -> Option<usize> {

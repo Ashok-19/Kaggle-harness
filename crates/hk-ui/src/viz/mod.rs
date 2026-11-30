@@ -232,15 +232,19 @@ pub fn hatch<R: renderer::Renderer + MeshRenderer>(r: &mut R, rect: Rectangle, g
 /// One status glyph of `size` (≥ [`GLYPH`]) centred at `at`. `bg` cuts the halo and fills the
 /// hollow shapes so they read over lines.
 pub fn glyph<R: renderer::Renderer + MeshRenderer>(r: &mut R, st: Status, at: Point, size: f32, s: &VizStyle) {
+    draw_shape(r, st.shape(), s.color(st), at, size, s);
+}
+
+/// Any shape in any colour (a check's pass mark, a skipped step): the same drawing as [`glyph`].
+pub fn draw_shape<R: renderer::Renderer + MeshRenderer>(r: &mut R, shape: Shape, col: Color, at: Point, size: f32, s: &VizStyle) {
     let size = size.max(GLYPH);
-    let col = s.color(st);
     let bg = c(s.bg);
     let h = size / 2.0;
     let sq = Rectangle::new(Point::new((at.x - h).round(), (at.y - h).round()), Size::new(size.round(), size.round()));
     let stroke = (size / 7.0).clamp(1.25, 2.0);
     let inset = |d: f32| Rectangle::new(Point::new(sq.x + d, sq.y + d), Size::new(sq.width - 2.0 * d, sq.height - 2.0 * d));
     let clip = Rectangle::new(Point::new(sq.x - 4.0, sq.y - 4.0), Size::new(sq.width + 8.0, sq.height + 8.0));
-    match st.shape() {
+    match shape {
         Shape::SquareHalo => {
             // The halo: a ring 2 px out, then the filled square.
             quad(r, Rectangle::new(Point::new(sq.x - 2.5, sq.y - 2.5), Size::new(sq.width + 5.0, sq.height + 5.0)), Color::TRANSPARENT, 2.5, Some((1.0, col)));
