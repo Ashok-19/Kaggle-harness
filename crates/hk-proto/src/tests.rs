@@ -222,9 +222,13 @@ fn results_types_round_trip() {
         suspended: vec![],
         markers: vec![Marker { ts: "t".into(), kind: "plan".into(), label: "plan v2".into() }],
         top3_lb: None,
+        frontier: vec![StepPoint { ts: "t".into(), value: 0.8, exp: String::new() }],
+        public_claims: vec![],
+        target: Some(0.85),
+        tasks: Default::default(),
     });
     rt(ExpParams { slug: "t".into(), exp: "e1".into() });
-    rt(ExpDetail { row, card: Some(json!({})), idea: None, audits: vec![], analysis: None, jobs: vec![], runs: vec![], commit: Some("abc".into()), solution: Some("print(1)".into()) });
+    rt(ExpDetail { row, card: Some(json!({})), idea: None, audits: vec![], analysis: None, jobs: vec![], runs: vec![], commit: Some("abc".into()), solution: Some("print(1)".into()), checks: vec![Check { stage: "lint".into(), label: "Lint".into(), band: "local".into(), state: "fail".into(), items: vec![CheckItem { index: 0, ok: false }], ..Default::default() }] });
     rt(ExpDiffParams { slug: "t".into(), exp: "e2".into(), against: None });
     rt(ExpDiff { exp: "e2".into(), against: Some("e1".into()), diff: "@@".into(), added: 1, removed: 2, commit: None, against_commit: None });
     rt(FactsParams { slug: "t".into(), all: true });
