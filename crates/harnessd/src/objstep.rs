@@ -558,8 +558,12 @@ fn set_kaggle_verify(o: &mut ObjMeta, kref: String, salt_ids: Vec<String>, t: ch
 /// session governor still bounds the total with the build lanes.)
 fn verify_lane_busy(ws: &Ws, comp: &Comp, except: &str) -> Result<bool> {
     let lanes = obj::cfg(comp)?.verify_lanes.max(1) as usize;
-    let busy = step::pending_latest(ws)?.iter().filter(|p| p.status == PendingStatus::Pending && matches!(p.mode.as_str(), "verify" | "ingest" | "reverify") && p.exp != except).count();
-    Ok(busy >= lanes)
+    Ok(verify_busy_count(ws, except)? >= lanes)
+}
+
+/// Verify, ingest and re-verify kernels in flight (other than `except`'s).
+pub(crate) fn verify_busy_count(ws: &Ws, except: &str) -> Result<usize> {
+    Ok(step::pending_latest(ws)?.iter().filter(|p| p.status == PendingStatus::Pending && matches!(p.mode.as_str(), "verify" | "ingest" | "reverify") && p.exp != except).count())
 }
 
 // ---------------------------------------------------------------- the state machine
@@ -1049,9 +1053,15 @@ pub async fn advance_all(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Commit
             }
         }
     }
-    // Ingest kernels.
+    // Ingest kernels (one past its kernel timeout + 1 h is given up: it would hold a lane).
     for p in step::pending_latest(ws)?.into_iter().filter(|p| p.mode == "ingest" && p.status == PendingStatus::Pending) {
         let name = p.exp.trim_start_matches("_ingest/").to_string();
+        let limit = chrono::Duration::from_std(obj::VERIFY_KERNEL_TIMEOUT).unwrap_or_default() + chrono::Duration::hours(1);
+        if now() - p.ts > limit {
+            kg.gov().release(&p.kernel_ref);
+            obj::fail_ingest(ws, &name, &p.kernel_ref, "no result within the kernel timeout + 1 h")?;
+            continue;
+        }
         match obj::collect_ingest(ws, comp, kg, &name, false).await {
             Ok(Some(rep)) => println!("ingest {name}: {}", serde_json::to_string(&rep.applied).unwrap_or_default()),
             Ok(None) => {}
@@ -1091,6 +1101,131 @@ mod tests {
     use super::*;
     use crate::objective::tests::{obj_cfg, ws_with};
     use std::os::unix::fs::PermissionsExt;
+
+    /// A fake kaggle CLI for the public tracker: `kernels list` from fx/list.json, public pulls
+    /// write a notebook (a GPL one is refused by the licence gate), pushes are recorded, status
+    /// from fx/status.
+    fn tracker_cli(dir: &Path) -> Kaggle {
+        let fx = dir.join("fx");
+        std::fs::create_dir_all(&fx).unwrap();
+        let script = dir.join("fake-kaggle-pt");
+        std::fs::write(&script, format!(r##"#!/bin/sh
+F={fx}
+echo "$*" >> "$F/calls"
+case "$1 $2" in
+"kernels list") cat "$F/list.json" ;;
+"kernels pull")
+  d=""; prev=""; for a in "$@"; do [ "$prev" = "-p" ] && d="$a"; prev="$a"; done
+  case "$3" in
+  u/*) echo '{{"is_private": true}}' > "$d/kernel-metadata.json" ;;
+  gpl/*) echo "# Licensed under the GPL" > "$d/nb.py"; echo '{{"id": "'$3'"}}' > "$d/kernel-metadata.json" ;;
+  *) echo "print('public $3')" > "$d/nb.py"; echo '{{"id": "'$3'"}}' > "$d/kernel-metadata.json" ;;
+  esac ;;
+"kernels push")
+  s=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['id'].split('/')[1])" "$4/kernel-metadata.json")
+  echo "$s" >> "$F/pushes"; cp "$4/kernel-metadata.json" "$F/meta-$s.json"
+  echo "Kernel version 1 successfully pushed." ;;
+"kernels status") echo "$3 has status \"KernelWorkerStatus.$(cat "$F/status" 2>/dev/null || echo RUNNING)\"" ;;
+*) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+"##, fx = fx.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gov: &'static crate::sessions::Governor = Box::leak(Box::new(crate::sessions::Governor::new_in(dir.join("sessions"), 2, 4)));
+        Kaggle::with_bin("u", script.to_str().unwrap()).with_governor(gov)
+    }
+
+    /// The public tracker end to end on a fake CLI: titles that claim to beat us go to ONE
+    /// private ingest kernel with salts and no local script, each source gets a pending row, a
+    /// GPL notebook is refused for good; while that kernel is in flight the next pass defers; a
+    /// vanished kernel fails its rows, which are retried later; no free Kaggle session defers
+    /// instead of waiting.
+    #[tokio::test]
+    async fn public_tracker_ingests_claims_and_never_waits() {
+        use crate::public_track::{latest, Outcome};
+        let d = tempfile::tempdir().unwrap();
+        let (ws, comp) = fake_ws(d.path());
+        let kg = tracker_cli(d.path());
+        let rows = json!([
+            {"ref": "p/best", "author": "p", "title": "QCC 1.50 best", "lastRunTime": "2026-11-30 03:14:00"},
+            {"ref": "q/next", "author": "q", "title": "VQCC 1.40", "lastRunTime": "2026-11-30 02:57:00"},
+            {"ref": "gpl/nb", "author": "g", "title": "fork 1.45", "lastRunTime": "2026-11-30 01:00:00"},
+            {"ref": "r/low", "author": "r", "title": "baseline 0.50", "lastRunTime": "2026-11-29 01:00:00"},
+            {"ref": "s/eda", "author": "s", "title": "EDA and plots", "lastRunTime": "2026-11-29 01:00:00"}
+        ]);
+        std::fs::write(d.path().join("fx/list.json"), rows.to_string()).unwrap();
+        // Ours is 1.0 (no champions): claims 1.40–1.50 beat it; 0.50 is out of band.
+        crate::public_track::pass(&ws, &comp, &kg).await.unwrap();
+        let pushes = std::fs::read_to_string(d.path().join("fx/pushes")).unwrap();
+        assert_eq!(pushes.lines().count(), 1, "one ingest kernel: {pushes}");
+        let slug = pushes.lines().next().unwrap();
+        assert!(slug.starts_with("hk-gq-ing-"), "{slug}");
+        let meta: Value = store::load_json(&d.path().join(format!("fx/meta-{slug}.json"))).unwrap();
+        assert_eq!(meta["is_private"], json!(true));
+        let ks = meta["kernel_sources"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert!(ks.contains(&"p/best".to_string()) && ks.contains(&"q/next".to_string()) && !ks.iter().any(|k| k.starts_with("gpl/") || k == "r/low"), "{ks:?}");
+        let job = std::fs::read_dir(ws.jobs_dir().join("_ingest")).unwrap().next().unwrap().unwrap().path();
+        assert!(!job.join("build/main.py").exists(), "the salted script is not kept");
+        let t = latest(&ws).unwrap();
+        let best = t.get(&crate::public_track::key("p/best", Some("2026-11-30 03:14:00"))).unwrap();
+        assert_eq!((best.outcome, best.attempts, best.claim), (Outcome::Pending, 1, Some(1.5)));
+        assert_eq!(t.get(&crate::public_track::key("gpl/nb", Some("2026-11-30 01:00:00"))).unwrap().outcome, Outcome::Refused);
+        assert!(!t.keys().any(|k| k.starts_with("r/low") || k.starts_with("s/eda")));
+        let st = obj::load_state(&ws).unwrap();
+        assert_eq!(st.public_best, Some((1.5, "p/best".to_string())));
+        assert!(obj::goal_block(&ws, &comp).unwrap().contains("Public best claim 1.5 (p/best) vs ours 1.00000"));
+        // In flight: the next pass (forced due) defers and pushes nothing.
+        let force = |ws: &Ws| {
+            let mut st = obj::load_state(ws).unwrap();
+            st.public_next = None;
+            obj::save_state(ws, &st).unwrap();
+        };
+        force(&ws);
+        std::fs::write(d.path().join("fx/list.json"), json!([{"ref": "t/new", "author": "t", "title": "1.30", "lastRunTime": "2026-11-30 04:00:00"}]).to_string()).unwrap();
+        crate::public_track::pass(&ws, &comp, &kg).await.unwrap();
+        assert_eq!(std::fs::read_to_string(d.path().join("fx/pushes")).unwrap().lines().count(), 1);
+        let ev: Vec<Event> = crate::events::read_all(&ws);
+        let last = ev.iter().rev().find(|e| e.kind == "public_frontier").unwrap();
+        assert!(last.data["deferred"].as_str().unwrap().contains("in flight"), "{}", last.data);
+        assert_eq!(obj::load_state(&ws).unwrap().public_defers, 1);
+        // The kernel vanished: its pending row and its sources become Failed (a lane is freed).
+        std::fs::write(d.path().join("fx/status"), "UNKNOWN_THING").unwrap();
+        advance_all(&ws, &comp, &kg).await.unwrap();
+        assert!(!step::pending_latest(&ws).unwrap().iter().any(|p| p.mode == "ingest" && p.status == PendingStatus::Pending));
+        let t = latest(&ws).unwrap();
+        assert_eq!(t.get(&crate::public_track::key("p/best", Some("2026-11-30 03:14:00"))).unwrap().outcome, Outcome::Failed);
+        assert_eq!(t.get(&crate::public_track::key("gpl/nb", Some("2026-11-30 01:00:00"))).unwrap().outcome, Outcome::Refused, "a refusal stays");
+        // No free Kaggle session: the pass defers instead of waiting.
+        assert_eq!(kg.gov().in_use(), (0, 0), "the vanished kernel's session was released");
+        let mut i = 0;
+        while let Some(sess) = kg.gov().try_acquire(crate::sessions::Kind::Cpu, "x").unwrap() {
+            kg.gov().hold(&format!("u/other-{i}"), sess, Duration::from_secs(3600));
+            i += 1;
+        }
+        assert_eq!(i, 4);
+        force(&ws);
+        crate::public_track::pass(&ws, &comp, &kg).await.unwrap();
+        assert_eq!(std::fs::read_to_string(d.path().join("fx/pushes")).unwrap().lines().count(), 1);
+        let ev: Vec<Event> = crate::events::read_all(&ws);
+        let last = ev.iter().rev().find(|e| e.kind == "public_frontier").unwrap();
+        assert!(last.data["deferred"].as_str().unwrap().contains("no free Kaggle"), "{}", last.data);
+    }
+
+    /// Per-source outcomes of a collected ingest kernel.
+    #[test]
+    fn ingest_outcomes_per_source() {
+        use crate::public_track::Outcome;
+        let r = |id: &str, task: &str, sha: &str, err: Option<&str>| obj::CandResult { id: id.into(), task: task.into(), ok: err.is_none(), error: err.map(String::from), sha256: Some(sha.into()), ..Default::default() };
+        let pubman = json!({"sources": {"p1": {"manifest": {}}, "p2": {"manifest": {}}, "p3": {"error": "output not attached"}, "p4": {"manifest": {}}}});
+        let results = vec![r("p1:a", "a", "s1", None), r("p1:b", "b", "s2", None), r("p2:a", "a", "s3", Some("smoke failed"))];
+        let promoted = vec![("b".to_string(), "s2".to_string(), "x".to_string())];
+        let o = obj::source_outcomes(&["p1".into(), "p2".into(), "p3".into(), "p4".into()], &pubman, &results, &promoted);
+        assert_eq!(o["p1"].0, Outcome::Banked);
+        assert!(o["p1"].1.contains("b"));
+        assert_eq!(o["p2"].0, Outcome::NoGain);
+        assert!(o["p2"].1.contains("1 failed verification"));
+        assert_eq!(o["p3"].0, Outcome::NoOutput);
+        assert_eq!(o["p4"].0, Outcome::NoGain, "every task already known");
+    }
 
     /// A verify retry fills the one Kaggle job (the 0.1.3 bug appended a new job, left the first
     /// without a kernel and re-pushed the verify on every pass: 47 pushes for e0014).

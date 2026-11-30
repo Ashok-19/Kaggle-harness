@@ -124,6 +124,8 @@ pub enum KError {
     /// Kaggle refused the push for capacity (too many sessions, GPU quota used up): requeue,
     /// never count it as a failure of the experiment.
     Capacity(String),
+    /// No Kaggle session free right now (a non-waiting push): try again on a later tick.
+    NoSlot(String),
 }
 
 impl std::fmt::Display for KError {
@@ -132,6 +134,7 @@ impl std::fmt::Display for KError {
             KError::Transient(m) => write!(f, "transient kaggle CLI error: {m}"),
             KError::Permanent(m) => write!(f, "kaggle CLI error: {m}"),
             KError::Capacity(m) => write!(f, "kaggle capacity refusal: {m}"),
+            KError::NoSlot(m) => write!(f, "{m}"),
         }
     }
 }
@@ -143,6 +146,10 @@ pub fn is_transient_err(e: &anyhow::Error) -> bool {
 }
 
 /// A capacity refusal (requeue, never a failure): too many sessions, or GPU quota used up.
+pub fn is_no_slot(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<KError>(), Some(KError::NoSlot(_)))
+}
+
 pub fn is_capacity_err(e: &anyhow::Error) -> bool {
     matches!(e.downcast_ref::<KError>(), Some(KError::Capacity(_)))
 }
@@ -802,7 +809,7 @@ impl Kaggle {
             };
             let (class, text) = match &err {
                 KError::Transient(t) => (FailClass::Transient, t.clone()),
-                KError::Permanent(t) | KError::Capacity(t) => (FailClass::Permanent, t.clone()),
+                KError::Permanent(t) | KError::Capacity(t) | KError::NoSlot(t) => (FailClass::Permanent, t.clone()),
             };
             let class = match &err {
                 KError::Capacity(_) => FailClass::Permanent,
@@ -857,15 +864,18 @@ impl Kaggle {
     /// Write code + generated kernel-metadata.json into `build_dir`, push, verify private by read-back.
     /// Returns "<user>/<slug>".
     pub async fn push(&self, spec: &JobSpec, build_dir: &Path) -> Result<String> {
-        Ok(self.push_inner(spec, build_dir, None).await?.0)
+        Ok(self.push_inner(spec, build_dir, None, false).await?.0)
     }
 
     /// Like `push`, also returning the docker image digest seen in the read-back.
     pub async fn push_with_image(&self, spec: &JobSpec, build_dir: &Path) -> Result<(String, Option<String>)> {
-        self.push_inner(spec, build_dir, None).await.map(|(k, i, _)| (k, i))
+        self.push_inner(spec, build_dir, None, false).await.map(|(k, i, _)| (k, i))
     }
 
-    async fn push_inner(&self, spec: &JobSpec, build_dir: &Path, kernel_timeout: Option<u64>) -> Result<(String, Option<String>, Option<u32>)> {
+    /// `nowait`: take a Kaggle session only if one is free now; with none free, return the
+    /// `NoSlot` error (`is_no_slot`) instead of waiting. Callers inside the daemon tick use it,
+    /// so the loop never blocks on a slot (the 0.1.4 deadlock).
+    async fn push_inner(&self, spec: &JobSpec, build_dir: &Path, kernel_timeout: Option<u64>, nowait: bool) -> Result<(String, Option<String>, Option<u32>)> {
         validate_slug(&spec.slug)?;
         std::fs::create_dir_all(build_dir)?;
         let kref = format!("{}/{}", self.username, spec.slug);
@@ -887,7 +897,14 @@ impl Kaggle {
         // A session of the shared (cross-process) governor, before anything reaches Kaggle.
         let comp = spec.competition_sources.first().cloned().unwrap_or_else(|| spec.slug.clone());
         let kind = spec.accel.session_kind();
-        let session = self.gov().acquire(kind, &comp).await;
+        let session = if nowait {
+            match self.gov().try_acquire(kind, &comp)? {
+                Some(s) => s,
+                None => return Err(KError::NoSlot(format!("no free Kaggle {} session", kind.as_str())).into()),
+            }
+        } else {
+            self.gov().acquire(kind, &comp).await
+        };
         // The script is written only once a session is held, so a salted script doesn't sit on
         // disk while the push waits.
         std::fs::write(build_dir.join("main.py"), &spec.code)?;
@@ -1255,7 +1272,7 @@ impl Kaggle {
     /// Push with a kernel timeout; returns "<user>/<slug>". Callers record a pending row
     /// right after this returns (crash recovery), then call `collect`.
     pub async fn push_timed(&self, spec: &JobSpec, build_dir: &Path, timeout: Duration) -> Result<String> {
-        Ok(self.push_inner(spec, build_dir, Some(timeout.as_secs())).await?.0)
+        Ok(self.push_inner(spec, build_dir, Some(timeout.as_secs()), false).await?.0)
     }
 
     /// `push_timed` for a script that holds audit salts (verify, re-verify, ingest): the local
@@ -1266,9 +1283,20 @@ impl Kaggle {
         r
     }
 
+    /// `push_salted` that never waits for a Kaggle session: Ok(None) when none is free now.
+    pub async fn try_push_salted(&self, spec: &JobSpec, build_dir: &Path, timeout: Duration) -> Result<Option<String>> {
+        let r = self.push_inner(spec, build_dir, Some(timeout.as_secs()), true).await;
+        let _ = std::fs::remove_file(build_dir.join("main.py"));
+        match r {
+            Ok((k, _, _)) => Ok(Some(k)),
+            Err(e) if is_no_slot(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// `push_timed` that also returns the kernel version (None when the CLI didn't print it).
     pub async fn push_timed_versioned(&self, spec: &JobSpec, build_dir: &Path, timeout: Duration) -> Result<(String, Option<u32>)> {
-        let (k, _, v) = self.push_inner(spec, build_dir, Some(timeout.as_secs())).await?;
+        let (k, _, v) = self.push_inner(spec, build_dir, Some(timeout.as_secs()), false).await?;
         Ok((k, v))
     }
 
@@ -1299,7 +1327,7 @@ impl Kaggle {
     /// push + wait + output.
     pub async fn run(&self, spec: &JobSpec, build_dir: &Path, out_dir: &Path, timeout: Duration, allow: &[&str]) -> Result<JobOutcome> {
         let t0 = Instant::now();
-        let (kref, _img, _v) = self.push_inner(spec, build_dir, Some(timeout.as_secs())).await?;
+        let (kref, _img, _v) = self.push_inner(spec, build_dir, Some(timeout.as_secs()), false).await?;
         let status = self.wait(&kref, timeout.saturating_sub(t0.elapsed())).await?;
         let (log_text, files) = self.output(&kref, out_dir, allow).await?;
         Ok(JobOutcome {

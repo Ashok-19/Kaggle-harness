@@ -23,7 +23,7 @@ use crate::model::*;
 use crate::ops;
 use crate::paths::{self, Ws};
 use crate::store;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -210,6 +210,24 @@ pub fn submissions(ws: &Ws) -> Result<Vec<(CorpusEntry, PathBuf)>> {
 
 /// Store a notebook's code (extracted code text) and register it. Keeps the original
 /// first-seen time when the notebook is already known.
+/// Record what a list row says of a notebook (author, title, lastRunTime version) in the index.
+pub fn set_listing(ws: &Ws, kref: &str, author: &str, title: &str, last_run: Option<String>) -> Result<CorpusEntry> {
+    let mut idx = index(ws)?;
+    let e = idx.iter_mut().find(|e| e.kref == kref).with_context(|| format!("{kref} is not in the corpus"))?;
+    if !author.is_empty() {
+        e.author = author.into();
+    }
+    if !title.is_empty() {
+        e.title = title.into();
+    }
+    if last_run.is_some() {
+        e.last_run = last_run;
+    }
+    let out = e.clone();
+    save_index(ws, &idx)?;
+    Ok(out)
+}
+
 pub fn record_code(ws: &Ws, kref: &str, code: &str, source: &str) -> Result<CorpusEntry> {
     let mut idx = index(ws)?;
     let e = upsert_code(ws, &mut idx, kref, code, source, None)?;

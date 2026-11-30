@@ -41,6 +41,7 @@ mod ops;
 mod py;
 mod paths;
 mod provenance;
+mod public_track;
 mod corpus;
 mod family;
 mod twins;

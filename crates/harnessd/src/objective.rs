@@ -33,7 +33,7 @@ use std::time::Duration;
 /// public notebooks is Apache 2.0 (compatible with the winners' Apache 2.0 duty).
 pub const DEFAULT_LICENCE: &str = "kaggle-default (Apache-2.0)";
 pub const LICENCE_NOTE: &str = "the Kaggle CLI exposes no notebook licence; Kaggle's default for public notebooks (Apache 2.0) is assumed; refused if the code or metadata states another licence";
-const VERIFY_KERNEL_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
+pub const VERIFY_KERNEL_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
 /// Verifier processes in a Kaggle CPU verify kernel (a CPU session has 4 cores and ~30 GB RAM).
 pub const KAGGLE_VERIFY_WORKERS: u32 = 4;
 
@@ -150,6 +150,14 @@ pub struct ObjState {
     pub last_ingest: Option<DateTime<Utc>>,
     #[serde(default)]
     pub last_drift_check: Option<DateTime<Utc>>,
+    /// Public frontier tracker (public_track.rs): next pass, deferred passes in a row, and the
+    /// best score a public title claims, with its ref.
+    #[serde(default)]
+    pub public_next: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub public_defers: u32,
+    #[serde(default)]
+    pub public_best: Option<(f64, String)>,
 }
 
 pub fn load_state(ws: &Ws) -> Result<ObjState> {
@@ -2120,69 +2128,123 @@ pub async fn ingest(ws: &Ws, comp: &Comp, kg: &Kaggle, refs: &[String], top: usi
         crate::corpus::refresh_with(ws, comp, kg).await?;
     }
     let idx = crate::corpus::index(ws)?;
-    let mut chosen: Vec<crate::corpus::CorpusEntry> = if refs.is_empty() {
+    let chosen: Vec<crate::corpus::CorpusEntry> = if refs.is_empty() {
         let mut v: Vec<_> = idx.iter().filter(|e| e.score_rank.is_some()).cloned().collect();
         v.sort_by_key(|e| e.score_rank);
         v.into_iter().take(top).collect()
     } else {
-        let mut v = vec![];
         // List rows carry the version marker (lastRunTime), author and title.
         let mut rows: Vec<Value> = vec![];
         for sort in ["scoreDescending", "voteCount", "dateRun"] {
             rows.extend(kg.kernels_list_json(&comp.competition, sort, 100).await.unwrap_or_default());
         }
+        let mut v = vec![];
         for r in refs {
-            let cached = crate::corpus::kernels_dir(ws).join(format!("{}.txt", crate::corpus::name_for(r)));
-            match idx.iter().find(|e| &e.kref == r).filter(|_| cached.exists()) {
-                Some(e) => v.push(e.clone()),
-                None => {
-                    let (code, meta) = kg.kernel_pull_code(r).await?;
-                    crate::corpus::record_code(ws, r, &code, "ingest")?;
-                    let mut e = crate::corpus::index(ws)?.into_iter().find(|e| &e.kref == r).context("corpus entry vanished")?;
-                    if let Some(row) = rows.iter().find(|x| x.get("ref").and_then(|v| v.as_str()) == Some(r.as_str())) {
-                        let g = |k: &str| row.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        e.author = g("author");
-                        e.title = g("title");
-                        e.last_run = Some(g("lastRunTime")).filter(|s| !s.is_empty());
-                    }
-                    if e.author.is_empty() {
-                        e.author = meta.get("id").and_then(|i| i.as_str()).and_then(|i| i.split('/').next()).unwrap_or("").into();
-                    }
-                    v.push(e);
-                }
-            }
+            let row = rows.iter().find(|x| x.get("ref").and_then(|v| v.as_str()) == Some(r.as_str()));
+            v.push(entry_for(ws, kg, r, row).await?);
         }
         v
     };
-    chosen.dedup_by(|a, b| a.kref == b.kref);
+    let mut chosen: Vec<(crate::corpus::CorpusEntry, Option<f64>, u32)> = chosen.into_iter().map(|e| (e, None, 0)).collect();
+    chosen.dedup_by(|a, b| a.0.kref == b.0.kref);
     let tasks: Vec<String> = if tasks.is_empty() { o.tasks.clone() } else { tasks.to_vec() };
+    ingest_entries(ws, comp, kg, &chosen, &tasks, false).await
+}
+
+/// The corpus entry of `kref` at the version a list `row` shows: the cached code is reused only
+/// when it is of that version (an older cache would verify and attribute the wrong version).
+async fn entry_for(ws: &Ws, kg: &Kaggle, kref: &str, row: Option<&Value>) -> Result<crate::corpus::CorpusEntry> {
+    let g = |k: &str| row.and_then(|r| r.get(k)).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let ver = Some(g("lastRunTime")).filter(|s| !s.is_empty());
+    let cached = crate::corpus::kernels_dir(ws).join(format!("{}.txt", crate::corpus::name_for(kref)));
+    if let Some(e) = crate::corpus::index(ws)?.into_iter().find(|e| e.kref == kref) {
+        if cached.exists() && (ver.is_none() || e.last_run == ver) {
+            return Ok(e);
+        }
+    }
+    let (code, meta) = kg.kernel_pull_code(kref).await?;
+    crate::corpus::record_code(ws, kref, &code, "ingest")?;
+    let mut author = g("author");
+    if author.is_empty() {
+        author = meta.get("id").and_then(|i| i.as_str()).and_then(|i| i.split('/').next()).unwrap_or("").into();
+    }
+    crate::corpus::set_listing(ws, kref, &author, &g("title"), ver)
+}
+
+/// Ingest the tracker's candidates (public_track.rs) without waiting for a Kaggle session: the
+/// report's notes say "deferred" when none was free.
+pub async fn ingest_candidates(ws: &Ws, comp: &Comp, kg: &Kaggle, cands: &[crate::public_track::Cand]) -> Result<IngestReport> {
+    let o = cfg(comp)?;
+    if crate::provenance::ideas_only(comp) {
+        bail!("public artifacts are ingested only under the EnsembleAllowed policy");
+    }
+    let mut chosen = vec![];
+    for c in cands {
+        match entry_for(ws, kg, &c.kref, Some(&c.row)).await {
+            Ok(e) => chosen.push((e, Some(c.claim), c.attempts)),
+            Err(err) => {
+                let note = format!("pull failed: {err:#}");
+                println!("public tracker: {}: {note}", c.kref);
+                crate::public_track::record(ws, &crate::public_track::TrackRow { ts: now(), kref: c.kref.clone(), version: c.version.clone(), claim: Some(c.claim), label: None, kernel: None, outcome: crate::public_track::Outcome::Failed, attempts: c.attempts + 1, note: Some(store::tail(&note, 300)) })?;
+            }
+        }
+    }
+    ingest_entries(ws, comp, kg, &chosen, &o.tasks, true).await
+}
+
+/// Snapshot each entry, push one ingest kernel for them, and record a tracker row per source.
+/// `nowait`: with no Kaggle session free, push nothing and note "deferred".
+async fn ingest_entries(ws: &Ws, comp: &Comp, kg: &Kaggle, chosen: &[(crate::corpus::CorpusEntry, Option<f64>, u32)], tasks: &[String], nowait: bool) -> Result<IngestReport> {
+    use crate::public_track::{record, Outcome, TrackRow};
     let mut rep = IngestReport::default();
     let mut snaps = vec![];
-    for e in &chosen {
+    let mut rows = vec![];
+    for (e, claim, attempts) in chosen {
+        let row = TrackRow { ts: now(), kref: e.kref.clone(), version: e.last_run.clone(), claim: *claim, label: None, kernel: None, outcome: Outcome::Pending, attempts: attempts + 1, note: None };
         match snapshot_public(ws, e) {
-            Ok(s) => snaps.push(s),
+            Ok(s) => {
+                rows.push(TrackRow { label: Some(s.label.clone()), ..row });
+                snaps.push(s);
+            }
             Err(err) => {
                 ops::event(ws, "public_refused", json!({"ref": e.kref, "why": format!("{err:#}")}))?;
                 rep.refused.push(format!("{err:#}"));
+                record(ws, &TrackRow { outcome: Outcome::Refused, note: Some(store::tail(&format!("{err:#}"), 300)), ..row })?;
             }
         }
     }
     // Local is light: every task's public artifacts are extracted and verified in one Kaggle
     // ingest kernel that attaches the public outputs; nothing is downloaded or verified here.
     if !snaps.is_empty() {
-        let kref = push_ingest_kernel(ws, comp, kg, &snaps, &tasks, &tasks).await?;
-        rep.kaggle_verify = Some(kref);
+        match push_ingest_kernel(ws, comp, kg, &snaps, tasks, tasks, nowait).await {
+            Ok(Some(kref)) => {
+                for r in rows {
+                    record(ws, &TrackRow { kernel: Some(kref.clone()), ..r })?;
+                }
+                rep.kaggle_verify = Some(kref);
+            }
+            Ok(None) => {
+                rep.notes.push("deferred: no free Kaggle CPU session".into());
+                return Ok(rep);
+            }
+            Err(err) => {
+                for r in rows {
+                    record(ws, &TrackRow { outcome: Outcome::Failed, note: Some(store::tail(&format!("push failed: {err:#}"), 300)), ..r })?;
+                }
+                return Err(err);
+            }
+        }
     }
     let mut st = load_state(ws)?;
     st.last_ingest = Some(now());
     save_state(ws, &st)?;
-    ops::event(ws, "public_ingest", json!({"sources": rep.sources.len(), "refused": rep.refused.len(), "kaggle": rep.kaggle_verify, "promoted": rep.applied.as_ref().map(|a| a.promoted.len())}))?;
+    ops::event(ws, "public_ingest", json!({"sources": snaps.len(), "refused": rep.refused.len(), "kaggle": rep.kaggle_verify, "promoted": rep.applied.as_ref().map(|a| a.promoted.len())}))?;
     Ok(rep)
 }
 
 /// Push the Kaggle ingest kernel: extracts every task from the attached public outputs, verifies
 /// the Kaggle tasks there and writes the desktop tasks' artifacts for the harness to fetch.
-pub async fn push_ingest_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, snaps: &[PublicSnapshot], tasks: &[String], verify_tasks: &[String]) -> Result<String> {
+pub async fn push_ingest_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, snaps: &[PublicSnapshot], tasks: &[String], verify_tasks: &[String], nowait: bool) -> Result<Option<String>> {
     let o = cfg(comp)?;
     let ev = evaluator_src(ws, comp)?;
     let mut public_salts = serde_json::Map::new();
@@ -2203,15 +2265,24 @@ pub async fn push_ingest_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, snaps: &[Publ
     let refs: Vec<String> = snaps.iter().map(|s| s.kref.clone()).collect();
     guard_verify_cfg(&mut cfgv, comp, &refs);
     let code = crate::kernel::assemble_verify(&ev, &cfgv)?;
-    let what = format!("ing-{}", &store::sha256_hex(refs.join(",").as_bytes())[..8]);
+    // Named by the versions: a new version of the same notebooks is a new job.
+    let versions: Vec<String> = snaps.iter().map(|s| format!("{}@{}", s.kref, s.version.as_deref().unwrap_or(""))).collect();
+    let what = format!("ing-{}", &store::sha256_hex(versions.join(",").as_bytes())[..8]);
     let spec = harness_spec(ws, comp, kg, &what, code, refs.clone(), vec![], &refs)?;
     let job = ws.jobs_dir().join("_ingest").join(&what);
     // The ingest script holds audit salts: no copy of it stays on disk.
-    let k = kg.push_salted(&spec, &job.join("build"), VERIFY_KERNEL_TIMEOUT).await?;
+    let k = if nowait {
+        match kg.try_push_salted(&spec, &job.join("build"), VERIFY_KERNEL_TIMEOUT).await? {
+            Some(k) => k,
+            None => return Ok(None),
+        }
+    } else {
+        kg.push_salted(&spec, &job.join("build"), VERIFY_KERNEL_TIMEOUT).await?
+    };
     store::save_json(&job.join("sources.json"), &json!({"kernel_ref": k, "sources": snaps, "tasks": tasks, "verify_tasks": verify_tasks}))?;
     store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_ingest/{what}"), mode: "ingest".into(), kernel_ref: k.clone(), idea_id: None, status: PendingStatus::Pending, ok: None, score: None, note: None, accel: None, timeout_s: None })?;
     ops::event(ws, "ingest_kernel", json!({"kernel_ref": k, "sources": refs}))?;
-    Ok(k)
+    Ok(Some(k))
 }
 
 /// Collect a finished ingest kernel: bank its Kaggle-verified results (the artifacts stay in its
@@ -2222,41 +2293,108 @@ pub async fn collect_ingest(ws: &Ws, comp: &Comp, kg: &Kaggle, job_name: &str, b
     let info: Value = store::load_json(&job.join("sources.json"))?;
     let kref = info["kernel_ref"].as_str().context("no kernel_ref")?.to_string();
     if !block {
-        match kg.status(&kref).await? {
-            s if s.is_terminal() => {}
+        match kg.status(&kref).await {
+            Ok(s) if s.is_terminal() => {}
+            // Gone from Kaggle, or unreadable for good: nothing will ever come of it.
+            Ok(KStatus::Unknown(t)) => {
+                kg.gov().release(&kref);
+                fail_ingest(ws, job_name, &kref, &format!("kernel not found: {t}"))?;
+                return Ok(None);
+            }
+            Err(e) if !crate::kjobs::is_transient_err(&e) => {
+                kg.gov().release(&kref);
+                fail_ingest(ws, job_name, &kref, &format!("{e:#}"))?;
+                return Ok(None);
+            }
             _ => return Ok(None),
         }
     }
+    // Every way out settles the pending row and the tracker rows (a row left Pending would
+    // hold a verify lane and the tracker's one-in-flight gate for good).
+    match collect_ingest_done(ws, comp, kg, job_name, &job, &info, &kref).await {
+        Ok(rep) => Ok(Some(rep)),
+        Err(e) => {
+            fail_ingest(ws, job_name, &kref, &format!("{e:#}"))?;
+            Err(e)
+        }
+    }
+}
+
+/// An ingest kernel that failed, vanished or timed out: its pending row and its sources'
+/// tracker rows become Failed (the tracker retries them).
+pub fn fail_ingest(ws: &Ws, job_name: &str, kref: &str, why: &str) -> Result<()> {
+    store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_ingest/{job_name}"), mode: "ingest".into(), kernel_ref: kref.into(), idea_id: None, status: PendingStatus::Failed, ok: Some(false), score: None, note: Some(store::tail(why, 300)), accel: None, timeout_s: None })?;
+    crate::public_track::settle_kernel(ws, kref, crate::public_track::Outcome::Failed, why)?;
+    ops::event(ws, "ingest_error", json!({"job": job_name, "kernel_ref": kref, "error": store::tail(why, 600)}))?;
+    Ok(())
+}
+
+/// Each source's outcome from a collected ingest kernel. Pure.
+/// - the kernel had no usable output of it → NoOutput;
+/// - one of its results was promoted → Banked;
+/// - otherwise NoGain (also when every task of it was already known).
+pub fn source_outcomes(labels: &[String], pubman: &Value, results: &[CandResult], promoted: &[(String, String, String)]) -> BTreeMap<String, (crate::public_track::Outcome, String)> {
+    use crate::public_track::Outcome;
+    let mut out = BTreeMap::new();
+    for l in labels {
+        let src = &pubman["sources"][l.as_str()];
+        let mine: Vec<&CandResult> = results.iter().filter(|r| r.id.split_once(':').map(|x| x.0) == Some(l.as_str())).collect();
+        let won: Vec<String> = mine.iter().filter(|r| r.sha256.as_ref().map(|h| promoted.iter().any(|p| p.0 == r.task && &p.1 == h)).unwrap_or(false)).map(|r| r.task.clone()).collect();
+        let v = if let Some(e) = src.get("error").and_then(|e| e.as_str()) {
+            (Outcome::NoOutput, e.to_string())
+        } else if !won.is_empty() {
+            (Outcome::Banked, format!("promoted: {}", won.join(", ")))
+        } else if mine.is_empty() {
+            (Outcome::NoGain, "every task already known or not extractable".into())
+        } else {
+            let bad = mine.iter().filter(|r| r.error.is_some()).count();
+            (Outcome::NoGain, format!("{} task(s) verified, none better{}", mine.len(), if bad > 0 { format!(", {bad} failed verification") } else { String::new() }))
+        };
+        out.insert(l.clone(), v);
+    }
+    out
+}
+
+async fn collect_ingest_done(ws: &Ws, comp: &Comp, kg: &Kaggle, job_name: &str, job: &Path, info: &Value, kref: &str) -> Result<IngestReport> {
     let snaps: Vec<PublicSnapshot> = serde_json::from_value(info["sources"].clone())?;
     let out = job.join("out");
     let _ = std::fs::remove_dir_all(&out);
-    let o2 = kg.collect(&kref, &out, VERIFY_KERNEL_TIMEOUT, &["hk_verify.json"]).await?;
+    let o2 = kg.collect(kref, &out, VERIFY_KERNEL_TIMEOUT, &["hk_verify.json"]).await?;
     let res = crate::kernel::parse_result(&o2.log_text).context("ingest kernel printed no HK_RESULT")?;
-    let mark = |status: PendingStatus, ok: bool| store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_ingest/{job_name}"), mode: "ingest".into(), kernel_ref: kref.clone(), idea_id: None, status, ok: Some(ok), score: None, note: None, accel: None, timeout_s: None });
     if !res.ok || o2.status != KStatus::Complete {
-        mark(PendingStatus::Done, false)?;
         bail!("ingest kernel {kref} failed: {}", store::tail(&res.error.unwrap_or_default(), 1500));
     }
     let (doc, public) = doc_from_result(&res);
     remember_reference_smoke(ws, &doc)?;
     let by_label: BTreeMap<String, PublicSnapshot> = snaps.iter().map(|s| (s.label.clone(), s.clone())).collect();
     let pubman = public.unwrap_or(json!({}));
-    let mut rep = IngestReport { kaggle_verify: Some(kref.clone()), ..Default::default() };
+    let mut rep = IngestReport { kaggle_verify: Some(kref.to_string()), ..Default::default() };
     // Kaggle-verified (dqi): the artifact stays in the ingest kernel's output.
     let place = |r: &CandResult| {
         let (label, task) = r.id.split_once(':')?;
         let s = by_label.get(label)?;
         let a = pubman["sources"][label]["manifest"]["tasks"].get(task)?;
         let path = format!("kaggle:{kref}:hk_artifacts/{label}/{}", a["zip"].as_str()?);
-        Some((TaskSource { kind: "public".into(), public_ref: Some(s.kref.clone()), version: s.version.clone(), author: Some(s.author.clone()), kernel_ref: Some(kref.clone()), ..Default::default() }, s.licence.clone(), path, a["zip_bytes"].as_u64().unwrap_or(0), Some(attribution(s))))
+        Some((TaskSource { kind: "public".into(), public_ref: Some(s.kref.clone()), version: s.version.clone(), author: Some(s.author.clone()), kernel_ref: Some(kref.to_string()), ..Default::default() }, s.licence.clone(), path, a["zip_bytes"].as_u64().unwrap_or(0), Some(attribution(s))))
     };
     let applied = apply_results(ws, comp, &doc, &place)?;
     rep.sources = pubman["sources"].as_object().map(|m| m.values().cloned().collect()).unwrap_or_default();
-    let all = applied;
     let _ = std::fs::remove_dir_all(out.join("hk_artifacts"));
-    mark(PendingStatus::Done, true)?;
-    rep.applied = Some(all);
-    Ok(Some(rep))
+    store::append_jsonl(&crate::step::pending_path(ws), &PendingRec { ts: now(), exp: format!("_ingest/{job_name}"), mode: "ingest".into(), kernel_ref: kref.to_string(), idea_id: None, status: PendingStatus::Done, ok: Some(true), score: None, note: None, accel: None, timeout_s: None })?;
+    // Per-source outcomes for the tracker (also for a manual `hk objective ingest`).
+    let labels: Vec<String> = snaps.iter().map(|s| s.label.clone()).collect();
+    let outcomes = source_outcomes(&labels, &pubman, &doc.results, &applied.promoted);
+    let track = crate::public_track::latest(ws)?;
+    for s in &snaps {
+        let Some((outcome, note)) = outcomes.get(&s.label) else { continue };
+        let prev = track.get(&crate::public_track::key(&s.kref, s.version.as_deref())).cloned();
+        let row = crate::public_track::TrackRow { ts: now(), kref: s.kref.clone(), version: s.version.clone(), claim: prev.as_ref().and_then(|p| p.claim), label: Some(s.label.clone()), kernel: Some(kref.to_string()), outcome: *outcome, attempts: prev.as_ref().map(|p| p.attempts).unwrap_or(1), note: Some(note.clone()) };
+        crate::public_track::record(ws, &row)?;
+    }
+    ops::event(ws, "ingest_done", json!({"kernel_ref": kref, "promoted": applied.promoted.iter().map(|p| json!({"task": p.0, "sha": short(&p.1)})).collect::<Vec<_>>(),
+        "outcomes": outcomes.iter().map(|(l, (o, n))| json!({"label": l, "ref": by_label.get(l).map(|s| s.kref.clone()), "outcome": o, "note": n})).collect::<Vec<_>>()}))?;
+    rep.applied = Some(applied);
+    Ok(rep)
 }
 
 // ---------------------------------------------------------------- strategy view (goal block)
@@ -2304,6 +2442,7 @@ pub fn goal_block(ws: &Ws, comp: &Comp) -> Result<String> {
          - Per task (headroom = ln(champion / best known cost); yield = log-gain of recent runs):\n{lines}\n\
          - Promotion: every hidden audit salt ({na}) passes at full shots and the worst-salt cost beats the champion by > {mg:.0e} relative (and by more than the salt spread). You only ever see the score salt.\n\
          - LB: {lb}; frontier top-3 {t3}\n\
+         - {public}\n\
          - {drift}Phase: {phase}",
         target = comp.target,
         c = comp.competition,
@@ -2314,6 +2453,9 @@ pub fn goal_block(ws: &Ws, comp: &Comp) -> Result<String> {
         t3 = hs.frontier.top3_lb.map(|v| format!("{v:.5}")).unwrap_or("unknown".into()),
         drift = st.drift.as_ref().map(|d| format!("DATA CHANGED ({}): the bank is being re-verified; probes blocked. ", d.reason)).unwrap_or_default(),
         phase = hs.phase,
+        public = crate::public_track::frontier_line(st.public_best.as_ref(), score, comp.direction)
+            .map(|l| format!("{l}. The harness ingests and verifies public notebooks that may beat us on its own; their circuits become champions only through our hidden salts."))
+            .unwrap_or_else(|| "Public frontier: not read yet".into()),
     ))
 }
 

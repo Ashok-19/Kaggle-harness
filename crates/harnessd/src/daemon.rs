@@ -733,18 +733,15 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
             println!("drift check failed: {e:#}");
         }
     }
-    // Public artifacts (EnsembleAllowed): on day 1, then daily.
-    if !crate::provenance::ideas_only(comp) && ost.last_ingest.map(|t| now() - t > CDuration::hours(24)).unwrap_or(true) {
-        match crate::objective::ingest(ws, comp, &kg, &[], 5, &[]).await {
-            Ok(r) => println!("public ingest: {} source(s), {} refused, kernel {:?}", r.sources.len(), r.refused.len(), r.kaggle_verify),
-            Err(e) => {
-                println!("public ingest failed: {e:#}");
-                ops::event(ws, "ingest_error", json!({"error": format!("{e:#}")}))?;
-                let mut s2 = crate::objective::load_state(ws)?;
-                s2.last_ingest = Some(now());
-                crate::objective::save_state(ws, &s2)?;
-            }
-        }
+    // The public frontier (public_track.rs): every few hours, new public versions that may beat
+    // us go to a Kaggle ingest kernel. It never waits for a slot, and only telemetry runs under
+    // an ideas-only policy.
+    if let Err(e) = crate::public_track::pass(ws, comp, &kg).await {
+        println!("public tracker failed: {e:#}");
+        ops::event(ws, "public_track_error", json!({"error": format!("{e:#}")}))?;
+        let mut s2 = crate::objective::load_state(ws)?;
+        s2.public_next = Some(now() + CDuration::minutes(30));
+        crate::objective::save_state(ws, &s2)?;
     }
     if research_step(ws, comp, phase).await {
         return Ok(0);

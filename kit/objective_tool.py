@@ -709,7 +709,12 @@ def kernel_main(cfg, evaluator_src):
             if src is None:
                 pubman["sources"][p["label"]] = {"ref": p["ref"], "error": "output not attached"}
                 continue
-            m = extract(src, os.path.join(pub_out, p["label"]), cfg.get("tasks"))
+            # One malformed public output must not fail the other sources of the batch.
+            try:
+                m = extract(src, os.path.join(pub_out, p["label"]), cfg.get("tasks"))
+            except Exception as e:
+                pubman["sources"][p["label"]] = {"ref": p["ref"], "error": "extract failed: %s" % str(e)[:300]}
+                continue
             pubman["sources"][p["label"]] = {"ref": p["ref"], "manifest": m}
             for t, a in m["tasks"].items():
                 if t in (cfg.get("verify_tasks") or []):
