@@ -135,6 +135,29 @@ pub fn gate_check(ws: &Ws, draft: &IdeaDraft, source: IdeaSource) -> Result<Opti
             evidence: vec![],
         }));
     }
+    // Dead families (famkey.rs): 4+ informative runs, no promotion, no near-miss. A new idea there
+    // must cite one of the family's experiments (what it learned from them).
+    if source == IdeaSource::Strategist {
+        if let Ok(comp) = crate::ops::load_comp(ws) {
+            let (stats, seen) = crate::famkey::stats(ws, &comp);
+            let task = crate::famkey::task_of(&draft.text);
+            let label = draft.family.clone().unwrap_or_else(|| draft.text.split_once(':').map(|x| x.1).unwrap_or(&draft.text).split_whitespace().take(2).collect::<Vec<_>>().join(" "));
+            let key = crate::famkey::key_for(&seen, &task, &label);
+            if let Some(st) = stats.get(&key).filter(|s| s.dead()) {
+                let body = format!("{} {}", draft.text, draft.mechanism);
+                if !st.exps.iter().any(|e| body.contains(e.as_str())) {
+                    return Ok(Some(Rejection {
+                        reason: format!(
+                            "family `{key}` is dead here: {} informative runs, no promotion, no near-miss ({}). Propose another family, or cite the experiment(s) this idea learns from and say what is different.",
+                            st.informative,
+                            st.exps.iter().rev().take(6).cloned().collect::<Vec<_>>().join(", ")
+                        ),
+                        evidence: st.exps.iter().rev().take(6).cloned().collect(),
+                    }));
+                }
+            }
+        }
+    }
     // Research ideas (docs/research-lane.md): verified ref, lever, GPU hours, ablation plan,
     // seed-σ test, rules and licence.
     if source == IdeaSource::Research {
@@ -343,8 +366,10 @@ pub fn pick_next(ws: &Ws, since_user: u32, now: DateTime<Utc>) -> Result<Option<
     let (share, r, n) = research_window(ws)?;
     let (mut research, mut others): (Vec<Idea>, Vec<Idea>) = queued.into_iter().partition(|i| i.source == IdeaSource::Research);
     research.sort_by_key(prio);
-    // Stable sort: ties keep oldest-first order.
-    others.sort_by_key(prio);
+    // Stable sort: fewest informative runs on the idea's family first (famkey.rs: every family
+    // gets tried before any gets a second run), then priority; ties keep oldest-first order.
+    let runs = family_runs(ws, &others);
+    others.sort_by_key(|i| (runs.get(&i.id).copied().unwrap_or(0), prio(i)));
     if !research.is_empty() && crate::research::gate::research_due(r, n, share) {
         return Ok(research.into_iter().next());
     }
@@ -353,6 +378,21 @@ pub fn pick_next(ws: &Ws, since_user: u32, now: DateTime<Utc>) -> Result<Option<
     }
     // Only research ideas left: run them rather than idle, except when the share is 0 (T-7d on).
     Ok(if share > 0.0 { research.into_iter().next() } else { None })
+}
+
+/// Informative runs on each idea's family key (famkey.rs).
+fn family_runs(ws: &Ws, ideas: &[Idea]) -> std::collections::HashMap<String, u32> {
+    let Ok(comp) = crate::ops::load_comp(ws) else { return Default::default() };
+    let (stats, seen) = crate::famkey::stats(ws, &comp);
+    ideas
+        .iter()
+        .map(|i| {
+            let task = crate::famkey::task_of(&i.draft.text);
+            let label = i.draft.family.clone().unwrap_or_default();
+            let k = crate::famkey::key_for(&seen, &task, &label);
+            (i.id.clone(), stats.get(&k).map(|s| s.informative).unwrap_or(0))
+        })
+        .collect()
 }
 
 /// (research share now, research ideas among the last dispatched, dispatched counted).
@@ -435,6 +475,25 @@ pub fn add_tombstone_scoped(ws: &Ws, claim: &str, reason: &str, evidence: Vec<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dead_family_refuses_new_ideas_unless_they_cite_it() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "df".into(), root: d.path().to_path_buf() };
+        std::fs::create_dir_all(ws.jobs_dir()).unwrap();
+        crate::store::save_json(&ws.comp_json(), &crate::model::Comp { slug: "df".into(), competition: "c".into(), ..Default::default() }).unwrap();
+        for (i, fail) in ["no gain", "refuted: no headroom", "no gain", "refuted: worse", "interrupted by a harness restart during the worker phase"].iter().enumerate() {
+            let meta = crate::model::ExpMeta { exp: format!("e{:04}", i + 1), idea: "dqi: compiler tweak".into(), ..Default::default() };
+            let mut row = crate::step::base_row_pub(&meta, crate::model::ExpStatus::WorkerFailed, Some(fail.to_string()));
+            row.family = Some("new compiler (variant)".into());
+            crate::store::append_jsonl(&ws.ledger(), &row).unwrap();
+        }
+        let draft = |text: &str| IdeaDraft { text: text.into(), mechanism: "a mechanism long enough to pass the length check".into(), test: "a pre-registered test long enough to pass".into(), family: Some("compiler (register reuse)".into()), ..Default::default() };
+        let r = gate_check(&ws, &draft("dqi: yet another compiler variant with a twist"), IdeaSource::Strategist).unwrap().expect("dead family refused");
+        assert!(r.reason.contains("dead") && r.reason.contains("4 informative runs"), "{}", r.reason);
+        assert!(gate_check(&ws, &draft("dqi: unlike e0002, keep the THC rank and reuse registers"), IdeaSource::Strategist).unwrap().is_none(), "a citation passes");
+        assert!(gate_check(&ws, &draft("dqi: compiler variant"), IdeaSource::User).unwrap().is_none(), "user ideas are never blocked");
+    }
 
     fn d(text: &str, mech: &str, test: &str) -> IdeaDraft {
         IdeaDraft { text: text.into(), mechanism: mech.into(), test: test.into(), ..Default::default() }

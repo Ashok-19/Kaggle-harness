@@ -1,0 +1,207 @@
+//! Idea families in code (docs/idea-selection.md, revised after review).
+//!
+//! The strategist labels families freely ("new compiler (in-place register-overlap invsqrt)"),
+//! and on gq 72 ideas carried 72 labels, so nothing about a family could be learned. Here:
+//! - a canonical key: the task plus the label's head (bracketed parts and stop words out); a new
+//!   label joins an existing key of the same task when their word sets overlap >= 0.6;
+//! - informative runs: harness faults (restarts, harness errors, context ceiling, limits) don't
+//!   count against a family;
+//! - a dead family: >= 4 informative runs, no promotion, no near-miss. `ideas::gate_check`
+//!   refuses new ideas for it unless the idea cites one of its experiments;
+//! - `pick_next` orders strategist ideas by fewest informative runs on their key, then priority.
+
+use crate::model::{Comp, ExpStatus, LedgerRow, ScorerType};
+use crate::paths::Ws;
+use std::collections::{BTreeMap, HashSet};
+
+const STOP: &[&str] = &["a", "an", "the", "of", "for", "and", "with", "to", "in", "on", "via", "by", "new"];
+pub const DEAD_RUNS: u32 = 4;
+const MERGE_JACCARD: f64 = 0.6;
+/// A banked candidate within this relative cost of its task champion is a near-miss.
+const NEAR_REL: f64 = 1e-3;
+
+/// The words of a label's head: lower case, bracketed parts and stop words out. Pure.
+pub fn head_words(label: &str) -> Vec<String> {
+    let mut depth = 0i32;
+    let mut s = String::new();
+    for ch in label.chars() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ if depth <= 0 => s.push(ch),
+            _ => {}
+        }
+    }
+    s.split(|c: char| !c.is_alphanumeric()).map(|w| w.to_lowercase()).filter(|w| !w.is_empty() && !STOP.contains(&w.as_str())).collect()
+}
+
+fn jaccard(a: &[String], b: &[String]) -> f64 {
+    let (x, y): (HashSet<&String>, HashSet<&String>) = (a.iter().collect(), b.iter().collect());
+    if x.is_empty() || y.is_empty() {
+        return 0.0;
+    }
+    x.intersection(&y).count() as f64 / x.union(&y).count() as f64
+}
+
+/// The task of an idea or row text (`task: ...`), or "" (tabular). Pure.
+pub fn task_of(text: &str) -> String {
+    match text.split_once(':') {
+        Some((t, _)) if !t.trim().is_empty() && t.trim().len() <= 24 && !t.trim().contains(' ') => t.trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Canonical keys for a sequence of (task, label): each joins the most similar earlier key of
+/// its task when similar enough, else founds one. Pure; deterministic in input order.
+pub fn canonical_keys(items: &[(String, String)]) -> Vec<String> {
+    let mut keys: Vec<(String, Vec<String>, String)> = vec![];
+    let mut out = vec![];
+    for (task, label) in items {
+        let w = head_words(label);
+        let best = keys.iter().filter(|(t, _, _)| t == task).map(|(_, kw, k)| (jaccard(&w, kw), k)).filter(|(j, _)| *j >= MERGE_JACCARD).max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)).map(|(_, k)| k.clone());
+        let key = match best {
+            Some(k) => k,
+            None => {
+                let k = format!("{task}: {}", if w.is_empty() { "unlabelled".to_string() } else { w.join(" ") });
+                keys.push((task.clone(), w, k.clone()));
+                k
+            }
+        };
+        out.push(key);
+    }
+    out
+}
+
+/// A failure that says nothing about the idea. Pure.
+pub fn harness_fault(failure: &str) -> bool {
+    let f = failure.to_lowercase();
+    ["interrupted by a harness restart", "harness error", "context_ceiling", "limit_exceeded", "usage limit", "preempt", "no_result"].iter().any(|p| f.contains(p))
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stats {
+    pub informative: u32,
+    pub promotions: u32,
+    pub near_misses: u32,
+    pub exps: Vec<String>,
+}
+
+impl Stats {
+    pub fn dead(&self) -> bool {
+        self.informative >= DEAD_RUNS && self.promotions == 0 && self.near_misses == 0
+    }
+}
+
+/// The label of a ledger row: its family, else the first two words after the task.
+fn row_label(r: &LedgerRow) -> String {
+    r.family.clone().filter(|f| !f.trim().is_empty()).unwrap_or_else(|| r.idea.split_once(':').map(|x| x.1).unwrap_or(&r.idea).split_whitespace().take(2).collect::<Vec<_>>().join(" "))
+}
+
+/// Per canonical key: informative runs, promotions, near-misses (exact-objective: a banked own
+/// candidate within 0.1% of its task champion's cost, not the champion's bytes; tabular: a banked
+/// row). Also returns the key of every (task, label) seen, for new ideas to join.
+pub fn stats(ws: &Ws, comp: &Comp) -> (BTreeMap<String, Stats>, Vec<(String, String, String)>) {
+    let rows: Vec<LedgerRow> = crate::store::read_jsonl(&ws.ledger()).unwrap_or_default();
+    let rows: Vec<LedgerRow> = rows.into_iter().filter(|r| !crate::polish::is_polish(&r.idea) && !r.idea.starts_with("harness-run")).collect();
+    let items: Vec<(String, String)> = rows.iter().map(|r| (task_of(&r.idea), row_label(r))).collect();
+    let keys = canonical_keys(&items);
+    let near: HashSet<String> = if comp.scorer == ScorerType::ExactObjective { objective_near_misses(ws) } else { rows.iter().filter(|r| r.banked && !r.champion).map(|r| r.exp.clone()).collect() };
+    let mut m: BTreeMap<String, Stats> = BTreeMap::new();
+    for (r, k) in rows.iter().zip(&keys) {
+        let s = m.entry(k.clone()).or_default();
+        s.exps.push(r.exp.clone());
+        if r.failure.as_deref().map(harness_fault).unwrap_or(false) {
+            continue;
+        }
+        s.informative += 1;
+        if r.champion {
+            s.promotions += 1;
+        } else if near.contains(&r.exp) {
+            s.near_misses += 1;
+        }
+    }
+    let seen = items.into_iter().zip(keys).map(|((t, l), k)| (t, l, k)).collect();
+    (m, seen)
+}
+
+fn objective_near_misses(ws: &Ws) -> HashSet<String> {
+    let Ok(bank) = crate::objective::bank_latest(ws) else { return HashSet::new() };
+    let mut champ: BTreeMap<String, (f64, String)> = BTreeMap::new();
+    for t in bank.iter().map(|r| r.task.clone()).collect::<HashSet<_>>() {
+        if let Ok(Some(c)) = crate::objective::champion(ws, &t) {
+            champ.insert(t, (c.cost_score, c.sha256));
+        }
+    }
+    bank.iter()
+        .filter(|r| r.source.kind == "exp")
+        .filter(|r| champ.get(&r.task).map(|(c, sha)| *sha != r.sha256 && r.cost_score <= c * (1.0 + NEAR_REL)).unwrap_or(false))
+        .filter_map(|r| r.source.exp.clone())
+        .collect()
+}
+
+/// The key a new idea joins (same rules as the ledger's).
+pub fn key_for(seen: &[(String, String, String)], task: &str, label: &str) -> String {
+    let w = head_words(label);
+    seen.iter()
+        .filter(|(t, _, _)| t == task)
+        .map(|(_, l, k)| (jaccard(&w, &head_words(l)), k))
+        .filter(|(j, _)| *j >= MERGE_JACCARD)
+        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(_, k)| k.clone())
+        .unwrap_or_else(|| format!("{task}: {}", if w.is_empty() { "unlabelled".into() } else { w.join(" ") }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Live gq data, read-only (ignored: run by hand).
+    #[test]
+    #[ignore]
+    fn report_live_gq_families() {
+        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".local/share/kaggle-harness/comps/gq");
+        let ws = crate::paths::Ws { slug: "gq".into(), root: home };
+        let comp = crate::ops::load_comp(&ws).unwrap();
+        let (m, seen) = stats(&ws, &comp);
+        println!("{} rows, {} keys", seen.len(), m.len());
+        for (k, s) in &m {
+            if s.informative >= 2 {
+                println!("{k}: informative {} promotions {} near {} {}", s.informative, s.promotions, s.near_misses, if s.dead() { "DEAD" } else { "" });
+            }
+        }
+    }
+
+    #[test]
+    fn labels_collapse_to_keys_per_task() {
+        assert_eq!(head_words("new compiler (in-place register-overlap invsqrt)"), vec!["compiler"]);
+        let items: Vec<(String, String)> = [
+            ("dqi", "approximate decoding"),
+            ("dqi", "approximate decoding (cutoff 18)"),
+            ("dqi", "decoding approximate"),
+            ("invsqrt", "approximate decoding"),
+            ("dqi", "local-search block recompiler"),
+            ("dqi", "block recompiler local search"),
+        ]
+        .iter()
+        .map(|(t, l)| (t.to_string(), l.to_string()))
+        .collect();
+        let k = canonical_keys(&items);
+        assert_eq!(k[0], k[1]);
+        assert_eq!(k[0], k[2]);
+        assert_ne!(k[0], k[3], "another task is another family");
+        assert_eq!(k[4], k[5]);
+        assert_eq!(task_of("dqi: Ω-free error evaluation"), "dqi");
+        assert_eq!(task_of("Use a GBDT: depth 6"), "");
+    }
+
+    #[test]
+    fn harness_faults_do_not_count_and_dead_needs_four_informative_runs() {
+        assert!(harness_fault("interrupted by a harness restart during the worker phase"));
+        assert!(harness_fault("worker ended (context_ceiling) without an accepted submit"));
+        assert!(!harness_fault("refuted: lowering brot below 7 breaks the budget"));
+        let s = Stats { informative: 4, ..Default::default() };
+        assert!(s.dead());
+        assert!(!Stats { informative: 4, near_misses: 1, ..Default::default() }.dead());
+        assert!(!Stats { informative: 3, ..Default::default() }.dead());
+    }
+}
