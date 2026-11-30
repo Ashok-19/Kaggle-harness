@@ -35,6 +35,9 @@ pub const RETRY_GAP_MIN: i64 = 60;
 pub const BELOW_BAND: f64 = 0.005;
 /// Consecutive deferred passes before the user is notified.
 pub const DEFER_NOTIFY: u32 = 6;
+/// Ingest kernels in flight at once (each verifies a batch staged: duplicates once, the
+/// smoke/full gate, then the 8 audit salts only for the best candidate per task).
+pub const MAX_INGESTS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -257,14 +260,17 @@ pub fn frontier_line(best: Option<&(f64, String)>, ours: f64, dir: Direction) ->
 
 /// Why a pass can't push now (None = it can). `pending_ingest`: an ingest kernel in flight;
 /// `busy`/`lanes`: verify-lane use; `builds`: builds in flight. Pure.
-pub fn gate(pending_ingest: bool, busy: usize, lanes: usize, builds: usize) -> Option<String> {
-    if pending_ingest {
-        return Some("an ingest kernel is still in flight".into());
+pub fn gate(ingests: usize, ours: usize, lanes: usize, free_sessions: usize) -> Option<String> {
+    if ingests >= MAX_INGESTS {
+        return Some(format!("{ingests} ingest kernel(s) already in flight (max {MAX_INGESTS})"));
     }
-    // Always leave our own verifies a lane: with one lane, only when nothing will need it soon.
-    let free = lanes.saturating_sub(busy);
-    if (lanes >= 2 && free < 2) || (lanes < 2 && (free < 1 || builds > 0)) {
-        return Some(format!("verify lanes busy ({busy} of {lanes} in use, {builds} build(s) in flight)"));
+    // Our own verifies come first: an ingest takes a session only while one more stays free,
+    // and never the last verify lane our experiments need.
+    if free_sessions < 2 {
+        return Some(format!("only {free_sessions} free Kaggle CPU session(s); one stays for our own kernels"));
+    }
+    if ours >= lanes {
+        return Some(format!("our verify lanes are full ({ours} of {lanes})"));
     }
     None
 }
@@ -308,10 +314,12 @@ pub async fn pass(ws: &Ws, comp: &Comp, kg: &crate::kjobs::Kaggle) -> Result<()>
     if crate::provenance::ideas_only(comp) {
         ev["skipped"] = json!("ideas-only policy: public artifacts are never ingested");
     } else if !cands.is_empty() {
-        let pending_ingest = crate::step::pending_latest(ws)?.iter().any(|p| p.mode == "ingest" && p.status == crate::model::PendingStatus::Pending);
-        let busy = crate::objstep::verify_busy_count(ws, "")?;
-        let builds = crate::objstep::builds_in_flight(ws)?;
-        deferred = gate(pending_ingest, busy, o.verify_lanes.max(1) as usize, builds);
+        let pend = crate::step::pending_latest(ws)?;
+        let ingests = pend.iter().filter(|p| p.mode == "ingest" && p.status == crate::model::PendingStatus::Pending).count();
+        let ours = pend.iter().filter(|p| p.mode == "verify" && p.status == crate::model::PendingStatus::Pending).count();
+        let (_, cpu_used) = kg.gov().in_use();
+        let free = kg.gov().effective_cap(crate::sessions::Kind::Cpu, now).saturating_sub(cpu_used);
+        deferred = gate(ingests, ours, o.verify_lanes.max(1) as usize, free);
         if deferred.is_none() {
             let rep = crate::objective::ingest_candidates(ws, comp, kg, &cands).await?;
             match rep.kaggle_verify {
@@ -414,11 +422,11 @@ mod tests {
 
     #[test]
     fn gate_leaves_our_verifies_a_lane() {
-        assert!(gate(true, 0, 2, 0).unwrap().contains("in flight"));
-        assert_eq!(gate(false, 0, 2, 2), None);
-        assert!(gate(false, 1, 2, 0).is_some(), "the last free lane stays ours");
-        assert_eq!(gate(false, 0, 1, 0), None);
-        assert!(gate(false, 0, 1, 1).is_some(), "one lane and a build will need it");
+        assert!(gate(2, 0, 2, 4).unwrap().contains("in flight"));
+        assert_eq!(gate(1, 0, 2, 2), None, "a second ingest beside the first");
+        assert!(gate(0, 0, 2, 1).unwrap().contains("one stays"), "the last free session stays ours");
+        assert!(gate(0, 2, 2, 3).unwrap().contains("verify lanes are full"));
+        assert_eq!(gate(0, 1, 2, 2), None);
     }
 
     #[test]

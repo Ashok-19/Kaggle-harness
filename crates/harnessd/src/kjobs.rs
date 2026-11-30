@@ -1292,6 +1292,15 @@ impl Kaggle {
         r
     }
 
+    /// `push_timed` that never waits for a Kaggle session: Ok(None) when none is free now.
+    pub async fn try_push_timed(&self, spec: &JobSpec, build_dir: &Path, timeout: Duration) -> Result<Option<String>> {
+        match self.push_inner(spec, build_dir, Some(timeout.as_secs()), true).await {
+            Ok((k, _, _)) => Ok(Some(k)),
+            Err(e) if is_no_slot(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// `push_salted` that never waits for a Kaggle session: Ok(None) when none is free now.
     pub async fn try_push_salted(&self, spec: &JobSpec, build_dir: &Path, timeout: Duration) -> Result<Option<String>> {
         let r = self.push_inner(spec, build_dir, Some(timeout.as_secs()), true).await;

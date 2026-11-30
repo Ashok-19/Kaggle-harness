@@ -22,6 +22,19 @@ use std::time::Duration;
 pub const KREF_PREFIX: &str = "colab:";
 pub const BOOTSTRAP: &str = include_str!("../../../kit/colab_bootstrap.py");
 pub const RELEASE: &str = include_str!("../../../kit/colab_release.py");
+/// DNS fallback for *.colab.dev (some routers refuse it), loaded into every CLI process.
+pub const DNS_SHIM: &str = include_str!("../../../kit/colab_dns/sitecustomize.py");
+
+/// The directory holding the DNS shim as `sitecustomize.py` (PYTHONPATH of CLI processes).
+fn dns_dir() -> Result<PathBuf> {
+    let d = dir().join("dns");
+    crate::paths::ensure_dir(&d)?;
+    let p = d.join("sitecustomize.py");
+    if std::fs::read_to_string(&p).ok().as_deref() != Some(DNS_SHIM) {
+        std::fs::write(&p, DNS_SHIM)?;
+    }
+    Ok(d)
+}
 /// `colab new` may take minutes: the CLI's own request timeout, and our kill deadline after it.
 pub const NEW_REQUEST_TIMEOUT_S: u64 = 240;
 pub const NEW_DEADLINE_MIN: i64 = 15;
@@ -188,7 +201,7 @@ pub async fn cli(args: &[&str], timeout: Duration) -> Result<Out> {
     crate::paths::ensure_dir(&dir())?;
     let mut cmd = tokio::process::Command::new(bin());
     cmd.arg("--config").arg(dir().join("sessions.json")).args(args);
-    cmd.env("COLAB_CLI_ASSIGN_RETRIES", "0").env("COLAB_CLI_REQUEST_TIMEOUT", "60");
+    cmd.env("COLAB_CLI_ASSIGN_RETRIES", "0").env("COLAB_CLI_REQUEST_TIMEOUT", "60").env("PYTHONPATH", dns_dir()?);
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
     let child = cmd.spawn().with_context(|| format!("run {} (is google-colab-cli installed?)", bin().display()))?;
     let o = match tokio::time::timeout(timeout, child.wait_with_output()).await {
@@ -505,6 +518,7 @@ fn spawn_new(j: &Job) -> Result<()> {
         .args(["sh", "-c", &line])
         .env("COLAB_CLI_ASSIGN_RETRIES", "0")
         .env("COLAB_CLI_REQUEST_TIMEOUT", NEW_REQUEST_TIMEOUT_S.to_string())
+        .env("PYTHONPATH", dns_dir()?)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

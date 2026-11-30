@@ -242,8 +242,8 @@ def _reference_smoke(task, plan, cache):
     return c
 
 
-def verify_candidate(c, plan, ref_smoke_cache):
-    """Verify one candidate: smoke, gate, full, and audit salts if it improves."""
+def verify_candidate(c, plan, ref_smoke_cache, audit=True):
+    """Verify one candidate: smoke, gate, full, and (with `audit`) audit salts if it improves."""
     t0 = time.time()
     task = c["task"]
     res = {"id": c["id"], "task": task, "ok": False, "error": None, "level": None, "sha256": None,
@@ -305,6 +305,9 @@ def verify_candidate(c, plan, ref_smoke_cache):
             res["gate"] = ("full cost %.10g does not improve on the champion's %.10g by more than %g relative: no audit salts"
                            % (cost, champ_cost, float(plan.get("min_rel_gain", 0.0))))
             return res
+        if not audit:
+            res["pending_audit"] = True
+            return res
         # 3. audit salts at full shots (hidden from workers; only ids are reported)
         salts = c.get("audit_salts") or plan.get("audit_salts") or []
         res["salts_total"] = len(salts)
@@ -334,6 +337,66 @@ def verify_candidate(c, plan, ref_smoke_cache):
 _STATE = {}
 
 
+def verify_staged(cands, plan, cache):
+    """Verify many candidates fast, with the same acceptance as one by one:
+
+    1. identical artifacts (same task and sha256 in the manifest) are verified once; the
+       others get a copy of that result under their own id;
+    2. every unique candidate gets smoke (+gate) and, if it passes, the full run, cheapest
+       smoke first;
+    3. per task, only the best full cost that beats the champion is audited (8 salts at full
+       shots); the next one only if that audit fails. Only an audited candidate can be promoted
+       and only the best per task is, so the others' audits would change nothing.
+    Yields results as they settle (each also flushed as progress)."""
+    groups, order = {}, []
+    for c in cands:
+        k = (c.get("task"), c.get("sha256")) if c.get("sha256") else (c.get("task"), "id:" + c["id"])
+        if k not in groups:
+            groups[k] = []
+            order.append(k)
+        groups[k].append(c)
+    first = {k: groups[k][0] for k in order}
+    staged = {}
+    for k in order:
+        r = verify_candidate(first[k], plan, cache, audit=False)
+        staged[k] = r
+        if _STATE.get("doc") is not None:
+            _STATE["doc"]["current"] = r
+        _flush(plan)
+    by_task = {}
+    for k in order:
+        r = staged[k]
+        if r.get("pending_audit"):
+            by_task.setdefault(r["task"], []).append(k)
+    final = dict(staged)
+    for task, keys in by_task.items():
+        keys.sort(key=lambda k: staged[k]["cost_score"])
+        won = None
+        for k in keys:
+            if won is not None:
+                r = dict(staged[k])
+                r.pop("pending_audit", None)
+                r["gate"] = "not audited: %s is cheaper for %s and passed every audit salt" % (won, task)
+                final[k] = r
+                continue
+            r = verify_candidate(first[k], plan, cache, audit=True)
+            final[k] = r
+            _flush(plan)
+            if r.get("ok") and r.get("salts_total") and r.get("salts_passed") == r.get("salts_total"):
+                won = r["id"]
+    for k in order:
+        base = final[k]
+        base.pop("pending_audit", None)
+        for i, c in enumerate(groups[k]):
+            if i == 0:
+                yield base
+            else:
+                r = dict(base)
+                r["id"] = c["id"]
+                r["same_as"] = base["id"]
+                yield r
+
+
 def _flush(plan):
     out = _STATE.get("out")
     if out:
@@ -352,10 +415,8 @@ def verify(plan, out=None):
         plan["comp_dir"] = comp_dir
         doc["data_sha"] = EV.data_sha(comp_dir)
         cache = dict(plan.get("reference_smoke") or {})
-        for c in plan.get("candidates") or []:
-            doc["results"].append(verify_candidate(c, plan, cache))
-            doc.pop("current", None)
-            _flush(plan)
+        for r in verify_staged(plan.get("candidates") or [], plan, cache):
+            doc["results"].append(r)
         doc["reference_smoke"] = {k: v for k, v in cache.items() if v is not None}
         doc["ok"] = True
     except Exception:

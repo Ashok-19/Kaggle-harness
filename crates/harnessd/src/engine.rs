@@ -452,6 +452,9 @@ pub fn build_command(spec: &WorkerSpec, session_id: &str) -> (String, Vec<String
     }
     if let Some(p) = &py {
         a.extend(["--setenv".into(), "HK_PY".into(), ps(&p.python)]);
+        // `import hk` from anywhere in work/ (hk.py lives in work/_sample; 14 worker transcripts
+        // hit ModuleNotFoundError running checks from work/ and fell back to copying the champion).
+        a.extend(["--setenv".into(), "PYTHONPATH".into(), ps(&spec.cwd.join("_sample"))]);
     }
     if !gpu_on {
         a.extend(["--setenv".into(), "CUDA_VISIBLE_DEVICES".into(), "".into()]);

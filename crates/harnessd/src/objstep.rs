@@ -361,7 +361,10 @@ fn append_pending(ws: &Ws, exp: &str, mode: &str, kref: &str, idea_id: Option<&s
 }
 
 /// Push the build kernel for the experiment's current solution.
-async fn push_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta) -> Result<String> {
+/// Push the build kernel. `wait`: take a Kaggle session even if that means waiting (CLI paths);
+/// otherwise (the daemon tick) only a free one: with none, the experiment waits in stage
+/// `push_build` and the next tick tries again — the tick never blocks on a slot.
+async fn push_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, wait: bool) -> Result<Option<String>> {
     let o = obj::cfg(comp)?;
     let exp = meta.exp.clone();
     let task = meta.obj.as_ref().context("no objective meta")?.task.clone();
@@ -408,7 +411,23 @@ async fn push_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta) -> Re
     let dir = ws.jobs_dir().join(&exp).join("build");
     paths::ensure_dir(&dir)?;
     println!("  {exp}: build kernel {} pushing ...", spec.slug);
-    let kref = kg.push_timed(&spec, &dir.join("push"), Duration::from_secs(o.build_budget_s + 1800)).await?;
+    let timeout = Duration::from_secs(o.build_budget_s + 1800);
+    let kref = if wait {
+        kg.push_timed(&spec, &dir.join("push"), timeout).await?
+    } else {
+        match kg.try_push_timed(&spec, &dir.join("push"), timeout).await? {
+            Some(k) => k,
+            None => {
+                let ob = meta.obj.as_mut().unwrap();
+                if ob.stage != "push_build" {
+                    ob.stage = "push_build".into();
+                    step::save_meta_pub(ws, meta)?;
+                    println!("  {exp}: no free Kaggle session; the build waits for one");
+                }
+                return Ok(None);
+            }
+        }
+    };
     append_pending(ws, &exp, "build", &kref, meta.idea_id.as_deref(), PendingStatus::Pending, None, None)?;
     let ob = meta.obj.as_mut().unwrap();
     ob.stage = "build".into();
@@ -421,7 +440,7 @@ async fn push_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta) -> Re
     step::save_meta_pub(ws, meta)?;
     let _ = std::fs::remove_file(ws.jobs_dir().join(&exp).join("verify_desktop.json"));
     let _ = std::fs::remove_file(ws.jobs_dir().join(&exp).join("verify_kaggle.json"));
-    Ok(kref)
+    Ok(Some(kref))
 }
 
 /// How a collected build ended.
@@ -619,7 +638,7 @@ pub async fn dispatch(ws: &Ws, comp: &Comp, kg: &Kaggle, idea: &str, parent: Opt
         }
         WorkerEnd::Submitted => {}
     }
-    push_build(ws, comp, kg, &mut meta).await?;
+    push_build(ws, comp, kg, &mut meta, false).await?;
     Ok((exp, None))
 }
 
@@ -645,7 +664,7 @@ pub async fn dispatch_solution(ws: &Ws, comp: &Comp, kg: &Kaggle, idea: &str, ta
         return Ok((exp, Some(commit(ws, comp, row, &meta, None)?)));
     }
     ops::event(ws, "step_start", json!({"exp": exp, "idea": idea, "task": task, "harness": true}))?;
-    push_build(ws, comp, kg, &mut meta).await?;
+    push_build(ws, comp, kg, &mut meta, false).await?;
     Ok((exp, None))
 }
 
@@ -666,7 +685,7 @@ pub fn in_flight(ws: &Ws) -> Result<Vec<ExpMeta>> {
             continue;
         }
         if let Ok(m) = step::load_meta(ws, &name) {
-            if m.obj.as_ref().map(|o| matches!(o.stage.as_str(), "build" | "verify")).unwrap_or(false) && !step::ledger_has(ws, &m.exp)? {
+            if m.obj.as_ref().map(|o| matches!(o.stage.as_str(), "build" | "push_build" | "verify")).unwrap_or(false) && !step::ledger_has(ws, &m.exp)? {
                 v.push(m);
             }
         }
@@ -676,7 +695,7 @@ pub fn in_flight(ws: &Ws) -> Result<Vec<ExpMeta>> {
 }
 
 pub fn builds_in_flight(ws: &Ws) -> Result<usize> {
-    Ok(in_flight(ws)?.iter().filter(|m| m.obj.as_ref().map(|o| o.stage == "build").unwrap_or(false)).count())
+    Ok(in_flight(ws)?.iter().filter(|m| m.obj.as_ref().map(|o| o.stage == "build" || o.stage == "push_build").unwrap_or(false)).count())
 }
 
 /// Move one experiment forward. `block` waits on kernels; otherwise a running kernel returns
@@ -690,6 +709,12 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
         let mut meta = step::load_meta(ws, exp)?;
         let ob = meta.obj.clone().context("not an objective experiment")?;
         match ob.stage.as_str() {
+            "push_build" => {
+                if push_build(ws, comp, kg, &mut meta, block).await?.is_none() {
+                    return Ok(None);
+                }
+                continue;
+            }
             "build" => {
                 let kref = ob.build_kref.clone().context("build stage without a kernel")?;
                 if !block {
@@ -742,8 +767,16 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                             let spec = obj::harness_spec(ws, comp, kg, &verify_what(exp), code, vec![build_ref], vec![], &[])?;
                             let dir = ws.jobs_dir().join(exp).join("kverify");
                             println!("  {exp}: verify kernel {} pushing ...", spec.slug);
-                            // The pushed script holds audit salts: no copy of it stays on disk.
-                            let k = kg.push_salted(&spec, &dir.join("push"), VERIFY_TIMEOUT).await?;
+                            // The pushed script holds audit salts: no copy of it stays on disk. The
+                            // tick takes only a free Kaggle session (it never waits for one).
+                            let k = if block {
+                                kg.push_salted(&spec, &dir.join("push"), VERIFY_TIMEOUT).await?
+                            } else {
+                                match kg.try_push_salted(&spec, &dir.join("push"), VERIFY_TIMEOUT).await? {
+                                    Some(k) => k,
+                                    None => return Ok(None),
+                                }
+                            };
                             append_pending(ws, exp, "verify", &k, meta.idea_id.as_deref(), PendingStatus::Pending, None, None)?;
                             set_kaggle_verify(meta.obj.as_mut().unwrap(), k, ids, now());
                             step::save_meta_pub(ws, &meta)?;
@@ -831,8 +864,13 @@ async fn no_change(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, msg: &
         mark_stage(ws, meta, "worker")?;
         let prompt = format!("The build kernel for `{}` finished, but {msg}", meta.exp);
         match worker_phase(ws, comp, meta, prompt).await? {
+            WorkerEnd::Submitted if same_solution(ws, meta) => {
+                // Byte-identical code gives the same result (deterministic objective): no second
+                // build kernel (e0031 re-ran a 621 s build for the same code). Falls through.
+                ops::event(ws, "build_skipped_same_code", json!({"exp": meta.exp}))?;
+            }
             WorkerEnd::Submitted => {
-                push_build(ws, comp, kg, meta).await?;
+                push_build(ws, comp, kg, meta, false).await?;
                 return Ok(None);
             }
             WorkerEnd::Failed(row) => {
@@ -850,6 +888,13 @@ async fn no_change(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, msg: &
         crate::ideas::set_status(ws, id, IdeaStatus::Done, Some(&meta.exp), Some(&step::outcome_text(&c.row)))?;
     }
     Ok(Some(c))
+}
+
+/// Is the submitted solution byte-identical to the one the last build ran?
+fn same_solution(ws: &Ws, meta: &ExpMeta) -> bool {
+    let prev = meta.obj.as_ref().and_then(|o| o.solution_sha.clone());
+    let now = std::fs::read_to_string(ws.exp_dir(&meta.exp).join("solution.py")).ok().map(|s| store::sha256_hex(s.as_bytes()));
+    prev.is_some() && prev == now
 }
 
 /// Card and ledger rows of a no-change experiment: scored at the current overall, nothing banked.
@@ -910,8 +955,13 @@ async fn debug_or_fail(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, st
         let prompt = crate::context::debug_message(&meta.exp, stage, msg, "");
         mark_stage(ws, meta, "worker")?;
         match worker_phase(ws, comp, meta, prompt).await? {
+            WorkerEnd::Submitted if same_solution(ws, meta) => {
+                // Byte-identical code gives the same result (deterministic objective): no second
+                // build kernel (e0031 re-ran a 621 s build for the same code). Falls through.
+                ops::event(ws, "build_skipped_same_code", json!({"exp": meta.exp}))?;
+            }
             WorkerEnd::Submitted => {
-                push_build(ws, comp, kg, meta).await?;
+                push_build(ws, comp, kg, meta, false).await?;
                 return Ok(None);
             }
             WorkerEnd::Failed(row) => {
@@ -1194,7 +1244,7 @@ esac
         let st = obj::load_state(&ws).unwrap();
         assert_eq!(st.public_best, Some((1.5, "p/best".to_string())));
         assert!(obj::goal_block(&ws, &comp).unwrap().contains("Public best claim 1.5 (p/best) vs ours 1.00000"));
-        // In flight: the next pass (forced due) defers and pushes nothing.
+        // A second ingest may run beside the first; a third waits.
         let force = |ws: &Ws| {
             let mut st = obj::load_state(ws).unwrap();
             st.public_next = None;
@@ -1203,7 +1253,11 @@ esac
         force(&ws);
         std::fs::write(d.path().join("fx/list.json"), json!([{"ref": "t/new", "author": "t", "title": "1.30", "lastRunTime": "2026-11-30 04:00:00"}]).to_string()).unwrap();
         crate::public_track::pass(&ws, &comp, &kg).await.unwrap();
-        assert_eq!(std::fs::read_to_string(d.path().join("fx/pushes")).unwrap().lines().count(), 1);
+        assert_eq!(std::fs::read_to_string(d.path().join("fx/pushes")).unwrap().lines().count(), 2, "a second ingest");
+        force(&ws);
+        std::fs::write(d.path().join("fx/list.json"), json!([{"ref": "u2/new", "author": "u2", "title": "1.31", "lastRunTime": "2026-11-30 05:00:00"}]).to_string()).unwrap();
+        crate::public_track::pass(&ws, &comp, &kg).await.unwrap();
+        assert_eq!(std::fs::read_to_string(d.path().join("fx/pushes")).unwrap().lines().count(), 2);
         let ev: Vec<Event> = crate::events::read_all(&ws);
         let last = ev.iter().rev().find(|e| e.kind == "public_frontier").unwrap();
         assert!(last.data["deferred"].as_str().unwrap().contains("in flight"), "{}", last.data);
@@ -1225,10 +1279,10 @@ esac
         assert_eq!(i, 4);
         force(&ws);
         crate::public_track::pass(&ws, &comp, &kg).await.unwrap();
-        assert_eq!(std::fs::read_to_string(d.path().join("fx/pushes")).unwrap().lines().count(), 1);
+        assert_eq!(std::fs::read_to_string(d.path().join("fx/pushes")).unwrap().lines().count(), 2, "nothing new pushed");
         let ev: Vec<Event> = crate::events::read_all(&ws);
         let last = ev.iter().rev().find(|e| e.kind == "public_frontier").unwrap();
-        assert!(last.data["deferred"].as_str().unwrap().contains("no free Kaggle"), "{}", last.data);
+        assert!(last.data["deferred"].as_str().unwrap().contains("free Kaggle"), "{}", last.data);
     }
 
     /// Per-source outcomes of a collected ingest kernel.

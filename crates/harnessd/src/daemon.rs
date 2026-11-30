@@ -713,6 +713,40 @@ async fn after_row_objective(ws: &Ws, row: &LedgerRow, audit: bool) -> Result<()
 
 /// exact_objective part of a tick: data drift, the daily public ingestion and the build lanes.
 /// In-flight experiments were already moved forward by `reconcile` at the start of the tick.
+/// One background planner (research + strategist) per process at a time.
+static PLANNER_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Run research and the strategist off the dispatch path (the queue already fills the lanes).
+fn spawn_planner(ws: Ws, comp: Comp, phase: String) {
+    use std::sync::atomic::Ordering;
+    if PLANNER_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tokio::spawn(async move {
+        let r: Result<()> = async {
+            if research_step(&ws, &comp, &phase).await {
+                return Ok(());
+            }
+            let st = context::load_state(&ws)?;
+            if let Some((reason, diverge)) = strategist_trigger(&ws, &st)? {
+                run_strategist(&ws, &format!("{reason}{}", phase_guidance(&phase)), diverge && phase == "explore").await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = r {
+            println!("background planner: {e:#}");
+        }
+        PLANNER_BUSY.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Poll interval while every lane is busy: a 1 s build can come back in about 30 s, and a 120 s
+/// poll put about 40% on each build round trip (audit 30 Nov 2026).
+const POLL_BUSY_S: u64 = 30;
+/// After a step error (often a memory preemption that runs again on the next tick).
+const STEP_ERROR_S: u64 = 30;
+
 async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
     let kg = crate::kjobs::Kaggle::new()?;
     // The champion carrier (promotions mark it): a debounced background sync, never waited on.
@@ -743,25 +777,35 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
         s2.public_next = Some(now() + CDuration::minutes(30));
         crate::objective::save_state(ws, &s2)?;
     }
-    if research_step(ws, comp, phase).await {
-        return Ok(0);
+    // Research and the strategist block dispatch only when the queue can't fill the build
+    // lanes; otherwise they run in the background (audit 30 Nov 2026: 2-3 min each, about 10%
+    // of active time, inline before every dispatch).
+    let lanes_n = crate::objective::cfg(comp)?.build_lanes.max(1) as usize;
+    let queued = ideas::list(ws)?.into_iter().filter(|i| i.status == IdeaStatus::Queued).count();
+    if queued >= lanes_n {
+        spawn_planner(ws.clone(), comp.clone(), phase.to_string());
+    } else if !PLANNER_BUSY.load(std::sync::atomic::Ordering::SeqCst) {
+        if research_step(ws, comp, phase).await {
+            return Ok(0);
+        }
+        let st = context::load_state(ws)?;
+        if let Some((reason, diverge)) = strategist_trigger(ws, &st)? {
+            run_strategist(ws, &format!("{reason}{}", phase_guidance(phase)), diverge && phase == "explore").await?;
+            return Ok(0);
+        }
     }
     let st = context::load_state(ws)?;
-    if let Some((reason, diverge)) = strategist_trigger(ws, &st)? {
-        run_strategist(ws, &format!("{reason}{}", phase_guidance(phase)), diverge && phase == "explore").await?;
-        return Ok(0);
-    }
     // Build lanes: N builds in flight at most (the verify lane is separate).
     let lanes = crate::objective::cfg(comp)?.build_lanes.max(1) as usize;
     let flying = crate::objstep::builds_in_flight(ws)?;
     if flying >= lanes {
         println!("{flying} build(s) in flight (lanes {lanes}); polling");
-        return Ok(120);
+        return Ok(POLL_BUSY_S);
     }
     let Some(idea) = ideas::pick_next(ws, st.since_user, now())? else {
         let busy = !crate::objstep::in_flight(ws)?.is_empty();
         if busy {
-            return Ok(120);
+            return Ok(POLL_BUSY_S);
         }
         println!("queue empty; sleeping 10 min");
         ops::event(ws, "idle", json!({"why": "queue empty"}))?;
@@ -798,7 +842,7 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
                 ideas::set_status(ws, &idea.id, IdeaStatus::Queued, None, Some(&format!("harness error, requeued: {e:#}")))?;
             }
             ops::event(ws, "step_error", json!({"idea": idea.id, "exp": exp, "error": format!("{e:#}")}))?;
-            return Ok(300);
+            return Ok(STEP_ERROR_S);
         }
     }
     Ok(0)
@@ -1019,7 +1063,7 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
                 ideas::set_status(ws, &idea.id, IdeaStatus::Queued, None, Some(&format!("harness error, requeued: {e:#}")))?;
             }
             ops::event(ws, "step_error", json!({"idea": idea.id, "exp": exp, "error": format!("{e:#}")}))?;
-            Ok(300)
+            Ok(STEP_ERROR_S)
         }
     }
 }
@@ -1583,7 +1627,9 @@ pub async fn run_with(ws: &Ws, once: bool, ctl: LoopCtl) -> Result<()> {
                 if once {
                     return Err(e);
                 }
-                300
+                // A one-off (a memory preemption, a CLI hiccup) retries in 30 s; repeated errors
+                // back off to 5 min.
+                if errors_in_a_row <= 2 { 30 } else { 300 }
             }
         };
         if once {

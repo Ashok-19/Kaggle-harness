@@ -143,3 +143,42 @@ def test_verify_gates_smoke_then_full(tmp_path):
     assert r1["error"] and "sha256 mismatch" in r1["error"]
     assert "x" * 40 not in json.dumps(doc), "results never carry a salt"
     assert json.load(open(tmp_path / "out.json"))["done"]
+
+
+def test_staged_verify_dedupes_and_audits_only_the_best(monkeypatch):
+    """Identical artifacts are verified once; per task only the cheapest improving full cost
+    is audited (the next only if that audit fails); every id still gets a result."""
+    calls = []
+
+    def fake(c, plan, cache, audit=True):
+        calls.append((c["id"], audit))
+        cost = c["cost"]
+        r = {"id": c["id"], "task": c["task"], "ok": True, "error": None, "sha256": c["sha256"], "cost_score": cost,
+             "salts_total": 8, "salts_passed": 0, "gate": None}
+        if not audit:
+            r["salts_total"] = 0
+            if cost < 100:
+                r["pending_audit"] = True
+            else:
+                r["gate"] = "no gain"
+            return r
+        r["salts_passed"] = 0 if c.get("fails_audit") else 8
+        return r
+
+    monkeypatch.setattr(T, "verify_candidate", fake)
+    cands = [
+        {"id": "p1:a", "task": "a", "sha256": "s1", "cost": 90},
+        {"id": "p2:a", "task": "a", "sha256": "s1", "cost": 90},          # same artifact as p1:a
+        {"id": "p3:a", "task": "a", "sha256": "s2", "cost": 80, "fails_audit": True},
+        {"id": "p4:a", "task": "a", "sha256": "s3", "cost": 95},
+        {"id": "p1:b", "task": "b", "sha256": "s4", "cost": 150},          # no gain: no audit
+    ]
+    out = {r["id"]: r for r in T.verify_staged(cands, {}, {})}
+    assert set(out) == {"p1:a", "p2:a", "p3:a", "p4:a", "p1:b"}
+    staged = [c for c, a in calls if not a]
+    assert staged == ["p1:a", "p3:a", "p4:a", "p1:b"], "p2:a is not verified again"
+    audited = [c for c, a in calls if a]
+    assert audited == ["p3:a", "p1:a"], "cheapest first; the next only because p3 failed; p4 never"
+    assert out["p2:a"]["same_as"] == "p1:a" and out["p2:a"]["salts_passed"] == 8
+    assert "not audited" in out["p4:a"]["gate"] and "pending_audit" not in out["p4:a"]
+    assert out["p1:b"]["gate"] == "no gain"
