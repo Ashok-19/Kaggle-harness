@@ -151,9 +151,23 @@ The split reports a mimic score: how well the classifier separates the holdout f
   - The tightening acceptance threshold counts runs in flight too.
 - **Kaggle sessions:** lock files that work across processes and are rebuilt at start from pending rows.
   - Caps: 2 GPU and 5 CPU sessions (Kaggle allows 5 concurrent CPU sessions). A "too many sessions" error lowers the cap by 1 for an hour.
-  - A competition holds at most 1 GPU session while another competition has GPU work waiting.
+  - Fair share (0.1.15): while other competitions wait for a kind of session (a refused take leaves a marker, fresh for 2 min), a competition holds at most ceil(cap / competitions wanting it). With two competitions that is 3 of 5 CPU sessions and 1 of 2 GPU sessions.
+  - Opportunistic work (analyses, public imports) takes a session only while 1 more stays free, checked under the same lock.
+  - A reaper in the service's upkeep polls every held kernel older than 10 min, every 5 min. A finished kernel is released, and so is one Kaggle has not known for 3 rounds. Paused competitions and interrupted jobs therefore don't hold sessions until their TTL.
+  - A lane whose kernel is unknown to Kaggle (3 polls, 20+ min after the push) or 1 h past its timeout ends with a failure.
   - A kernel that still holds a session is never pushed again: a running one is refused, and a finished one releases its session first. Otherwise a re-push waits for a slot its own kernel holds, and the loop that would collect it deadlocks.
-- **Never waiting inside the tick:** the public frontier tracker pushes with `try_push_salted`, which takes a session only if one is free now, and defers otherwise. See [public-frontier.md](public-frontier.md).
+- **Never waiting inside the tick (0.1.15):** a tick runs inside a Tokio task-local marker (`daemon::in_tick`).
+  - Inside it, a Claude slot, a Kaggle session or local admission that isn't free right now is a "busy" error. The tick retries in 30 s. A busy audit is not counted as an attempt.
+  - Spawned tasks don't inherit the marker, so background worker rounds, the planner, the probe, the CLI and the tool server still wait normally.
+  - Champion audits run in a spawned task, so they still reach a verdict before any probe.
+  - The public frontier tracker defers when no session is free. See [public-frontier.md](public-frontier.md).
+- **Locks (0.1.15):**
+  - The experiment lock is a `flock` on `jobs/<exp>/lock`. It is never deleted and dies with its holder.
+  - Objective state, `ideas.jsonl` and `lib.json` change only through locked read-modify-write; no lock is held across an `.await`.
+  - The background planner and the automatic probe are per competition.
+  - The loop's wake-up is a per-competition `Notify`.
+  - The Kaggle CLI has separate permits for transfers (3) and control calls (4).
+- **Push adoption (0.1.15):** builds, verifies and audit shards write `pushing.json` (the kernel ref and the code's sha, never the code) before a push. After a crash, a kernel on Kaggle with exactly that code is adopted instead of pushed again.
 - **Salted scripts:** verify, re-verify and ingest scripts are written only once a session is held, and removed after the push, whether it succeeded or failed.
 - **Idempotent pushes:** the key is experiment + mode + code hash. After an unclear push error, `kernels status` is checked before pushing again.
 

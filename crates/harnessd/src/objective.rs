@@ -168,9 +168,23 @@ pub fn load_state(ws: &Ws) -> Result<ObjState> {
     store::load_json(&p)
 }
 
+/// Write the whole state. Only for tests and fresh states: every change to a live state goes
+/// through `update_state`, so concurrent writers (the tick, the background probe, the public
+/// tracker, the CLI) never undo each other's fields (audit #3).
 pub fn save_state(ws: &Ws, st: &ObjState) -> Result<()> {
     paths::ensure_dir(&obj_dir(ws))?;
+    let _l = store::lock_exclusive(&state_path(ws))?;
     store::save_json(&state_path(ws), st)
+}
+
+/// Read-modify-write of the objective state under its file lock (never across an `.await`).
+pub fn update_state<T>(ws: &Ws, f: impl FnOnce(&mut ObjState) -> T) -> Result<T> {
+    paths::ensure_dir(&obj_dir(ws))?;
+    let _l = store::lock_exclusive(&state_path(ws))?;
+    let mut st = load_state(ws)?;
+    let r = f(&mut st);
+    store::save_json(&state_path(ws), &st)?;
+    Ok(r)
 }
 
 // ---------------------------------------------------------------- hidden audit salts
@@ -717,25 +731,26 @@ fn remember_reference_smoke(ws: &Ws, doc: &VerifyDoc) -> Result<()> {
     if doc.reference_smoke.is_empty() {
         return Ok(());
     }
-    let mut st = load_state(ws)?;
-    let mut changed = false;
-    for (t, c) in &doc.reference_smoke {
-        if st.reference_smoke.get(t) != Some(c) {
-            st.reference_smoke.insert(t.clone(), *c);
-            changed = true;
+    update_state(ws, |st| {
+        for (t, c) in &doc.reference_smoke {
+            if st.reference_smoke.get(t) != Some(c) {
+                st.reference_smoke.insert(t.clone(), *c);
+            }
         }
-    }
-    if changed {
-        save_state(ws, &st)?;
-    }
-    Ok(())
+    })
+
 }
 
 /// Slug of a harness kernel for this workspace (`hk-<slug>-<what>`), within Kaggle's 50 chars.
+/// A longer name keeps its first 41 characters plus 8 hex of the full name's hash, so names
+/// that differ only at the end (shard indices, tasks) never collide (audit #18).
 pub fn kernel_slug(ws: &Ws, what: &str) -> String {
-    let mut s = format!("hk-{}-{}", ws.slug, what);
-    s.truncate(50);
-    s.trim_end_matches('-').to_string()
+    let full = format!("hk-{}-{}", ws.slug, what);
+    if full.len() <= 50 {
+        return full.trim_end_matches('-').to_string();
+    }
+    let head: String = full.chars().filter(|c| c.is_ascii()).take(41).collect();
+    format!("{}-{}", head.trim_end_matches('-'), &store::sha256_hex(full.as_bytes())[..8])
 }
 
 /// A harness-owned objective kernel spec: pinned docker image, CPU, no internet.
@@ -1330,7 +1345,8 @@ pub fn observe_data_sha(ws: &Ws, comp: &Comp, seen: &str, origin: &str) -> Resul
 
 pub fn mark_drift(ws: &Ws, st: &mut ObjState, new_sha: Option<String>, reason: &str) -> Result<()> {
     st.drift = Some(Drift { new_sha, since: Some(now()), reason: reason.into(), done_tasks: vec![] });
-    save_state(ws, st)?;
+    let d = st.drift.clone();
+    update_state(ws, |cur| cur.drift = d)?;
     // Every banked cost is void until re-verified under the new data.
     for mut r in bank_latest(ws)?.into_iter().filter(|r| r.status == TaskBankStatus::Verified) {
         r.ts = now();
@@ -1353,9 +1369,7 @@ pub fn files_fingerprint(files: &[(String, u64, String)]) -> String {
 /// Daily tripwire: a changed file listing re-mirrors the desktop data and re-measures data_sha.
 pub async fn check_drift(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>> {
     let o = cfg(comp)?;
-    let mut st = load_state(ws)?;
-    st.last_drift_check = Some(now());
-    save_state(ws, &st)?;
+    update_state(ws, |st| st.last_drift_check = Some(now()))?;
     let files = kg.comp_files(&comp.competition).await?;
     let fp = files_fingerprint(&files);
     match &o.files_fingerprint {
@@ -1487,8 +1501,7 @@ pub async fn mirror(ws: &Ws, comp: &Comp, kg: &Kaggle, from: Option<&Path>) -> R
 /// when every task is done.
 pub async fn reverify_bank(ws: &Ws, comp: &Comp, kg: Option<&Kaggle>) -> Result<String> {
     let o = cfg(comp)?;
-    let mut st = load_state(ws)?;
-    let Some(drift) = st.drift.clone() else { return Ok("no data drift".into()) };
+    let Some(drift) = load_state(ws)?.drift else { return Ok("no data drift".into()) };
     // Old local-only rows first get their Kaggle origin back (idempotent).
     rebase_bank_paths(ws)?;
     let void: Vec<TaskBankRec> = bank_latest(ws)?.into_iter().filter(|r| r.status == TaskBankStatus::Void).collect();
@@ -1512,8 +1525,13 @@ pub async fn reverify_bank(ws: &Ws, comp: &Comp, kg: Option<&Kaggle>) -> Result<
         }
         if recs.is_empty() {
             if local.is_empty() {
-                st.drift.as_mut().unwrap().done_tasks.push(task.clone());
-                save_state(ws, &st)?;
+                update_state(ws, |st| {
+                    if let Some(d) = st.drift.as_mut() {
+                        if !d.done_tasks.contains(task) {
+                            d.done_tasks.push(task.clone());
+                        }
+                    }
+                })?;
             }
             continue;
         }
@@ -1529,7 +1547,7 @@ pub async fn reverify_bank(ws: &Ws, comp: &Comp, kg: Option<&Kaggle>) -> Result<
             notes.push(format!("{task}: re-verify kernel running"));
         }
     }
-    st = load_state(ws)?;
+    let st = load_state(ws)?;
     let all_done = o.tasks.iter().all(|t| st.drift.as_ref().map(|d| d.done_tasks.contains(t)).unwrap_or(true));
     if all_done {
         if let Some(ns) = st.drift.as_ref().and_then(|d| d.new_sha.clone()) {
@@ -1537,12 +1555,10 @@ pub async fn reverify_bank(ws: &Ws, comp: &Comp, kg: Option<&Kaggle>) -> Result<
             c.objective.as_mut().unwrap().data_sha = Some(ns);
             store::save_json(&ws.comp_json(), &c)?;
         }
-        st.drift = None;
-        save_state(ws, &st)?;
+        update_state(ws, |st| st.drift = None)?;
         ops::event(ws, "data_drift_resolved", json!({"notes": notes}))?;
         notes.push("bank re-verified; LB probes unblocked".into());
     }
-    save_state(ws, &st)?;
     Ok(notes.join("\n"))
 }
 
@@ -1550,14 +1566,14 @@ pub async fn reverify_bank(ws: &Ws, comp: &Comp, kg: Option<&Kaggle>) -> Result<
 /// re-verified once its kernel rows (if any) are done.
 pub fn ack_local_only(ws: &Ws, g: &Gate) -> Result<()> {
     let task = g.data["task"].as_str().context("gate has no task")?.to_string();
-    let mut st = load_state(ws)?;
     let kernel_pending = crate::step::pending_latest(ws)?.into_iter().any(|p| p.mode == "reverify" && p.status == PendingStatus::Pending && p.exp == format!("_reverify/{task}"));
-    if let Some(d) = st.drift.as_mut() {
-        if !kernel_pending && !d.done_tasks.contains(&task) {
-            d.done_tasks.push(task.clone());
+    update_state(ws, |st| {
+        if let Some(d) = st.drift.as_mut() {
+            if !kernel_pending && !d.done_tasks.contains(&task) {
+                d.done_tasks.push(task.clone());
+            }
         }
-    }
-    save_state(ws, &st)?;
+    })?;
     ops::event(ws, "local_only_acknowledged", json!({"task": task, "gate": g.id}))?;
     Ok(())
 }
@@ -1660,6 +1676,14 @@ pub fn migrate_local_is_light(ws: &Ws) -> Result<Vec<String>> {
 
 /// Push a Kaggle kernel that re-verifies a task's Kaggle-held bank artifacts under the new data.
 pub async fn push_reverify_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, task: &str, recs: &[&TaskBankRec]) -> Result<String> {
+    // From a tick a push never waits: no CPU session free means "busy" before any salts are
+    // minted (a refused push would mint new ones every tick).
+    if crate::daemon::in_tick() {
+        let (_, used) = kg.gov().in_use();
+        if used >= kg.gov().effective_cap(crate::sessions::Kind::Cpu, now()) {
+            anyhow::bail!("re-verify of {task} waits for a free Kaggle CPU session: {}", crate::daemon::BUSY);
+        }
+    }
     let o = cfg(comp)?;
     let ev = evaluator_src(ws, comp)?;
     let mut arts = vec![];
@@ -1728,11 +1752,11 @@ pub async fn collect_reverify(ws: &Ws, comp: &Comp, kg: &Kaggle, task: &str, blo
     }
     let (doc, _) = doc_from_result(&res);
     if let Some(ds) = &doc.data_sha {
-        let mut st = load_state(ws)?;
-        if let Some(d) = st.drift.as_mut() {
-            d.new_sha.get_or_insert(ds.clone());
-        }
-        save_state(ws, &st)?;
+        update_state(ws, |st| {
+            if let Some(d) = st.drift.as_mut() {
+                d.new_sha.get_or_insert(ds.clone());
+            }
+        })?;
     }
     let void: BTreeMap<String, TaskBankRec> = bank_latest(ws)?.into_iter().filter(|r| r.task == task && r.status == TaskBankStatus::Void).map(|r| (r.sha256.clone(), r)).collect();
     let mut best: Option<TaskBankRec> = None;
@@ -1786,13 +1810,13 @@ pub async fn collect_reverify(ws: &Ws, comp: &Comp, kg: &Kaggle, task: &str, blo
         let g = ops::open_gate(ws, "local_only_drift", &format!("{task}: {} banked artifact(s) are no longer served by a Kaggle kernel and cannot be re-verified after the data change; approve to leave them void", local.len()), json!({"task": task, "shas": local}))?;
         ops::event(ws, "reverify_local_only", json!({"task": task, "shas": local, "gate": g}))?;
     }
-    let mut st = load_state(ws)?;
-    if let Some(d) = st.drift.as_mut() {
-        if local.is_empty() && !d.done_tasks.iter().any(|t| t == task) {
-            d.done_tasks.push(task.into());
+    update_state(ws, |st| {
+        if let Some(d) = st.drift.as_mut() {
+            if local.is_empty() && !d.done_tasks.iter().any(|t| t == task) {
+                d.done_tasks.push(task.into());
+            }
         }
-    }
-    save_state(ws, &st)?;
+    })?;
     mark(true)?;
     Ok(Some(format!("{task}: {n} artifact(s) re-verified on Kaggle{}", if local.is_empty() { String::new() } else { format!("; {} local only (user gate)", local.len()) })))
 }
@@ -2151,18 +2175,17 @@ pub async fn probe(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<ProbeOutcome> {
         }
     }
     let gate = ops::open_gate(ws, "submit", &summary, data)?;
-    let mut st = load_state(ws)?;
-    st.pending_probe = Some(ScoredZip { zip_sha256: a.zip_sha256.clone(), path: a.path.clone(), tasks: a.tasks.clone(), expected: a.expected, lb: None, gate: gate.clone(), ts: Some(now()) });
-    if let Some(t) = &delta_task {
-        st.probed.push(format!("{t}:{}", a.tasks[t]));
-    }
-    save_state(ws, &st)?;
+    update_state(ws, |st| {
+        st.pending_probe = Some(ScoredZip { zip_sha256: a.zip_sha256.clone(), path: a.path.clone(), tasks: a.tasks.clone(), expected: a.expected, lb: None, gate: gate.clone(), ts: Some(now()) });
+        if let Some(t) = &delta_task {
+            st.probed.push(format!("{t}:{}", a.tasks[t]));
+        }
+    })?;
     Ok(ProbeOutcome::Gate { gate, summary })
 }
 
 /// Called when an objective zip got its LB score: it becomes the last scored zip (kept on disk).
 pub fn record_scored(ws: &Ws, gate: &Gate, lb: f64) -> Result<()> {
-    let mut st = load_state(ws)?;
     let tasks: BTreeMap<String, String> = serde_json::from_value(gate.data.get("tasks").cloned().unwrap_or(json!({}))).unwrap_or_default();
     let z = ScoredZip {
         zip_sha256: gate.data["sha256"].as_str().unwrap_or("").into(),
@@ -2173,16 +2196,18 @@ pub fn record_scored(ws: &Ws, gate: &Gate, lb: f64) -> Result<()> {
         gate: gate.id.clone(),
         ts: Some(now()),
     };
+    ops::event(ws, "objective_lb", json!({"gate": gate.id, "lb": lb, "expected": z.expected, "ratio": lb / z.expected}))?;
+    let prev = update_state(ws, |st| {
+        st.pending_probe = None;
+        st.last_scored.replace(z.clone())
+    })?;
     // Older assembled zips may go; the last scored one stays.
-    if let Some(prev) = &st.last_scored {
+    if let Some(prev) = prev {
         if prev.path != z.path {
             let _ = std::fs::remove_file(&prev.path);
         }
     }
-    ops::event(ws, "objective_lb", json!({"gate": gate.id, "lb": lb, "expected": z.expected, "ratio": lb / z.expected}))?;
-    st.last_scored = Some(z);
-    st.pending_probe = None;
-    save_state(ws, &st)
+    Ok(())
 }
 
 // ---------------------------------------------------------------- public artifacts (EnsembleAllowed)
@@ -2393,9 +2418,7 @@ async fn ingest_entries(ws: &Ws, comp: &Comp, kg: &Kaggle, chosen: &[(crate::cor
             }
         }
     }
-    let mut st = load_state(ws)?;
-    st.last_ingest = Some(now());
-    save_state(ws, &st)?;
+    update_state(ws, |st| st.last_ingest = Some(now()))?;
     ops::event(ws, "public_ingest", json!({"sources": snaps.len(), "refused": rep.refused.len(), "kaggle": rep.kaggle_verify, "promoted": rep.applied.as_ref().map(|a| a.promoted.len())}))?;
     Ok(rep)
 }
@@ -2433,7 +2456,8 @@ pub async fn push_ingest_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, snaps: &[Publ
     let job = ws.jobs_dir().join("_ingest").join(&what);
     // The ingest script holds audit salts: no copy of it stays on disk.
     let k = if nowait {
-        match kg.try_push_salted(&spec, &job.join("build"), VERIFY_KERNEL_TIMEOUT).await? {
+        // Public imports are opportunistic: one session stays free for our own work.
+        match kg.try_push_salted_keeping(&spec, &job.join("build"), VERIFY_KERNEL_TIMEOUT, 1).await? {
             Some(k) => k,
             None => return Ok(None),
         }
@@ -2673,6 +2697,16 @@ pub fn goal_block(ws: &Ws, comp: &Comp) -> Result<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn long_kernel_slugs_stay_distinct_and_short() {
+        let ws = Ws { slug: "a-rather-long-competition-workspace".into(), root: "/nonexistent".into() };
+        let a = kernel_slug(&ws, "e0123-audit-task042-0");
+        let b = kernel_slug(&ws, "e0123-audit-task042-1");
+        assert!(a.len() <= 50 && b.len() <= 50, "{a} {b}");
+        assert_ne!(a, b);
+        assert_eq!(kernel_slug(&Ws { slug: "gq".into(), root: "/x".into() }, "e1-build"), "hk-gq-e1-build", "short names unchanged");
+    }
 
     pub fn obj_cfg() -> ObjectiveCfg {
         ObjectiveCfg {

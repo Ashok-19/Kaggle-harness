@@ -287,6 +287,16 @@ pub fn gate(ingests: usize, ours: usize, lanes: usize, free_sessions: usize) -> 
     None
 }
 
+/// Write back only the tracker's own fields: the pass holds its copy across minutes of Kaggle
+/// calls, and the probe or the ingest collector may write other fields meanwhile (audit #3).
+fn save_public(ws: &Ws, st: &crate::objective::ObjState) -> Result<()> {
+    crate::objective::update_state(ws, |cur| {
+        cur.public_next = st.public_next;
+        cur.public_defers = st.public_defers;
+        cur.public_best = st.public_best.clone();
+    })
+}
+
 /// One tracker pass (called from the daemon tick of an exact-objective workspace).
 pub async fn pass(ws: &Ws, comp: &Comp, kg: &crate::kjobs::Kaggle) -> Result<()> {
     let now = Utc::now();
@@ -308,7 +318,7 @@ pub async fn pass(ws: &Ws, comp: &Comp, kg: &crate::kjobs::Kaggle) -> Result<()>
     }
     if rows.is_empty() {
         st.public_next = Some(now + CDuration::minutes(DEFER_RETRY_MIN * 3));
-        crate::objective::save_state(ws, &st)?;
+        save_public(ws, &st)?;
         return Ok(());
     }
     // Telemetry first: it runs under an ideas-only policy too.
@@ -375,7 +385,7 @@ pub async fn pass(ws: &Ws, comp: &Comp, kg: &crate::kjobs::Kaggle) -> Result<()>
             }
         }
     }
-    crate::objective::save_state(ws, &st)?;
+    save_public(ws, &st)?;
     Ok(())
 }
 

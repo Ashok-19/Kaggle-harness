@@ -12,7 +12,10 @@
 //! Every check-and-take runs under an exclusive `flock` on `<dir>/.lock`, so two processes never
 //! both take the last slot. Caps: 2 GPU, 5 CPU (Kaggle allows 5 concurrent CPU sessions; env `HK_KAGGLE_GPU_SESSIONS` /
 //! `HK_KAGGLE_CPU_SESSIONS`). A "too many sessions" push error lowers the cap by 1 for an hour.
-//! A competition holds at most 1 GPU session while another competition has GPU work waiting.
+//! Fair share (audit #2): while other competitions want a session of a kind (a waiting marker
+//! from a refused take, fresh for 2 min), a competition may hold at most ceil(cap / wanting)
+//! of that kind; with 2 GPU and one other waiting that is 1, with 5 CPU and two comps, 3.
+//! Opportunistic takes (`try_acquire_keeping`) never post a marker and leave `keep` free.
 //! Release is by kernel ref and idempotent: releasing a session nobody holds is a no-op.
 
 use anyhow::{Context, Result};
@@ -190,9 +193,10 @@ impl Governor {
         out
     }
 
-    /// Competitions (other than `comp`) with GPU work waiting.
-    fn waiting_others(&self, comp: &str, t: DateTime<Utc>) -> bool {
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return false };
+    /// How many competitions other than `comp` have `kind` work waiting.
+    fn waiting_others(&self, kind: Kind, comp: &str, t: DateTime<Utc>) -> usize {
+        let mut others = std::collections::BTreeSet::new();
+        let Ok(rd) = std::fs::read_dir(&self.dir) else { return 0 };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             if !name.starts_with("w-") {
@@ -206,41 +210,63 @@ impl Governor {
                 let _ = std::fs::remove_file(e.path());
                 continue;
             }
-            if v["comp"].as_str() != Some(comp) {
-                return true;
+            // Markers before kinds existed count as GPU.
+            let k = if v["kind"].as_str() == Some("cpu") { Kind::Cpu } else { Kind::Gpu };
+            if k == kind && v["comp"].as_str() != Some(comp) {
+                others.insert(v["comp"].as_str().unwrap_or("").to_string());
             }
         }
-        false
+        others.len()
     }
 
-    fn waiting_file(&self, comp: &str) -> PathBuf {
-        self.dir.join(format!("w-{}-{}.json", sanitize(comp), std::process::id()))
+    fn waiting_file(&self, kind: Kind, comp: &str) -> PathBuf {
+        self.dir.join(format!("w-{}-{}-{}.json", kind.as_str(), sanitize(comp), std::process::id()))
     }
 
-    /// Why a session of `kind` for `comp` can't be taken now (None = it can). Pure over the records.
-    pub fn refusal(kind: Kind, comp: &str, live: &[Rec], cap: usize, others_waiting: bool) -> Option<String> {
+    fn mark_waiting(&self, kind: Kind, comp: &str) {
+        let _ = crate::store::save_json(&self.waiting_file(kind, comp), &serde_json::json!({"comp": comp, "kind": kind.as_str(), "pid": std::process::id(), "ts": Utc::now()}));
+    }
+
+    /// Why a session of `kind` for `comp` can't be taken now (None = it can). Pure over the
+    /// records: the cap less `keep` free, then the fair share while `others_waiting` comps wait.
+    pub fn refusal(kind: Kind, comp: &str, live: &[Rec], cap: usize, others_waiting: usize, keep: usize) -> Option<String> {
         let used = live.iter().filter(|r| r.kind == kind).count();
-        if used >= cap {
-            return Some(format!("{used} of {cap} {} sessions in use", kind.as_str()));
+        if used + keep >= cap {
+            return Some(if keep > 0 { format!("{used} of {cap} {} sessions in use ({keep} kept free)", kind.as_str()) } else { format!("{used} of {cap} {} sessions in use", kind.as_str()) });
         }
-        if kind == Kind::Gpu && others_waiting {
-            let mine = live.iter().filter(|r| r.kind == Kind::Gpu && r.comp == comp).count();
-            if mine >= 1 {
-                return Some(format!("{comp} already holds a GPU session while another competition has GPU work waiting"));
+        if others_waiting > 0 {
+            let share = cap.div_ceil(others_waiting + 1).max(1);
+            let mine = live.iter().filter(|r| r.kind == kind && r.comp == comp).count();
+            if mine >= share {
+                return Some(format!("{comp} holds {mine} {} session(s), its fair share while {others_waiting} other competition(s) wait", kind.as_str()));
             }
         }
         None
     }
 
-    /// Take a session now if one is free.
+    /// Take a session now if one is free; a refusal marks `comp` as waiting (fair share).
     pub fn try_acquire(&self, kind: Kind, comp: &str) -> Result<Option<Session>> {
+        self.take(kind, comp, 0)
+    }
+
+    /// Opportunistic take: only while `keep` more sessions stay free afterwards, checked under
+    /// the same lock (audit #16). It never marks the competition as waiting.
+    pub fn try_acquire_keeping(&self, kind: Kind, comp: &str, keep: usize) -> Result<Option<Session>> {
+        self.take(kind, comp, keep)
+    }
+
+    fn take(&self, kind: Kind, comp: &str, keep: usize) -> Result<Option<Session>> {
         let _l = DirLock::take(&self.dir)?;
         let t = Utc::now();
         let live = self.live(t);
-        let others = kind == Kind::Gpu && self.waiting_others(comp, t);
-        if Self::refusal(kind, comp, &live, self.effective_cap(kind, t), others).is_some() {
+        let others = self.waiting_others(kind, comp, t);
+        if Self::refusal(kind, comp, &live, self.effective_cap(kind, t), others, keep).is_some() {
+            if keep == 0 {
+                self.mark_waiting(kind, comp);
+            }
             return Ok(None);
         }
+        let _ = std::fs::remove_file(self.waiting_file(kind, comp));
         let id = format!("r-{}", uuid::Uuid::new_v4());
         let rec = Rec { id: id.clone(), kind, comp: comp.into(), kref: None, pid: std::process::id(), taken: t, expires: t + CDuration::minutes(RESERVATION_MAX) };
         let file = self.dir.join(format!("{id}.json"));
@@ -255,21 +281,12 @@ impl Governor {
             Kind::Cpu => &self.cpu_q,
         };
         let _turn = q.lock().await;
-        let mut marked = false;
         loop {
+            // A refusal (re)marks `comp` as waiting; a take clears the marker.
             match self.try_acquire(kind, comp) {
-                Ok(Some(s)) => {
-                    if marked {
-                        let _ = std::fs::remove_file(self.waiting_file(comp));
-                    }
-                    return s;
-                }
+                Ok(Some(s)) => return s,
                 Ok(None) => {}
                 Err(e) => eprintln!("session governor: {e:#}"),
-            }
-            if kind == Kind::Gpu {
-                let _ = crate::store::save_json(&self.waiting_file(comp), &serde_json::json!({"comp": comp, "pid": std::process::id(), "ts": Utc::now()}));
-                marked = true;
             }
             crate::serve::beat();
             tokio::time::sleep(POLL).await;
@@ -466,11 +483,21 @@ mod tests {
         let t = Utc::now();
         let rec = |kind, comp: &str| Rec { id: "x".into(), kind, comp: comp.into(), kref: Some("k".into()), pid: 1, taken: t, expires: t };
         let live = vec![rec(Kind::Gpu, "a")];
-        assert!(Governor::refusal(Kind::Gpu, "a", &live, 2, false).is_none(), "nobody waits: a may take a second GPU");
-        assert!(Governor::refusal(Kind::Gpu, "a", &live, 2, true).unwrap().contains("waiting"));
-        assert!(Governor::refusal(Kind::Gpu, "b", &live, 2, true).is_none(), "the waiting competition gets it");
-        assert!(Governor::refusal(Kind::Cpu, "a", &live, 4, true).is_none(), "CPU is not affected");
+        assert!(Governor::refusal(Kind::Gpu, "a", &live, 2, 0, 0).is_none(), "nobody waits: a may take a second GPU");
+        assert!(Governor::refusal(Kind::Gpu, "a", &live, 2, 1, 0).unwrap().contains("fair share"));
+        assert!(Governor::refusal(Kind::Gpu, "b", &live, 2, 1, 0).is_none(), "the waiting competition gets it");
+        assert!(Governor::refusal(Kind::Cpu, "a", &live, 4, 1, 0).is_none(), "no CPU held: a gets one");
         let full = vec![rec(Kind::Gpu, "a"), rec(Kind::Gpu, "b")];
-        assert!(Governor::refusal(Kind::Gpu, "c", &full, 2, false).unwrap().contains("2 of 2"));
+        assert!(Governor::refusal(Kind::Gpu, "c", &full, 2, 0, 0).unwrap().contains("2 of 2"));
+        // CPU fair share: 5 sessions, one other comp waiting: a may hold 3 at most.
+        let cpu3 = vec![rec(Kind::Cpu, "a"), rec(Kind::Cpu, "a"), rec(Kind::Cpu, "a")];
+        assert!(Governor::refusal(Kind::Cpu, "a", &cpu3[..2], 5, 1, 0).is_none());
+        assert!(Governor::refusal(Kind::Cpu, "a", &cpu3, 5, 1, 0).unwrap().contains("fair share"));
+        assert!(Governor::refusal(Kind::Cpu, "a", &cpu3, 5, 0, 0).is_none(), "alone it may use all 5");
+        assert!(Governor::refusal(Kind::Cpu, "b", &cpu3, 5, 1, 0).is_none());
+        // Keep-free: 3 used of 5, keep 1 -> one more; at 4 used, none.
+        assert!(Governor::refusal(Kind::Cpu, "a", &cpu3, 5, 0, 1).is_none());
+        let cpu4 = [cpu3.clone(), vec![rec(Kind::Cpu, "b")]].concat();
+        assert!(Governor::refusal(Kind::Cpu, "a", &cpu4, 5, 0, 1).unwrap().contains("kept free"));
     }
 }

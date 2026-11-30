@@ -159,8 +159,48 @@ pub fn is_oom(text: &str) -> bool {
     ["memoryerror", "unable to allocate", "tried to allocate more memory than is available", "oomkilled", "out of memory", "exit code 137", "killed: 9", "signal 9 (sigkill)"].iter().any(|p| l.contains(p))
 }
 
+/// The session reaper (audit #2, #6), run by the service's upkeep: a held session is released
+/// only when its owner's tick polls the kernel, so a paused competition or a stuck lane keeps
+/// finished kernels counted until their TTL. This polls every held kernel older than 10 min:
+/// a terminal one is released by `status`, one Kaggle has not known for 3 rounds is released.
+pub async fn reap_sessions() -> Vec<String> {
+    static UNKNOWN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> = std::sync::OnceLock::new();
+    let unknown = UNKNOWN.get_or_init(Default::default);
+    let Ok(kg) = Kaggle::new() else { return vec![] };
+    let now = chrono::Utc::now();
+    let mut freed = vec![];
+    for r in kg.gov().records() {
+        let Some(k) = r.kref else { continue };
+        if now - r.taken < chrono::Duration::minutes(10) {
+            continue;
+        }
+        match kg.status(&k).await {
+            Ok(s) if s.is_terminal() => {
+                unknown.lock().unwrap_or_else(|e| e.into_inner()).remove(&k);
+                freed.push(k);
+            }
+            Ok(KStatus::Unknown(_)) => {
+                let mut m = unknown.lock().unwrap_or_else(|e| e.into_inner());
+                let n = m.entry(k.clone()).or_insert(0);
+                *n += 1;
+                if *n >= 3 {
+                    m.remove(&k);
+                    kg.gov().release(&k);
+                    freed.push(k);
+                }
+            }
+            Ok(_) => {
+                unknown.lock().unwrap_or_else(|e| e.into_inner()).remove(&k);
+            }
+            Err(_) => {}
+        }
+    }
+    freed
+}
+
+/// A capacity refusal or no free session right now: requeue, never a failure.
 pub fn is_capacity_err(e: &anyhow::Error) -> bool {
-    matches!(e.downcast_ref::<KError>(), Some(KError::Capacity(_)))
+    matches!(e.downcast_ref::<KError>(), Some(KError::Capacity(_)) | Some(KError::NoSlot(_)))
 }
 
 /// Does push output say Kaggle refused for capacity? `Some(true)` = too many concurrent
@@ -719,10 +759,25 @@ fn log_download(kind: &str, dest: &Path) {
 
 pub use crate::sessions::{governor, Governor};
 
-/// The process-wide CLI-call semaphore.
+/// The process-wide CLI-call semaphore for short control calls (status, list, files).
 fn call_sem() -> Arc<Semaphore> {
     static S: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
     S.get_or_init(|| Arc::new(Semaphore::new(4))).clone()
+}
+
+/// Transfers (pushes, pulls, downloads, uploads, submits) take minutes: they get their own
+/// permits, so both competitions' status polls never queue behind a 30-minute upload (audit #15).
+fn transfer_sem() -> Arc<Semaphore> {
+    static S: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Arc::new(Semaphore::new(3))).clone()
+}
+
+/// Is this CLI call a transfer? Pure.
+pub fn is_transfer(args: &[&str]) -> bool {
+    matches!(
+        (args.first().copied().unwrap_or(""), args.get(1).copied().unwrap_or("")),
+        ("kernels", "output" | "push" | "pull") | ("competitions", "download" | "submit") | ("datasets", "download" | "create" | "version")
+    )
 }
 
 #[derive(Debug)]
@@ -735,6 +790,7 @@ pub struct Kaggle {
     username: String,
     bin: String,
     sem: Arc<Semaphore>,
+    xfer: Arc<Semaphore>,
     call_timeout: Duration,
     backoff: Vec<Duration>,
     images: Mutex<HashMap<String, String>>,
@@ -763,6 +819,7 @@ impl Kaggle {
             username,
             bin: std::env::var("HK_KAGGLE_BIN").unwrap_or_else(|_| "kaggle".to_string()),
             sem: call_sem(),
+            xfer: transfer_sem(),
             call_timeout: Duration::from_secs(180),
             backoff: parse_schedule("HK_RETRY_SCHEDULE", &[5, 15, 45, 120, 120]),
             images: Mutex::new(HashMap::new()),
@@ -835,7 +892,8 @@ impl Kaggle {
     }
 
     async fn exec_once(&self, args: &[&str], timeout: Duration, fsize: u64) -> std::result::Result<ExecOut, KError> {
-        let _permit = self.sem.acquire().await.map_err(|e| KError::Permanent(e.to_string()))?;
+        let sem = if is_transfer(args) { &self.xfer } else { &self.sem };
+        let _permit = sem.acquire().await.map_err(|e| KError::Permanent(e.to_string()))?;
         crate::serve::beat();
         let mut cmd = tokio::process::Command::new("prlimit");
         cmd.arg(format!("--fsize={fsize}")).arg("--").arg(&self.bin);
@@ -873,18 +931,20 @@ impl Kaggle {
     /// Write code + generated kernel-metadata.json into `build_dir`, push, verify private by read-back.
     /// Returns "<user>/<slug>".
     pub async fn push(&self, spec: &JobSpec, build_dir: &Path) -> Result<String> {
-        Ok(self.push_inner(spec, build_dir, None, false).await?.0)
+        Ok(self.push_inner(spec, build_dir, None, None).await?.0)
     }
 
     /// Like `push`, also returning the docker image digest seen in the read-back.
     pub async fn push_with_image(&self, spec: &JobSpec, build_dir: &Path) -> Result<(String, Option<String>)> {
-        self.push_inner(spec, build_dir, None, false).await.map(|(k, i, _)| (k, i))
+        self.push_inner(spec, build_dir, None, None).await.map(|(k, i, _)| (k, i))
     }
 
     /// `nowait`: take a Kaggle session only if one is free now; with none free, return the
     /// `NoSlot` error (`is_no_slot`) instead of waiting. Callers inside the daemon tick use it,
     /// so the loop never blocks on a slot (the 0.1.4 deadlock).
-    async fn push_inner(&self, spec: &JobSpec, build_dir: &Path, kernel_timeout: Option<u64>, nowait: bool) -> Result<(String, Option<String>, Option<u32>)> {
+    /// `nowait`: None waits for a session; Some(keep) takes one only if it is free now and `keep`
+    /// more stay free (opportunistic work keeps room for builds and verifies).
+    async fn push_inner(&self, spec: &JobSpec, build_dir: &Path, kernel_timeout: Option<u64>, nowait: Option<usize>) -> Result<(String, Option<String>, Option<u32>)> {
         validate_slug(&spec.slug)?;
         std::fs::create_dir_all(build_dir)?;
         let kref = format!("{}/{}", self.username, spec.slug);
@@ -906,8 +966,11 @@ impl Kaggle {
         // A session of the shared (cross-process) governor, before anything reaches Kaggle.
         let comp = spec.competition_sources.first().cloned().unwrap_or_else(|| spec.slug.clone());
         let kind = spec.accel.session_kind();
-        let session = if nowait {
-            match self.gov().try_acquire(kind, &comp)? {
+        // Inside a daemon tick a push never waits for a session (`NoSlot`, retried next tick).
+        let nowait = nowait.or(crate::daemon::in_tick().then_some(0));
+        let session = if let Some(keep) = nowait {
+            let got = if keep == 0 { self.gov().try_acquire(kind, &comp)? } else { self.gov().try_acquire_keeping(kind, &comp, keep)? };
+            match got {
                 Some(s) => s,
                 None => return Err(KError::NoSlot(format!("no free Kaggle {} session", kind.as_str())).into()),
             }
@@ -1281,7 +1344,7 @@ impl Kaggle {
     /// Push with a kernel timeout; returns "<user>/<slug>". Callers record a pending row
     /// right after this returns (crash recovery), then call `collect`.
     pub async fn push_timed(&self, spec: &JobSpec, build_dir: &Path, timeout: Duration) -> Result<String> {
-        Ok(self.push_inner(spec, build_dir, Some(timeout.as_secs()), false).await?.0)
+        Ok(self.push_inner(spec, build_dir, Some(timeout.as_secs()), None).await?.0)
     }
 
     /// `push_timed` for a script that holds audit salts (verify, re-verify, ingest): the local
@@ -1294,7 +1357,12 @@ impl Kaggle {
 
     /// `push_timed` that never waits for a Kaggle session: Ok(None) when none is free now.
     pub async fn try_push_timed(&self, spec: &JobSpec, build_dir: &Path, timeout: Duration) -> Result<Option<String>> {
-        match self.push_inner(spec, build_dir, Some(timeout.as_secs()), true).await {
+        self.try_push_timed_keeping(spec, build_dir, timeout, 0).await
+    }
+
+    /// `try_push_timed` that also leaves `keep` sessions free (checked atomically).
+    pub async fn try_push_timed_keeping(&self, spec: &JobSpec, build_dir: &Path, timeout: Duration, keep: usize) -> Result<Option<String>> {
+        match self.push_inner(spec, build_dir, Some(timeout.as_secs()), Some(keep)).await {
             Ok((k, _, _)) => Ok(Some(k)),
             Err(e) if is_no_slot(&e) => Ok(None),
             Err(e) => Err(e),
@@ -1303,7 +1371,12 @@ impl Kaggle {
 
     /// `push_salted` that never waits for a Kaggle session: Ok(None) when none is free now.
     pub async fn try_push_salted(&self, spec: &JobSpec, build_dir: &Path, timeout: Duration) -> Result<Option<String>> {
-        let r = self.push_inner(spec, build_dir, Some(timeout.as_secs()), true).await;
+        self.try_push_salted_keeping(spec, build_dir, timeout, 0).await
+    }
+
+    /// `try_push_salted` that also leaves `keep` sessions free (checked atomically).
+    pub async fn try_push_salted_keeping(&self, spec: &JobSpec, build_dir: &Path, timeout: Duration, keep: usize) -> Result<Option<String>> {
+        let r = self.push_inner(spec, build_dir, Some(timeout.as_secs()), Some(keep)).await;
         let _ = std::fs::remove_file(build_dir.join("main.py"));
         match r {
             Ok((k, _, _)) => Ok(Some(k)),
@@ -1314,7 +1387,7 @@ impl Kaggle {
 
     /// `push_timed` that also returns the kernel version (None when the CLI didn't print it).
     pub async fn push_timed_versioned(&self, spec: &JobSpec, build_dir: &Path, timeout: Duration) -> Result<(String, Option<u32>)> {
-        let (k, _, v) = self.push_inner(spec, build_dir, Some(timeout.as_secs()), false).await?;
+        let (k, _, v) = self.push_inner(spec, build_dir, Some(timeout.as_secs()), None).await?;
         Ok((k, v))
     }
 
@@ -1345,7 +1418,7 @@ impl Kaggle {
     /// push + wait + output.
     pub async fn run(&self, spec: &JobSpec, build_dir: &Path, out_dir: &Path, timeout: Duration, allow: &[&str]) -> Result<JobOutcome> {
         let t0 = Instant::now();
-        let (kref, _img, _v) = self.push_inner(spec, build_dir, Some(timeout.as_secs()), false).await?;
+        let (kref, _img, _v) = self.push_inner(spec, build_dir, Some(timeout.as_secs()), None).await?;
         let status = self.wait(&kref, timeout.saturating_sub(t0.elapsed())).await?;
         let (log_text, files) = self.output(&kref, out_dir, allow).await?;
         Ok(JobOutcome {
@@ -2390,6 +2463,10 @@ esac
         let a = Kaggle::with_bin("u", "/bin/false");
         let b = Kaggle::with_bin("u", "/bin/false");
         assert!(Arc::ptr_eq(&a.sem, &b.sem));
+        assert!(Arc::ptr_eq(&a.xfer, &b.xfer));
+        assert!(!Arc::ptr_eq(&a.sem, &a.xfer), "transfers never block status polls");
+        assert!(is_transfer(&["kernels", "push", "-p", "x"]) && is_transfer(&["datasets", "version"]));
+        assert!(!is_transfer(&["kernels", "status", "u/k"]) && !is_transfer(&["kernels", "list"]));
         assert!(std::ptr::eq(governor(), governor()));
     }
 }

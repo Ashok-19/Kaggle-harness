@@ -619,6 +619,20 @@ pub async fn admit(kind: Kind, role: &str) -> anyhow::Result<()> {
         let c = shared().ctl.lock().unwrap_or_else(|e| e.into_inner());
         admission(&c.st, &s, &cfg, kind, est, clock())
     };
+    // A daemon tick never waits for admission: holding is "busy, next tick".
+    if crate::daemon::in_tick() {
+        return match check() {
+            Some(reason) => anyhow::bail!("holding new local work ({reason}): {}", crate::daemon::BUSY),
+            None => {
+                // Slow start counts tick-started workers too.
+                if kind == Kind::Claude {
+                    shared().ctl.lock().unwrap_or_else(|e| e.into_inner()).st.last_admit = Some(clock());
+                    bump();
+                }
+                Ok(())
+            }
+        };
+    }
     let mut first = true;
     let on_hold = |reason: &str| {
         if !std::mem::replace(&mut first, false) {

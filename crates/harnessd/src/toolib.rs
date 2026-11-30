@@ -60,10 +60,7 @@ pub fn share(ws: &Ws, exp: &str, rel: &str, about: &str) -> Result<String> {
         bail!("{rel}: a .py path inside your experiment folder, e.g. {exp}/kmb.py");
     }
     let real = crate::paths::worker_file(ws, exp, &ws.work_dir().join(rel)).with_context(|| rel.to_string())?;
-    let src = std::fs::read_to_string(&real).with_context(|| format!("read {rel}"))?;
-    if src.len() > MAX_MODULE_BYTES {
-        bail!("{rel}: over {} KB", MAX_MODULE_BYTES / 1000);
-    }
+    let src = crate::paths::read_worker_file(ws, exp, &real, MAX_MODULE_BYTES as u64).with_context(|| format!("read {rel}"))?;
     // One plain line (it goes into an index file and into briefs).
     let about: String = about.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
     if about.chars().count() < 10 {
@@ -86,6 +83,9 @@ pub fn share(ws: &Ws, exp: &str, rel: &str, about: &str) -> Result<String> {
     }
     let stem = real.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let base = module_name(stem).with_context(|| format!("{rel}: not a usable module name"))?;
+    // Parallel worker rounds share modules: name choice and manifest write are one locked
+    // read-modify-write (audit #11).
+    let _l = store::lock_exclusive(&manifest_path(ws))?;
     let mut man = load(ws);
     let sha = store::sha256_hex(src.as_bytes());
     if let Some(e) = man.values().find(|e| e.sha256 == sha) {

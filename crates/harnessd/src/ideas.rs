@@ -37,6 +37,11 @@ pub fn tombstones_path(ws: &Ws) -> PathBuf {
     ws.root.join("tombstones.jsonl")
 }
 
+/// The ideas lock: held around every read-modify-append of `ideas.jsonl`.
+pub fn lock(ws: &Ws) -> Result<store::FileLock> {
+    store::lock_exclusive(&ideas_path(ws))
+}
+
 /// Latest row per idea id, ordered by id.
 pub fn list(ws: &Ws) -> Result<Vec<Idea>> {
     let rows: Vec<Idea> = store::read_jsonl(&ideas_path(ws))?;
@@ -237,6 +242,9 @@ pub fn gate_check(ws: &Ws, draft: &IdeaDraft, source: IdeaSource) -> Result<Opti
 
 /// Server-side gate + append. Ok(Err(..)) = refused proposal (not an error).
 pub fn add(ws: &Ws, draft: IdeaDraft, source: IdeaSource) -> Result<std::result::Result<Idea, Rejection>> {
+    // The strategist, worker tools, Slack and the CLI add concurrently: the duplicate check and
+    // the id are taken under the ideas lock (audit #10). Nothing below writes ideas again.
+    let _l = store::lock_exclusive(&ideas_path(ws))?;
     if let Some(r) = gate_check(ws, &draft, source)? {
         return Ok(Err(r));
     }
@@ -276,6 +284,7 @@ pub fn add(ws: &Ws, draft: IdeaDraft, source: IdeaSource) -> Result<std::result:
 /// Research lane: one retry of a research idea whose experiment ended `debug-failed` (no gate:
 /// the original already passed it; the duplicate check would refuse the copy).
 pub fn add_retry(ws: &Ws, from: &Idea) -> Result<Idea> {
+    let _l = store::lock_exclusive(&ideas_path(ws))?;
     let n = list(ws)?.len() + 1;
     let mut draft = from.draft.clone();
     draft.priority = Some(1);
@@ -297,6 +306,12 @@ pub fn add_retry(ws: &Ws, from: &Idea) -> Result<Idea> {
 }
 
 pub fn set_status(ws: &Ws, id: &str, status: IdeaStatus, exp: Option<&str>, reason: Option<&str>) -> Result<()> {
+    let l = lock(ws)?;
+    set_status_held(&l, ws, id, status, exp, reason)
+}
+
+/// `set_status` for a caller that already holds the ideas lock (taking it again would block).
+pub fn set_status_held(_held: &store::FileLock, ws: &Ws, id: &str, status: IdeaStatus, exp: Option<&str>, reason: Option<&str>) -> Result<()> {
     let Some(mut i) = get(ws, id)? else { bail!("unknown idea '{id}'") };
     i.status = status;
     if let Some(e) = exp {

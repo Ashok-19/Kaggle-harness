@@ -443,6 +443,9 @@ pub struct State {
     /// Deadline phase last applied (explore | exploit | ensemble | endgame | closed).
     #[serde(default)]
     pub deadline_phase: Option<String>,
+    /// A phase change whose strategist run has not happened yet (retried while slots are busy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_strategist: Option<String>,
     /// Last automatic blend attempt.
     #[serde(default)]
     pub last_blend: Option<DateTime<Utc>>,

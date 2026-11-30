@@ -117,11 +117,7 @@ async fn push(ctx: &ServerCtx, kg: &crate::kjobs::Kaggle, args: &Value) -> anyho
         anyhow::bail!("`script` must be a .py path inside your experiment folder, e.g. {}/census.py", ctx.exp);
     }
     // Never through a symlink: the harness runs outside the sandbox.
-    let path = crate::paths::worker_file(&ctx.ws, &ctx.exp, &ctx.ws.work_dir().join(&rel))?;
-    let script = std::fs::read_to_string(&path).map_err(|e| anyhow::anyhow!("read {rel}: {e}"))?;
-    if script.len() > SCRIPT_MAX {
-        anyhow::bail!("the script is over {} KB", SCRIPT_MAX / 1000);
-    }
+    let script = crate::paths::read_worker_file(&ctx.ws, &ctx.exp, &ctx.ws.work_dir().join(&rel), SCRIPT_MAX as u64).map_err(|e| anyhow::anyhow!("read {rel}: {e:#}"))?;
     let meta = crate::step::load_meta(&ctx.ws, &ctx.exp)?;
     let task = args.get("task").and_then(|v| v.as_str()).map(String::from).or_else(|| meta.obj.as_ref().map(|o| o.task.clone())).unwrap_or_default();
     let o = crate::objective::cfg(&ctx.comp)?;
@@ -129,21 +125,9 @@ async fn push(ctx: &ServerCtx, kg: &crate::kjobs::Kaggle, args: &Value) -> anyho
         anyhow::bail!("unknown task {task:?} (tasks: {})", o.tasks.join(", "));
     }
     // Our own builds and verifies come first: an analysis takes a Kaggle session only while
-    // another stays free, and never waits for one.
-    // Wait (inside this call, never in the daemon tick) for a free session, up to `wait_min`.
+    // another stays free (checked atomically at the push), waiting inside this call (never in
+    // the daemon tick) up to `wait_min`.
     let wait = args.get("wait_min").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_WAIT_MIN).clamp(1, MAX_WAIT_MIN);
-    let t0 = std::time::Instant::now();
-    loop {
-        let (_, used) = kg.gov().in_use();
-        let free = kg.gov().effective_cap(crate::sessions::Kind::Cpu, chrono::Utc::now()).saturating_sub(used);
-        if free >= 2 {
-            break;
-        }
-        if t0.elapsed() >= Duration::from_secs(wait * 60) {
-            return Ok(Pushed::NoSlot(format!("still only {free} free Kaggle CPU session(s) after {wait} min; one stays for builds and verifies")));
-        }
-        tokio::time::sleep(Duration::from_secs(20)).await;
-    }
     // Claim a number atomically (parallel calls must not share a slug).
     let base = ctx.ws.jobs_dir().join(&ctx.exp).join("analysis");
     crate::paths::ensure_dir(&base)?;
@@ -164,9 +148,16 @@ async fn push(ctx: &ServerCtx, kg: &crate::kjobs::Kaggle, args: &Value) -> anyho
     let public: Vec<String> = attach.iter().filter(|a| a.public).map(|a| a.kref()).collect();
     let spec = crate::objective::build_spec(&ctx.ws, &ctx.comp, kg, &what, code, sources, datasets, &public)?;
     let dir = base.join(format!("an{n}"));
-    let k = match kg.try_push_timed(&spec, &dir.join("push"), KERNEL_TIMEOUT).await? {
-        Some(k) => k,
-        None => return Ok(Pushed::NoSlot("no free Kaggle CPU session".into())),
+    let t0 = std::time::Instant::now();
+    let k = loop {
+        if let Some(k) = kg.try_push_timed_keeping(&spec, &dir.join("push"), KERNEL_TIMEOUT, 1).await? {
+            break k;
+        }
+        if t0.elapsed() >= Duration::from_secs(wait * 60) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Ok(Pushed::NoSlot(format!("no Kaggle CPU session free after {wait} min while one stays for builds and verifies")));
+        }
+        tokio::time::sleep(Duration::from_secs(20)).await;
     };
     // A pending row: the loop collects (and releases) it even if the worker never asks again.
     store::append_jsonl(&crate::step::pending_path(&ctx.ws), &crate::model::PendingRec { ts: chrono::Utc::now(), exp: format!("_analysis/{}/{}", ctx.exp, k.rsplit('/').next().unwrap_or("")), mode: "analysis".into(), kernel_ref: k.clone(), idea_id: None, status: crate::model::PendingStatus::Pending, ok: None, score: None, note: None, accel: None, timeout_s: Some(KERNEL_TIMEOUT.as_secs()) })?;

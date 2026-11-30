@@ -239,6 +239,8 @@ pub async fn run_researcher(ws: &Ws, comp: &Comp, q: &Question) -> Result<RunRec
     let Some(_lock) = try_lock(&global) else { bail!("another researcher run is in progress") };
     let (model, effort) = model_for(&q.trigger);
     let brief = context::researcher_brief(ws, comp, q)?;
+    // The slot first (a tick may be refused at once; nothing is left behind then).
+    let slot = crate::daemon::acquire_slot(&ws.slug).await?;
     let tag = format!("researcher-{}", now().format("%Y%m%d-%H%M%S"));
     let run_dir = ws.runs_dir().join(&tag);
     paths::ensure_dir(&run_dir)?;
@@ -248,6 +250,7 @@ pub async fn run_researcher(ws: &Ws, comp: &Comp, q: &Question) -> Result<RunRec
     let ctx = Arc::new(ServerCtx::new(ws.clone(), comp.clone(), "researcher", ""));
     *ctx.question.lock().unwrap() = Some(q.id.clone());
     let handle = server::serve(socket.clone(), ctx.clone()).await?;
+    let _served = server::ServeGuard::new(&handle, &socket);
     let spec = WorkerSpec {
         role: "researcher".into(),
         model: model.into(),
@@ -276,7 +279,7 @@ pub async fn run_researcher(ws: &Ws, comp: &Comp, q: &Question) -> Result<RunRec
     }
     let before = crate::usage::load_reading().map(|r| r.rate).or(context::load_state(ws)?.last_rate);
     let res = {
-        let _slot = crate::daemon::acquire_slot().await?;
+        let _slot = slot;
         println!("{}  researcher: {} ({} / {}) {}", crate::serve::tag(), q.id, spec.model, spec.effort, super::guards::cut(&q.question, 80));
         engine::run_worker(&spec).await
     };

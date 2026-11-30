@@ -245,7 +245,7 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: Strin
         spec.readonly.extend(objective_readonly(ws));
         println!("  {exp}: experimenter round {round} ({} / {})", spec.model, spec.effort);
         let wo = {
-            let _slot = crate::daemon::acquire_slot().await?;
+            let _slot = crate::daemon::acquire_slot(&ws.slug).await?;
             engine::run_worker(&spec).await?
         };
         meta.usage.add(&wo.usage);
@@ -439,7 +439,7 @@ async fn push_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, wait:
     let o = obj::cfg(comp)?;
     let exp = meta.exp.clone();
     let task = meta.obj.as_ref().context("no objective meta")?.task.clone();
-    let solution = std::fs::read_to_string(paths::worker_file(ws, &exp, &ws.exp_dir(&exp).join("solution.py"))?)?;
+    let solution = paths::read_worker_file(ws, &exp, &ws.exp_dir(&exp).join("solution.py"), 4_000_000)?;
     // Shared library modules it imports travel inside the script (sha-checked).
     let solution = crate::toolib::bundle(ws, &solution)?;
     // Agent code: the only source is the task champion's (the workspace's private champion
@@ -485,12 +485,17 @@ async fn push_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, wait:
     paths::ensure_dir(&dir)?;
     println!("  {exp}: build kernel {} pushing ...", spec.slug);
     let timeout = Duration::from_secs(o.build_budget_s + 1800);
-    let kref = if wait {
+    let adopted = adopt_interrupted(&dir, kg, comp, spec.accel.session_kind(), timeout + Duration::from_secs(3600)).await;
+    let marker = mark_pushing(&dir, kg, &spec, &[])?;
+    let kref = if let Some((k, _)) = adopted {
+        k
+    } else if wait {
         kg.push_timed(&spec, &dir.join("push"), timeout).await?
     } else {
         match kg.try_push_timed(&spec, &dir.join("push"), timeout).await? {
             Some(k) => k,
             None => {
+                let _ = std::fs::remove_file(&marker);
                 let ob = meta.obj.as_mut().unwrap();
                 if ob.stage != "push_build" {
                     ob.stage = "push_build".into();
@@ -502,6 +507,7 @@ async fn push_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, wait:
         }
     };
     append_pending(ws, &exp, "build", &kref, meta.idea_id.as_deref(), PendingStatus::Pending, None, None)?;
+    let _ = std::fs::remove_file(&marker);
     let ob = meta.obj.as_mut().unwrap();
     ob.stage = "build".into();
     ob.build_kref = Some(kref.clone());
@@ -733,24 +739,39 @@ async fn drive_audits(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, p1p
                     if !block && (builds_waiting || verify_busy_count(ws, "")? >= o.verify_lanes.max(1) as usize) {
                         continue;
                     }
-                    let ev = obj::evaluator_src(ws, comp)?;
-                    let (mut cfgv, ids) = obj::kaggle_shard_cfg(ws, comp, &exp, &run.cand, task, sh.n)?;
-                    let build_ref = meta.obj.as_ref().unwrap().build_kref.clone().context("no build kernel")?;
-                    obj::guard_verify_cfg(&mut cfgv, comp, std::slice::from_ref(&build_ref));
-                    let code = kernel::assemble_verify(&ev, &cfgv)?;
-                    let spec = obj::harness_spec(ws, comp, kg, &format!("{exp}-audit-{task}-{i}"), code, vec![build_ref], vec![], &[])?;
                     let dir = ws.jobs_dir().join(&exp).join(format!("kaudit-{task}-{i}"));
-                    // The pushed script holds this shard's salts only; no copy stays on disk.
-                    let k = if block {
-                        kg.push_salted(&spec, &dir.join("push"), VERIFY_TIMEOUT).await?
-                    } else {
-                        match kg.try_push_salted(&spec, &dir.join("push"), VERIFY_TIMEOUT).await? {
-                            Some(k) => k,
-                            None => continue,
+                    // An interrupted push of this shard first: it keeps its own salts.
+                    let (k, ids) = match adopt_interrupted(&dir, kg, comp, crate::sessions::Kind::Cpu, VERIFY_TIMEOUT + Duration::from_secs(3600)).await {
+                        Some(x) => x,
+                        None => {
+                            if !block && !cpu_session_free(kg) {
+                                continue;
+                            }
+                            let ev = obj::evaluator_src(ws, comp)?;
+                            let (mut cfgv, ids) = obj::kaggle_shard_cfg(ws, comp, &exp, &run.cand, task, sh.n)?;
+                            let build_ref = meta.obj.as_ref().unwrap().build_kref.clone().context("no build kernel")?;
+                            obj::guard_verify_cfg(&mut cfgv, comp, std::slice::from_ref(&build_ref));
+                            let code = kernel::assemble_verify(&ev, &cfgv)?;
+                            let spec = obj::harness_spec(ws, comp, kg, &format!("{exp}-audit-{task}-{i}"), code, vec![build_ref], vec![], &[])?;
+                            // The pushed script holds this shard's salts only; no copy stays on disk.
+                            let marker = mark_pushing(&dir, kg, &spec, &ids)?;
+                            let k = if block {
+                                kg.push_salted(&spec, &dir.join("push"), VERIFY_TIMEOUT).await?
+                            } else {
+                                match kg.try_push_salted(&spec, &dir.join("push"), VERIFY_TIMEOUT).await? {
+                                    Some(k) => k,
+                                    None => {
+                                        let _ = std::fs::remove_file(&marker);
+                                        continue;
+                                    }
+                                }
+                            };
+                            (k, ids)
                         }
                     };
                     println!("  {exp}: audit shard {} of {} for {} pushed ({k})", i + 1, run.shards.len(), run.cand);
                     append_pending(ws, &key, "audit", &k, meta.idea_id.as_deref(), PendingStatus::Pending, None, None)?;
+                    let _ = std::fs::remove_file(dir.join("pushing.json"));
                     let s = &mut meta.obj.as_mut().unwrap().audits.get_mut(task).unwrap().shards[i];
                     s.kernel_ref = Some(k);
                     s.salt_ids = ids;
@@ -876,6 +897,52 @@ pub fn finalize_audits(p1: &VerifyDoc, audits: &std::collections::BTreeMap<Strin
 /// Record a pushed Kaggle verify kernel. A retry fills the existing job (keeping its attempt
 /// count), so `find(kind == "kaggle")` always sees the latest push: appending a second job left
 /// the first one without a kernel and pushed the verify again on every pass.
+/// Crash-safe pushes (audit #8). Before a push, `pushing.json` in the slot's job dir records the
+/// deterministic kernel ref and the sha of the code (never the code: verify scripts hold salts).
+/// A crash or an aborted tick between the push and its pending row leaves the marker; the next
+/// attempt then adopts the kernel if Kaggle holds exactly that code, instead of pushing again.
+/// `salt_ids`: the ids of the salts in the pushed script (an adopted kernel keeps its own).
+fn mark_pushing(dir: &Path, kg: &Kaggle, spec: &kjobs::JobSpec, salt_ids: &[String]) -> Result<std::path::PathBuf> {
+    paths::ensure_dir(dir)?;
+    let marker = dir.join("pushing.json");
+    store::save_json(&marker, &json!({"ts": now(), "kref": format!("{}/{}", kg.username(), spec.slug), "code_sha": store::sha256_hex(spec.code.as_bytes()), "salt_ids": salt_ids}))?;
+    Ok(marker)
+}
+
+/// Is a Kaggle CPU session free right now? A cheap check before minting salts for a push from
+/// the tick (a refused push would mint fresh ones every 30 s). Not a reservation.
+fn cpu_session_free(kg: &Kaggle) -> bool {
+    let (_, used) = kg.gov().in_use();
+    used < kg.gov().effective_cap(crate::sessions::Kind::Cpu, now())
+}
+
+/// The kernel an interrupted push of this slot left running, adopted (its session held), with
+/// the salt ids its script holds; or None. Called before any salts are minted.
+async fn adopt_interrupted(dir: &Path, kg: &Kaggle, comp: &Comp, kind: crate::sessions::Kind, ttl: Duration) -> Option<(String, Vec<String>)> {
+    let marker = dir.join("pushing.json");
+    let m: Value = store::load_json(&marker).ok()?;
+    let (kref, sha) = (m["kref"].as_str()?.to_string(), m["code_sha"].as_str()?.to_string());
+    let ids: Vec<String> = serde_json::from_value(m["salt_ids"].clone()).unwrap_or_default();
+    match kg.pushed_code_sha(&kref).await {
+        Ok(Some(s)) if s == sha => {
+            println!("  {kref}: pushed before an interruption; adopting it");
+            if !kg.gov().held_refs().contains(&kref) {
+                if let Ok(Some(sess)) = kg.gov().try_acquire(kind, &comp.competition) {
+                    kg.gov().hold(&kref, sess, ttl);
+                }
+            }
+            let _ = std::fs::remove_file(&marker);
+            Some((kref, ids))
+        }
+        // A transient CLI error: keep the marker and try again next time.
+        Err(_) => None,
+        _ => {
+            let _ = std::fs::remove_file(&marker);
+            None
+        }
+    }
+}
+
 fn set_kaggle_verify(o: &mut ObjMeta, kref: String, salt_ids: Vec<String>, t: chrono::DateTime<chrono::Utc>) {
     match o.verify.iter_mut().find(|v| v.kind == "kaggle") {
         Some(j) => {
@@ -1026,7 +1093,7 @@ fn spawn_worker_round(ws: &Ws, comp: &Comp, exp: &str, lock: step::ExpLockGuard)
         if let Err(e) = run_worker_round(&ws2, &comp2, &exp2).await {
             println!("  {exp2}: worker round: {e:#}");
         }
-        crate::lanes::wake().notify_one();
+        crate::lanes::wake(&ws2.slug).notify_one();
     });
     worker_tasks().lock().unwrap().insert(format!("{}/{exp}", ws.slug), h);
 }
@@ -1104,11 +1171,13 @@ pub fn builds_in_flight(ws: &Ws) -> Result<usize> {
 /// Move one experiment forward. `block` waits on kernels; otherwise a running kernel returns
 /// None at once. Returns the committed row once the experiment is finished.
 pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) -> Result<Option<Committed>> {
-    if step::exp_locked_by_other_pub(ws, exp) || worker_task_running(ws, exp) {
+    if worker_task_running(ws, exp) {
         // A background worker round holds this experiment (and its lock).
         return Ok(None);
     }
-    let mut lock = Some(step::lock_exp_pub(ws, exp)?);
+    // Driven elsewhere (the app's finish, a CLI, another task): not this call's turn.
+    let Some(l) = step::try_lock_exp_pub(ws, exp)? else { return Ok(None) };
+    let mut lock = Some(l);
     loop {
         let mut meta = step::load_meta(ws, exp)?;
         let ob = meta.obj.clone().context("not an objective experiment")?;
@@ -1203,7 +1272,17 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                 if !block {
                     match kg.status(&kref).await {
                         Ok(s) if s.is_terminal() => {}
-                        Ok(KStatus::Unknown(_)) | Ok(_) => return Ok(None),
+                        Ok(s) => match step::kernel_gone(ws, &kref, &s, obj::cfg(comp)?.build_budget_s + 1800) {
+                            None => return Ok(None),
+                            Some(why) => {
+                                // Vanished or overdue: the lane ends with a build failure.
+                                append_pending(ws, exp, "build", &kref, meta.idea_id.as_deref(), PendingStatus::Failed, Some(false), Some(why.clone()))?;
+                                if let Some(c) = debug_or_fail(ws, comp, kg, &mut meta, "build", &why, ExpStatus::RunFailed, block).await? {
+                                    return Ok(Some(c));
+                                }
+                                continue;
+                            }
+                        },
                         Err(e) if kjobs::is_transient_err(&e) => return Ok(None),
                         Err(_) => {}
                     }
@@ -1252,25 +1331,40 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                             if verify_lane_busy(ws, comp, exp)? && !block {
                                 return Ok(None);
                             }
-                            let ev = obj::evaluator_src(ws, comp)?;
-                            let (mut cfgv, ids) = if sharded { (obj::kaggle_verify_cfg_phase1(ws, comp, exp, &kag)?, vec![]) } else { obj::kaggle_verify_cfg(ws, comp, exp, &kag)? };
-                            let build_ref = ob.build_kref.clone().context("no build kernel")?;
-                            obj::guard_verify_cfg(&mut cfgv, comp, std::slice::from_ref(&build_ref));
-                            let code = kernel::assemble_verify(&ev, &cfgv)?;
-                            let spec = obj::harness_spec(ws, comp, kg, &verify_what(exp), code, vec![build_ref], vec![], &[])?;
                             let dir = ws.jobs_dir().join(exp).join("kverify");
-                            println!("  {exp}: verify kernel {} pushing ...", spec.slug);
-                            // The pushed script holds audit salts: no copy of it stays on disk. The
-                            // tick takes only a free Kaggle session (it never waits for one).
-                            let k = if block {
-                                kg.push_salted(&spec, &dir.join("push"), VERIFY_TIMEOUT).await?
-                            } else {
-                                match kg.try_push_salted(&spec, &dir.join("push"), VERIFY_TIMEOUT).await? {
-                                    Some(k) => k,
-                                    None => return Ok(None),
+                            // An interrupted push first: it keeps its own salts.
+                            let (k, ids) = match adopt_interrupted(&dir, kg, comp, crate::sessions::Kind::Cpu, VERIFY_TIMEOUT + Duration::from_secs(3600)).await {
+                                Some(x) => x,
+                                None => {
+                                    if !block && !cpu_session_free(kg) {
+                                        return Ok(None);
+                                    }
+                                    let ev = obj::evaluator_src(ws, comp)?;
+                                    let (mut cfgv, ids) = if sharded { (obj::kaggle_verify_cfg_phase1(ws, comp, exp, &kag)?, vec![]) } else { obj::kaggle_verify_cfg(ws, comp, exp, &kag)? };
+                                    let build_ref = ob.build_kref.clone().context("no build kernel")?;
+                                    obj::guard_verify_cfg(&mut cfgv, comp, std::slice::from_ref(&build_ref));
+                                    let code = kernel::assemble_verify(&ev, &cfgv)?;
+                                    let spec = obj::harness_spec(ws, comp, kg, &verify_what(exp), code, vec![build_ref], vec![], &[])?;
+                                    println!("  {exp}: verify kernel {} pushing ...", spec.slug);
+                                    // The pushed script holds audit salts: no copy of it stays on
+                                    // disk. The tick takes only a free Kaggle session.
+                                    let marker = mark_pushing(&dir, kg, &spec, &ids)?;
+                                    let k = if block {
+                                        kg.push_salted(&spec, &dir.join("push"), VERIFY_TIMEOUT).await?
+                                    } else {
+                                        match kg.try_push_salted(&spec, &dir.join("push"), VERIFY_TIMEOUT).await? {
+                                            Some(k) => k,
+                                            None => {
+                                                let _ = std::fs::remove_file(&marker);
+                                                return Ok(None);
+                                            }
+                                        }
+                                    };
+                                    (k, ids)
                                 }
                             };
                             append_pending(ws, exp, "verify", &k, meta.idea_id.as_deref(), PendingStatus::Pending, None, None)?;
+                            let _ = std::fs::remove_file(dir.join("pushing.json"));
                             set_kaggle_verify(meta.obj.as_mut().unwrap(), k, ids, now());
                             step::save_meta_pub(ws, &meta)?;
                             if !block {
@@ -1282,6 +1376,22 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                             if !block {
                                 match kg.status(&k).await {
                                     Ok(s) if s.is_terminal() => {}
+                                    Ok(s) => match step::kernel_gone(ws, &k, &s, VERIFY_TIMEOUT.as_secs()) {
+                                        None => return Ok(None),
+                                        Some(why) => {
+                                            // Vanished or overdue: a harness-side failure, retried once.
+                                            append_pending(ws, exp, "verify", &k, meta.idea_id.as_deref(), PendingStatus::Failed, Some(false), Some(why.clone()))?;
+                                            let j = meta.obj.as_mut().unwrap().verify.iter_mut().find(|v| v.kind == "kaggle").unwrap();
+                                            j.attempts += 1;
+                                            if j.attempts < 2 {
+                                                j.kernel_ref = None;
+                                                step::save_meta_pub(ws, &meta)?;
+                                                continue;
+                                            }
+                                            store::save_json(&kpath, &VerifyDoc { ok: false, error: Some(why), ..Default::default() })?;
+                                            continue;
+                                        }
+                                    },
                                     Err(e) if !kjobs::is_transient_err(&e) => {}
                                     _ => return Ok(None),
                                 }
@@ -1658,7 +1768,8 @@ pub async fn advance_all(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Commit
     for p in step::pending_latest(ws)?.into_iter().filter(|p| p.mode == "audit" && p.status == PendingStatus::Pending) {
         let owner = p.exp.trim_start_matches("_audit/").split('/').next().unwrap_or("").to_string();
         if !flying.contains(&owner) {
-            kg.gov().release(&p.kernel_ref);
+            // Its session stays held until Kaggle reports the kernel finished (the service's
+            // reaper polls it): releasing now would let a sixth kernel start (audit #17).
             append_pending(ws, &p.exp, "audit", &p.kernel_ref, p.idea_id.as_deref(), PendingStatus::Failed, Some(false), Some("its experiment is no longer in flight".into()))?;
         }
     }
@@ -1710,6 +1821,31 @@ mod tests {
     use super::*;
     use crate::objective::tests::{obj_cfg, ws_with};
     use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn an_interrupted_push_is_adopted_not_repeated() {
+        let d = tempfile::tempdir().unwrap();
+        let script = d.path().join("fake-kaggle-adopt");
+        // `kernels pull <ref> -p <dir>` writes the code Kaggle holds.
+        std::fs::write(&script, "#!/bin/sh\nif [ \"$2\" = pull ]; then printf 'print(1)' > \"$5/k.py\"; exit 0; fi\nexit 1\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gov: &'static crate::sessions::Governor = Box::leak(Box::new(crate::sessions::Governor::new_in(d.path().join("sessions"), 2, 5)));
+        let kg = Kaggle::with_bin("u", script.to_str().unwrap()).with_governor(gov);
+        let comp = Comp { competition: "c".into(), ..Default::default() };
+        let spec = kjobs::JobSpec { slug: "hk-x-e1-build".into(), title: "t".into(), code: "print(1)".into(), competition_sources: vec![], dataset_sources: vec![], kernel_sources: vec![], accel: kjobs::Accel::Cpu, internet: false, docker_image: None };
+        let dir = d.path().join("build");
+        assert!(adopt_interrupted(&dir, &kg, &comp, crate::sessions::Kind::Cpu, Duration::from_secs(60)).await.is_none(), "no marker: push normally");
+        mark_pushing(&dir, &kg, &spec, &["s1".to_string()]).unwrap();
+        let k = adopt_interrupted(&dir, &kg, &comp, crate::sessions::Kind::Cpu, Duration::from_secs(60)).await;
+        assert_eq!(k, Some(("u/hk-x-e1-build".to_string(), vec!["s1".to_string()])), "adopted with the salt ids it was pushed with");
+        assert_eq!(gov.in_use(), (0, 1), "the adopted kernel's session is held");
+        assert!(!dir.join("pushing.json").exists());
+        // Different code on Kaggle: not ours, the marker goes and a normal push follows.
+        let other = kjobs::JobSpec { code: "print(2)".into(), ..spec };
+        mark_pushing(&dir, &kg, &other, &[]).unwrap();
+        assert!(adopt_interrupted(&dir, &kg, &comp, crate::sessions::Kind::Cpu, Duration::from_secs(60)).await.is_none());
+        assert!(!dir.join("pushing.json").exists());
+    }
 
     /// A fake kaggle CLI for the public tracker: `kernels list` from fx/list.json, public pulls
     /// write a notebook (a GPL one is refused by the licence gate), pushes are recorded, status

@@ -225,9 +225,11 @@ pub async fn join_tasks(ws: &Ws) {
 }
 
 /// Woken when a worker task ends, so the loop advances that lane at once.
-pub fn wake() -> &'static tokio::sync::Notify {
-    static N: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
-    N.get_or_init(tokio::sync::Notify::new)
+/// This competition's loop wake-up: a worker task that ends wakes its own competition's loop,
+/// never another's (audit #17).
+pub fn wake(slug: &str) -> std::sync::Arc<tokio::sync::Notify> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Notify>>>> = std::sync::OnceLock::new();
+    M.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).entry(slug.to_string()).or_default().clone()
 }
 
 fn spawn_worker(ws: &Ws, comp: &Comp, exp: &str) {
@@ -250,7 +252,7 @@ fn spawn_worker(ws: &Ws, comp: &Comp, exp: &str) {
                 }
             }
         }
-        wake().notify_one();
+        wake(&ws2.slug).notify_one();
     });
     tasks().lock().unwrap().insert(task_key(ws, exp), h);
 }
@@ -668,7 +670,7 @@ pub fn close_idea(ws: &Ws, id: &str, row: &LedgerRow) -> Result<()> {
 
 /// Move every lane forward without blocking. Returns the rows committed (failures).
 /// The Colab sweep (stop harness VMs with no live job), at most every 10 minutes per process.
-async fn colab_sweep_due() {
+pub(crate) async fn colab_sweep_due() {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
         let mut l = LAST.lock().unwrap();
@@ -887,7 +889,11 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                 // Capacity refusals are requeued, never counted as failures.
                                 Err(e) if kjobs::is_capacity_err(&e) || kjobs::is_transient_err(&e) => {
                                     lane.wait = Some(format!("full push requeued: {e:#}"));
-                                    lane.wait_until = Some(now() + chrono::Duration::minutes(10));
+                                    // No free session now: retry next tick, so this competition's
+                                    // fair-share claim stays fresh. Kaggle's own refusal backs off.
+                                    if !kjobs::is_no_slot(&e) {
+                                        lane.wait_until = Some(now() + chrono::Duration::minutes(10));
+                                    }
                                 }
                                 Err(e) => return Err(e),
                             }
@@ -1043,6 +1049,7 @@ pub async fn apply(ws: &Ws, comp: &Comp, auditor: Auditor) -> Result<Vec<Committ
         let meta = step::load_meta(ws, &exp)?;
         if lane.stage == Stage::Scored {
             // Harness reruns carry no new agent code: nothing to audit.
+            let mut audit_busy = false;
             let verdict = match (auditor, lane.rerun_of()) {
                 (_, Some(_)) => Some((true, "harness rerun: code unchanged".to_string())),
                 (Auditor::Fixed(ok), None) => Some((ok, "fixed".to_string())),
@@ -1054,7 +1061,10 @@ pub async fn apply(ws: &Ws, comp: &Comp, auditor: Auditor) -> Result<Vec<Committ
                         Ok(Some(v)) => Some((v.verdict != VerdictKind::Fail && v.leakage != Leakage::Confirmed, crate::kickoff::clip(&v.notes, 200))),
                         Ok(None) => None,
                         Err(e) => {
-                            println!("  {exp}: auditor error: {e:#}");
+                            audit_busy = crate::daemon::is_busy(&e);
+                            if !audit_busy {
+                                println!("  {exp}: auditor error: {e:#}");
+                            }
                             None
                         }
                     }
@@ -1066,8 +1076,9 @@ pub async fn apply(ws: &Ws, comp: &Comp, auditor: Auditor) -> Result<Vec<Committ
                     lane.audit_note = Some(note);
                 }
                 None => {
-                    // G23: an audit stopped by the usage limit is not an attempt; it waits.
-                    if crate::usage::claude_wait().is_some() {
+                    // G23: an audit stopped by the usage limit, or not started because every
+                    // Claude slot was busy, is not an attempt; it waits.
+                    if crate::usage::claude_wait().is_some() || audit_busy {
                         save(ws, &lane)?;
                         break;
                     }

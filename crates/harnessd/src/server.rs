@@ -382,6 +382,23 @@ pub fn tool_defs(role: &str) -> Vec<Value> {
 }
 
 /// Bind `socket` and serve until the returned handle is aborted.
+/// Stops a tool server and removes its socket when dropped, on every exit path (an early `?`
+/// would otherwise leave the accept loop running and the socket bound).
+pub struct ServeGuard(tokio::task::AbortHandle, PathBuf);
+
+impl ServeGuard {
+    pub fn new(h: &tokio::task::JoinHandle<()>, socket: &std::path::Path) -> ServeGuard {
+        ServeGuard(h.abort_handle(), socket.to_path_buf())
+    }
+}
+
+impl Drop for ServeGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+        let _ = std::fs::remove_file(&self.1);
+    }
+}
+
 pub async fn serve(socket: PathBuf, ctx: Arc<ServerCtx>) -> Result<tokio::task::JoinHandle<()>> {
     if let Some(dir) = socket.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;

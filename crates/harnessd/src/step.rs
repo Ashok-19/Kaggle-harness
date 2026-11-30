@@ -39,7 +39,7 @@ const EXPERIMENTER_TOOLS: &[&str] = &["Read", "Write", "Edit", "Bash", "Glob", "
 const EXPERIMENTER_MCP: &[&str] = &["goal_show", "plan_show", "ledger_query", "result_card", "experiment_submit"];
 
 fn kernel_slug(ws: &Ws, slot: &str) -> String {
-    format!("hk-{}-{}", ws.slug, slot)
+    crate::objective::kernel_slug(ws, slot)
 }
 
 /// The only place kernel specs are built: enforces the external-source allowlist.
@@ -269,30 +269,44 @@ fn append_pending(ws: &Ws, exp: &str, mode: Mode, kref: &str, idea_id: Option<&s
     )
 }
 
-/// Held while an experiment is being worked on by this process; reconcile skips locked
-/// experiments whose owner is alive.
-struct ExpLock(PathBuf);
+/// Held while an experiment is being driven: an exclusive `flock` on `jobs/<exp>/lock` (audit
+/// #7). It excludes other processes and other tasks of this one alike (every take opens its own
+/// file description), and dies with its holder. The file is never deleted: unlinking a locked
+/// file would let the next taker lock a fresh inode while the old holder still runs.
+struct ExpLock(#[allow(dead_code)] std::fs::File);
 
-impl Drop for ExpLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn lock_exp(ws: &Ws, exp: &str) -> Result<ExpLock> {
+fn open_exp_lock(ws: &Ws, exp: &str) -> Result<std::fs::File> {
     let d = ws.jobs_dir().join(exp);
     paths::ensure_dir(&d)?;
-    let p = d.join("lock");
-    std::fs::write(&p, std::process::id().to_string())?;
-    Ok(ExpLock(p))
+    Ok(std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(d.join("lock"))?)
 }
 
+/// Take the experiment's lock, or None when someone (this process included) holds it.
+fn try_lock_exp(ws: &Ws, exp: &str) -> Result<Option<ExpLock>> {
+    let mut f = open_exp_lock(ws, exp)?;
+    match f.try_lock() {
+        Ok(()) => {
+            use std::io::{Seek, Write};
+            let _ = f.set_len(0);
+            let _ = f.seek(std::io::SeekFrom::Start(0));
+            let _ = write!(f, "{}", std::process::id());
+            Ok(Some(ExpLock(f)))
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+/// Take the experiment's lock; held elsewhere is an error (callers that start new work).
+fn lock_exp(ws: &Ws, exp: &str) -> Result<ExpLock> {
+    try_lock_exp(ws, exp)?.with_context(|| format!("{exp} is being worked on elsewhere (its lock is held)"))
+}
+
+/// Is the experiment being driven right now (by another process or another task)?
 fn exp_locked_by_other(ws: &Ws, exp: &str) -> bool {
     let p = ws.jobs_dir().join(exp).join("lock");
-    match std::fs::read_to_string(&p).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
-        Some(pid) => pid != std::process::id() && Path::new(&format!("/proc/{pid}")).exists(),
-        None => false,
-    }
+    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&p) else { return false };
+    matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
 pub(crate) fn save_meta_pub(ws: &Ws, m: &ExpMeta) -> Result<()> {
@@ -301,6 +315,10 @@ pub(crate) fn save_meta_pub(ws: &Ws, m: &ExpMeta) -> Result<()> {
 
 pub(crate) fn lock_exp_pub(ws: &Ws, exp: &str) -> Result<ExpLockGuard> {
     lock_exp(ws, exp).map(ExpLockGuard)
+}
+
+pub(crate) fn try_lock_exp_pub(ws: &Ws, exp: &str) -> Result<Option<ExpLockGuard>> {
+    Ok(try_lock_exp(ws, exp)?.map(ExpLockGuard))
 }
 
 /// An experiment lock held by this process (dropped = released).
@@ -435,7 +453,13 @@ pub(crate) async fn push_exp_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &S
                 _ => return Err(e),
             }
         }
-        Err(e) => return Err(e),
+        // Nothing reached Kaggle (no free session, or a refusal before upload): no marker.
+        Err(e) => {
+            if kjobs::is_no_slot(&e) || kjobs::definitely_unprocessed(&format!("{e:#}")) {
+                let _ = std::fs::remove_file(&marker);
+            }
+            return Err(e);
+        }
     };
     record_pushed(ws, exp, mode, kref, version, idea_id, &accel, timeout_s, key, opts, &rec_path, &marker)
 }
@@ -457,6 +481,53 @@ fn record_pushed(ws: &Ws, exp: &str, mode: Mode, kref: String, version: Option<u
     Ok(p)
 }
 
+/// Unknown-status sightings per kernel ref (a 404 right after a push is normal).
+fn unknown_seen() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> = std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Is a kernel that is not terminal over for good (audit #6)? Some(reason) when Kaggle has not
+/// known it for 3 polls in a row, 20+ min after its push, or it is running 2 h past its timeout
+/// counted from the push (Kaggle stops it at the timeout; the margin covers queueing). Its session is released; the caller ends the
+/// lane's wait with a failure instead of polling forever.
+pub(crate) fn kernel_gone(ws: &Ws, kref: &str, s: &KStatus, default_timeout_s: u64) -> Option<String> {
+    if s.is_terminal() {
+        unknown_seen().lock().unwrap_or_else(|e| e.into_inner()).remove(kref);
+        return None;
+    }
+    let rec = pending_latest(ws).ok()?.into_iter().find(|p| p.kernel_ref == kref);
+    let age = rec.as_ref().map(|r| (now() - r.ts).num_seconds().max(0) as u64).unwrap_or(0);
+    let timeout = rec.as_ref().and_then(|r| r.timeout_s).unwrap_or(default_timeout_s);
+    let why = match s {
+        KStatus::Unknown(t) => {
+            let mut m = unknown_seen().lock().unwrap_or_else(|e| e.into_inner());
+            let n = m.entry(kref.to_string()).or_insert(0);
+            *n += 1;
+            if *n < 3 || age < 20 * 60 {
+                return None;
+            }
+            m.remove(kref);
+            format!("kernel {kref} is unknown to Kaggle {} min after its push: {}", age / 60, store::tail(t, 160))
+        }
+        // Still queued is not over: queue time doesn't count against the run's timeout.
+        KStatus::Queued => {
+            unknown_seen().lock().unwrap_or_else(|e| e.into_inner()).remove(kref);
+            return None;
+        }
+        _ => {
+            unknown_seen().lock().unwrap_or_else(|e| e.into_inner()).remove(kref);
+            // Measured from the push, so a margin of 2 h covers the queue before it ran.
+            if rec.is_none() || age <= timeout + 2 * 3600 {
+                return None;
+            }
+            format!("kernel {kref} is still {s:?} {} min after its push (timeout {} min)", age / 60, timeout / 60)
+        }
+    };
+    crate::sessions::governor().release(kref);
+    Some(why)
+}
+
 /// What a kernel poll found.
 pub(crate) enum Poll {
     Running,
@@ -473,7 +544,13 @@ pub(crate) async fn poll_exp_kernel(ws: &Ws, kg: &Kaggle, exp: &str, mode: Mode,
     if !block {
         match kg.status(kref).await {
             Ok(s) if s.is_terminal() => {}
-            Ok(KStatus::Unknown(_)) | Ok(_) => return Ok(Poll::Running),
+            Ok(s) => match kernel_gone(ws, kref, &s, timeout_s) {
+                None => return Ok(Poll::Running),
+                Some(why) => {
+                    append_pending(ws, exp, mode, kref, idea_id, PendingStatus::Failed, Some(false), None, Some(why.clone()))?;
+                    return Ok(Poll::Done(KernelRun { ok: false, result: None, error: why, log_tail: String::new(), log_text: String::new(), kernel_ref: kref.into(), out_dir: out, elapsed_s: 0.0 }));
+                }
+            },
             Err(e) if kjobs::is_transient_err(&e) => return Ok(Poll::Running),
             Err(_) => {}
         }
@@ -884,7 +961,7 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, wc: &mut WorkerCt
         println!("  {exp}: experimenter round {} ({} / {})", wc.round, spec.model, spec.effort);
         let wo = {
             // Hold a global claude slot only while the worker runs, never across Kaggle kernels.
-            let _slot = crate::daemon::acquire_slot().await?;
+            let _slot = crate::daemon::acquire_slot(&ws.slug).await?;
             engine::run_worker(&spec).await?
         };
         meta.usage.add(&wo.usage);
@@ -1542,7 +1619,10 @@ fn fail_and_requeue(ws: &Ws, exp: &str, idea_id: Option<&str>, mode: Mode, kref:
 
 async fn resume_exp(ws: &Ws, kg: &Kaggle, p: &PendingRec, mode: Mode) -> Result<Reconciled> {
     let comp = ops::load_comp(ws)?;
-    let _lock = lock_exp(ws, &p.exp)?;
+    // Taken between the caller's check and here: whoever holds it is driving it.
+    let Some(_lock) = try_lock_exp(ws, &p.exp)? else {
+        return Ok(Reconciled { exp: p.exp.clone(), idea_id: p.idea_id.clone(), committed: None, action: "being driven elsewhere; left alone".into() });
+    };
     let mut meta = match load_meta(ws, &p.exp) {
         Ok(m) => m,
         Err(_) => ExpMeta { exp: p.exp.clone(), idea: "(unknown: meta.json missing)".into(), idea_id: p.idea_id.clone(), ..Default::default() },
@@ -1576,6 +1656,43 @@ async fn resume_exp(ws: &Ws, kg: &Kaggle, p: &PendingRec, mode: Mode) -> Result<
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn the_experiment_lock_excludes_and_dies_with_its_holder() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = setup(d.path());
+        let a = try_lock_exp(&ws, "e9").unwrap().expect("free");
+        assert!(try_lock_exp(&ws, "e9").unwrap().is_none(), "a second taker in the same process is refused");
+        assert!(exp_locked_by_other(&ws, "e9"));
+        assert!(lock_exp(&ws, "e9").is_err());
+        drop(a);
+        assert!(!exp_locked_by_other(&ws, "e9"));
+        assert!(try_lock_exp(&ws, "e9").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_vanished_or_overdue_kernel_ends_the_wait() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = setup(d.path());
+        let row = |kref: &str, mins: i64, timeout_s: u64| PendingRec { ts: now() - chrono::Duration::minutes(mins), exp: "e1".into(), mode: "full".into(), kernel_ref: kref.into(), idea_id: None, status: PendingStatus::Pending, ok: None, score: None, note: None, accel: None, timeout_s: Some(timeout_s) };
+        store::append_jsonl(&pending_path(&ws), &row("u/gone-a", 30, 3600)).unwrap();
+        let unk = KStatus::Unknown("404".into());
+        // Three unknown polls in a row, 20+ min after the push.
+        assert!(kernel_gone(&ws, "u/gone-a", &unk, 3600).is_none());
+        assert!(kernel_gone(&ws, "u/gone-a", &unk, 3600).is_none());
+        assert!(kernel_gone(&ws, "u/gone-a", &unk, 3600).unwrap().contains("unknown to Kaggle"));
+        // A fresh push is never "gone", however often it 404s.
+        store::append_jsonl(&pending_path(&ws), &PendingRec { exp: "e2".into(), ..row("u/fresh", 2, 3600) }).unwrap();
+        for _ in 0..5 {
+            assert!(kernel_gone(&ws, "u/fresh", &unk, 3600).is_none());
+        }
+        // Running 1 h past its timeout: gone; within it: not.
+        store::append_jsonl(&pending_path(&ws), &PendingRec { exp: "e3".into(), ..row("u/slow", 200, 3600) }).unwrap();
+        assert!(kernel_gone(&ws, "u/slow", &KStatus::Queued, 3600).is_none(), "queued is never overdue");
+        assert!(kernel_gone(&ws, "u/slow", &KStatus::Running, 3600).unwrap().contains("still Running"));
+        store::append_jsonl(&pending_path(&ws), &PendingRec { exp: "e4".into(), ..row("u/ok", 150, 3600) }).unwrap();
+        assert!(kernel_gone(&ws, "u/ok", &KStatus::Running, 3600).is_none());
+    }
 
     fn setup(root: &Path) -> Ws {
         let ws = Ws { slug: "rc".into(), root: root.to_path_buf() };

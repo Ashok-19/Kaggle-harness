@@ -11,11 +11,11 @@ pub struct LintReport {
 
 const LINT_PY: &str = r#"
 import ast, json, sys
-src = open(sys.argv[1], encoding="utf-8").read()
+src = sys.stdin.read()
 OBJ = len(sys.argv) > 2 and sys.argv[2] == "objective"
 out = []
 try:
-    tree = ast.parse(src, sys.argv[1])
+    tree = ast.parse(src, "solution.py")
 except SyntaxError as e:
     print(json.dumps(["line %s: syntax error: %s" % (e.lineno, e.msg)]))
     sys.exit(0)
@@ -120,7 +120,7 @@ fn workspace_is_objective(path: &Path) -> bool {
 /// train_test_split (docs/mechanics.md §1, §3).
 pub fn lint_holdout(path: &Path) -> LintReport {
     let mut r = run_lint(path, "holdout");
-    if let Ok(src) = std::fs::read_to_string(path) {
+    if let Ok((_, src)) = crate::paths::read_nofollow(path, LINT_MAX).map(|(p, b)| (p, String::from_utf8_lossy(&b).into_owned())) {
         let mut extra = crate::cv::lint_device(&src);
         extra.extend(crate::cv::lint_cv(&src, workspace_scheme(path)));
         if !extra.is_empty() {
@@ -149,19 +149,31 @@ pub fn lint_objective(path: &Path) -> LintReport {
     run_lint(path, "objective")
 }
 
+/// Largest solution the linter reads.
+const LINT_MAX: u64 = 4_000_000;
+
 fn run_lint(path: &Path, mode: &str) -> LintReport {
     let fail = |m: String| LintReport { ok: false, problems: vec![m] };
     if !path.is_file() {
         return fail(format!("{} does not exist", path.display()));
     }
-    // Never read through a symlink (the harness runs outside the sandbox).
-    if std::fs::symlink_metadata(path).map(|m| !m.file_type().is_file()).unwrap_or(true) {
-        return fail(format!("{} is not a regular file (symlinks are refused)", path.display()));
-    }
+    // One no-follow read; the linter gets those bytes on stdin, never the path (the harness
+    // runs outside the sandbox, and a syntax error would echo a swapped-in file's lines).
+    let src = match crate::paths::read_nofollow(path, LINT_MAX) {
+        Ok((_, b)) => b,
+        Err(e) => return fail(format!("{e:#}")),
+    };
     // A budgeted helper job (local is light: 1 core, 30 s, 512 MB).
     let t0 = std::time::Instant::now();
-    let out = crate::limits::job_command(crate::limits::JobClass::Ast, "python3", &["-I".into(), "-B".into(), "-c".into(), LINT_PY.into(), path.to_string_lossy().into(), mode.into()])
-        .and_then(|mut c| Ok(c.env("PYTHONDONTWRITEBYTECODE", "1").output()?));
+    let out = crate::limits::job_command(crate::limits::JobClass::Ast, "python3", &["-I".into(), "-B".into(), "-c".into(), LINT_PY.into(), "-".into(), mode.into()]).and_then(|mut c| {
+        use std::io::Write;
+        c.env("PYTHONDONTWRITEBYTECODE", "1").env("PYTHONIOENCODING", "utf-8").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let mut child = c.spawn()?;
+        if let Some(mut si) = child.stdin.take() {
+            let _ = si.write_all(&src);
+        }
+        Ok(child.wait_with_output()?)
+    });
     let out = match out {
         Ok(o) => o,
         Err(e) => return fail(format!("could not run python3: {e}")),

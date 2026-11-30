@@ -254,6 +254,47 @@ pub fn pid_alive_since(pid: u32, start: Option<u64>) -> bool {
 /// follow symlinks): the experiment folder must be a real directory, the file a regular file
 /// (neither a symlink), and its resolved path inside that folder. Returns the resolved path.
 /// Without this a symlink to the secrets store would hand hidden salts to a kernel or a reply.
+/// Read a file without following a symlink at its last component and without blocking on a
+/// FIFO; the descriptor must be a regular file under `max` bytes. Returns the bytes and the path
+/// the open descriptor really names (`/proc/self/fd`), so a parent swapped for a symlink shows.
+pub fn read_nofollow(path: &std::path::Path, max: u64) -> anyhow::Result<(PathBuf, Vec<u8>)> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| if e.raw_os_error() == Some(libc::ELOOP) { anyhow::anyhow!("{} is a symlink (refused)", path.display()) } else { anyhow::anyhow!("{}: {e}", path.display()) })?;
+    let m = f.metadata()?;
+    if !m.file_type().is_file() {
+        anyhow::bail!("{} is not a regular file", path.display());
+    }
+    if m.len() > max {
+        anyhow::bail!("{} is over {} KB", path.display(), max / 1000);
+    }
+    let real = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd()))?;
+    let mut buf = Vec::with_capacity(m.len() as usize);
+    f.take(max + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max {
+        anyhow::bail!("{} is over {} KB", path.display(), max / 1000);
+    }
+    Ok((real, buf))
+}
+
+/// `worker_file`, then the read itself from one descriptor (audit #4: a check by path and a
+/// second open by path let a worker swap in a symlink between the two). The bytes returned are
+/// those of a regular file whose real path lies inside the experiment folder.
+pub fn read_worker_file(ws: &Ws, exp: &str, path: &std::path::Path, max: u64) -> anyhow::Result<String> {
+    worker_file(ws, exp, path)?;
+    let (real, buf) = read_nofollow(path, max)?;
+    let root = std::fs::canonicalize(ws.exp_dir(exp))?;
+    if !real.starts_with(&root) || !real.starts_with(std::fs::canonicalize(ws.work_dir())?) {
+        anyhow::bail!("{} resolves outside {exp}/", path.display());
+    }
+    String::from_utf8(buf).map_err(|_| anyhow::anyhow!("{} is not UTF-8 text", path.display()))
+}
+
 pub fn worker_file(ws: &Ws, exp: &str, path: &std::path::Path) -> anyhow::Result<PathBuf> {
     let exp_dir = ws.exp_dir(exp);
     let dm = std::fs::symlink_metadata(&exp_dir).map_err(|e| anyhow::anyhow!("{exp}/: {e}"))?;
@@ -270,4 +311,29 @@ pub fn worker_file(ws: &Ws, exp: &str, path: &std::path::Path) -> anyhow::Result
         anyhow::bail!("{} resolves outside {exp}/", path.display());
     }
     Ok(real)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_reads_refuse_symlinks_and_fifos() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "rw".into(), root: d.path().to_path_buf() };
+        let exp = ws.exp_dir("e1");
+        std::fs::create_dir_all(&exp).unwrap();
+        std::fs::write(exp.join("a.py"), "x = 1\n").unwrap();
+        assert_eq!(read_worker_file(&ws, "e1", &exp.join("a.py"), 1000).unwrap(), "x = 1\n");
+        let secret = d.path().join("salts.jsonl");
+        std::fs::write(&secret, "SECRET").unwrap();
+        std::os::unix::fs::symlink(&secret, exp.join("b.py")).unwrap();
+        assert!(read_worker_file(&ws, "e1", &exp.join("b.py"), 1000).is_err());
+        assert!(read_nofollow(&exp.join("b.py"), 1000).unwrap_err().to_string().contains("symlink"));
+        let fifo = exp.join("c.py");
+        let cs = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cs.as_ptr(), 0o600) }, 0);
+        assert!(read_nofollow(&fifo, 1000).unwrap_err().to_string().contains("not a regular file"), "no hang on a FIFO");
+        assert!(read_worker_file(&ws, "e1", &exp.join("a.py"), 3).unwrap_err().to_string().contains("over"));
+    }
 }

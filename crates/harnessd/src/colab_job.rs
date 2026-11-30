@@ -697,6 +697,43 @@ pub async fn selftest() -> Result<String> {
 
 // ---------------------------------------------------------------- sweep and status
 
+/// The global Colab watchdog (audit #14), run by the service's upkeep every few minutes, so a
+/// job of a paused or closed competition (whose lanes no longer tick) still ends. Its limits sit
+/// 15 min past the lane's own watchdog, so an active lane always acts first.
+pub async fn watchdog() -> Vec<String> {
+    let now = Utc::now();
+    let mut ended = vec![];
+    for j in all().into_iter().filter(|j| j.phase.active()) {
+        let late = CDuration::minutes(15);
+        let why = match j.phase {
+            Phase::Reserved if now - j.created > CDuration::minutes(30) => Some(("reserved but never started: its lane stopped", true, false)),
+            Phase::Assigning if now - j.new_started.unwrap_or(j.created) > CDuration::minutes(NEW_DEADLINE_MIN) + late => Some(("the VM request was never settled: its lane stopped", true, true)),
+            Phase::Assigned | Phase::Launched => {
+                let started = j.assigned_at.unwrap_or(j.created);
+                (now - started > CDuration::seconds(j.timeout_s as i64) + CDuration::minutes(GRACE_MIN) + late).then_some(("global watchdog: past its time limit while its lane was not polling; the VM was stopped", false, true))
+            }
+            _ => None,
+        };
+        let Some((why, retryable, stop)) = why else { continue };
+        if stop {
+            stop_vm(&j.session).await;
+        }
+        // Re-read: a lane may have moved the job meanwhile.
+        let Ok(mut cur) = load(&j.session) else { continue };
+        if cur.phase != j.phase {
+            continue;
+        }
+        if stop {
+            cur.ended_at = Some(Utc::now());
+        }
+        if fail(&mut cur, why.to_string(), retryable).is_ok() {
+            event(&cur.slug, "colab_watchdog", json!({"session": cur.session, "why": why}));
+            ended.push(cur.session.clone());
+        }
+    }
+    ended
+}
+
 /// Stop every harness-named session whose job is missing or finished. Never a "?" session.
 pub async fn sweep() -> Result<Vec<String>> {
     let listed = sessions().await?;

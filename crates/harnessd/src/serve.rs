@@ -1100,12 +1100,27 @@ fn kickoff_waits(home: &Path) {
 /// Hourly upkeep: retention and the workspace cap for every workspace (G25).
 async fn upkeep_task(sup: Arc<Supervisor>, mut stop: watch::Receiver<bool>) {
     let mut last_sweep: Option<std::time::Instant> = None;
+    let mut last_reap: Option<std::time::Instant> = None;
     loop {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(60)) => {}
             _ = stop.changed() => return,
         }
         kickoff_waits(&sup.cfg.home);
+        // Shared compute, independent of any competition's tick (audit #2, #6, #14): release
+        // sessions of finished kernels nobody polls, and end Colab jobs whose lanes stopped.
+        if last_reap.map(|t| t.elapsed() >= Duration::from_secs(300)).unwrap_or(true) {
+            last_reap = Some(std::time::Instant::now());
+            let freed = crate::kjobs::reap_sessions().await;
+            if !freed.is_empty() {
+                log("INFO", None, &format!("session reaper: released {}", freed.join(", ")));
+            }
+            let ended = crate::colab_job::watchdog().await;
+            if !ended.is_empty() {
+                log("INFO", None, &format!("colab watchdog: ended {}", ended.join(", ")));
+            }
+            crate::lanes::colab_sweep_due().await;
+        }
         if last_sweep.map(|t| t.elapsed() >= Duration::from_secs(3600)).unwrap_or(true) {
             last_sweep = Some(std::time::Instant::now());
             let home = sup.cfg.home.clone();

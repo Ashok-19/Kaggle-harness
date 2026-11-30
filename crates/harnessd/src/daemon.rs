@@ -53,14 +53,86 @@ fn save_state(ws: &Ws, st: &State) -> Result<()> {
 
 // ---------- global worker slots (cross-competition cap) ----------
 
-/// A claude slot: a permit of the in-process FIFO semaphore (fair across the supervisor's
-/// competitions) plus one of the cross-process slot files (dev tools still count).
-pub struct Slot(PathBuf, #[allow(dead_code)] tokio::sync::OwnedSemaphorePermit);
+/// A claude slot: a permit of the in-process semaphore plus one of the cross-process slot files
+/// (dev tools still count), booked to its competition for the fair share.
+pub struct Slot(PathBuf, #[allow(dead_code)] tokio::sync::OwnedSemaphorePermit, String);
 
 impl Drop for Slot {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let mut b = book();
+        if let Some(n) = b.held.get_mut(&self.2) {
+            *n = n.saturating_sub(1);
+        }
     }
+}
+
+/// Who holds and who wants Claude slots in this process (audit follow-up: fairness across
+/// competitions and priority for ticks, which never wait and so never queue).
+#[derive(Default)]
+struct SlotBook {
+    held: std::collections::HashMap<String, usize>,
+    /// Competitions refused a slot recently (fresh for `WANT_S`).
+    want: std::collections::HashMap<String, std::time::Instant>,
+    /// Ticks refused a slot recently: background acquirers yield to them.
+    tick_want: std::collections::HashMap<String, std::time::Instant>,
+}
+
+const WANT_S: u64 = 120;
+/// A tick retries about every 30 s; its claim on the next free slot lasts 75 s.
+const TICK_WANT_S: u64 = 75;
+
+fn book() -> std::sync::MutexGuard<'static, SlotBook> {
+    static B: std::sync::OnceLock<std::sync::Mutex<SlotBook>> = std::sync::OnceLock::new();
+    B.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl SlotBook {
+    fn prune(&mut self) {
+        let now = std::time::Instant::now();
+        self.want.retain(|_, t| now.duration_since(*t).as_secs() < WANT_S);
+        self.tick_want.retain(|_, t| now.duration_since(*t).as_secs() < TICK_WANT_S);
+    }
+
+    /// The fair-share refusal: while other competitions want slots, each holds at most
+    /// ceil(cap / competitions wanting). Pure over the book.
+    fn share_refusal(&self, slug: &str, cap: usize) -> Option<String> {
+        let others = self.want.keys().filter(|k| k.as_str() != slug).count();
+        let mine = self.held.get(slug).copied().unwrap_or(0);
+        let share = cap.div_ceil(others + 1).max(1);
+        (others > 0 && mine >= share).then(|| format!("{slug} holds {mine} Claude slot(s), its fair share while {others} other competition(s) wait"))
+    }
+
+    /// Why `slug` may not take a free slot now (None = it may). Background work also yields to
+    /// a waiting tick that is itself within its share (a refused tick's next attempt gets the
+    /// next free slot; a tick over its share can't hold slots back from anyone).
+    fn refusal(&self, slug: &str, tick: bool, cap: usize) -> Option<String> {
+        if let Some(r) = self.share_refusal(slug, cap) {
+            return Some(r);
+        }
+        if !tick && self.tick_want.keys().any(|k| self.share_refusal(k, cap).is_none()) {
+            return Some("a competition loop is waiting for a Claude slot".into());
+        }
+        None
+    }
+}
+
+/// Can `slug` take a Claude slot right now? A tick asks before work that saves state and then
+/// needs a slot (trap, gap and sweep strategists): no means skip it this tick, and the refusal
+/// gives this competition's loop priority for the next free slot.
+pub fn slot_ready(slug: &str) -> bool {
+    if !in_tick() {
+        return true;
+    }
+    let mut b = book();
+    b.prune();
+    let free = slot_sem().available_permits() > 0 && b.refusal(slug, true, CLAUDE_SLOTS).is_none();
+    if !free {
+        let t = std::time::Instant::now();
+        b.want.insert(slug.to_string(), t);
+        b.tick_want.insert(slug.to_string(), t);
+    }
+    free
 }
 
 fn slot_sem() -> Arc<tokio::sync::Semaphore> {
@@ -92,17 +164,84 @@ fn slot_holder_alive(s: &str) -> bool {
     paths::pid_alive_since(pid, start)
 }
 
-/// Take one of CLAUDE_SLOTS lock files (O_EXCL create; stale locks of dead pids are reclaimed).
-pub async fn acquire_slot() -> Result<Slot> {
+tokio::task_local! {
+    /// Set while a competition's daemon tick runs (not in tasks it spawns): code reached from a
+    /// tick must never wait for a shared resource (Claude slot, Kaggle session, admission).
+    static IN_TICK: ();
+}
+
+/// Is this code running inside a daemon tick? (Waits there become "busy, next tick".)
+pub fn in_tick() -> bool {
+    IN_TICK.try_with(|_| ()).is_ok()
+}
+
+/// Run a tick with the no-wait marker set.
+pub async fn as_tick<F: std::future::Future>(f: F) -> F::Output {
+    IN_TICK.scope((), f).await
+}
+
+/// The error a tick gets instead of waiting (`is_busy`).
+pub const BUSY: &str = "busy (shared resource in use; retried next tick)";
+
+pub fn is_busy(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(BUSY) || crate::kjobs::is_no_slot(e)
+}
+
+/// Take one of CLAUDE_SLOTS lock files (O_EXCL create; stale locks of dead pids are reclaimed)
+/// for competition `slug`. Inside a daemon tick it never waits: no free slot is a `BUSY` error,
+/// and the tick gets the next free slot ahead of waiting background work. Outside a tick it
+/// waits, within the competition's fair share while others want slots.
+pub async fn acquire_slot(slug: &str) -> Result<Slot> {
     if stopping() {
         bail!("the supervisor is stopping: no new workers");
     }
-    let permit = slot_sem().acquire_owned().await?;
+    let tick = in_tick();
+    let mut announced = false;
+    let permit = loop {
+        {
+            let mut b = book();
+            b.prune();
+            let why = b.refusal(slug, tick, CLAUDE_SLOTS);
+            if why.is_none() {
+                if let Ok(p) = slot_sem().clone().try_acquire_owned() {
+                    *b.held.entry(slug.to_string()).or_insert(0) += 1;
+                    b.want.remove(slug);
+                    b.tick_want.remove(slug);
+                    break p;
+                }
+            }
+            let t = std::time::Instant::now();
+            b.want.insert(slug.to_string(), t);
+            if tick {
+                b.tick_want.insert(slug.to_string(), t);
+                bail!("{}: {BUSY}", why.unwrap_or_else(|| format!("all {CLAUDE_SLOTS} Claude slots in use")));
+            }
+            if !announced {
+                println!("  {slug}: waiting for a Claude slot ({})", why.unwrap_or_else(|| format!("all {CLAUDE_SLOTS} in use")));
+                announced = true;
+            }
+        }
+        crate::serve::beat();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if stopping() {
+            bail!("the supervisor is stopping: no new workers");
+        }
+    };
+    // From here the booking is undone by the Slot's drop; an early return must undo it too.
+    let unbook = |slug: &str| {
+        if let Some(n) = book().held.get_mut(slug) {
+            *n = n.saturating_sub(1);
+        }
+    };
     if stopping() {
+        unbook(slug);
         bail!("the supervisor is stopping: no new workers");
     }
     // Tier 3 of the adaptive controller: wait while the user needs the memory or the CPU.
-    crate::adaptive::admit(crate::adaptive::Kind::Claude, "worker").await?;
+    if let Err(e) = crate::adaptive::admit(crate::adaptive::Kind::Claude, "worker").await {
+        unbook(slug);
+        return Err(e);
+    }
     let dir = paths::hk_home().join("locks");
     paths::ensure_dir(&dir)?;
     let mut waited = false;
@@ -118,8 +257,12 @@ pub async fn acquire_slot() -> Result<Slot> {
             if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
                 use std::io::Write;
                 let _ = write!(f, "{} {}", std::process::id(), paths::my_start());
-                return Ok(Slot(p, permit));
+                return Ok(Slot(p, permit, slug.to_string()));
             }
+        }
+        if in_tick() {
+            unbook(slug);
+            bail!("all {CLAUDE_SLOTS} Claude slot files held (other hk processes): {BUSY}");
         }
         if !waited {
             println!("all {CLAUDE_SLOTS} claude slots busy (other hk processes); waiting");
@@ -127,6 +270,7 @@ pub async fn acquire_slot() -> Result<Slot> {
         }
         tokio::time::sleep(Duration::from_secs(30)).await;
         if stopping() {
+            unbook(slug);
             bail!("the supervisor is stopping: no new workers");
         }
     }
@@ -160,6 +304,9 @@ async fn run_role(ws: &Ws, comp: &Comp, role: &str, exp: &str, prompt: String) -
         ),
         other => bail!("unknown role {other}"),
     };
+    // The slot first: in a tick it may be refused at once, and nothing must be left behind
+    // (a run dir, a bound socket, a listener task) when it is.
+    let _slot = acquire_slot(&ws.slug).await?;
     let tag = format!("{role}-{}", now().format("%Y%m%d-%H%M%S"));
     let run_dir = ws.runs_dir().join(&tag);
     paths::ensure_dir(&run_dir)?;
@@ -168,6 +315,7 @@ async fn run_role(ws: &Ws, comp: &Comp, role: &str, exp: &str, prompt: String) -
     let socket = rt.join(format!("{}-{tag}.sock", ws.slug));
     let ctx = Arc::new(ServerCtx::new(ws.clone(), comp.clone(), role, exp));
     let handle = server::serve(socket.clone(), ctx.clone()).await?;
+    let _served = server::ServeGuard::new(&handle, &socket);
     let home = paths::home_dir();
     let spec = WorkerSpec {
         role: role.into(),
@@ -190,7 +338,6 @@ async fn run_role(ws: &Ws, comp: &Comp, role: &str, exp: &str, prompt: String) -
         hook_exe: crate::engine::hook_exe()?,
         limits: None,
     };
-    let _slot = acquire_slot().await?;
     println!("  {role}: running ({} / {})", spec.model, spec.effort);
     let res = engine::run_worker(&spec).await;
     handle.abort();
@@ -221,6 +368,11 @@ pub async fn run_strategist(ws: &Ws, reason: &str, diverge: bool) -> Result<u32>
 /// Strategist by mode: "normal", "diverge" or "gap".
 pub async fn run_strategist_mode(ws: &Ws, reason: &str, mode: &str) -> Result<u32> {
     let comp = ops::load_comp(ws)?;
+    // `on_strategist` counts diverge runs before any slot is taken: in a tick, only once one is
+    // free (a busy retry must not count again).
+    if !slot_ready(&ws.slug) {
+        bail!("strategist ({reason}) waits for a Claude slot: {BUSY}");
+    }
     // Research lane: the third diverge run in a row becomes a researcher run.
     if let Some(n) = crate::research::lane::on_strategist(ws, &comp, reason, mode).await? {
         return Ok(n);
@@ -635,7 +787,7 @@ async fn after_row(ws: &Ws, comp: &Comp, idea: Option<&Idea>, c: &step::Committe
     }
     let mut audited_ok = !audit; // harness-made rows (blends) carry no agent code to audit
     if audit && row.status == ExpStatus::Scored {
-        match run_auditor(ws, row).await {
+        match audit_champion(ws, row).await {
             Ok(Some(v)) => audited_ok = v.verdict != VerdictKind::Fail && v.leakage != Leakage::Confirmed,
             Ok(None) => {}
             Err(e) => {
@@ -676,6 +828,14 @@ async fn after_row(ws: &Ws, comp: &Comp, idea: Option<&Idea>, c: &step::Committe
     Ok(())
 }
 
+/// The auditor for a row that just landed. It must reach a verdict before any LB probe, so it
+/// runs outside the tick's no-wait scope (a spawned task) and waits for a Claude slot; only
+/// champion and serial-path rows get here, so the wait is rare and bounded by one audit.
+async fn audit_champion(ws: &Ws, row: &LedgerRow) -> Result<Option<Verdict>> {
+    let (ws, row) = (ws.clone(), row.clone());
+    tokio::spawn(async move { run_auditor(&ws, &row).await }).await?
+}
+
 /// exact_objective follow-up: the auditor runs only on per-task promotions; an audited
 /// promotion gets a one-task-delta LB probe (automatic only after the calibration probe scored).
 async fn after_row_objective(ws: &Ws, row: &LedgerRow, audit: bool) -> Result<()> {
@@ -684,7 +844,7 @@ async fn after_row_objective(ws: &Ws, row: &LedgerRow, audit: bool) -> Result<()
     }
     let mut audited_ok = true;
     if audit && row.status == ExpStatus::Scored && !row.idea.starts_with("harness-run") {
-        match run_auditor(ws, row).await {
+        match audit_champion(ws, row).await {
             Ok(Some(v)) => {
                 audited_ok = v.verdict != VerdictKind::Fail && v.leakage != Leakage::Confirmed;
                 // A falsified promotion with a tombstone (e.g. a verifier-bug exploit or
@@ -708,6 +868,9 @@ async fn after_row_objective(ws: &Ws, row: &LedgerRow, audit: bool) -> Result<()
     // The probe may assemble its zip in a Kaggle kernel (minutes): off the tick.
     let (ws2, exp) = (ws.clone(), row.exp.clone());
     tokio::spawn(async move {
+        // One probe at a time per competition (audit #12): a second promotion waits, then sees
+        // the first one's pending probe or scored zip.
+        let _turn = probe_lock(&ws2.slug).lock_owned().await;
         match ops::auto_probe_objective(&ws2).await {
             Ok(ops::Probe::Submitted { gate, lb }) => println!("one-task-delta probe ({gate}): {}", lb.map(|l| format!("LB {l:.5}")).unwrap_or("score pending".into())),
             Ok(ops::Probe::Gate { gate, why }) => ops::notify_level(
@@ -724,15 +887,42 @@ async fn after_row_objective(ws: &Ws, row: &LedgerRow, audit: bool) -> Result<()
 /// exact_objective part of a tick: data drift, the daily public ingestion and the build lanes.
 /// In-flight experiments were already moved forward by `reconcile` at the start of the tick.
 /// One background planner (research + strategist) per process at a time.
-static PLANNER_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Competitions whose background planner runs now (audit #9: one per competition, not per
+/// process). The guard clears its entry on drop, a panic included.
+fn planners() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+struct PlannerGuard(String);
+
+impl PlannerGuard {
+    fn take(slug: &str) -> Option<PlannerGuard> {
+        planners().lock().unwrap_or_else(|e| e.into_inner()).insert(slug.to_string()).then(|| PlannerGuard(slug.to_string()))
+    }
+}
+
+impl Drop for PlannerGuard {
+    fn drop(&mut self) {
+        planners().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+fn planner_busy(slug: &str) -> bool {
+    planners().lock().unwrap_or_else(|e| e.into_inner()).contains(slug)
+}
+
+/// The per-competition probe lock (audit #12).
+pub(crate) fn probe_lock(slug: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
+    M.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).entry(slug.to_string()).or_default().clone()
+}
 
 /// Run research and the strategist off the dispatch path (the queue already fills the lanes).
 fn spawn_planner(ws: Ws, comp: Comp, phase: String) {
-    use std::sync::atomic::Ordering;
-    if PLANNER_BUSY.swap(true, Ordering::SeqCst) {
-        return;
-    }
+    let Some(guard) = PlannerGuard::take(&ws.slug) else { return };
     tokio::spawn(async move {
+        let _guard = guard;
         let r: Result<()> = async {
             if research_step(&ws, &comp, &phase).await {
                 return Ok(());
@@ -747,7 +937,6 @@ fn spawn_planner(ws: Ws, comp: Comp, phase: String) {
         if let Err(e) = r {
             println!("background planner: {e:#}");
         }
-        PLANNER_BUSY.store(false, Ordering::SeqCst);
     });
 }
 
@@ -766,6 +955,7 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
     if ost.drift.is_some() {
         match crate::objective::reverify_bank(ws, comp, Some(&kg)).await {
             Ok(msg) => println!("re-verify: {msg}"),
+            Err(e) if is_busy(&e) => println!("re-verify waits for a free Kaggle session"),
             Err(e) => {
                 println!("re-verify failed: {e:#}");
                 ops::event(ws, "reverify_error", json!({"error": format!("{e:#}")}))?;
@@ -783,9 +973,7 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
     if let Err(e) = crate::public_track::pass(ws, comp, &kg).await {
         println!("public tracker failed: {e:#}");
         ops::event(ws, "public_track_error", json!({"error": format!("{e:#}")}))?;
-        let mut s2 = crate::objective::load_state(ws)?;
-        s2.public_next = Some(now() + CDuration::minutes(30));
-        crate::objective::save_state(ws, &s2)?;
+        crate::objective::update_state(ws, |s2| s2.public_next = Some(now() + CDuration::minutes(30)))?;
     }
     // Research and the strategist block dispatch only when the queue can't fill the build
     // lanes; otherwise they run in the background (audit 30 Nov 2026: 2-3 min each, about 10%
@@ -797,7 +985,7 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
     } else if crate::daemon::slots_in_use().0 >= crate::daemon::slots_in_use().1 {
         // Every Claude slot is busy with workers: planning inline would wait in the tick.
         spawn_planner(ws.clone(), comp.clone(), phase.to_string());
-    } else if !PLANNER_BUSY.load(std::sync::atomic::Ordering::SeqCst) {
+    } else if !planner_busy(&ws.slug) {
         if research_step(ws, comp, phase).await {
             return Ok(0);
         }
@@ -925,7 +1113,8 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
             ops::notify(&format!("hk {}: competition over", ws.slug), "Past the final deadline: no new experiments are dispatched.");
         }
         // Research lane: the post-close sweep, once.
-        if crate::research::lane::post_close(ws, &comp).await.unwrap_or_else(|e| { println!("research sweep failed: {e:#}"); false }) {
+        // The sweep marks itself done before its researcher runs: only with a slot free.
+        if slot_ready(&ws.slug) && crate::research::lane::post_close(ws, &comp).await.unwrap_or_else(|e| { println!("research sweep failed: {e:#}"); false }) {
             return Ok(0);
         }
         println!("past the final deadline: not dispatching");
@@ -997,12 +1186,33 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     }
     let late = phase != "explore";
     if late && prev_phase.as_deref() != Some(phase.as_str()) && matches!(phase.as_str(), "exploit" | "converge") {
-        run_strategist(ws, &format!("phase change{}", phase_guidance(&phase)), false).await?;
+        // Recorded first so a busy Claude slot only delays the phase-change strategist.
+        let mut st = context::load_state(ws)?;
+        st.phase_strategist = Some(phase.clone());
+        save_state(ws, &st)?;
+    }
+    if context::load_state(ws)?.phase_strategist.is_some() {
+        let r = run_strategist(ws, &format!("phase change{}", phase_guidance(&phase)), false).await;
+        // Busy: kept for a later tick. Run, or failed for another reason: done (one attempt,
+        // as before), so a lasting error can't hold the competition's dispatch.
+        if matches!(&r, Err(e) if is_busy(e)) {
+            return r.map(|_| 0);
+        }
+        let mut st = context::load_state(ws)?;
+        st.phase_strategist = None;
+        save_state(ws, &st)?;
+        r?;
         return Ok(0);
     }
     // Public work and local optima: trap, fresh eyes, gap mode (docs/m1-s3.md).
     update_trap_block(ws)?;
-    if let Some(why) = check_trap(ws, &comp, &phase)? {
+    // The trap and gap checks save their state (and notify) before the strategist runs, so in
+    // a tick they run only when a Claude slot is free; otherwise they wait for a later tick.
+    let can_plan = slot_ready(&ws.slug);
+    if !can_plan {
+        println!("Claude slots busy: planning checks wait for a later tick");
+    }
+    if let Some(why) = if can_plan { check_trap(ws, &comp, &phase)? } else { None } {
         run_strategist(ws, &format!("minor-gain trap: {why}; same-family ideas are blocked until other families show blend value"), true).await?;
         return Ok(0);
     }
@@ -1012,7 +1222,7 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         run_fresh_eyes(ws, why).await?;
         return Ok(0);
     }
-    if let Some(why) = gap_check(ws, &comp)? {
+    if let Some(why) = if can_plan { gap_check(ws, &comp)? } else { None } {
         run_strategist_mode(ws, &why, "gap").await?;
         return Ok(0);
     }
@@ -1034,6 +1244,9 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     let idea = match crate::lanes::select(ws, &comp, &st, &phase)? {
         Selection::Run(i) => Some(i),
         Selection::Strategist(why) => {
+            if !slot_ready(&ws.slug) {
+                return Ok(POLL_BUSY_S);
+            }
             let mut s2 = context::load_state(ws)?;
             s2.last_reserve_strategist = Some(now());
             save_state(ws, &s2)?;
@@ -1123,6 +1336,7 @@ async fn package_step(ws: &Ws, comp: &Comp) {
     match r {
         Ok(Some(line)) => println!("{line}"),
         Ok(None) => {}
+        Err(e) if is_busy(&e) => println!("package job: waits for a free Kaggle session"),
         Err(e) => {
             println!("package job: {e:#}");
             let _ = ops::event(ws, "package_error", json!({"error": format!("{e:#}")}));
@@ -1133,8 +1347,13 @@ async fn package_step(ws: &Ws, comp: &Comp) {
 /// Research lane step (docs/research-lane.md): onboarding priors, open questions, housekeeping.
 /// True when a researcher ran (the tick ends). Errors are logged, never fatal to the loop.
 async fn research_step(ws: &Ws, comp: &Comp, phase: &str) -> bool {
+    // The lane marks questions taken before its researcher runs: only with a slot free.
+    if !slot_ready(&ws.slug) {
+        return false;
+    }
     match crate::research::lane::tick(ws, comp, phase).await {
         Ok(ran) => ran,
+        Err(e) if is_busy(&e) => false,
         Err(e) => {
             println!("research step failed: {e:#}");
             let _ = ops::event(ws, "research_error", json!({"error": format!("{e:#}")}));
@@ -1593,7 +1812,8 @@ impl LoopCtl {
         }
     }
 
-    async fn sleep(&self, secs: u64) {
+    async fn sleep(&self, slug: &str, secs: u64) {
+        let lane_wake = crate::lanes::wake(slug);
         let mut stop = self.stop.clone();
         let wake = self.wake.clone();
         tokio::select! {
@@ -1601,7 +1821,7 @@ impl LoopCtl {
             _ = async { match &mut stop { Some(s) => { let _ = s.changed().await; } None => std::future::pending().await } } => {}
             _ = async { match &wake { Some(w) => w.notified().await, None => std::future::pending().await } } => {}
             // A lane's worker task ended: advance that lane now.
-            _ = crate::lanes::wake().notified() => {}
+            _ = lane_wake.notified() => {}
         }
     }
 }
@@ -1623,10 +1843,16 @@ pub async fn run_with(ws: &Ws, once: bool, ctl: LoopCtl) -> Result<()> {
             return Ok(());
         }
         ctl.beat_at(crate::serve::mono_secs());
-        let sleep = match tick(ws).await {
+        let sleep = match as_tick(tick(ws)).await {
             Ok(s) => {
                 errors_in_a_row = 0;
                 s
+            }
+            // A shared resource (Claude slot, Kaggle session, admission) was busy: not an
+            // error, the tick retries soon (audit #1/#5: ticks never wait).
+            Err(e) if is_busy(&e) => {
+                println!("tick: {}", crate::kickoff::clip(&format!("{e:#}"), 160));
+                POLL_BUSY_S
             }
             Err(e) => {
                 let text = format!("{e:#}");
@@ -1658,13 +1884,48 @@ pub async fn run_with(ws: &Ws, once: bool, ctl: LoopCtl) -> Result<()> {
         }
         ctl.beat_at(crate::serve::mono_secs() + sleep as i64);
         if sleep > 0 && !ctl.stopped() {
-            ctl.sleep(sleep).await;
+            ctl.sleep(&ws.slug, sleep).await;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claude_slot_fair_share_and_tick_priority() {
+        let now = std::time::Instant::now();
+        let mut b = SlotBook::default();
+        b.held.insert("a".into(), 2);
+        assert!(b.refusal("a", false, 3).is_none(), "alone: a may use all 3");
+        b.want.insert("b".into(), now);
+        assert!(b.refusal("a", false, 3).unwrap().contains("fair share"), "b waits: a stops at ceil(3/2) = 2");
+        assert!(b.refusal("b", false, 3).is_none());
+        // A waiting tick of b (within its share) goes before a's background work and b's own.
+        b.tick_want.insert("b".into(), now);
+        b.held.insert("a".into(), 1);
+        assert!(b.refusal("a", false, 3).unwrap().contains("loop is waiting"));
+        assert!(b.refusal("b", true, 3).is_none(), "the tick itself may take it");
+        // A tick over its share holds nothing back.
+        b.held.insert("b".into(), 2);
+        b.want.insert("a".into(), now);
+        assert!(b.share_refusal("b", 3).is_some());
+        assert!(b.refusal("a", false, 3).is_none());
+    }
+
+    #[tokio::test]
+    async fn tick_scope_is_not_inherited_by_spawned_tasks() {
+        assert!(!in_tick());
+        as_tick(async {
+            assert!(in_tick());
+            assert!(!tokio::spawn(async { in_tick() }).await.unwrap());
+        })
+        .await;
+        assert!(!in_tick());
+        let e = anyhow::anyhow!("x: {BUSY}");
+        assert!(is_busy(&e));
+        assert!(!is_busy(&anyhow::anyhow!("other")));
+    }
+
     use super::*;
     use chrono::TimeZone;
 

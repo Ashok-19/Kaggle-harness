@@ -224,6 +224,8 @@ pub fn idea_add(api: &Arc<Api>, ip: p::IdeaAddParams) -> R<p::IdeaAdded> {
     Ok(out)
 }
 
+/// The caller holds `ideas::lock` from before this read until its append, so a dispatch that
+/// starts the idea meanwhile is never undone by the edit.
 fn idea_for_change(api: &Arc<Api>, slug: &str, id: &str, mu: &p::Mutation) -> R<(Ws, Idea)> {
     let ws = api.ws_mut(slug)?;
     let i = crate::ideas::get(&ws, id).map_err(ApiErr::from)?.ok_or_else(|| not_found(format!("{slug} has no idea {id}")))?;
@@ -235,6 +237,7 @@ fn idea_for_change(api: &Arc<Api>, slug: &str, id: &str, mu: &p::Mutation) -> R<
 }
 
 pub fn idea_edit(api: &Arc<Api>, ep: p::IdeaEditParams) -> R<p::IdeaResult> {
+    let _l = crate::ideas::lock(&api.ws_mut(&ep.slug)?).map_err(ApiErr::from)?;
     let (ws, mut i) = idea_for_change(api, &ep.slug, &ep.id, &ep.m)?;
     if i.source != IdeaSource::User {
         return Err(bad(format!("{} is a {:?} idea; only your own ideas can be edited (withdraw it instead)", ep.id, i.source).to_lowercase()));
@@ -258,9 +261,10 @@ pub fn idea_edit(api: &Arc<Api>, ep: p::IdeaEditParams) -> R<p::IdeaResult> {
 }
 
 pub fn idea_withdraw(api: &Arc<Api>, wp: p::IdeaWithdrawParams) -> R<p::IdeaResult> {
+    let _l = crate::ideas::lock(&api.ws_mut(&wp.slug)?).map_err(ApiErr::from)?;
     let (ws, i) = idea_for_change(api, &wp.slug, &wp.id, &wp.m)?;
     let why = format!("withdrawn by the user (app){}", wp.reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default());
-    crate::ideas::set_status(&ws, &i.id, IdeaStatus::Rejected, None, Some(&why)).map_err(ApiErr::from)?;
+    crate::ideas::set_status_held(&_l, &ws, &i.id, IdeaStatus::Rejected, None, Some(&why)).map_err(ApiErr::from)?;
     let _ = crate::ops::event(&ws, "idea_withdrawn", json!({"id": i.id, "via": "app"}));
     api.publish(topics::IDEA, kinds::IDEA_CHANGED, Some(&ws.slug), json!({"withdrawn": i.id}));
     let now = crate::ideas::get(&ws, &i.id).map_err(ApiErr::from)?.ok_or_else(|| not_found("idea vanished"))?;
@@ -542,6 +546,8 @@ pub async fn objective(api: &Arc<Api>, method: &str, op: p::ObjectiveParams) -> 
             wrap(crate::objective::assemble_zip(&ws, &comp, &kg, &picks).await)
         }),
         m::OBJECTIVE_PROBE => Box::pin(async move {
+            // The same per-competition probe lock as the automatic probe (audit #12).
+            let _turn = crate::daemon::probe_lock(&ws.slug).lock_owned().await;
             let kg = crate::kjobs::Kaggle::new()?;
             Ok(match crate::objective::probe(&ws, &comp, &kg).await? {
                 crate::objective::ProbeOutcome::Gate { gate, summary } => json!({"gate": gate, "summary": summary}),
