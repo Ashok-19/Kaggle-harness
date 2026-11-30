@@ -2,6 +2,14 @@
 resolver = "2"
 members = ["crates/harnessd", "crates/hk-proto", "crates/hk-ui", "crates/hk-app"]
 
+# Small build caches (30 Nov 2026: debug info made target/ 20 GB and pushed the disk under the
+# harness's download floor). Our crates keep line tables for backtraces; dependencies none.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 opt-level = 3
 lto = "thin"

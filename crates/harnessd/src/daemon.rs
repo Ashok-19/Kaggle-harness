@@ -750,12 +750,14 @@ pub(crate) async fn final_pick(ws: &Ws, comp: &Comp, fd: chrono::DateTime<chrono
             };
             let picks: Vec<String> = std::iter::once(a.clone()).chain(b.clone()).collect();
             let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
+            let vault = crate::vault::check_picks(ws, comp, &picks.iter().map(|e| (e.clone(), rows.iter().rev().find(|r| &r.exp == e).and_then(|r| r.holdout))).collect::<Vec<_>>());
             let info: Vec<serde_json::Value> = picks
                 .iter()
                 .map(|e| {
                     let h = rows.iter().rev().find(|r| &r.exp == e).and_then(|r| r.holdout);
                     let lb = st.transfer.iter().rev().find(|t| &t.exp == e).map(|t| t.lb);
-                    json!({"exp": e, "holdout": h, "lb_sanity": lb})
+                    let v = vault.iter().find(|v| v["exp"].as_str() == Some(e.as_str())).cloned();
+                    json!({"exp": e, "holdout": h, "lb_sanity": lb, "vault": v})
                 })
                 .collect();
             let id = ops::open_gate(

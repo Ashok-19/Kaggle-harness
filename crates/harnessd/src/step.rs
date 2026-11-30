@@ -128,6 +128,11 @@ pub async fn split(ws: &Ws) -> Result<()> {
     }
     install_sample(ws, &comp, &split, &out)?;
     let sha = store::sha256_hex(&split_bytes);
+    // The sealed vault (vault.rs): a fifth of the holdout that only final picks are scored on.
+    match crate::vault::carve(ws, &sha, &out.join("hk_holdout_labels.csv"), holdout_blocks(ws).as_ref()) {
+        Ok(v) => println!("vault: {v}"),
+        Err(e) => println!("vault not carved: {e:#}"),
+    }
     let mut ep = crate::cv::load_epoch(ws)?;
     ep.split_sha = Some(sha.clone());
     ep.scheme = Some(crate::cv::spec_of(&comp));
