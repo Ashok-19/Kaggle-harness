@@ -1220,7 +1220,8 @@ pub fn in_flight(ws: &Ws) -> Result<Vec<ExpMeta>> {
 
 pub fn builds_in_flight(ws: &Ws) -> Result<usize> {
     // A worker round (pending, running or just done) holds the lane its build will need.
-    Ok(in_flight(ws)?.iter().filter(|m| m.obj.as_ref().map(|o| matches!(o.stage.as_str(), "worker_pending" | "worker" | "worker_done" | "build" | "push_build")).unwrap_or(false)).count())
+    // Polish runs (polish.rs) use idle capacity only and never hold a worker lane.
+    Ok(in_flight(ws)?.iter().filter(|m| !crate::polish::is_polish(&m.idea) && m.obj.as_ref().map(|o| matches!(o.stage.as_str(), "worker_pending" | "worker" | "worker_done" | "build" | "push_build")).unwrap_or(false)).count())
 }
 
 /// Move one experiment forward. `block` waits on kernels; otherwise a running kernel returns

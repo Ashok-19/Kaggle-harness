@@ -1040,6 +1040,13 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
         }
     }
     let st = context::load_state(ws)?;
+    // The polish lane (polish.rs): idle Kaggle CPU re-runs proven anytime builds, no tokens.
+    match crate::polish::step(ws, comp, &kg).await {
+        Ok(Some(line)) => println!("{line}"),
+        Ok(None) => {}
+        Err(e) if is_busy(&e) => {}
+        Err(e) => println!("polish lane: {e:#}"),
+    }
     // Build lanes: N builds in flight at most (the verify lane is separate).
     let lanes = crate::objective::cfg(comp)?.build_lanes.max(1) as usize;
     let flying = crate::objstep::builds_in_flight(ws)?;
