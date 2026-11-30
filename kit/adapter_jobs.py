@@ -1,0 +1,160 @@
+"""hk adapter jobs (docs/adaptive-validation.md, steps 2-3): the split, data and experiment
+kernels of an adapter competition. The kernel script defines HK_CONFIG, ADAPTER_SRC and
+HK_MODE ("split" | "data" | "experiment") before this file; experiment kernels also define
+SOLUTION_SRC.
+
+- split (competition attached, harness only): units and keys -> holdout and folds. Groups stay
+  together, a time key holds out the latest units, and no `dedup` value crosses the holdout line
+  (fit units sharing one with the holdout are dropped, as a time split drops gap rows). Writes
+  hk_split.json and hk_holdout_labels.json. Its output is downloaded by the harness and never
+  attached to a kernel.
+- data (competition attached, harness only): adapter.prepare() writes label-free inputs.
+  Experiment kernels attach this output instead of the competition.
+- experiment (data kernel output only): the worker's fit/predict through the adapter's loaders.
+  Holdout predictions go to hk_holdout_preds.csv (the harness scores them), and test
+  predictions to the submission. No label is on this machine.
+"""
+import hashlib
+import json
+import os
+import random
+import time
+import traceback
+import types
+
+CFG = HK_CONFIG  # noqa: F821
+ROOT = os.environ.get("HK_INPUT_DIR", "/kaggle/input")
+WORK = os.environ.get("HK_WORK_DIR", "/kaggle/working")
+DATA_MARKER = "hk_adapter_data.json"
+
+
+def load_adapter():
+    ad = types.ModuleType("adapter")
+    exec(compile(ADAPTER_SRC, "adapter.py", "exec"), ad.__dict__)  # noqa: F821
+    return ad
+
+
+def comp_root():
+    for d, _dirs, files in sorted(os.walk(ROOT)):
+        if files and d != ROOT:
+            return d
+    return ROOT
+
+
+def data_root():
+    for d, _dirs, files in os.walk(ROOT):
+        if DATA_MARKER in files:
+            return d
+    raise FileNotFoundError("the adapter data kernel's output is not attached")
+
+
+def assign(units, frac, n_folds, seed):
+    """Holdout and folds from the adapter's keys. Pure (pandas in, dicts out)."""
+    rng = random.Random(seed)
+    u = units.copy()
+    u["uid"] = u["uid"].astype(str)
+    if "group" in u.columns:
+        u["_g"] = u["group"].astype(str).where(u["group"].notna(), u["uid"])
+    else:
+        u["_g"] = u["uid"]
+    if "time" in u.columns and u["time"].notna().all():
+        # The latest groups (by their earliest unit) are held out, as test lies in the future.
+        first = u.groupby("_g")["time"].min().sort_values()
+        groups = list(first.index)
+        k = max(1, int(round(len(groups) * frac)))
+        hold_groups = set(groups[-k:])
+    else:
+        groups = sorted(u["_g"].unique())
+        rng.shuffle(groups)
+        k = max(1, int(round(len(groups) * frac)))
+        hold_groups = set(groups[:k])
+    hold = u[u["_g"].isin(hold_groups)]
+    fit = u[~u["_g"].isin(hold_groups)]
+    dropped = []
+    if "dedup" in u.columns:
+        hd = set(hold["dedup"].dropna().astype(str))
+        clash = fit["dedup"].astype(str).isin(hd) & fit["dedup"].notna()
+        dropped = list(fit.loc[clash, "uid"])
+        fit = fit[~clash]
+    fgroups = sorted(fit["_g"].unique())
+    rng.shuffle(fgroups)
+    fold_of = {g: i % max(1, n_folds) for i, g in enumerate(fgroups)}
+    folds = {uid: fold_of[g] for uid, g in zip(fit["uid"], fit["_g"])}
+    for uid in dropped:
+        folds[uid] = -2
+    return sorted(hold["uid"]), folds, {"n_groups": int(u["_g"].nunique()), "n_holdout_groups": len(hold_groups), "n_dropped_dedup": len(dropped)}
+
+
+def run_split(ad):
+    root = comp_root()
+    u = ad.units(root)
+    hold, folds, stats = assign(u, float(CFG.get("holdout_frac", 0.2)), int(CFG.get("n_folds", 5)), int(CFG.get("seed", 42)))
+    lab = ad.labels(root, hold)
+    ad.save_labels(lab, os.path.join(WORK, "hk_holdout_labels.json"))
+    with open(os.path.join(WORK, "hk_split.json"), "w") as f:
+        json.dump({"holdout_ids": hold, "folds": {k: int(v) for k, v in folds.items()}, "seed": int(CFG.get("seed", 42)), "adapter": True}, f)
+    tu = ad.test_units(root)
+    stats.update({"n_units": int(len(u)), "n_holdout": len(hold), "n_test": None if tu is None else int(len(tu))})
+    return dict(ok=True, mode="adapter_split", **stats)
+
+
+def run_data(ad):
+    import base64
+    import gzip
+    split = json.loads(gzip.decompress(base64.b64decode(CFG["split_b64"])))
+    hold = [str(x) for x in split["holdout_ids"]]
+    fit = [k for k, v in split["folds"].items() if int(v) >= 0]
+    ad.prepare(comp_root(), WORK, fit, hold)
+    with open(os.path.join(WORK, DATA_MARKER), "w") as f:
+        json.dump({"n_fit": len(fit), "n_holdout": len(hold), "split_sha": hashlib.sha256(CFG["split_b64"].encode()).hexdigest()}, f)
+    return {"ok": True, "mode": "adapter_data", "n_fit": len(fit), "n_holdout": len(hold)}
+
+
+def run_experiment(ad):
+    sol = types.ModuleType("solution")
+    exec(compile(SOLUTION_SRC, "solution.py", "exec"), sol.__dict__)  # noqa: F821
+    d = data_root()
+    res = {"exp": CFG.get("exp"), "mode": CFG.get("mode"), "kit_sha": CFG.get("kit_sha")}
+    train = ad.load_fit(d)
+    huids, hx = ad.load_holdout(d)
+    tids, tx = ad.load_test(d)
+    smoke = CFG.get("mode") == "smoke"
+    if smoke and len(huids) > 300:
+        # Smoke runs predict a sample of the holdout; the harness scores that subset.
+        idx = sorted(random.Random(1).sample(range(len(huids)), 300))
+        huids = [huids[i] for i in idx]
+        hx = hx.iloc[idx].reset_index(drop=True) if hasattr(hx, "iloc") else [hx[i] for i in idx]
+    t0 = time.time()
+    model = sol.fit(train, hx)
+    res["fit_s"] = round(time.time() - t0, 2)
+    p_hold = sol.predict(model, hx)
+    p_hold = list(p_hold) if not isinstance(p_hold, list) else p_hold
+    ad.check_preds(p_hold, huids)
+    out = os.path.join(WORK, "hk_holdout_preds.csv")
+    ad.save_preds(p_hold, huids, out)
+    with open(out, "rb") as f:
+        res["pred_hash"] = hashlib.sha256(f.read()).hexdigest()
+    res["n_holdout"] = len(huids)
+    if not smoke:
+        p_test = sol.predict(model, tx)
+        p_test = list(p_test) if not isinstance(p_test, list) else p_test
+        ad.check_preds(p_test, list(map(str, tids)))
+        ad.to_submission(p_test, tids, d, WORK)
+        res["n_test"] = len(tids)
+    res["ok"] = True
+    res["holdout_score"] = None
+    res["error"] = None
+    return res
+
+
+def main():
+    ad = load_adapter()
+    mode = HK_MODE  # noqa: F821
+    try:
+        r = {"split": run_split, "data": run_data, "experiment": run_experiment}[mode](ad)
+    except Exception as e:  # noqa: BLE001
+        r = {"ok": False, "mode": CFG.get("mode", mode), "exp": CFG.get("exp"), "error": "%s: %s" % (type(e).__name__, traceback.format_exc()[-2500:]), "holdout_score": None, "pred_hash": None}
+    print("HK_RESULT " + json.dumps(r, default=str))
+
+
+main()

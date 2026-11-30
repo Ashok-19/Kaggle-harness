@@ -355,6 +355,12 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
             crate::objective::ack_local_only(ws, &g)?;
             decide(ws, &g, GateStatus::Approved, g.data.clone())?;
         }
+        // Adapter competitions: approving pins the adapter's sha (adapter.rs).
+        "adapter" => {
+            crate::adapter::approve(ws, &g)?;
+            decide(ws, &g, GateStatus::Approved, g.data.clone())?;
+            println!("adapter approved and pinned");
+        }
         // A user direction the auditor says was violated: acknowledged by the user.
         "direction_drift" => decide(ws, &g, GateStatus::Approved, g.data.clone())?,
         // Research lane: L3 priors diff after the post-close sweep; licence user gate.

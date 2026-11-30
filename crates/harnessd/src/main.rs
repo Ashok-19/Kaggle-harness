@@ -29,6 +29,7 @@ mod ideas;
 mod limits;
 mod kernel;
 mod isolate;
+mod adapter;
 mod discussions;
 mod kjobs;
 mod sessions;
@@ -262,6 +263,11 @@ enum Cmd {
     Objective {
         #[command(subcommand)]
         cmd: ObjectiveCmd,
+    },
+    /// Competition adapters for non-tabular competitions (docs/adaptive-validation.md).
+    Adapter {
+        #[command(subcommand)]
+        cmd: AdapterCmd,
     },
     /// The harness's Python 3.13 (kickmix needs it; workers get it as $HK_PY).
     Py {
@@ -676,6 +682,23 @@ enum WindowCmd {
     },
     /// Remove a time window.
     Rm { name: String },
+}
+
+#[derive(Subcommand)]
+enum AdapterCmd {
+    /// Draft or revise the competition adapter (an Opus run with Kaggle probes and self-tests).
+    Draft {
+        slug: String,
+        /// Guidance for the author (e.g. "group by scaffold").
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Run the self-test of the current adapter.py in a Kaggle kernel.
+    Selftest { slug: String },
+    /// Open the approval gate (only after a passing self-test of this exact source).
+    Gate { slug: String },
+    /// Show the adapter's state: sha, pin, last self-test.
+    Show { slug: String },
 }
 
 #[derive(Subcommand)]
@@ -1309,6 +1332,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Objective { cmd } => objective_cmd(cmd).await?,
+        Cmd::Adapter { cmd } => adapter_cmd(cmd).await?,
         Cmd::Py { cmd } => match cmd {
             PyCmd::Show => match py::resolve() {
                 Some(p) => {
@@ -1739,4 +1763,43 @@ async fn poke_supervisor() {
     if ctl::socket_path().exists() {
         let _ = ctl::call("comp.rescan", serde_json::json!({})).await;
     }
+}
+
+async fn adapter_cmd(cmd: AdapterCmd) -> Result<()> {
+    match cmd {
+        AdapterCmd::Draft { slug, note } => {
+            let ws = paths::Ws::open(&slug)?;
+            println!("{}", daemon::run_adapter_author(&ws, &note).await?);
+        }
+        AdapterCmd::Selftest { slug } => {
+            let ws = paths::Ws::open(&slug)?;
+            let comp = ops::load_comp(&ws)?;
+            let (ok, text) = adapter::selftest(&ws, &comp, &kjobs::Kaggle::new()?).await?;
+            println!("{text}");
+            if !ok {
+                std::process::exit(1);
+            }
+        }
+        AdapterCmd::Gate { slug } => {
+            let ws = paths::Ws::open(&slug)?;
+            let comp = ops::load_comp(&ws)?;
+            println!("adapter gate {} opened", adapter::open_gate(&ws, &comp)?);
+        }
+        AdapterCmd::Show { slug } => {
+            let ws = paths::Ws::open(&slug)?;
+            let comp = ops::load_comp(&ws)?;
+            match adapter::current(&ws) {
+                None => println!("no adapter.py yet (`hk adapter draft {slug}`)"),
+                Some((_, sha)) => {
+                    let pin = comp.adapter.as_ref().map(|a| if a.sha == sha { "pinned (approved)".to_string() } else { format!("CHANGED since the pin {}", &a.sha[..12]) }).unwrap_or_else(|| "not approved".into());
+                    println!("adapter.py sha {}: {pin}", &sha[..12]);
+                    if let Ok(st) = store::load_json::<serde_json::Value>(&adapter::dir(&ws).join("selftest.json")) {
+                        let same = st["sha"].as_str() == Some(sha.as_str());
+                        println!("last self-test{}:\n{}", if same { "" } else { " (of an older version)" }, adapter::report_text(&st["result"]));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }

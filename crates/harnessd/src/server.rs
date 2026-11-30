@@ -102,6 +102,8 @@ pub fn listed_tools(role: &str) -> &'static [&'static str] {
         "strategist_fresh" => &["goal_show", "profile_show", "tombstones_list", "idea_propose"],
         // Discussion watcher (discussions.rs): records claims, nothing else.
         "digester" => &["discussion_record"],
+        // Adapter author (adapter.rs): writes and checks the competition adapter; cannot approve it.
+        "adapter_author" => &["kaggle_read", "adapter_write", "adapter_probe", "adapter_selftest"],
         _ => &[],
     }
 }
@@ -260,6 +262,21 @@ fn all_defs() -> Vec<Value> {
                 "verdict": {"type": "string", "enum": ["adopt", "reject", "later"]},
                 "note": {"type": "string", "maxLength": 500, "description": "What to adopt or why not."}
             }, "required": ["ref", "verdict", "note"], "additionalProperties": false}
+        }),
+        json!({
+            "name": "adapter_write",
+            "description": "Save the full adapter.py source (replaces the previous one). It must follow the contract in your brief; it is compile-checked and capped at 60 KB.",
+            "inputSchema": {"type": "object", "properties": {"source": {"type": "string", "maxLength": 60000}}, "required": ["source"], "additionalProperties": false}
+        }),
+        json!({
+            "name": "adapter_probe",
+            "description": "Run a short Python probe of the competition data in a Kaggle kernel with the competition attached under /kaggle/input (ROOT). Print what you need; returns the end of the output (6 KB). Takes minutes: probe rarely and purposefully.",
+            "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "maxLength": 8000}}, "required": ["code"], "additionalProperties": false}
+        }),
+        json!({
+            "name": "adapter_selftest",
+            "description": "Run the harness self-test of the saved adapter.py in a Kaggle kernel: unique units, key coverage, metric invariants (perfect beats baseline, order-free, misaligned is worse, unit scores aggregate), prepare/load round trip, a leak probe, the submission writer. Returns every check.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         }),
         json!({
             "name": "discussion_record",
@@ -490,6 +507,24 @@ fn precheck(ctx: &ServerCtx, tool: &str) -> Option<(bool, String)> {
 
 /// Async entry used by the socket server: `kaggle_read` runs on the runtime, everything else in
 /// a blocking task. A panic in either becomes an error reply.
+/// The adapter author's Kaggle tools (each runs one harness kernel and waits for it).
+async fn adapter_tool(ctx: &ServerCtx, tool: &str, args: &Value) -> (bool, String) {
+    let kg = match crate::kjobs::Kaggle::new() {
+        Ok(k) => k,
+        Err(e) => return (false, format!("Kaggle CLI unavailable: {e:#}")),
+    };
+    let r = if tool == "adapter_probe" {
+        let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("");
+        crate::adapter::probe(&ctx.ws, &ctx.comp, &kg, code).await.map(|t| (true, t))
+    } else {
+        crate::adapter::selftest(&ctx.ws, &ctx.comp, &kg).await
+    };
+    match r {
+        Ok(x) => x,
+        Err(e) => (false, format!("{e:#}")),
+    }
+}
+
 pub async fn dispatch_async(ctx: Arc<ServerCtx>, tool: String, args: Value) -> (bool, String) {
     if ASYNC_TOOLS.contains(&tool.as_str()) {
         if let Some(r) = precheck(&ctx, &tool) {
@@ -507,6 +542,8 @@ pub async fn dispatch_async(ctx: Arc<ServerCtx>, tool: String, args: Value) -> (
                 kaggle_read(&c2, &a2).await
             } else if t2 == "kaggle_analyze" {
                 crate::analyze::kaggle_analyze(&c2, &a2).await
+            } else if t2 == "adapter_probe" || t2 == "adapter_selftest" {
+                adapter_tool(&c2, &t2, &a2).await
             } else {
                 research_tool(&c2, &t2, &a2).await
             }
@@ -558,7 +595,7 @@ pub fn dispatch(ctx: &ServerCtx, tool: &str, args: &Value) -> (bool, String) {
 // ---------------------------------------------------------------------------------------------
 
 /// Tools served on the async runtime (network or subprocess).
-const ASYNC_TOOLS: &[&str] = &["kaggle_read", "paper_search", "paper_read", "code_search", "analysis_run", "research_record", "kaggle_analyze"];
+const ASYNC_TOOLS: &[&str] = &["kaggle_read", "paper_search", "paper_read", "code_search", "analysis_run", "research_record", "kaggle_analyze", "adapter_probe", "adapter_selftest"];
 
 /// Researcher: total tool output per run (chars, ~30k tokens of budget kept small).
 pub const RESEARCHER_OUTPUT_CAP: usize = 30_000;
@@ -747,6 +784,13 @@ fn run_tool(ctx: &ServerCtx, tool: &str, args: &Value) -> Result<(bool, String)>
         "verdict_submit" => verdict_submit(ctx, args),
         "cv_change_propose" => cv_change_propose(ctx, args),
         "read_note" => read_note(ctx, args),
+        "adapter_write" => {
+            let src = args.get("source").and_then(|v| v.as_str()).unwrap_or("");
+            Ok(match crate::adapter::write(&ctx.ws, &ctx.comp, src)? {
+                Ok(m) => (true, m),
+                Err(m) => (false, m),
+            })
+        }
         "discussion_record" => {
             let batch = ctx.digest_batch.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match crate::discussions::record(&ctx.ws, &batch, args)? {

@@ -52,6 +52,21 @@ pub enum ScorerType {
     LbOnly,
     Simulator,
     ExactObjective,
+    /// Any other competition type: the competition-specific code is a pinned adapter
+    /// (docs/adaptive-validation.md, `adapter.rs`).
+    Adapter,
+}
+
+/// The approved adapter of an `Adapter` competition (pinned by sha256).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct AdapterCfg {
+    pub sha: String,
+    pub approved_at: Option<DateTime<Utc>>,
+    pub gate: Option<String>,
+    /// "max" or "min", from the adapter.
+    pub direction: String,
+    pub has_labels: bool,
+    pub decomposable: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -147,6 +162,9 @@ pub struct Comp {
     /// exact_objective competitions: the pinned evaluator, tasks and verification settings.
     #[serde(default)]
     pub objective: Option<ObjectiveCfg>,
+    /// Adapter competitions: the approved, pinned adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<AdapterCfg>,
     // ---- docs/mechanics.md (GPU runs, code competitions, time/group CV, lanes) ----
     /// The CV scheme, confirmed at kickoff; changed only through a `cv_change` gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -298,6 +316,7 @@ impl Default for Comp {
             allowed_sources: vec![],
             public_code_policy: None,
             objective: None,
+            adapter: None,
             cv: None,
             gpu_hours_week: 0.0,
             code: None,
