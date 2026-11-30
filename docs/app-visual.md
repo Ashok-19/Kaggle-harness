@@ -1,6 +1,108 @@
 # App visual redesign: see the harness at a glance
 
-Status: design, not built. Written 30 Nov 2026 for review before any code. It keeps the app's structure (sidebar, title bar, panes, screens) and changes how information is **presented**: graphs first, text on demand. It also adds the missing configuration and a Claude Code style model picker per role.
+Status: reviewed by Opus (30 Nov 2026). The "Revisions after review" section right below supersedes the rest of the doc wherever they differ. Milestones R1–R5 are being built. It keeps the app's structure (sidebar, title bar, panes, screens) and changes how information is **presented**: graphs first, text on demand. It also adds the missing configuration and a Claude Code style model picker per role.
+
+## Revisions after review
+
+### What the review changed
+
+**Rendering.** iced 0.14 already draws cached meshes under the current transform (`iced_wgpu` lib.rs:882), so panning cached geometry needs no extra check. The real risks, now handled in §5:
+- With viewport culling, the static layer must be rebuilt when a pan leaves the culling margin. The margin is one viewport on each side, and a rebuild happens at most once per pan gesture step.
+- The tiny-skia fallback renderer redraws every frame. The bench reports which backend it ran on, and a budget miss on tiny-skia is not a release blocker.
+- Within one layer, quads draw under meshes. Hover and selection rings go into their own `with_layer` so they sit above the geometry.
+
+**Tree layout.** A Walker/BJL tidy tree re-centres parents and shifts siblings when a child arrives, which breaks "nothing jumps". (a) becomes an **indented dendrogram**: one row per experiment in time order, indented by depth inside its family block. A new experiment only appends a row. Structure mode only: no time mode and no 5,000-node machinery in its first release.
+
+**Service cost.**
+- `ledger_series` re-reads every event on each call (`api/views.rs:553`, `events.rs:147`). The overview glance row must not multiply that by the number of competitions. One batched `overview.glance` serves every competition from a cache keyed on each file's length and mtime, so a file is scanned once per change.
+- The Compute screen polls `limits.status` every 2 s (`data.rs:1626`). Occupancy (d) therefore takes `since=` and returns only what changed.
+
+**Deferred.**
+- **Medal lines:** they need a new download of the full leaderboard. They are left out until that is designed on its own.
+- **Visuals:** (h) orchestrator, (g) tokens, the (f) timeline strip, and summaries above every list.
+
+**Data facts.**
+- **Pivots** come from the `worker_refuted` and `worker_blocked` events (`objstep.rs:331`, `:334`), never from failure text. The same events decide the refuted and blocked outcomes.
+- **Hidden information.** An audit shard's kernel ref points at a salted script, so `ExpStage` never records a kref for shards. A check's salt items carry only the salt's index and pass/fail: no salt id, no per-salt cost.
+
+### Ranking (build order)
+
+| # | Milestone | Size |
+|---|---|---|
+| R1 | Role resolution and the model/effort picker, with fast mode locked | M |
+| R2 | Configuration with guard rails | M |
+| R3 | Viz base (glyphs, palette, hatching, layers, tests) | S |
+| R4 | (e) Where it stopped | M |
+| R5 | (c) score-progress extensions and the Overview glance row (sparkline, glyph strip of the last 30 experiments, champion) | M |
+
+After the coordinator merges R1–R5:
+- (a) in structure mode with family collapse;
+- the (b) funnel header from `stages.jsonl`;
+- (d) live occupancy only.
+
+### UX corrections
+
+- **Glyphs:** at least 10 px; hub nodes 14 px.
+- **Status colours,** one meaning each:
+
+  | Status | Colour |
+  |---|---|
+  | Promoted | success green |
+  | Banked | blue |
+  | No gain | muted |
+  | Refuted | violet `#A98EE0` / `#6E52B8` (X glyph) |
+  | Blocked | amber (bar glyph): the only use of amber in a visual |
+  | Failed | pink `#D77FA8` / `#B04A7C` (hollow diamond): the only use of pink |
+  | Running | accent |
+  | LB probe | teal |
+  | Queued | faint |
+
+  Pink no longer means two things, and amber is no longer reused.
+- **Competitions** never take a status colour. A competition is a two-letter monogram on a neutral fill (`bg.raised`). Where two competitions sit side by side, the second gets a hatched neutral fill, drawn as real line geometry.
+- **Bands** use `bg.raised` at full strength, plus hairline edges, so they still show in the light theme.
+- **Graph/Table toggles** only on the big visuals ((a), (b), (d)). Elsewhere the text stays where it is, and `viz.default_view` sets the starting view.
+- **"Is it running safely?"** shows only facts the service already computes: the overage stop, GPU pace, the Colab cap, Claude pacing and audit verdicts. No fact is guessed by the app.
+
+### CLI facts (model picker)
+
+- The model ids in §4.2 are right.
+- `--effort` silently downgrades an effort a model doesn't support. The service's effort refusals are for clarity, not safety.
+- An unsupported fast mode is silently ignored by the CLI.
+- `fastMode` is a real settings key. `--setting-sources ""` (`engine.rs`) already shuts out the user's own `/fast`.
+- **The fast-mode spend guard in §4.4 is unsafe:**
+  - the cap would be checked only at start;
+  - `cost_usd` is an estimate;
+  - fast-mode credits most likely trip G07 (`usage.rs:436`), which halts every competition.
+
+**So fast mode ships locked.**
+- Every generated worker settings file carries `"fastMode": false`.
+- The picker shows the toggle disabled, labelled "not allowed: zero extra spend".
+- There is no allow path, no `models.fast.allow` and no cap in this release.
+- `hk models check` is dropped. The catalogue's per-model effort and fast flags are data for the UI only.
+
+### Roles (as on main now)
+
+The roles that call a model:
+- experimenter, plus its escalation;
+- strategist and strategist_fresh;
+- auditor;
+- researcher (deep and light);
+- digester;
+- adapter_author (today it borrows the strategist's settings, `daemon.rs:327`);
+- interviewer and the kickoff helpers (classifier, extractor).
+
+**Escalation** (`step.rs:1013`, hard-coded opus/medium) resolves to the configured escalation, but never below the experimenter's own model tier or effort. It never inherits fast mode.
+
+### Configuration guard rails
+
+- **Floors:** Claude slots at least 2; Kaggle CPU sessions at least 2.
+- **`min_rel_gain`** must be greater than 0.
+- **Loosening acceptance asks for confirmation,** just as raising spend does: lowering `min_rel_gain`, or raising `smoke_gate`.
+- **`audit_salts` and `audit_shards`** apply to the next candidate only. A verification already in flight keeps the plan it started with.
+- **The settings view is built field by field,** never a dump of comp.json. A snapshot test proves that `score_salt` never reaches the app.
+- **Not editable:** `code.internet`. `target_score` is display-only in this release.
+- **`model_rank`** matches the catalogue exactly instead of by substring.
+- **`max_turns`** outside 1–500 is refused, not silently clamped (`api/config.rs:186`).
 
 ## Why
 
