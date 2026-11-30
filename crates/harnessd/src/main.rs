@@ -41,6 +41,8 @@ mod ops;
 mod py;
 mod paths;
 mod provenance;
+mod colab;
+mod colab_job;
 mod public_track;
 mod corpus;
 mod family;
@@ -240,6 +242,11 @@ enum Cmd {
     Usage {
         #[command(subcommand)]
         cmd: UsageCmd,
+    },
+    /// The Colab compute lane (docs/colab.md): status, on/off, rates, sweep.
+    Colab {
+        #[command(subcommand)]
+        cmd: ColabCmd,
     },
     /// Print (or --send to Slack) the daily digest of a competition.
     Digest {
@@ -580,6 +587,26 @@ enum ServiceCmd {
     },
     /// Print this binary's build id (git sha and build time).
     BuildId,
+}
+
+#[derive(Subcommand)]
+enum ColabCmd {
+    /// This month's compute units, the balance and the harness VMs.
+    Status,
+    /// Let the harness use Colab (within colab.json's monthly cap).
+    On,
+    /// Stop using Colab (running jobs finish).
+    Off,
+    /// Set a machine's compute-unit rate per hour (e.g. `rate T4 1.96`, `rate cpu-hm 0.26`).
+    Rate { key: String, cu_per_hour: f64 },
+    /// Stop every harness-named VM whose job is missing or finished.
+    Sweep,
+    /// Release one VM by endpoint (for an unnamed VM the harness left behind).
+    Release { endpoint: String },
+    /// Clear the lane block after you checked the VM it names.
+    Unblock,
+    /// Run a 20-second job on a standard CPU VM through every phase (about 0.01 CU).
+    Selftest,
 }
 
 #[derive(Subcommand)]
@@ -1186,6 +1213,43 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("sent");
             }
         },
+        Cmd::Colab { cmd } => {
+            let save = |c: &colab::ColabCfg| crate::store::save_json(&colab::cfg_path(), c);
+            match cmd {
+                ColabCmd::Status => println!("{}", colab_job::status_text().await),
+                ColabCmd::On => {
+                    let mut c = colab::load_cfg();
+                    c.enabled = true;
+                    save(&c)?;
+                    println!("Colab lane on (cap {:.0} CU/month, keeps {:.0} CU for you; auto: {})", c.monthly_cap_cu, c.user_reserve_cu, c.auto.join(", "));
+                }
+                ColabCmd::Off => {
+                    let mut c = colab::load_cfg();
+                    c.enabled = false;
+                    save(&c)?;
+                    println!("Colab lane off");
+                }
+                ColabCmd::Rate { key, cu_per_hour } => {
+                    if !(0.0..=100.0).contains(&cu_per_hour) {
+                        anyhow::bail!("a rate between 0 and 100 CU/h");
+                    }
+                    let mut c = colab::load_cfg();
+                    c.rates.insert(key.clone(), cu_per_hour);
+                    save(&c)?;
+                    println!("{key}: {cu_per_hour} CU/h");
+                }
+                ColabCmd::Sweep => println!("stopped: {:?}", colab_job::sweep().await?),
+                ColabCmd::Release { endpoint } => {
+                    colab_job::release_endpoint(&endpoint).await?;
+                    println!("released {endpoint}");
+                }
+                ColabCmd::Selftest => println!("{}", colab_job::selftest().await?),
+                ColabCmd::Unblock => {
+                    let _ = std::fs::remove_file(colab_job::blocked_path());
+                    println!("Colab lane unblocked");
+                }
+            }
+        }
         Cmd::Usage { cmd } => match cmd {
             UsageCmd::Show => {
                 let cfg = usage::load_cfg()?;

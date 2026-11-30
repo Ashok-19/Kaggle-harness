@@ -150,6 +150,15 @@ pub fn is_no_slot(e: &anyhow::Error) -> bool {
     matches!(e.downcast_ref::<KError>(), Some(KError::NoSlot(_)))
 }
 
+/// Did a run die of host memory (not GPU memory)? Pure.
+pub fn is_oom(text: &str) -> bool {
+    let l = text.to_lowercase();
+    if l.contains("cuda out of memory") || l.contains("cuda error: out of memory") {
+        return false;
+    }
+    ["memoryerror", "unable to allocate", "tried to allocate more memory than is available", "oomkilled", "out of memory", "exit code 137", "killed: 9", "signal 9 (sigkill)"].iter().any(|p| l.contains(p))
+}
+
 pub fn is_capacity_err(e: &anyhow::Error) -> bool {
     matches!(e.downcast_ref::<KError>(), Some(KError::Capacity(_)))
 }

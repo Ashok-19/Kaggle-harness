@@ -98,6 +98,23 @@ pub struct Lane {
     /// may run again.
     #[serde(default)]
     pub pending_spawn: bool,
+    /// A Colab machine the idea asked for (`accel:<name>`, `mem:high`; docs/colab.md).
+    #[serde(default)]
+    pub colab_req: Option<crate::colab::Machine>,
+    /// A Colab retry after an out-of-memory Kaggle run.
+    #[serde(default)]
+    pub colab_want: Option<crate::colab::Machine>,
+    #[serde(default)]
+    pub colab_oom_retried: bool,
+    /// Colab runs of this experiment (at most one: environment failures must not burn CU).
+    #[serde(default)]
+    pub colab_runs: u32,
+    /// The open `colab_run` gate of a machine that needs the user's approval.
+    #[serde(default)]
+    pub colab_gate: Option<String>,
+    /// Colab had no high-RAM T4 last time: overflow asks for a standard T4.
+    #[serde(default)]
+    pub colab_plain_t4: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -118,7 +135,11 @@ impl Lane {
     }
     /// A GPU kernel pushed and not yet collected.
     pub fn on_gpu(&self) -> bool {
-        self.stage == Stage::Full && self.full.as_ref().map(|p| p.accel != "Cpu").unwrap_or(false)
+        self.stage == Stage::Full && self.full.as_ref().map(|p| p.accel != "Cpu" && !p.accel.starts_with("colab:")).unwrap_or(false)
+    }
+    /// A Colab job of this lane in flight.
+    pub fn on_colab(&self) -> bool {
+        self.stage == Stage::Full && self.full.as_ref().map(|p| p.accel.starts_with("colab:")).unwrap_or(false)
     }
     /// Waiting for GPU quota or pacing: holds no lane.
     pub fn gpu_waiting(&self) -> bool {
@@ -407,6 +428,7 @@ pub async fn dispatch(ws: &Ws, comp: &Comp, idea: &Idea) -> Result<String> {
         parent: parent.map(String::from),
         family_claim: idea.draft.family.clone(),
         gpu_need: gpu::need_of(&idea.draft),
+        colab_req: crate::colab::request_of(&idea.draft.refs),
         champion_at_dispatch: champ,
         dispatched: Some(now()),
         owner_pid: std::process::id(),
@@ -456,6 +478,17 @@ fn fail_lane(ws: &Ws, lane: &mut Lane, meta: &ExpMeta, mode: Mode, kr: KernelRun
 /// A kernel failed: resume the worker to debug (bounded), or end the experiment.
 fn kernel_failed(ws: &Ws, comp: &Comp, lane: &mut Lane, mode: Mode, kr: KernelRun) -> Result<()> {
     let meta = step::load_meta(ws, &lane.exp)?;
+    // Out of memory on Kaggle: one retry on a Colab high-RAM machine (docs/colab.md).
+    let was_kaggle = lane.full.as_ref().map(|p| !p.accel.starts_with("colab:")).unwrap_or(false);
+    if mode == Mode::Full && was_kaggle && !lane.colab_oom_retried && crate::colab::load_cfg().enabled && kjobs::is_oom(&format!("{}\n{}", kr.error, kr.log_tail)) {
+        let gpu = lane.full.as_ref().map(|p| p.accel != "Cpu").unwrap_or(false);
+        lane.colab_oom_retried = true;
+        lane.colab_want = Some(if gpu { crate::colab::Machine { accel: "T4".into(), high_mem: true } } else { crate::colab::Machine::cpu_hm() });
+        lane.full = None;
+        lane.wait = Some("out of memory on Kaggle: retrying on a Colab high-RAM machine".into());
+        save(ws, lane)?;
+        return Ok(());
+    }
     if lane.rerun_of().is_none() && lane.wc.debug_after_kernel(&lane.exp, mode, &kr) {
         lane.stage = Stage::Worker;
         lane.smoke = None;
@@ -471,6 +504,135 @@ fn kernel_failed(ws: &Ws, comp: &Comp, lane: &mut Lane, mode: Mode, kr: KernelRu
         return Ok(());
     }
     fail_lane(ws, lane, &meta, mode, kr)
+}
+
+pub(crate) enum ColabTry {
+    Started,
+    /// Waiting for the user's approval (a `colab_run` gate).
+    Gated,
+    NotNow(String),
+}
+
+/// Try to run the lane's full kernel on Colab (docs/colab.md): one run per experiment, never
+/// for a code competition (Colab has internet), a gate for machines outside `colab.json`
+/// `auto`, then the CU admission in `colab_job::reserve`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn try_colab(ws: &Ws, comp: &Comp, split: &kernel::Split, lane: &mut Lane, sol: &str, m: crate::colab::Machine, hours: f64, why: &str) -> Result<ColabTry> {
+    let cfg = crate::colab::load_cfg();
+    if !cfg.enabled {
+        return Ok(ColabTry::NotNow("the Colab lane is off".into()));
+    }
+    if lane.colab_runs >= 1 {
+        return Ok(ColabTry::NotNow("this experiment already had its Colab run".into()));
+    }
+    if comp.code.is_some() {
+        return Ok(ColabTry::NotNow("a code competition runs with internet off: Kaggle only".into()));
+    }
+    let hours = hours.clamp(0.25, 12.0);
+    let rate = crate::colab::rate_for(&cfg, &m.key(), &Default::default());
+    if !crate::colab::check_auto(&cfg, &m) {
+        match lane.colab_gate.clone() {
+            None => {
+                let used = crate::colab::month_used(&crate::colab::load_ledger(), now());
+                let est = crate::colab::reservation(hours, rate);
+                let id = ops::open_gate(
+                    ws,
+                    "colab_run",
+                    &format!("Run {} on Colab {} (about {hours:.1} h, up to {est:.1} CU; {used:.1} of {:.0} CU used this month)?", lane.exp, m.key(), cfg.monthly_cap_cu),
+                    json!({"exp": lane.exp, "machine": m, "hours": hours, "cu": est, "why": why}),
+                )?;
+                lane.colab_gate = Some(id.clone());
+                lane.wait = Some(format!("Colab {}: waiting for your approval ({id})", m.key()));
+                return Ok(ColabTry::Gated);
+            }
+            Some(id) => match ops::gates(ws)?.get(&id).map(|g| g.status.clone()) {
+                Some(GateStatus::Approved) => {}
+                Some(GateStatus::Open) => return Ok(ColabTry::Gated),
+                _ => {
+                    lane.colab_req = None;
+                    lane.colab_want = None;
+                    return Ok(ColabTry::NotNow(format!("you declined Colab {} ({id})", m.key())));
+                }
+            },
+        }
+    }
+    let timeout_s = (hours * 3600.0 * 1.3).min(12.0 * 3600.0) as u64;
+    let mut opts = kernel::RunOpts::for_timeout(comp, Mode::Full, timeout_s);
+    if m.is_gpu() {
+        opts.device = "cuda".into();
+    }
+    let code = kernel::assemble_experiment_with(comp, split, &lane.exp, Mode::Full, sol, &opts)?;
+    let req = crate::colab_job::StartReq {
+        slug: &ws.slug,
+        exp: &lane.exp,
+        mode: Mode::Full.as_str(),
+        machine: m.clone(),
+        code: &code,
+        timeout_s,
+        competition: Some(comp.competition.clone()),
+        datasets: vec![],
+        kernels: vec![],
+        allow: vec!["hk_holdout_preds.csv".into(), "submission.csv".into(), "hk_model/manifest.json".into()],
+    };
+    match crate::colab_job::reserve(req).await? {
+        Err(reason) => Ok(ColabTry::NotNow(reason)),
+        Ok(session) => {
+            let kref = format!("{}{session}", crate::colab_job::KREF_PREFIX);
+            step::append_pending_pub(ws, &lane.exp, Mode::Full, &kref, lane.idea_id.as_deref(), PendingStatus::Pending, None, None, Some(format!("Colab {} ({why})", m.key())))?;
+            lane.full = Some(Pushed { kref, version: None, accel: format!("colab:{}", m.key()), timeout_s, key: step::push_key(&lane.exp, Mode::Full, &code), pushed_at: now(), reserved_h: 0.0, budget_s: opts.budget_s });
+            lane.colab_runs += 1;
+            lane.wait = Some(format!("Colab {}: {why}", m.key()));
+            lane.wait_until = None;
+            println!("  {}: full kernel on Colab {} ({why})", lane.exp, m.key());
+            Ok(ColabTry::Started)
+        }
+    }
+}
+
+pub(crate) enum ColabPoll {
+    Running(String),
+    /// The job never ran (no capacity, VM reclaimed): back to the Kaggle path.
+    Retry(String),
+    Done(KernelRun),
+}
+
+/// One step of a lane's Colab job; a finished one becomes a KernelRun like a Kaggle kernel's.
+pub(crate) async fn poll_colab(ws: &Ws, exp: &str, p: &Pushed, idea_id: Option<&str>) -> Result<ColabPoll> {
+    let session = p.kref.trim_start_matches(crate::colab_job::KREF_PREFIX);
+    let job_dir = ws.jobs_dir().join(exp).join(Mode::Full.as_str());
+    let out = job_dir.join("out");
+    paths::ensure_dir(&out)?;
+    let st = match crate::colab_job::advance(session, &out).await {
+        Ok(s) => s,
+        // A CLI hiccup: try again next tick.
+        Err(e) => return Ok(ColabPoll::Running(format!("Colab: {e:#}"))),
+    };
+    match st {
+        crate::colab_job::State::Running(why) => Ok(ColabPoll::Running(format!("Colab: {why}"))),
+        crate::colab_job::State::Failed { error, retryable } => {
+            step::append_pending_pub(ws, exp, Mode::Full, &p.kref, idea_id, PendingStatus::Failed, Some(false), None, Some(store::tail(&error, 300)))?;
+            if retryable {
+                return Ok(ColabPoll::Retry(error));
+            }
+            Ok(ColabPoll::Done(KernelRun { ok: false, result: None, error: format!("Colab: {error}"), log_tail: String::new(), log_text: String::new(), kernel_ref: p.kref.clone(), out_dir: out, elapsed_s: (now() - p.pushed_at).num_seconds().max(0) as f64 }))
+        }
+        crate::colab_job::State::Done { exit, error, log, elapsed_s } => {
+            std::fs::write(job_dir.join("log.txt"), store::tail(&log, 200_000))?;
+            let result = kernel::parse_result(&log);
+            let (ok, err) = match (&result, exit, &error) {
+                (_, _, Some(e)) => (false, format!("Colab bootstrap: {e}")),
+                (Some(r), Some(0), _) if r.ok => (true, String::new()),
+                (Some(r), _, _) if !r.ok => (false, r.error.clone().unwrap_or_else(|| "score cell reported failure".into())),
+                (None, Some(0), _) => (false, "Colab job finished but printed no HK_RESULT line".into()),
+                (_, x, _) => (false, format!("Colab job exited with {x:?}")),
+            };
+            let score = result.as_ref().and_then(|r| r.holdout_score);
+            step::append_pending_pub(ws, exp, Mode::Full, &p.kref, idea_id, PendingStatus::Done, Some(ok), score, if ok { None } else { Some(store::tail(&err, 300)) })?;
+            store::append_jsonl(&ws.jobs(), &JobRecord { ts: now(), exp: Some(exp.into()), kind: "full".into(), kernel_ref: p.kref.clone(), status: if ok { "Complete".into() } else { "Error".into() }, elapsed_s: Some(elapsed_s), accel: p.accel.clone() })?;
+            println!("  {exp}: full on {} {} ({elapsed_s:.0}s){}", p.accel, if ok { "ok" } else { "FAILED" }, score.map(|s| format!(" holdout {s:.5}")).unwrap_or_default());
+            Ok(ColabPoll::Done(KernelRun { ok, result, error: err, log_tail: store::tail(&log, 8000), log_text: log, kernel_ref: p.kref.clone(), out_dir: out, elapsed_s }))
+        }
+    }
 }
 
 /// Commit a failed lane's row and requeue/close its idea. Returns the committed row.
@@ -505,7 +667,28 @@ pub fn close_idea(ws: &Ws, id: &str, row: &LedgerRow) -> Result<()> {
 }
 
 /// Move every lane forward without blocking. Returns the rows committed (failures).
+/// The Colab sweep (stop harness VMs with no live job), at most every 10 minutes per process.
+async fn colab_sweep_due() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    {
+        let mut l = LAST.lock().unwrap();
+        if l.map(|t| t.elapsed() < std::time::Duration::from_secs(600)).unwrap_or(false) {
+            return;
+        }
+        *l = Some(std::time::Instant::now());
+    }
+    if !crate::colab::load_cfg().enabled && crate::colab_job::all().iter().all(|j| !j.phase.active()) {
+        return;
+    }
+    match crate::colab_job::sweep().await {
+        Ok(v) if !v.is_empty() => println!("colab sweep stopped {v:?}"),
+        Ok(_) => {}
+        Err(e) => println!("colab sweep: {e:#}"),
+    }
+}
+
 pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>> {
+    colab_sweep_due().await;
     let mut out = vec![];
     let split = step::load_split(ws).ok();
     let mut quota: Option<gpu::Quota> = None;
@@ -597,7 +780,31 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                 return Ok(());
                             }
                             let sol = std::fs::read_to_string(kernel_solution_path(ws, &exp))?;
+                            // Colab first when the idea asked for a machine Kaggle lacks, or a
+                            // Kaggle run died of OOM (docs/colab.md).
+                            if let Some(m) = lane.colab_want.clone().or_else(|| lane.colab_req.clone()) {
+                                let hours = if m.accel == "NONE" { kernel::FULL_TIMEOUT_S as f64 / 3600.0 } else { lane.gpu_need.hours.max(1.0) };
+                                match try_colab(ws, comp, split, &mut lane, &sol, m, hours, "requested").await? {
+                                    ColabTry::Started | ColabTry::Gated => {
+                                        save(ws, &lane)?;
+                                        return Ok(());
+                                    }
+                                    ColabTry::NotNow(why) => {
+                                        // A machine only Colab has can't fall back: wait for it.
+                                        let kaggle_can = lane.colab_want.is_some() || matches!(lane.colab_req.as_ref().map(|m| m.accel.as_str()), Some("T4"));
+                                        if !kaggle_can && lane.colab_runs == 0 && !why.contains("declined") {
+                                            lane.wait = Some(format!("Colab: {why}"));
+                                            lane.wait_until = Some(now() + chrono::Duration::minutes(30));
+                                            save(ws, &lane)?;
+                                            return Ok(());
+                                        }
+                                        lane.wait = Some(format!("Colab: {why}; running on Kaggle"));
+                                    }
+                                }
+                            }
                             let (rows, cols) = data_size(ws);
+                            let gpu_hours = lane.gpu_need.hours;
+                            let overflow_m = crate::colab::Machine { accel: "T4".into(), high_mem: !lane.colab_plain_t4 };
                             let plan = gpu_plan(comp, &lane.gpu_need, &sol, rows, cols);
                             let (accel, timeout_s, reserved) = match &plan {
                                 GpuPlan::Refuse(why) => {
@@ -610,6 +817,11 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                 GpuPlan::Cpu(_) => (Accel::Cpu, kernel::FULL_TIMEOUT_S, 0.0),
                                 GpuPlan::Gpu(_) => {
                                     if all(ws)?.iter().any(|l| l.exp != exp && l.on_gpu()) {
+                                        // GPU overflow: the Kaggle GPU lane is busy, try Colab.
+                                        if let ColabTry::Started | ColabTry::Gated = try_colab(ws, comp, split, &mut lane, &sol, overflow_m.clone(), gpu_hours, "overflow: the Kaggle GPU lane is busy").await? {
+                                            save(ws, &lane)?;
+                                            return Ok(());
+                                        }
                                         lane.wait = Some("the GPU lane is busy".into());
                                         save(ws, &lane)?;
                                         return Ok(());
@@ -629,6 +841,13 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                             (Accel::T4x2, timeout_s.min(cap), reserve_h)
                                         }
                                         gpu::Admission::Wait { why, until } => {
+                                            // GPU overflow: a quota wait of more than an hour goes to Colab.
+                                            if until.map(|u| u > now() + chrono::Duration::hours(1)).unwrap_or(true) {
+                                                if let ColabTry::Started | ColabTry::Gated = try_colab(ws, comp, split, &mut lane, &sol, overflow_m.clone(), gpu_hours, &format!("overflow: {why}")).await? {
+                                                    save(ws, &lane)?;
+                                                    return Ok(());
+                                                }
+                                            }
                                             lane.wait = Some(why);
                                             lane.wait_until = until.map(|u| u.min(now() + chrono::Duration::minutes(30)));
                                             save(ws, &lane)?;
@@ -673,6 +892,38 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                 Err(e) => return Err(e),
                             }
                             save(ws, &lane)?;
+                        }
+                        Some(p) if p.accel.starts_with("colab:") => {
+                            match poll_colab(ws, &exp, &p, lane.idea_id.as_deref()).await? {
+                                ColabPoll::Running(why) => {
+                                    if lane.wait.as_deref() != Some(why.as_str()) {
+                                        lane.wait = Some(why);
+                                        save(ws, &lane)?;
+                                    }
+                                }
+                                ColabPoll::Retry(why) => {
+                                    // No capacity (or the VM was reclaimed): the run didn't happen, so it
+                                    // doesn't count; try again in 10 minutes (Kaggle meanwhile if it can).
+                                    lane.full = None;
+                                    lane.colab_runs = lane.colab_runs.saturating_sub(1);
+                                    if p.accel == "colab:T4-hm" && why.contains("no capacity") {
+                                        lane.colab_plain_t4 = true;
+                                    }
+                                    lane.wait = Some(format!("Colab: {why}"));
+                                    lane.wait_until = Some(now() + chrono::Duration::minutes(10));
+                                    save(ws, &lane)?;
+                                }
+                                ColabPoll::Done(kr) => match (kr.ok, kr.result.clone().and_then(|r| r.holdout_score.map(|h| (r, h)))) {
+                                    (true, Some((res, holdout))) => {
+                                        lane.scored = Some(ScoredRec { holdout, result: res, kernel_ref: kr.kernel_ref.clone(), log_tail: store::tail(&kr.log_tail, 8000), elapsed_s: kr.elapsed_s, finished: now() });
+                                        lane.stage = Stage::Scored;
+                                        save(ws, &lane)?;
+                                        enqueue(ws, &exp)?;
+                                        preliminary_card(ws, &lane)?;
+                                    }
+                                    _ => kernel_failed(ws, comp, &mut lane, Mode::Full, kr)?,
+                                },
+                            }
                         }
                         Some(p) => {
                             let accel = Accel::from_label(&p.accel).unwrap_or(Accel::Cpu);

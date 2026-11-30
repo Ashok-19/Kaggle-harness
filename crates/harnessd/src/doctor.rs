@@ -159,6 +159,15 @@ pub async fn run(env: &DoctorEnv) -> Vec<Check> {
             None => v.push(ck("python3.13", Lvl::Fail, "an exact-objective competition is active but no CPython 3.13 is set up (`hk py setup`)")),
         }
     }
+    // 7. Colab (optional lane): the CLI, its login and the balance.
+    let cc = crate::colab::load_cfg();
+    if cc.enabled {
+        match tokio::time::timeout(Duration::from_secs(90), crate::colab_job::usage()).await {
+            Ok(Ok(u)) => v.push(ck("colab", Lvl::Ok, format!("balance {:.1} CU (may include units you bought: the API can't tell them apart)", u.balance))),
+            Ok(Err(e)) => v.push(ck("colab", Lvl::Warn, format!("the Colab lane is on but `colab usage` failed (log in once with `colab usage` in a terminal): {}", crate::store::tail(&format!("{e:#}"), 200)))),
+            Err(_) => v.push(ck("colab", Lvl::Warn, "colab usage timed out")),
+        }
+    }
     // 7. systemd-run (worker scopes).
     match out(&env.systemd_run, &["--version"], 10).await {
         Ok((true, _)) => v.push(ck("systemd-run", Lvl::Ok, "present")),

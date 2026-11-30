@@ -252,6 +252,11 @@ fn append_pending_mode(ws: &Ws, exp: &str, mode: &str, kref: &str, idea_id: Opti
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_pending_pub(ws: &Ws, exp: &str, mode: Mode, kref: &str, idea_id: Option<&str>, status: PendingStatus, ok: Option<bool>, score: Option<f64>, note: Option<String>) -> Result<()> {
+    append_pending(ws, exp, mode, kref, idea_id, status, ok, score, note)
+}
+
 fn append_pending(ws: &Ws, exp: &str, mode: Mode, kref: &str, idea_id: Option<&str>, status: PendingStatus, ok: Option<bool>, score: Option<f64>, note: Option<String>) -> Result<()> {
     store::append_jsonl(
         &pending_path(ws),
