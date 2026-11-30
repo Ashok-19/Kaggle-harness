@@ -242,8 +242,8 @@ pub fn record(ws: &Ws, args: &Value) -> Result<std::result::Result<String, Strin
         // the claim must appear in it: claims rest on what the files say.
         let norm = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
         let file_text = std::fs::read_to_string(&evp).unwrap_or_default();
-        if quote.chars().count() < 10 || quote.chars().count() > 200 || !norm(&file_text).contains(&norm(&quote)) {
-            refused.push(format!("quote (10-200 chars) must appear verbatim in {ev}"));
+        if quote.chars().count() < 10 || quote.chars().count() > 300 || !norm(&file_text).contains(&norm(&quote)) {
+            refused.push(format!("quote (10-300 chars) must appear verbatim in {ev}"));
             continue;
         }
         let nums_in = |t: &str| -> Vec<String> { regex::Regex::new(r"\d+(?:\.\d+)?").unwrap().find_iter(t).map(|m| m.as_str().to_string()).collect() };
@@ -380,7 +380,7 @@ pub fn reader_brief(ws: &Ws, comp: &Comp) -> String {
          - dead_end: something tried that did not work, with the number if given, and its approach in `family`.\n\
          - idea: something planned or promising that was never finished.\n\
          - resource: reusable assets (the user's private Kaggle datasets or kernels, by ref), with what they hold.\n\
-         Every record: claim (prose, no code, no emails), evidence (the file path relative to the source root), quote (10-200 characters copied verbatim from that file; every number in the claim must be in it), family where it applies, numbers where there are any.\n\
+         Every record: claim (prose, no code, no emails), evidence (the file path relative to the source root), quote (10-300 characters copied verbatim from that file; every number in the claim must be in it, so quote enough), family where it applies, numbers where there are any.\n\
          Do NOT record leaderboard maps, ablation submissions or anything that decomposes the hidden leaderboard, and note that validation numbers from the old work may be leaky.\n\
          Work in small steps: read big files in parts (Read with offset and limit, about 300 lines at a time, or Grep for what you need), and call prior_record after every file or two, so nothing is lost if you stop early.\n\
          Start from state and decision logs (STATE, DECISIONS, insights, results reports, README), then skim code only to understand what an approach was. The new work will not resume from here: write what helps a fresh start, not a to-do list for continuing.",
@@ -388,7 +388,44 @@ pub fn reader_brief(ws: &Ws, comp: &Comp) -> String {
     )
 }
 
-/// Run the reader (`hk priors import`): one Opus run over the copy.
+/// The files a reading must cover (state, decisions, insights, data rules, results reports,
+/// restore notes): relative paths, largest results reports first, at most 12. Pure over the copy.
+pub fn key_files(ws: &Ws) -> Vec<String> {
+    let root = src_dir(ws);
+    let mut found: Vec<(String, u64, bool)> = vec![];
+    let mut stack = vec![root.clone()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            let core = matches!(name.as_str(), "STATE.md" | "DECISIONS.md" | "insights.jsonl" | "datasets.toml" | "RESTORE.md" | "SOURCES.md");
+            let report = name.ends_with("_results.md");
+            if core || report {
+                let rel = p.strip_prefix(&root).unwrap_or(&p).display().to_string();
+                found.push((rel, e.metadata().map(|m| m.len()).unwrap_or(0), core));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
+    found.into_iter().take(12).map(|x| x.0).collect()
+}
+
+/// Key files no record cites yet.
+pub fn uncovered(ws: &Ws) -> Vec<String> {
+    let cited: std::collections::HashSet<String> = records(ws).into_iter().map(|r| r.evidence).collect();
+    key_files(ws).into_iter().filter(|f| !cited.contains(f)).collect()
+}
+
+const ROUNDS: usize = 4;
+const ENOUGH: usize = 50;
+
+/// Run the reader (`hk prior-work import`): rounds until every key file is cited (coverage
+/// enforced in code), 50 records, 4 rounds, or the usage limit (then it says so: re-run later).
 pub async fn run_reader(ws: &Ws) -> Result<String> {
     // Before the kickoff is approved there is no comp.json yet: the kickoff's facts name it.
     let comp = match crate::ops::load_comp(ws) {
@@ -402,9 +439,33 @@ pub async fn run_reader(ws: &Ws) -> Result<String> {
     let mut m = meta(ws);
     m.approved = false;
     store::save_json(&dir(ws).join("meta.json"), &m)?;
-    let r = crate::daemon::run_prior_reader(ws, &comp, reader_brief(ws, &comp)).await?;
-    crate::ops::event(ws, "prior_work_read", json!({"records": records(ws).len(), "result": r}))?;
-    Ok(format!("{} records ({r})", records(ws).len()))
+    let mut log = vec![];
+    for round in 1..=ROUNDS {
+        let todo = uncovered(ws);
+        if round > 1 && (todo.is_empty() || records(ws).len() >= ENOUGH) {
+            break;
+        }
+        let mut brief = reader_brief(ws, &comp);
+        if round > 1 {
+            let have: Vec<String> = records(ws).iter().map(|r| format!("{} {}: {}", r.id, r.kind, r.claim.chars().take(90).collect::<String>())).collect();
+            brief.push_str(&format!(
+                "\n\nCONTINUATION (round {round}): these are already recorded; do not repeat them:\n{}\n\nRead these files next (none is cited yet), and record what they add:\n{}",
+                have.join("\n"),
+                todo.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")
+            ));
+        } else {
+            brief.push_str(&format!("\n\nKey files (each must end up cited by at least one record):\n{}", key_files(ws).iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")));
+        }
+        let (r, limited) = crate::daemon::run_prior_reader(ws, &comp, brief).await?;
+        log.push(format!("round {round}: {r}"));
+        if limited {
+            log.push("stopped by the Claude usage limit: run `hk prior-work import` again after it resets".into());
+            break;
+        }
+    }
+    let left = uncovered(ws);
+    crate::ops::event(ws, "prior_work_read", json!({"records": records(ws).len(), "rounds": log, "uncovered": left}))?;
+    Ok(format!("{} records; {}{}", records(ws).len(), log.join("; "), if left.is_empty() { String::new() } else { format!("; not yet cited: {}", left.join(", ")) }))
 }
 
 #[cfg(test)]
@@ -440,6 +501,24 @@ mod tests {
         assert!(!brief_section(&ws, "researcher", 10).contains("0.363"), "public-LB numbers go to the strategist only");
         assert_eq!(explored(&ws), vec![(String::new(), "fp mlp".to_string())]);
         assert!(rules_section(&ws).contains("NIST"));
+    }
+
+    #[test]
+    fn coverage_tracks_key_files_until_each_is_cited() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "cv".into(), root: d.path().to_path_buf() };
+        let k = src_dir(&ws).join("part0/knowledge");
+        std::fs::create_dir_all(&k).unwrap();
+        std::fs::write(k.join("STATE.md"), "state of the project with a quote here").unwrap();
+        std::fs::write(k.join("a_results.md"), "results of an arm").unwrap();
+        std::fs::write(k.join("notes.txt"), "not a key file").unwrap();
+        let keys = key_files(&ws);
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        assert!(keys[0].ends_with("STATE.md"), "core files first");
+        assert_eq!(uncovered(&ws).len(), 2);
+        store::save_json(&dir(&ws).join("meta.json"), &Meta::default()).unwrap();
+        record(&ws, &json!({"records": [{"kind": "fact", "claim": "the state file describes the project", "evidence": "part0/knowledge/STATE.md", "quote": "state of the project"}]})).unwrap().unwrap();
+        assert_eq!(uncovered(&ws), vec!["part0/knowledge/a_results.md".to_string()]);
     }
 
     #[test]

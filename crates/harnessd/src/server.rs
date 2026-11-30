@@ -285,12 +285,12 @@ fn all_defs() -> Vec<Value> {
         }),
         json!({
             "name": "prior_record",
-            "description": "Record up to 20 claims about the earlier work. Each: kind (rule|fact|dead_end|idea|resource), claim (prose, 15-400 chars, no code), evidence (file path relative to the source root), quote (10-200 chars copied verbatim from that file; every number in the claim must be in it), optional family, task, measured_on (local_cv|public_lb|rule|other), numbers, dated.",
+            "description": "Record up to 20 claims about the earlier work. Each: kind (rule|fact|dead_end|idea|resource), claim (prose, 15-400 chars, no code), evidence (file path relative to the source root), quote (10-300 chars copied verbatim from that file; every number in the claim must be in it), optional family, task, measured_on (local_cv|public_lb|rule|other), numbers, dated.",
             "inputSchema": {"type": "object", "properties": {"records": {"type": "array", "maxItems": 20, "items": {"type": "object", "properties": {
                 "kind": {"type": "string", "enum": ["rule", "fact", "dead_end", "idea", "resource"]},
                 "claim": {"type": "string", "maxLength": 400},
                 "evidence": {"type": "string"},
-                "quote": {"type": "string", "maxLength": 200},
+                "quote": {"type": "string", "maxLength": 300},
                 "family": {"type": "string"},
                 "task": {"type": "string"},
                 "measured_on": {"type": "string", "enum": ["local_cv", "public_lb", "rule", "other"]},
