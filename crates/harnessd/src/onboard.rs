@@ -809,7 +809,7 @@ pub async fn run(ws: &Ws, comp: &str, progress: &(dyn Fn(&str, &str) + Send + Sy
         for (n, t) in wanted.iter().take(6) {
             prompt.push_str(&format!("=== PAGE: {n} ===\n{}\n\n", kjobs::bound_text(t, PAGE_MAX_BYTES)));
         }
-        match crate::kickoff::ask_json(ws, "extractor", "sonnet", "low", EXTRACTOR_SYSTEM, &prompt).await {
+        match crate::kickoff::ask_json(ws, "extractor", EXTRACTOR_SYSTEM, &prompt).await {
             Ok((Some(v), u)) => {
                 f.usage.add(&u);
                 for n in apply_extraction(&mut f, &v, &pages) {

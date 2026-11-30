@@ -45,6 +45,9 @@ methods! {
     COMP_LIST = "comp.list": Read,
     COMP_GET = "comp.get": Read,
     COMP_RESCAN = "comp.rescan": Read,
+    // Roles: model, effort and turns per role (global defaults and per competition).
+    ROLES_GET = "roles.get": Read,
+    ROLES_SET = "roles.set": Write,
     COMP_PAUSE = "comp.pause": Write,
     COMP_RESUME = "comp.resume": Write,
     COMP_SETTINGS_GET = "comp.settings.get": Read,

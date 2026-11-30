@@ -140,10 +140,10 @@ fn comp_types_round_trip() {
     rt(CompDetail { summary: s, comp: json!({"slug": "titanic"}), state: json!({}), plan: Plan::default(), mission_md: "#".into(), goal_block: "G".into(), revs: Revs::default() });
     rt(PauseParams { slug: None, all: true, m: m() });
     rt(PauseResult { ok: true, paused: true, slugs: vec!["a".into()] });
-    let settings = CompSettings { target: Some("top-3".into()), daily_submission_cap: Some(5), submission_reserve: Some(1), auto_lb_probe: Some(false), public_code_policy: Some("ideas_only".into()), roles: [("strategist".to_string(), RolePatch { model: Some("opus".into()), effort: None, max_turns: Some(30) })].into(), ..Default::default() };
+    let settings = CompSettings { target: Some("top-3".into()), daily_submission_cap: Some(5), submission_reserve: Some(1), auto_lb_probe: Some(false), public_code_policy: Some("ideas_only".into()), roles: [("strategist".to_string(), RolePatch { model: Some("opus".into()), effort: None, max_turns: Some(30), ..Default::default() })].into(), ..Default::default() };
     rt(SettingsSetParams { slug: "t".into(), settings: settings.clone(), m: m() });
     let src = AllowedSource { reference: "user/ds".into(), kind: "dataset".into(), licence: "CC0".into(), note: String::new() };
-    rt(SettingsView { slug: "t".into(), settings, allowed_sources: vec![src.clone()], rev: "1".into() });
+    rt(SettingsView { slug: "t".into(), settings, allowed_sources: vec![src.clone()], rev: "1".into(), role_rows: vec![] });
     rt(AllowParams { slug: "t".into(), source: src, remove: false, m: m() });
     rt(MetaParams { slug: "t".into(), text: Some("Titanic".into()), on: Some(true), order: Some(-1), until: None, for_s: Some(3600), seq: Some(5), m: m() });
     rt(MetaView { slug: "t".into(), meta, rev: "x".into() });

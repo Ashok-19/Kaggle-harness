@@ -139,9 +139,9 @@ pub fn mission_md(c: &Comp) -> String {
         cap = c.daily_submission_cap,
         probe = if c.autonomy.auto_lb_probe { format!("ON: audited new champions are submitted without asking, up to {} a day (cap minus reserve {}{})", c.autonomy.max_probes_per_day.map(|m| m.min(c.daily_submission_cap.saturating_sub(c.autonomy.submission_reserve))).unwrap_or(c.daily_submission_cap.saturating_sub(c.autonomy.submission_reserve)), c.autonomy.submission_reserve, c.autonomy.max_probes_per_day.map(|m| format!(", probe limit {m}")).unwrap_or_default()) + &c.autonomy.reserve_opens_utc_hour.map(|h| format!("; from {h:02}:00 UTC until the daily reset the reserve opens to automatic probes")).unwrap_or_default() } else { "off: every LB probe is a submit gate".to_string() },
         deadline = c.deadline.as_deref().unwrap_or("not set"),
-        em = c.roles.experimenter.model,
-        ee = c.roles.experimenter.effort,
-        mt = c.roles.experimenter.max_turns,
+        em = crate::roles::resolve("experimenter", Some(c)).cfg.model,
+        ee = crate::roles::resolve("experimenter", Some(c)).cfg.effort,
+        mt = crate::roles::resolve("experimenter", Some(c)).cfg.max_turns,
         oos = if c.out_of_scope.is_empty() { "- none listed".to_string() } else { c.out_of_scope.iter().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n") },
     )
 }

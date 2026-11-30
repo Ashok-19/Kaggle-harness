@@ -17,6 +17,7 @@
 //!   break an older client.
 
 pub mod methods;
+pub mod models;
 pub use methods::{class_of, MethodClass, METHODS};
 
 use serde::{Deserialize, Serialize};
@@ -740,6 +741,13 @@ pub struct RolePatch {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
+    /// Clear this scope's override of the role first (a competition then follows the global
+    /// default; a global default follows the built-in one). Set fields apply after.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherit: bool,
+    /// Fast mode: always refused in this release ([`models::FAST_LOCKED`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -754,6 +762,9 @@ pub struct SettingsSetParams {
 pub struct SettingsView {
     pub slug: String,
     pub settings: CompSettings,
+    /// Every per-competition role with where each value comes from (the picker's source tags).
+    #[serde(default)]
+    pub role_rows: Vec<models::RoleRow>,
     #[serde(default)]
     pub allowed_sources: Vec<AllowedSource>,
     pub rev: String,

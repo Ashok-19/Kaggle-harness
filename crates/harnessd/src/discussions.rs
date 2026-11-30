@@ -427,15 +427,16 @@ async fn run_digester(ws: &Ws, comp: &Comp, batch: &[u64], input: &str) -> Resul
         if known.is_empty() { "(none)".to_string() } else { known.join("\n") },
         input
     );
+    let rc = crate::roles::resolve("digester", Some(comp)).cfg;
     let spec = crate::engine::WorkerSpec {
         role: "digester".into(),
-        model: "haiku".into(),
-        effort: "low".into(),
+        model: rc.model,
+        effort: rc.effort,
         system_prompt: DIGESTER_SYSTEM.into(),
         prompt,
         tools: vec![],
         mcp_tools: vec!["discussion_record".into()],
-        max_turns: 3,
+        max_turns: rc.max_turns,
         cwd: run_dir.clone(),
         writable: vec![],
         // The Claude CLI and its config live under the hidden home: the same read-only allowlist

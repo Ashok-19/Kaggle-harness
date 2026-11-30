@@ -315,18 +315,18 @@ struct RoleRun {
 async fn run_role(ws: &Ws, comp: &Comp, role: &str, exp: &str, prompt: String) -> Result<RoleRun> {
     let (cfg, system, tools, mcp_tools, readonly, cwd) = match role {
         "strategist" => (
-            comp.roles.strategist.clone(),
+            crate::roles::resolve(role, Some(comp)).cfg,
             context::STRATEGIST_SYSTEM,
             STRATEGIST_TOOLS,
             mcp_for(STRATEGIST_MCP_ROLE),
             paths::home_ro_allowlist(),
             None,
         ),
-        "strategist_fresh" => (comp.roles.strategist.clone(), context::STRATEGIST_SYSTEM, FRESH_TOOLS, mcp_for("strategist_fresh"), paths::home_ro_allowlist(), None),
+        "strategist_fresh" => (crate::roles::resolve(role, Some(comp)).cfg, context::STRATEGIST_SYSTEM, FRESH_TOOLS, mcp_for("strategist_fresh"), paths::home_ro_allowlist(), None),
         // Adapter author (adapter.rs): no built-in tools; writes only through adapter_write.
-        "adapter_author" => (comp.roles.strategist.clone(), ADAPTER_SYSTEM, FRESH_TOOLS, mcp_for("adapter_author"), paths::home_ro_allowlist(), None),
+        "adapter_author" => (crate::roles::resolve(role, Some(comp)).cfg, ADAPTER_SYSTEM, FRESH_TOOLS, mcp_for("adapter_author"), paths::home_ro_allowlist(), None),
         "auditor" => (
-            comp.roles.auditor.clone(),
+            crate::roles::resolve(role, Some(comp)).cfg,
             context::AUDITOR_SYSTEM,
             AUDITOR_TOOLS,
             mcp_for("auditor"),

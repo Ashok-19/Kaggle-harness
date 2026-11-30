@@ -358,6 +358,8 @@ impl Api {
             }
             m::COMP_SETTINGS_GET => sync!(p::Slug, config::settings_get),
             m::COMP_SETTINGS_SET => with!(p::SettingsSetParams, config::settings_set),
+            m::ROLES_GET => sync!(hk_proto::models::RolesGetParams, config::roles_get),
+            m::ROLES_SET => with!(hk_proto::models::RolesSetParams, config::roles_set),
             m::COMP_ALLOW => with!(p::AllowParams, config::allow),
             m::COMP_RENAME | m::COMP_PIN | m::COMP_ORDER | m::COMP_ARCHIVE | m::COMP_MUTE | m::COMP_SNOOZE | m::COMP_NOTES_SET | m::COMP_SEEN => {
                 let pp: p::MetaParams = parse(params)?;

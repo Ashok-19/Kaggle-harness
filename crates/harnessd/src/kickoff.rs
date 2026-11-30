@@ -368,7 +368,7 @@ async fn stub_socket(socket: PathBuf) -> Result<tokio::task::JoinHandle<()>> {
 /// One `claude -p` with no tools and no MCP tools inside the worker jail; the reply's JSON
 /// object (the result's `structured_output` if present, else strict JSON-in-text). A reply
 /// without JSON gets one retry; then None.
-pub async fn ask_json(ws: &Ws, role: &str, model: &str, effort: &str, system: &str, prompt: &str) -> Result<(Option<Value>, Usage)> {
+pub async fn ask_json(ws: &Ws, role: &str, system: &str, prompt: &str) -> Result<(Option<Value>, Usage)> {
     #[cfg(test)]
     {
         let r = MOCK.with(|m| m.borrow_mut().as_mut().map(|f| f(role, prompt)));
@@ -383,8 +383,10 @@ pub async fn ask_json(ws: &Ws, role: &str, model: &str, effort: &str, system: &s
     }
     let mut total = Usage::default();
     let mut p = prompt.to_string();
+    // Kickoff runs before the competition exists: global defaults only (roles.rs).
+    let rc = crate::roles::resolve(crate::roles::kickoff_role(role), None).cfg;
     for attempt in 0..2 {
-        let o = run_no_tool(ws, role, model, effort, system, &p).await?;
+        let o = run_no_tool(ws, role, &rc.model, &rc.effort, system, &p).await?;
         total.add(&o.usage);
         if let Some(v) = structured_output(&o.transcript).or_else(|| extract_json(&o.result_text)) {
             return Ok((Some(v), total));
@@ -681,7 +683,7 @@ fn brief(st: &KState, facts: &Facts, mode: &str, extra: &str) -> String {
 /// survives the filters or a stop condition holds.
 async fn interview_round(ws: &Ws, st: &mut KState, facts: &Facts) -> Result<()> {
     let b = brief(st, facts, "round", "");
-    let (v, u) = ask_json(ws, "interviewer", "opus", "medium", INTERVIEWER_SYSTEM, &b).await?;
+    let (v, u) = ask_json(ws, "interviewer", INTERVIEWER_SYSTEM, &b).await?;
     st.usage.entry(format!("interviewer_r{}", st.round + 1)).or_default().add(&u);
     st.round += 1;
     let v = v.unwrap_or_else(|| {
@@ -1153,7 +1155,7 @@ async fn make_draft(ws: &Ws, st: &mut KState, facts: &Facts) -> Result<Draft> {
     let mut v = Value::Null;
     let mut plan_errors = vec![];
     for attempt in 0..2 {
-        let (r, u) = ask_json(ws, "interviewer", "opus", "medium", INTERVIEWER_SYSTEM, &b).await?;
+        let (r, u) = ask_json(ws, "interviewer", INTERVIEWER_SYSTEM, &b).await?;
         st.usage.entry("draft".into()).or_default().add(&u);
         v = r.unwrap_or(Value::Null);
         let plan: Plan = v.get("plan").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or_default();
@@ -2174,7 +2176,7 @@ async fn class_for(ws: &Ws, text: &str, params: &Value) -> Result<(DirClass, Val
         "MODE: draft (classification only). Competition `{}`, metric {}. Classify this ONE user direction; reply with {{\"directions\": [{{\"n\": 1, \"class\": ..., \"terms\"|\"compile\": ...}}]}} only.\n\nUSER DIRECTIONS (numbered, verbatim):\n1. \"{}\"",
         comp.competition, comp.metric, text
     );
-    let (v, _) = ask_json(ws, "classifier", "sonnet", "low", INTERVIEWER_SYSTEM, &prompt).await?;
+    let (v, _) = ask_json(ws, "classifier", INTERVIEWER_SYSTEM, &prompt).await?;
     let d = v.as_ref().and_then(|v| v.pointer("/directions/0")).cloned().unwrap_or(Value::Null);
     let class = d.get("class").and_then(|x| x.as_str()).and_then(DirClass::parse).unwrap_or(DirClass::Preference);
     let compiled = match class {

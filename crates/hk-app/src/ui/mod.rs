@@ -13,6 +13,7 @@ pub mod ledger_view;
 pub mod objective_view;
 pub mod overview;
 pub mod records;
+pub mod role_picker;
 pub mod table;
 
 use crate::app::{App, Msg};

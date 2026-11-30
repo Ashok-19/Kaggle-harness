@@ -542,35 +542,8 @@ fn settings_tab<'a>(app: &'a App, slug: &str) -> El<'a> {
     col = col.push(form_row(tk, "out_of_scope", "Comma separated", changed("out_of_scope"), input("out_of_scope", "e.g. external data, pseudo-labels")));
     col = col.push(hairline(tk));
     col = col.push(label(tk, "Roles"));
-    let h = |s: &'static str, w: Length| label(tk, s).width(w);
-    col = col.push(row![h("Role", Length::FillPortion(3)), h("Model", Length::FillPortion(4)), h("Effort", Length::FillPortion(4)), h("Max turns", Length::FillPortion(3))].spacing(8));
-    for role in cs::ROLES {
-        let mk = |f: &str| -> &'static str {
-            match (role, f) {
-                ("experimenter", "model") => "experimenter.model",
-                ("experimenter", "effort") => "experimenter.effort",
-                ("experimenter", _) => "experimenter.max_turns",
-                ("strategist", "model") => "strategist.model",
-                ("strategist", "effort") => "strategist.effort",
-                ("strategist", _) => "strategist.max_turns",
-                (_, "model") => "auditor.model",
-                (_, "effort") => "auditor.effort",
-                _ => "auditor.max_turns",
-            }
-        };
-        let any = changed(mk("model")) || changed(mk("effort")) || changed(mk("max_turns"));
-        let name = txt(tk, crate::fmt::cap(role)).size(tk.size).color(if any { tk.text } else { tk.text2 });
-        col = col.push(
-            row![
-                container(name).width(Length::FillPortion(3)),
-                container(pick(mk("model"), cs::MODELS.iter().map(|x| x.to_string()).collect())).width(Length::FillPortion(4)),
-                container(pick(mk("effort"), cs::EFFORTS.iter().map(|x| x.to_string()).collect())).width(Length::FillPortion(4)),
-                container(numf(mk("max_turns"), "60")).width(Length::FillPortion(3)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        );
-    }
+    col = col.push(small(tk, "Model, effort and turns per role for this competition. Unset roles follow Settings › Models."));
+    col = col.push(super::role_picker::roles_list(app, slug, &sv.role_rows, st, edits, can));
     let n = edits.keys().filter(|k| changed(k)).count();
     let mut foot = row![].spacing(8).align_y(Alignment::Center);
     foot = foot.push(if can { small(tk, if n == 0 { "No changes".to_string() } else { plural(n, "change", "changes") }) } else { small(tk, format!("Changes are off: {}.", app.ro_reason())) });

@@ -220,6 +220,29 @@ fn extra(app: &App) -> Option<El<'_>> {
             col = col.push(small(tk, "The unit is never enabled: nothing starts at login or boot."));
             Some(col.into())
         }
+        "Models" => {
+            use crate::data::{Got, Key, RMsg};
+            let can = app.vm.can_write();
+            let mut col = column![
+                section(tk, "Role defaults"),
+                small(tk, "Model, effort and turns each role runs with, for every competition that doesn't set its own (a competition's Settings tab). Kept by the service in roles.json; raising a model, effort or turns asks to confirm."),
+            ]
+            .spacing(10);
+            match app.r.got.get(&Key::Roles) {
+                Some(Got::Roles(v)) => {
+                    let s = crate::compset::settings_of_roles(&v.roles);
+                    col = col.push(super::role_picker::roles_list(app, "", &v.roles, &s, &app.r.roles_edit, can));
+                    let n = app.r.roles_edit.iter().filter(|(k, val)| val.trim() != crate::compset::current(&s, k).trim()).count();
+                    let msg = |m: RMsg| Some(Msg::R(m));
+                    col = col.push(row![if can { small(tk, if n == 0 { "No changes".to_string() } else { plural(n, "change", "changes") }) } else { small(tk, format!("Changes are off: {}.", app.ro_reason())) }, spacer(), secondary_btn(tk, "Reset", if n > 0 { msg(RMsg::RolesReset) } else { None }), primary_btn(tk, "Save", if can && n > 0 { msg(RMsg::RolesSave) } else { None })].spacing(8).align_y(Alignment::Center));
+                }
+                _ => col = col.push(small(tk, match app.r.err.get(&Key::Roles) {
+                    Some(e) => format!("The role defaults could not be read: {e}"),
+                    None => "Reading the role defaults…".to_string(),
+                })),
+            }
+            Some(col.into())
+        }
         "Setup" => Some(column![small(tk, "Checks for Claude, Kaggle, gh, bwrap and Python 3.13; Slack; GitHub per competition."), primary_btn(tk, "Open the setup wizard", Some(Msg::Nav(crate::app::Route::Setup)))].spacing(10).into()),
         "Appearance" => Some(column![row![link(tk, "Open the themes folder", Some(Msg::OpenPath(crate::paths::themes_dir()))), home_path(tk, &crate::paths::themes_dir(), 44)].spacing(10).align_y(Alignment::Center), small(tk, "themes/<theme>.toml may override any colour token.")].spacing(4).into()),
         _ => None,

@@ -69,39 +69,38 @@ pub struct AdapterCfg {
     pub decomposable: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A role's settings in force (`roles::resolve`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct RoleCfg {
     pub model: String,
     pub effort: String,
     pub max_turns: u32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Roles {
-    pub experimenter: RoleCfg,
-    #[serde(default = "default_strategist")]
-    pub strategist: RoleCfg,
-    #[serde(default = "default_auditor")]
-    pub auditor: RoleCfg,
+/// One scope's override of a role (a competition's `roles`, or `<hk_home>/roles.json`): unset
+/// fields follow the next scope (docs/app-visual.md §4.3).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RoleOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
 }
 
-fn default_strategist() -> RoleCfg {
-    RoleCfg { model: "opus".into(), effort: "high".into(), max_turns: 40 }
-}
-
-fn default_auditor() -> RoleCfg {
-    RoleCfg { model: "sonnet".into(), effort: "medium".into(), max_turns: 25 }
-}
-
-impl Default for Roles {
-    fn default() -> Self {
-        Roles {
-            experimenter: RoleCfg { model: "sonnet".into(), effort: "medium".into(), max_turns: 40 },
-            strategist: default_strategist(),
-            auditor: default_auditor(),
-        }
+impl RoleOverride {
+    pub fn is_empty(&self) -> bool {
+        self == &RoleOverride::default()
     }
 }
+
+/// A competition's role overrides, by role name. comp.json files from before 0.1.18 hold
+/// `{"experimenter": {"model", "effort", "max_turns"}, ...}`: the same shape, so they load as
+/// full overrides and run exactly as before. Read it only through `roles::resolve`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(transparent)]
+pub struct Roles(pub std::collections::BTreeMap<String, RoleOverride>);
 
 /// Machine-readable objective contract. `mission.md` is its human-readable twin.
 #[derive(Clone, Debug, Serialize, Deserialize)]

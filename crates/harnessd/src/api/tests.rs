@@ -286,6 +286,64 @@ async fn plan_apply_and_undo_restores_the_plan() {
     assert_eq!(code(&t, "plan.veto", json!({"slug": "pl"})).await, p::codes::NOT_FOUND);
 }
 
+// ---------- roles: model, effort, turns (docs/app-visual.md §4) ----------
+
+#[tokio::test]
+async fn roles_are_checked_against_the_catalogue() {
+    use hk_proto::models::RolesView;
+    let t = setup(&["ro"]);
+    let s: p::SettingsView = serde_json::from_value(ok(&t, "comp.settings.get", json!({"slug": "ro"})).await).unwrap();
+    // Every per-competition role is shown, resolved, with where each value comes from.
+    for r in ["experimenter", "experimenter_escalation", "strategist", "strategist_fresh", "auditor", "adapter_author", "researcher", "researcher_light", "digester"] {
+        assert!(s.settings.roles.contains_key(r), "{r} missing");
+        assert!(s.role_rows.iter().any(|x| x.role == r), "{r} row missing");
+    }
+    assert!(!s.settings.roles.contains_key("interviewer"), "global-only roles are not per competition");
+    let set = |roles: Value| json!({"slug": "ro", "settings": {"roles": roles}, "confirm": true});
+    let bad = |e: (i64, String)| e;
+    let err = |v: Value| {
+        let t = &t;
+        async move {
+            let e = call(t, "comp.settings.set", v).await.unwrap_err();
+            bad((e.code, e.msg))
+        }
+    };
+    // Unknown models (no substring matches), unsupported efforts, out-of-range turns, fast mode.
+    assert!(err(set(json!({"experimenter": {"model": "opus-ish"}}))).await.1.contains("unknown model"));
+    assert!(err(set(json!({"experimenter": {"model": "claude-opus-4-6", "effort": "xhigh"}}))).await.1.contains("doesn't take effort xhigh"));
+    assert!(err(set(json!({"auditor": {"max_turns": 0}}))).await.1.contains("1–500"));
+    assert!(err(set(json!({"auditor": {"max_turns": 900}}))).await.1.contains("1–500"), "refused, not clamped");
+    assert!(err(set(json!({"digester": {"max_turns": 9}}))).await.1.contains("fixed"));
+    assert!(err(set(json!({"strategist": {"fast": true}}))).await.1.contains("zero extra spend"));
+    assert!(err(set(json!({"interviewer": {"model": "haiku"}}))).await.1.contains("global"));
+    // A good change is stored as an override and shown as such.
+    let v: p::SettingsView = serde_json::from_value(ok(&t, "comp.settings.set", set(json!({"auditor": {"model": "claude-haiku-4-5", "effort": "low"}}))).await).unwrap();
+    let a = v.role_rows.iter().find(|x| x.role == "auditor").unwrap();
+    assert_eq!((a.model.as_str(), a.source["model"].as_str()), ("claude-haiku-4-5", "comp"));
+    assert!(v.role_rows.iter().all(|x| !x.fast), "fast mode is locked");
+    // Raising a tier asks; the tier comes from the catalogue, exactly.
+    assert_eq!(code(&t, "comp.settings.set", json!({"slug": "ro", "settings": {"roles": {"auditor": {"model": "claude-fable-5-2"}}}})).await, p::codes::NEEDS_CONFIRMATION);
+    // inherit drops the override.
+    let v: RolesView = serde_json::from_value(ok(&t, "roles.set", json!({"slug": "ro", "roles": {"auditor": {"inherit": true}}, "confirm": true})).await).unwrap();
+    assert_eq!(v.roles.iter().find(|x| x.role == "auditor").unwrap().source["model"], "builtin");
+    // Global defaults: every role, global-only ones included, kept in the service's home.
+    let g: RolesView = serde_json::from_value(ok(&t, "roles.get", json!({})).await).unwrap();
+    assert!(g.roles.iter().any(|x| x.role == "interviewer" && x.global_only));
+    assert_eq!(g.fast_locked, hk_proto::models::FAST_LOCKED);
+    assert_eq!(code(&t, "roles.set", json!({"roles": {"interviewer": {"model": "claude-fable-5-2"}}, "expect_rev": g.rev})).await, p::codes::NEEDS_CONFIRMATION);
+    ok(&t, "roles.set", json!({"roles": {"strategist": {"model": "sonnet"}}, "expect_rev": g.rev})).await;
+    assert!(t.home.join("roles.json").exists());
+    // A competition without its own strategist override follows the global default.
+    let s: p::SettingsView = serde_json::from_value(ok(&t, "comp.settings.get", json!({"slug": "ro"})).await).unwrap();
+    let st = s.role_rows.iter().find(|x| x.role == "strategist").unwrap();
+    let fresh = s.role_rows.iter().find(|x| x.role == "strategist_fresh").unwrap();
+    if !crate::ops::load_comp(&ws(&t, "ro")).unwrap().roles.0.contains_key("strategist") {
+        assert_eq!((st.model.as_str(), st.source["model"].as_str()), ("sonnet", "global"));
+        assert_eq!(fresh.source["model"], "inherited:strategist:global");
+    }
+    assert_eq!(code(&t, "roles.set", json!({"roles": {"strategist": {"model": "sonnet"}}, "expect_rev": "stale"})).await, p::codes::STALE_REV);
+}
+
 // ---------- expect_rev and confirmation tiers ----------
 
 #[tokio::test]
