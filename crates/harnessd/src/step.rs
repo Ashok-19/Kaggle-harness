@@ -247,6 +247,11 @@ fn mode_str(mode: Mode) -> &'static str {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_pending_mode_pub(ws: &Ws, exp: &str, mode: &str, kref: &str, idea_id: Option<&str>, status: PendingStatus, ok: Option<bool>, note: Option<String>) -> Result<()> {
+    append_pending_mode(ws, exp, mode, kref, idea_id, status, ok, note)
+}
+
 fn append_pending_mode(ws: &Ws, exp: &str, mode: &str, kref: &str, idea_id: Option<&str>, status: PendingStatus, ok: Option<bool>, note: Option<String>) -> Result<()> {
     store::append_jsonl(&pending_path(ws), &PendingRec { ts: now(), exp: exp.into(), mode: mode.into(), kernel_ref: kref.into(), idea_id: idea_id.map(String::from), status, ok, score: None, note, accel: None, timeout_s: None })
 }
@@ -1459,7 +1464,7 @@ pub(crate) async fn reconcile_with(ws: &Ws, kg: &Kaggle) -> Result<Vec<Reconcile
         }
     }
     for p in &open {
-        if matches!(p.mode.as_str(), "build" | "verify" | "ingest" | "reverify" | "audit" | "package" | "wheels") {
+        if matches!(p.mode.as_str(), "build" | "verify" | "ingest" | "reverify" | "audit" | "analysis" | "package" | "wheels") {
             continue;
         }
         // Lane experiments (the daemon's parallel lanes) recover through their own state.

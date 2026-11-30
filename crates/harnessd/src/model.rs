@@ -919,6 +919,9 @@ pub struct ObjMeta {
     pub worker_ctx: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_failed: Option<serde_json::Value>,
+    /// Pivots after a refutation or a block in this experiment (persistence, docs/persistence.md).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pivots: u32,
     /// Audit salts split across shard kernels, per task (docs/speed-2.md).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub audits: std::collections::BTreeMap<String, AuditRun>,

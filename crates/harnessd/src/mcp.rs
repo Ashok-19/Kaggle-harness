@@ -249,7 +249,7 @@ mod tests {
     #[tokio::test]
     async fn tools_list_ping_unknown_notification() {
         let r = handle_message(&sock(), "experimenter", &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await.unwrap();
-        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 6, "goal, plan, ledger, card, kaggle_analyze, submit");
         let r = handle_message(&sock(), "x", &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await.unwrap();
         assert!(r["result"]["tools"].as_array().unwrap().is_empty());
         let r = handle_message(&sock(), "experimenter", &json!({"jsonrpc":"2.0","id":3,"method":"ping"})).await.unwrap();

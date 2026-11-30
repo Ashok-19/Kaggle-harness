@@ -154,6 +154,10 @@ fn run_lint(path: &Path, mode: &str) -> LintReport {
     if !path.is_file() {
         return fail(format!("{} does not exist", path.display()));
     }
+    // Never read through a symlink (the harness runs outside the sandbox).
+    if std::fs::symlink_metadata(path).map(|m| !m.file_type().is_file()).unwrap_or(true) {
+        return fail(format!("{} is not a regular file (symlinks are refused)", path.display()));
+    }
     // A budgeted helper job (local is light: 1 core, 30 s, 512 MB).
     let t0 = std::time::Instant::now();
     let out = crate::limits::job_command(crate::limits::JobClass::Ast, "python3", &["-I".into(), "-B".into(), "-c".into(), LINT_PY.into(), path.to_string_lossy().into(), mode.into()])

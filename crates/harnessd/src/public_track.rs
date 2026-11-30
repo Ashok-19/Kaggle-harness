@@ -37,7 +37,7 @@ pub const BELOW_BAND: f64 = 0.005;
 pub const DEFER_NOTIFY: u32 = 6;
 /// Ingest kernels in flight at once (each verifies a batch staged: duplicates once, the
 /// smoke/full gate, then the 8 audit salts only for the best candidate per task).
-pub const MAX_INGESTS: usize = 2;
+pub const MAX_INGESTS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +81,9 @@ pub struct TrackRow {
     pub attempts: u32,
     #[serde(default)]
     pub note: Option<String>,
+    /// The task this row is about (one ingest kernel per task); None = every task (older rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
 }
 
 pub fn path(ws: &Ws) -> std::path::PathBuf {
@@ -89,6 +92,14 @@ pub fn path(ws: &Ws) -> std::path::PathBuf {
 
 pub fn key(kref: &str, version: Option<&str>) -> String {
     format!("{kref}@{}", version.unwrap_or(""))
+}
+
+/// The key of a per-task row ("ref@version#task"); without a task, the plain key. Pure.
+pub fn key_t(kref: &str, version: Option<&str>, task: Option<&str>) -> String {
+    match task {
+        Some(t) => format!("{}#{t}", key(kref, version)),
+        None => key(kref, version),
+    }
 }
 
 pub fn record(ws: &Ws, row: &TrackRow) -> Result<()> {
@@ -104,7 +115,7 @@ pub fn latest(ws: &Ws) -> Result<BTreeMap<String, TrackRow>> {
 pub fn latest_of(rows: Vec<TrackRow>) -> BTreeMap<String, TrackRow> {
     let mut m = BTreeMap::new();
     for r in rows {
-        m.insert(key(&r.kref, r.version.as_deref()), r);
+        m.insert(key_t(&r.kref, r.version.as_deref(), r.task.as_deref()), r);
     }
     m
 }
@@ -191,7 +202,7 @@ fn s(v: &Value, k: &str) -> String {
 /// - a ref with 2 no-gain versions needs a claim above its best earlier one;
 /// - tier 0 (beats ours by more than `min_rel_gain`) first, then tier 1, each by claim, then
 ///   newest; one per author; at most `max`.
-pub fn select(rows: &[Value], track: &BTreeMap<String, TrackRow>, ours: f64, dir: Direction, min_rel_gain: f64, now: DateTime<Utc>, max: usize) -> Vec<Cand> {
+pub fn select(rows: &[Value], track: &BTreeMap<String, TrackRow>, ours: f64, dir: Direction, min_rel_gain: f64, now: DateTime<Utc>, max: usize, task: Option<&str>) -> Vec<Cand> {
     let better = |a: f64, b: f64| match dir {
         Direction::Max => a > b,
         Direction::Min => a < b,
@@ -220,7 +231,8 @@ pub fn select(rows: &[Value], track: &BTreeMap<String, TrackRow>, ours: f64, dir
             continue;
         };
         let version = Some(s(r, "lastRunTime")).filter(|v| !v.is_empty());
-        let prev = track.get(&key(&kref, version.as_deref()));
+        // A row for this task, else an older all-task row (which covers every task).
+        let prev = track.get(&key_t(&kref, version.as_deref(), task)).or_else(|| track.get(&key(&kref, version.as_deref())));
         let attempts = match prev {
             Some(p) if p.outcome.terminal() || p.outcome == Outcome::Pending => continue,
             Some(p) if p.attempts >= MAX_ATTEMPTS || now - p.ts < CDuration::minutes(RETRY_GAP_MIN) => continue,
@@ -228,7 +240,7 @@ pub fn select(rows: &[Value], track: &BTreeMap<String, TrackRow>, ours: f64, dir
             None => 0,
         };
         // Repeated empty claims: two no-gain versions need a higher claim than any before.
-        let olds: Vec<&TrackRow> = track.values().filter(|t| t.kref == kref && t.outcome == Outcome::NoGain).collect();
+        let olds: Vec<&TrackRow> = track.values().filter(|t| t.kref == kref && t.outcome == Outcome::NoGain && (t.task.is_none() || t.task.as_deref() == task)).collect();
         if olds.len() >= 2 {
             let best_old = olds.iter().filter_map(|t| t.claim).fold(None, |a: Option<f64>, c| Some(a.map_or(c, |a| if better(c, a) { c } else { a })));
             if best_old.map(|b| !better(claim, b)).unwrap_or(false) {
@@ -306,38 +318,51 @@ pub async fn pass(ws: &Ws, comp: &Comp, kg: &crate::kjobs::Kaggle) -> Result<()>
         .reduce(|a, b| if (comp.direction == Direction::Max && b.0 > a.0) || (comp.direction == Direction::Min && b.0 < a.0) { b } else { a });
     st.public_best = best.clone();
     let track = latest(ws)?;
-    let cands = select(&rows, &track, ours, comp.direction, o.min_rel_gain, now, MAX_BATCH);
+    // One ingest kernel per task (all candidate notebooks for that task): the quick tasks bank
+    // while a slow one still verifies, and the tasks run side by side.
+    let per_task: Vec<(String, Vec<Cand>)> = o.tasks.iter().map(|t| (t.clone(), select(&rows, &track, ours, comp.direction, o.min_rel_gain, now, MAX_BATCH, Some(t)))).filter(|(_, c)| !c.is_empty()).collect();
+    let n_cands: usize = per_task.iter().map(|(_, c)| c.len()).sum();
     let mut ev = json!({"best_claim": best.as_ref().map(|b| b.0), "best_ref": best.as_ref().map(|b| b.1.clone()), "ours": ours,
-        "candidates": cands.iter().map(|c| json!({"ref": c.kref, "claim": c.claim, "tier": c.tier, "attempt": c.attempts + 1})).collect::<Vec<_>>()});
+        "candidates": per_task.iter().map(|(t, c)| json!({"task": t, "refs": c.iter().map(|c| json!({"ref": c.kref, "claim": c.claim, "tier": c.tier, "attempt": c.attempts + 1})).collect::<Vec<_>>()})).collect::<Vec<_>>()});
     let mut deferred: Option<String> = None;
-    let mut pushed: Option<String> = None;
+    let mut pushed: Vec<String> = vec![];
+    let mut refused: Vec<String> = vec![];
     if crate::provenance::ideas_only(comp) {
         ev["skipped"] = json!("ideas-only policy: public artifacts are never ingested");
-    } else if !cands.is_empty() {
-        let pend = crate::step::pending_latest(ws)?;
-        let ingests = pend.iter().filter(|p| p.mode == "ingest" && p.status == crate::model::PendingStatus::Pending).count();
-        let ours = pend.iter().filter(|p| p.mode == "verify" && p.status == crate::model::PendingStatus::Pending).count();
-        let (_, cpu_used) = kg.gov().in_use();
-        let free = kg.gov().effective_cap(crate::sessions::Kind::Cpu, now).saturating_sub(cpu_used);
-        deferred = gate(ingests, ours, o.verify_lanes.max(1) as usize, free);
-        if deferred.is_none() {
-            let rep = crate::objective::ingest_candidates(ws, comp, kg, &cands).await?;
+    } else {
+        for (task, cands) in &per_task {
+            let pend = crate::step::pending_latest(ws)?;
+            let ingests = pend.iter().filter(|p| p.mode == "ingest" && p.status == crate::model::PendingStatus::Pending).count();
+            let ours = pend.iter().filter(|p| p.mode == "verify" && p.status == crate::model::PendingStatus::Pending).count();
+            let (_, cpu_used) = kg.gov().in_use();
+            let free = kg.gov().effective_cap(crate::sessions::Kind::Cpu, now).saturating_sub(cpu_used);
+            if let Some(why) = gate(ingests, ours, o.verify_lanes.max(1) as usize, free) {
+                deferred = Some(why);
+                break;
+            }
+            let rep = crate::objective::ingest_candidates(ws, comp, kg, cands, Some(task)).await?;
+            refused.extend(rep.refused);
             match rep.kaggle_verify {
-                Some(k) => pushed = Some(k),
-                None if rep.notes.iter().any(|n| n.starts_with("deferred")) => deferred = Some("no free Kaggle CPU session".into()),
+                Some(k) => pushed.push(k),
+                None if rep.notes.iter().any(|n| n.starts_with("deferred")) => {
+                    deferred = Some("no free Kaggle CPU session".into());
+                    break;
+                }
                 None => {}
             }
-            ev["refused"] = json!(rep.refused);
         }
+        ev["refused"] = json!(refused);
     }
+    let cands_len = n_cands;
     ev["pushed"] = json!(pushed);
+    let pushed: Option<String> = (!pushed.is_empty()).then(|| pushed.join(", "));
     ev["deferred"] = json!(deferred);
     crate::ops::event(ws, "public_frontier", ev)?;
     match &deferred {
         Some(why) => {
             st.public_defers += 1;
             st.public_next = Some(now + CDuration::minutes(DEFER_RETRY_MIN));
-            println!("public tracker: deferred ({why}); {} candidate(s)", cands.len());
+            println!("public tracker: deferred ({why}); {cands_len} candidate(s)");
             if st.public_defers == DEFER_NOTIFY {
                 crate::ops::notify(&format!("hk {}: public frontier ingest keeps waiting", ws.slug), &format!("{} pass(es) in a row deferred: {why}", st.public_defers));
             }
@@ -346,7 +371,7 @@ pub async fn pass(ws: &Ws, comp: &Comp, kg: &crate::kjobs::Kaggle) -> Result<()>
             st.public_defers = 0;
             st.public_next = Some(now + CDuration::hours(PUBLIC_TRACK_HOURS));
             if let Some(k) = &pushed {
-                println!("public tracker: {} source(s) in {k}", cands.len());
+                println!("public tracker: {cands_len} candidate(s) in {k}");
             }
         }
     }
@@ -377,7 +402,7 @@ mod tests {
     }
 
     fn tr(r: &str, ver: &str, outcome: Outcome, attempts: u32, ts: DateTime<Utc>, claim: f64) -> TrackRow {
-        TrackRow { ts, kref: r.into(), version: Some(ver.into()), claim: Some(claim), label: None, kernel: None, outcome, attempts, note: None }
+        TrackRow { ts, kref: r.into(), version: Some(ver.into()), claim: Some(claim), label: None, kernel: None, outcome, attempts, note: None, task: None }
     }
 
     #[test]
@@ -401,29 +426,29 @@ mod tests {
             tr("g/fail", "v1", Outcome::Failed, 1, now - CDuration::minutes(90), 33.34),
             tr("h/max", "v1", Outcome::Failed, 3, now - CDuration::hours(5), 33.36),
         ]);
-        let c = select(&rows, &track, 33.29013, Direction::Max, 0.0001, now, 6);
+        let c = select(&rows, &track, 33.29013, Direction::Max, 0.0001, now, 6, None);
         let refs: Vec<&str> = c.iter().map(|c| c.kref.as_str()).collect();
         assert_eq!(refs, ["g/fail", "a/x", "b/y", "c/w"]);
         assert_eq!(c[0].attempts, 1);
         assert_eq!(c[3].tier, 1);
-        assert_eq!(select(&rows, &track, 33.29013, Direction::Max, 0.0001, now, 2).len(), 2);
+        assert_eq!(select(&rows, &track, 33.29013, Direction::Max, 0.0001, now, 2, None).len(), 2);
         // A new version of a settled ref is a new candidate.
         let rows2 = vec![row("e/done", "e", "33.40", "v2")];
-        assert_eq!(select(&rows2, &track, 33.29013, Direction::Max, 0.0001, now, 6).len(), 1);
+        assert_eq!(select(&rows2, &track, 33.29013, Direction::Max, 0.0001, now, 6, None).len(), 1);
     }
 
     #[test]
     fn repeated_empty_claims_need_a_higher_claim() {
         let now = Utc::now();
         let track = latest_of(vec![tr("t/r", "v1", Outcome::NoGain, 1, now, 33.5), tr("t/r", "v2", Outcome::NoGain, 1, now, 33.6)]);
-        assert!(select(&[row("t/r", "t", "33.55", "v3")], &track, 33.29, Direction::Max, 0.0001, now, 6).is_empty());
-        assert_eq!(select(&[row("t/r", "t", "33.70", "v3")], &track, 33.29, Direction::Max, 0.0001, now, 6).len(), 1);
+        assert!(select(&[row("t/r", "t", "33.55", "v3")], &track, 33.29, Direction::Max, 0.0001, now, 6, None).is_empty());
+        assert_eq!(select(&[row("t/r", "t", "33.70", "v3")], &track, 33.29, Direction::Max, 0.0001, now, 6, None).len(), 1);
     }
 
     #[test]
     fn gate_leaves_our_verifies_a_lane() {
-        assert!(gate(2, 0, 2, 4).unwrap().contains("in flight"));
-        assert_eq!(gate(1, 0, 2, 2), None, "a second ingest beside the first");
+        assert!(gate(3, 0, 2, 4).unwrap().contains("in flight"));
+        assert_eq!(gate(2, 0, 2, 2), None, "a third ingest (one per task) beside two");
         assert!(gate(0, 0, 2, 1).unwrap().contains("one stays"), "the last free session stays ours");
         assert!(gate(0, 2, 2, 3).unwrap().contains("verify lanes are full"));
         assert_eq!(gate(0, 1, 2, 2), None);

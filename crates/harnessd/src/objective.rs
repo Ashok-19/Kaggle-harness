@@ -2241,7 +2241,7 @@ async fn entry_for(ws: &Ws, kg: &Kaggle, kref: &str, row: Option<&Value>) -> Res
 
 /// Ingest the tracker's candidates (public_track.rs) without waiting for a Kaggle session: the
 /// report's notes say "deferred" when none was free.
-pub async fn ingest_candidates(ws: &Ws, comp: &Comp, kg: &Kaggle, cands: &[crate::public_track::Cand]) -> Result<IngestReport> {
+pub async fn ingest_candidates(ws: &Ws, comp: &Comp, kg: &Kaggle, cands: &[crate::public_track::Cand], task: Option<&str>) -> Result<IngestReport> {
     let o = cfg(comp)?;
     if crate::provenance::ideas_only(comp) {
         bail!("public artifacts are ingested only under the EnsembleAllowed policy");
@@ -2253,11 +2253,15 @@ pub async fn ingest_candidates(ws: &Ws, comp: &Comp, kg: &Kaggle, cands: &[crate
             Err(err) => {
                 let note = format!("pull failed: {err:#}");
                 println!("public tracker: {}: {note}", c.kref);
-                crate::public_track::record(ws, &crate::public_track::TrackRow { ts: now(), kref: c.kref.clone(), version: c.version.clone(), claim: Some(c.claim), label: None, kernel: None, outcome: crate::public_track::Outcome::Failed, attempts: c.attempts + 1, note: Some(store::tail(&note, 300)) })?;
+                crate::public_track::record(ws, &crate::public_track::TrackRow { ts: now(), kref: c.kref.clone(), version: c.version.clone(), claim: Some(c.claim), label: None, kernel: None, outcome: crate::public_track::Outcome::Failed, attempts: c.attempts + 1, note: Some(store::tail(&note, 300)), task: task.map(String::from) })?;
             }
         }
     }
-    ingest_entries(ws, comp, kg, &chosen, &o.tasks, true).await
+    let tasks: Vec<String> = match task {
+        Some(t) => vec![t.to_string()],
+        None => o.tasks.clone(),
+    };
+    ingest_entries(ws, comp, kg, &chosen, &tasks, true).await
 }
 
 /// Snapshot each entry, push one ingest kernel for them, and record a tracker row per source.
@@ -2268,7 +2272,9 @@ async fn ingest_entries(ws: &Ws, comp: &Comp, kg: &Kaggle, chosen: &[(crate::cor
     let mut snaps = vec![];
     let mut rows = vec![];
     for (e, claim, attempts) in chosen {
-        let row = TrackRow { ts: now(), kref: e.kref.clone(), version: e.last_run.clone(), claim: *claim, label: None, kernel: None, outcome: Outcome::Pending, attempts: attempts + 1, note: None };
+        // One task per kernel: its rows are that task's (all tasks: an all-task row).
+        let row_task = (tasks.len() == 1).then(|| tasks[0].clone());
+        let row = TrackRow { ts: now(), kref: e.kref.clone(), version: e.last_run.clone(), claim: *claim, label: None, kernel: None, outcome: Outcome::Pending, attempts: attempts + 1, note: None, task: row_task };
         match snapshot_public(ws, e) {
             Ok(s) => {
                 rows.push(TrackRow { label: Some(s.label.clone()), ..row });
@@ -2334,7 +2340,10 @@ pub async fn push_ingest_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, snaps: &[Publ
     guard_verify_cfg(&mut cfgv, comp, &refs);
     let code = crate::kernel::assemble_verify(&ev, &cfgv)?;
     // Named by the versions: a new version of the same notebooks is a new job.
-    let versions: Vec<String> = snaps.iter().map(|s| format!("{}@{}", s.kref, s.version.as_deref().unwrap_or(""))).collect();
+    // Named by the versions and the tasks: a new version, or another task's kernel for the same
+    // notebooks, is a new job.
+    let mut versions: Vec<String> = snaps.iter().map(|s| format!("{}@{}", s.kref, s.version.as_deref().unwrap_or(""))).collect();
+    versions.push(format!("tasks={}", tasks.join("+")));
     let what = format!("ing-{}", &store::sha256_hex(versions.join(",").as_bytes())[..8]);
     let spec = harness_spec(ws, comp, kg, &what, code, refs.clone(), vec![], &refs)?;
     let job = ws.jobs_dir().join("_ingest").join(&what);
@@ -2453,10 +2462,12 @@ async fn collect_ingest_done(ws: &Ws, comp: &Comp, kg: &Kaggle, job_name: &str, 
     let labels: Vec<String> = snaps.iter().map(|s| s.label.clone()).collect();
     let outcomes = source_outcomes(&labels, &pubman, &doc.results, &applied.promoted);
     let track = crate::public_track::latest(ws)?;
+    let ktasks: Vec<String> = serde_json::from_value(info["tasks"].clone()).unwrap_or_default();
+    let row_task = (ktasks.len() == 1).then(|| ktasks[0].clone());
     for s in &snaps {
         let Some((outcome, note)) = outcomes.get(&s.label) else { continue };
-        let prev = track.get(&crate::public_track::key(&s.kref, s.version.as_deref())).cloned();
-        let row = crate::public_track::TrackRow { ts: now(), kref: s.kref.clone(), version: s.version.clone(), claim: prev.as_ref().and_then(|p| p.claim), label: Some(s.label.clone()), kernel: Some(kref.to_string()), outcome: *outcome, attempts: prev.as_ref().map(|p| p.attempts).unwrap_or(1), note: Some(note.clone()) };
+        let prev = track.get(&crate::public_track::key_t(&s.kref, s.version.as_deref(), row_task.as_deref())).cloned();
+        let row = crate::public_track::TrackRow { ts: now(), kref: s.kref.clone(), version: s.version.clone(), claim: prev.as_ref().and_then(|p| p.claim), label: Some(s.label.clone()), kernel: Some(kref.to_string()), outcome: *outcome, attempts: prev.as_ref().map(|p| p.attempts).unwrap_or(1), note: Some(note.clone()), task: row_task.clone() };
         crate::public_track::record(ws, &row)?;
     }
     ops::event(ws, "ingest_done", json!({"kernel_ref": kref, "promoted": applied.promoted.iter().map(|p| json!({"task": p.0, "sha": short(&p.1)})).collect::<Vec<_>>(),
@@ -2474,6 +2485,42 @@ pub fn recent_yield(rows: &[LedgerTaskRow], task: &str, n: usize) -> (f64, usize
     let last: Vec<&&LedgerTaskRow> = mine.iter().rev().take(n).collect();
     let gain = last.iter().filter(|r| r.promoted).filter_map(|r| r.log_gain).filter(|g| *g > 0.0).sum();
     (gain, last.len())
+}
+
+/// A row's family: its idea family, else the task prefix and first words of the idea. Pure.
+pub fn family_of(r: &LedgerRow) -> String {
+    if let Some(f) = r.family.as_ref().filter(|f| !f.trim().is_empty()) {
+        return f.trim().to_string();
+    }
+    let (task, rest) = r.idea.split_once(':').unwrap_or(("?", r.idea.as_str()));
+    let words: Vec<String> = rest.split_whitespace().take(2).map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).filter(|w| !w.is_empty()).collect();
+    format!("{}: {}", task.trim(), words.join(" "))
+}
+
+/// Per family: runs, no gain, refuted, blocked, promoted (most runs first). Pure.
+pub fn family_table(rows: &[LedgerRow], refutations: &BTreeMap<String, u32>, max: usize) -> String {
+    let mut m: BTreeMap<String, [u32; 5]> = BTreeMap::new();
+    for r in rows {
+        let e = m.entry(family_of(r)).or_default();
+        e[0] += 1;
+        let f = r.failure.as_deref().unwrap_or("");
+        e[2] += refutations.get(&r.exp).copied().unwrap_or(0);
+        if r.champion {
+            e[4] += 1;
+        } else if f.starts_with("refuted:") {
+            // Counted through its tombstone(s) above.
+        } else if f.starts_with("blocked:") {
+            e[3] += 1;
+        } else if r.status == ExpStatus::Scored {
+            e[1] += 1;
+        }
+    }
+    let mut v: Vec<(String, [u32; 5])> = m.into_iter().collect();
+    v.sort_by(|a, b| b.1[0].cmp(&a.1[0]).then(a.0.cmp(&b.0)));
+    if v.is_empty() {
+        return "    (none yet)".into();
+    }
+    v.into_iter().take(max).map(|(f, c)| format!("    {f}: {} runs, {} no gain, {} refuted, {} blocked, {} promoted", c[0], c[1], c[2], c[3], c[4])).collect::<Vec<_>>().join("\n")
 }
 
 /// The exact_objective goal block: overall (computed on read), per-task headroom and recent yield,
@@ -2511,6 +2558,7 @@ pub fn goal_block(ws: &Ws, comp: &Comp) -> Result<String> {
          - Promotion: every hidden audit salt ({na}) passes at full shots and the worst-salt cost beats the champion by > {mg:.0e} relative (and by more than the salt spread). You only ever see the score salt.\n\
          - LB: {lb}; frontier top-3 {t3}\n\
          - {public}\n\
+         - Families tried (code-kept; a family full of no-gain and refuted runs needs a new mechanism, not another variant):\n{families}\n\
          - {drift}Phase: {phase}",
         target = comp.target,
         c = comp.competition,
@@ -2521,6 +2569,17 @@ pub fn goal_block(ws: &Ws, comp: &Comp) -> Result<String> {
         t3 = hs.frontier.top3_lb.map(|v| format!("{v:.5}")).unwrap_or("unknown".into()),
         drift = st.drift.as_ref().map(|d| format!("DATA CHANGED ({}): the bank is being re-verified; probes blocked. ", d.reason)).unwrap_or_default(),
         phase = hs.phase,
+        families = {
+            // Refutations per experiment from worker tombstones (a refutation followed by a
+            // pivot still counts for the family).
+            let mut refs: BTreeMap<String, u32> = BTreeMap::new();
+            for t in crate::ideas::tombstones_all(ws).unwrap_or_default().into_iter().filter(|t| t.source == "worker") {
+                if let Some(e) = t.evidence.first() {
+                    *refs.entry(e.clone()).or_default() += 1;
+                }
+            }
+            family_table(&store::read_jsonl::<LedgerRow>(&ws.ledger()).unwrap_or_default(), &refs, 8)
+        },
         public = crate::public_track::frontier_line(st.public_best.as_ref(), score, comp.direction)
             .map(|l| format!("{l}. The harness ingests and verifies public notebooks that may beat us on its own; their circuits become champions only through our hidden salts."))
             .unwrap_or_else(|| "Public frontier: not read yet".into()),

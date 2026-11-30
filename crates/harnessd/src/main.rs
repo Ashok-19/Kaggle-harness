@@ -1,6 +1,8 @@
 //! `hk`: the Kaggle harness CLI (M1 thin slice). See docs/m1-thin-slice.md.
 
 mod accept;
+mod analyze;
+mod toolib;
 mod adaptive;
 mod pressure;
 mod logfile;

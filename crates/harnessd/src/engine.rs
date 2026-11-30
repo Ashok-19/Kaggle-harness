@@ -454,7 +454,14 @@ pub fn build_command(spec: &WorkerSpec, session_id: &str) -> (String, Vec<String
         a.extend(["--setenv".into(), "HK_PY".into(), ps(&p.python)]);
         // `import hk` from anywhere in work/ (hk.py lives in work/_sample; 14 worker transcripts
         // hit ModuleNotFoundError running checks from work/ and fell back to copying the champion).
-        a.extend(["--setenv".into(), "PYTHONPATH".into(), ps(&spec.cwd.join("_sample"))]);
+        // ... and the shared library (`from lib import <name>`, work/lib).
+        // (only the folder holding `lib`, not work/: a stray work/json.py must not shadow stdlib).
+        let shared = spec.cwd.parent().map(|p| p.join("shared")).filter(|p| p.exists());
+        let pp = match shared {
+            Some(sh) => format!("{}:{}", ps(&spec.cwd.join("_sample")), ps(&sh)),
+            None => ps(&spec.cwd.join("_sample")),
+        };
+        a.extend(["--setenv".into(), "PYTHONPATH".into(), pp]);
     }
     if !gpu_on {
         a.extend(["--setenv".into(), "CUDA_VISIBLE_DEVICES".into(), "".into()]);

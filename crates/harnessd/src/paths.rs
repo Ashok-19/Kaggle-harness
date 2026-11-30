@@ -182,6 +182,8 @@ impl Ws {
     pub fn split_dir(&self) -> PathBuf { self.root.join("split") }
     /// The only worker-visible directory.
     pub fn work_dir(&self) -> PathBuf { self.root.join("work") }
+    /// Harness-owned files workers may read (read-only bind): the shared tooling library.
+    pub fn shared_dir(&self) -> PathBuf { self.root.join("shared") }
     pub fn exp_dir(&self, exp: &str) -> PathBuf { self.work_dir().join(exp) }
     /// Labelled sample of non-holdout rows for local tests (worker-visible).
     pub fn sample_dir(&self) -> PathBuf { self.work_dir().join("_sample") }
@@ -246,4 +248,26 @@ pub fn pid_alive_since(pid: u32, start: Option<u64>) -> bool {
         (Some(_), None) => true,
         (Some(now), Some(then)) => now == then,
     }
+}
+
+/// A worker-written file the harness is about to read (it runs outside the sandbox and would
+/// follow symlinks): the experiment folder must be a real directory, the file a regular file
+/// (neither a symlink), and its resolved path inside that folder. Returns the resolved path.
+/// Without this a symlink to the secrets store would hand hidden salts to a kernel or a reply.
+pub fn worker_file(ws: &Ws, exp: &str, path: &std::path::Path) -> anyhow::Result<PathBuf> {
+    let exp_dir = ws.exp_dir(exp);
+    let dm = std::fs::symlink_metadata(&exp_dir).map_err(|e| anyhow::anyhow!("{exp}/: {e}"))?;
+    if !dm.file_type().is_dir() {
+        anyhow::bail!("{exp}/ is not a plain folder");
+    }
+    let fm = std::fs::symlink_metadata(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    if !fm.file_type().is_file() {
+        anyhow::bail!("{} is not a regular file (symlinks are refused)", path.display());
+    }
+    let real = std::fs::canonicalize(path)?;
+    let root = std::fs::canonicalize(&exp_dir)?;
+    if !real.starts_with(&root) || !real.starts_with(std::fs::canonicalize(ws.work_dir())?) {
+        anyhow::bail!("{} resolves outside {exp}/", path.display());
+    }
+    Ok(real)
 }

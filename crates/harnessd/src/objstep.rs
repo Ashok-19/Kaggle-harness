@@ -104,7 +104,7 @@ pub async fn install_sample(ws: &Ws, comp: &Comp, task: &str) -> Result<std::col
 
 /// What an objective worker may read but never change: the data mirror and the champion views.
 pub fn objective_readonly(ws: &Ws) -> Vec<std::path::PathBuf> {
-    [obj::data_dir(ws), obj::champion_view_dir(ws)].into_iter().filter(|p| p.exists()).collect()
+    [obj::data_dir(ws), obj::champion_view_dir(ws), ws.shared_dir()].into_iter().filter(|p| p.exists()).collect()
 }
 
 /// The CHAMPION block of the brief (from `champion_access`, like the views and the build).
@@ -156,7 +156,12 @@ pub fn objective_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, task: &str, 
          only read the data, try small pieces, and smoke-check; a long local run is killed and wastes the round.\n\
          Check it locally: `$HK_PY _sample/run_local.py {exp}/solution.py --task {task} --mode smoke --workers 1`\n\
          ($HK_PY is CPython 3.13 with numpy/scipy; kickmix needs 3.13). The local data has no reference dqi.kmb.\n\
-         Then call `experiment_submit` with notes (what you built, local costs, observations). Stop after an accepted submit.\n\
+         Step 1 first: measure the number your idea depends on (locally if light; with `kaggle_analyze` on Kaggle when it needs\n\
+         the champion's bytes or heavy compute). Then call `experiment_submit` with `evidence` (that number and how) and outcome\n\
+         candidate (solution.py changes the circuits), refuted (measured: it cannot work; give `claim`) or blocked (what you lack).\n\
+         A copy of the champion is not a candidate. After a refutation the harness asks you to pivot: keep going until it stops you.\n\
+         Code worth reusing (a parser, a census, a simulator): pass it in `share` so later workers start from it.\n\
+         {lib}\n\
          The harness runs your build in a Kaggle kernel (no evaluator there), verifies the artifacts itself (smoke, then\n\
          full shots, then hidden audit salts for improvers) and promotes per task. A failure resumes you with the error.\n\n\
          {limits}\n\n{champion}\n\n{parent_s}\n\n\
@@ -167,6 +172,7 @@ pub fn objective_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, task: &str, 
         oos = if comp.out_of_scope.is_empty() { "none listed".to_string() } else { comp.out_of_scope.join("; ") },
         plan = crate::context::plan_text(ws)?,
         goal = obj::goal_block(ws, comp)?,
+        lib = crate::toolib::index_text(&crate::toolib::load(ws), crate::toolib::BRIEF_ENTRIES),
         layout = o.layout.get(task).map(|l| l.join(", ")).unwrap_or_default(),
         mc = o.max_candidates,
         budget = o.build_budget_s,
@@ -228,6 +234,12 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: Strin
         let round = meta.debug_rounds;
         let mut spec = step::worker_spec(ws, comp, &exp, prompt.clone(), socket, round)?;
         spec.resume = meta.obj.as_ref().and_then(|o| o.session.clone());
+        // Step-1 measurements on Kaggle (docs/persistence.md); analyses wait in short calls, so
+        // an hour per round is enough (it runs off the tick).
+        if !spec.mcp_tools.iter().any(|t| t == "kaggle_analyze") {
+            spec.mcp_tools.push("kaggle_analyze".into());
+        }
+        spec.timeout = std::time::Duration::from_secs(60 * 60);
         // The data mirror and the champion views are visible read-only (local checks);
         // nothing else of the workspace is.
         spec.readonly.extend(objective_readonly(ws));
@@ -302,7 +314,50 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: Strin
             }
             return Ok(WorkerEnd::Failed(step::base_row_pub(meta, ExpStatus::WorkerFailed, Some(format!("worker ended ({}) without an accepted submit: {}", wo.subtype, store::tail(&wo.result_text, 500))))));
         };
-        meta.notes = notes;
+        // A measured refutation or a block: no build. The refutation becomes a dead end the
+        // strategist must respect; then the worker is pushed to pivot in the same (warm) session
+        // instead of stopping (docs/persistence.md), a bounded number of times.
+        let oc = ctx.outcome.lock().unwrap().take();
+        let kind = oc.as_ref().and_then(|v| v["outcome"].as_str().map(String::from)).unwrap_or_else(|| "candidate".into());
+        if kind != "candidate" {
+            let oc = oc.unwrap_or_default();
+            let evidence = oc["evidence"].as_str().unwrap_or("").to_string();
+            let claim = oc["claim"].as_str().unwrap_or("").to_string();
+            let what = if kind == "refuted" {
+                // Scoped to the task, with a short reason so a re-proposal of the same claim
+                // matches it (the measured evidence goes into the evidence list).
+                let task = meta.obj.as_ref().map(|o| o.task.clone()).unwrap_or_default();
+                let t = crate::ideas::add_tombstone(ws, &format!("{task}: {claim}"), &format!("measured in {exp}"), vec![exp.clone(), store::tail(&evidence, 600)], "worker")?;
+                ops::event(ws, "worker_refuted", json!({"exp": exp, "tombstone": t.id, "claim": claim}))?;
+                format!("Recorded as a dead end ({}): {}.", t.id, store::tail(&claim, 200))
+            } else {
+                ops::event(ws, "worker_blocked", json!({"exp": exp, "evidence": store::tail(&evidence, 600)}))?;
+                format!("Noted as blocked: {}. If what you lack is the champion's bytes or heavy compute, run it on Kaggle with `kaggle_analyze` (the champion is attached there): that is not a block.", store::tail(&evidence, 300))
+            };
+            let pivots = meta.obj.as_ref().map(|o| o.pivots).unwrap_or(0);
+            if pivots < MAX_PIVOTS && can_resume && crate::usage::claude_wait().is_some() {
+                // The usage governor says wait: not the idea's fault; it is requeued, not closed.
+                step::save_meta_pub(ws, meta)?;
+                anyhow::bail!("{exp}: stopped by the Claude usage limit before a pivot; the idea is requeued");
+            }
+            if pivots < MAX_PIVOTS && can_resume {
+                if let Some(o) = meta.obj.as_mut() {
+                    o.pivots += 1;
+                }
+                step::save_meta_pub(ws, meta)?;
+                prompt = pivot_message(&what, pivots + 1);
+                continue;
+            }
+            let head = |t: &str, n: usize| t.chars().take(n).collect::<String>();
+            meta.notes = format!("{notes}\n{kind}: {}", head(if claim.is_empty() { &evidence } else { &claim }, 600));
+            step::save_meta_pub(ws, meta)?;
+            return Ok(WorkerEnd::Failed(step::base_row_pub(meta, ExpStatus::WorkerFailed, Some(format!("{kind}: {}", head(&format!("{claim} | {evidence}"), 500))))));
+        }
+        if let Some(ev) = oc.as_ref().and_then(|v| v["evidence"].as_str()) {
+            meta.notes = format!("{notes}\nStep 1: {}", store::tail(ev, 800));
+        } else {
+            meta.notes = notes;
+        }
         crate::stages::record(ws, &exp, "lint", "started", "", "objective");
         let lr = lint::lint_objective(&ws.exp_dir(&exp).join("solution.py"));
         crate::stages::record(ws, &exp, "lint", if lr.ok { "done" } else { "failed" }, &lr.problems.join("; "), "objective");
@@ -317,6 +372,22 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: Strin
         step::save_meta_pub(ws, meta)?;
         return Ok(WorkerEnd::Submitted);
     }
+}
+
+/// Errors that end a worker round through no fault of the idea (requeue it, no ledger row).
+pub fn is_requeue_error(e: &anyhow::Error) -> bool {
+    let t = format!("{e:#}");
+    t.contains("supervisor is stopping") || t.contains("usage limit") || t.contains(": paused: ")
+}
+
+/// Pivots after a refutation or a block, per experiment (each resumes the warm session).
+pub const MAX_PIVOTS: u32 = 3;
+
+/// The push after a refutation or a block: keep going on the nearest untried variant. Pure.
+pub fn pivot_message(what: &str, k: u32) -> String {
+    format!(
+        "{what} Your session continues (pivot {k} of {MAX_PIVOTS}): pivot now to the nearest variant of this idea that your evidence does not kill, or to the next cheapest lever on this task. Measure its Step-1 number first (`kaggle_analyze` runs anything that needs the champion's bytes or more than a light local check), then call experiment_submit again with outcome candidate, refuted or blocked."
+    )
 }
 
 /// Why a stored session must not be resumed (None = resume it, or there is none). Pure.
@@ -368,7 +439,9 @@ async fn push_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, wait:
     let o = obj::cfg(comp)?;
     let exp = meta.exp.clone();
     let task = meta.obj.as_ref().context("no objective meta")?.task.clone();
-    let solution = std::fs::read_to_string(ws.exp_dir(&exp).join("solution.py"))?;
+    let solution = std::fs::read_to_string(paths::worker_file(ws, &exp, &ws.exp_dir(&exp).join("solution.py"))?)?;
+    // Shared library modules it imports travel inside the script (sha-checked).
+    let solution = crate::toolib::bundle(ws, &solution)?;
     // Agent code: the only source is the task champion's (the workspace's private champion
     // carrier dataset, our own build kernel, or its original public notebook), resolved by
     // `champion_access` and checked by `check_build_sources`; the cell finds the bytes by sha
@@ -908,8 +981,16 @@ async fn run_worker_round(ws: &Ws, comp: &Comp, exp: &str) -> Result<()> {
     let failed = match worker_phase(ws, comp, &mut meta, prompt).await {
         Ok(WorkerEnd::Submitted) => None,
         Ok(WorkerEnd::Failed(row)) => Some(row),
-        // The service is stopping: leave the stage "worker" (the restart path requeues it).
-        Err(e) if format!("{e:#}").contains("supervisor is stopping") => return Err(e),
+        // The usage limit, a memory preemption or a shutdown: not the idea's fault. It is
+        // requeued without a ledger row (stage "requeue"; the next drive settles it).
+        Err(e) if is_requeue_error(&e) => {
+            let mut meta = step::load_meta(ws, exp).unwrap_or(meta);
+            if let Some(o) = meta.obj.as_mut() {
+                o.worker_ctx = Some(json!({"kind": "requeue", "why": store::tail(&format!("{e:#}"), 300)}));
+            }
+            mark_stage(ws, &mut meta, "requeue")?;
+            return Err(e);
+        }
         Err(e) => Some(step::base_row_pub(&meta, ExpStatus::WorkerFailed, Some(format!("harness error in the worker phase: {e:#}")))),
     };
     let mut meta = step::load_meta(ws, exp).unwrap_or(meta);
@@ -1006,7 +1087,7 @@ pub fn in_flight(ws: &Ws) -> Result<Vec<ExpMeta>> {
             continue;
         }
         if let Ok(m) = step::load_meta(ws, &name) {
-            if m.obj.as_ref().map(|o| matches!(o.stage.as_str(), "worker_pending" | "worker" | "worker_done" | "build" | "push_build" | "verify")).unwrap_or(false) && !step::ledger_has(ws, &m.exp)? {
+            if m.obj.as_ref().map(|o| matches!(o.stage.as_str(), "worker_pending" | "worker" | "worker_done" | "requeue" | "build" | "push_build" | "verify")).unwrap_or(false) && !step::ledger_has(ws, &m.exp)? {
                 v.push(m);
             }
         }
@@ -1041,6 +1122,19 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                 // the tick goes on (docs/speed-2.md B).
                 mark_stage(ws, &mut meta, "worker")?;
                 spawn_worker_round(ws, comp, exp, lock.take().context("lock taken twice")?);
+                return Ok(None);
+            }
+            "requeue" => {
+                // The round ended through no fault of the idea: requeue it, no ledger row.
+                let why = ob.worker_ctx.as_ref().and_then(|c| c["why"].as_str().map(String::from)).unwrap_or_default();
+                if let Some(id) = &meta.idea_id {
+                    let live = crate::ideas::get(ws, id)?.map(|i| i.status == IdeaStatus::Running && i.exp.as_deref() == Some(exp)).unwrap_or(false);
+                    if live {
+                        crate::ideas::set_status(ws, id, IdeaStatus::Queued, None, Some(&format!("requeued: {exp}: {}", store::tail(&why, 200))))?;
+                    }
+                }
+                ops::event(ws, "worker_requeued", json!({"exp": exp, "why": why}))?;
+                mark_stage(ws, &mut meta, "abandoned")?;
                 return Ok(None);
             }
             "worker" => {
@@ -1264,7 +1358,7 @@ async fn no_change(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, msg: &
     ops::event(ws, "build_no_change", json!({"exp": meta.exp, "known": meta.obj.as_ref().map(|o| o.known.iter().map(|c| obj::short(&c.sha256).to_string()).collect::<Vec<_>>()), "debug_round": can}))?;
     if can {
         meta.debug_rounds += 1;
-        let prompt = format!("The build kernel for `{}` finished, but {msg}", meta.exp);
+        let prompt = format!("The build kernel for `{}` finished, but {msg}\nA copy of the champion is not a result. Implement the idea's change and submit it as a candidate, or submit outcome refuted (with the measured evidence and the claim it falsifies) or blocked (with what you lack).", meta.exp);
         if !block {
             queue_worker(ws, meta, prompt, json!({"kind": "no_change", "msg": msg}))?;
             return Ok(None);
@@ -1491,8 +1585,14 @@ fn derived_attribution(ws: &Ws, base: Option<&Value>) -> Option<Value> {
     Some(json!({"derived_from": chain, "champion_sha": rec.sha256, "champion": rec.source.label()}))
 }
 
-fn commit(ws: &Ws, comp: &Comp, row: LedgerRow, meta: &ExpMeta, trow: Option<LedgerTaskRow>) -> Result<Committed> {
+fn commit(ws: &Ws, comp: &Comp, mut row: LedgerRow, meta: &ExpMeta, trow: Option<LedgerTaskRow>) -> Result<Committed> {
     let _ = comp;
+    // The idea's family (the family table groups by it; objective rows had none).
+    if row.family.is_none() {
+        if let Some(id) = &meta.idea_id {
+            row.family = crate::ideas::get(ws, id).ok().flatten().and_then(|i| i.draft.family.clone());
+        }
+    }
     let trow = trow.unwrap_or_else(|| LedgerTaskRow {
         exp: row.exp.clone(),
         ts: now(),
@@ -1533,6 +1633,24 @@ pub async fn advance_all(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Commit
                 println!("re-verify {task}: {e:#}");
                 ops::event(ws, "reverify_error", json!({"task": task, "error": format!("{e:#}")}))?;
             }
+        }
+    }
+    // Worker analyses (kaggle_analyze): settle finished or vanished ones even if the worker
+    // never asked again, so their Kaggle sessions are released.
+    for p in step::pending_latest(ws)?.into_iter().filter(|p| p.mode == "analysis" && p.status == PendingStatus::Pending) {
+        let overdue = now() - p.ts > chrono::Duration::from_std(crate::analyze::KERNEL_TIMEOUT).unwrap_or_default() + chrono::Duration::hours(1);
+        let settle = |status: PendingStatus, note: &str| step::append_pending_mode_pub(ws, &p.exp, "analysis", &p.kernel_ref, None, status, Some(status == PendingStatus::Done), Some(note.into()));
+        match kg.status(&p.kernel_ref).await {
+            Ok(s) if s.is_terminal() => settle(PendingStatus::Done, "finished")?,
+            Ok(KStatus::Unknown(_)) => {
+                kg.gov().release(&p.kernel_ref);
+                settle(PendingStatus::Failed, "not found")?;
+            }
+            _ if overdue => {
+                kg.gov().release(&p.kernel_ref);
+                settle(PendingStatus::Failed, "past its timeout + 1 h")?;
+            }
+            _ => {}
         }
     }
     // Audit shard rows whose experiment is no longer in flight: nothing will collect them.
@@ -1647,24 +1765,28 @@ esac
         // Ours is 1.0 (no champions): claims 1.40–1.50 beat it; 0.50 is out of band.
         crate::public_track::pass(&ws, &comp, &kg).await.unwrap();
         let pushes = std::fs::read_to_string(d.path().join("fx/pushes")).unwrap();
-        assert_eq!(pushes.lines().count(), 1, "one ingest kernel: {pushes}");
-        let slug = pushes.lines().next().unwrap();
-        assert!(slug.starts_with("hk-gq-ing-"), "{slug}");
-        let meta: Value = store::load_json(&d.path().join(format!("fx/meta-{slug}.json"))).unwrap();
-        assert_eq!(meta["is_private"], json!(true));
-        let ks = meta["kernel_sources"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect::<Vec<_>>();
-        assert!(ks.contains(&"p/best".to_string()) && ks.contains(&"q/next".to_string()) && !ks.iter().any(|k| k.starts_with("gpl/") || k == "r/low"), "{ks:?}");
-        let job = std::fs::read_dir(ws.jobs_dir().join("_ingest")).unwrap().next().unwrap().unwrap().path();
-        assert!(!job.join("build/main.py").exists(), "the salted script is not kept");
+        assert_eq!(pushes.lines().count(), 3, "one ingest kernel per task (a, b, c): {pushes}");
+        for slug in pushes.lines() {
+            assert!(slug.starts_with("hk-gq-ing-"), "{slug}");
+            let meta: Value = store::load_json(&d.path().join(format!("fx/meta-{slug}.json"))).unwrap();
+            assert_eq!(meta["is_private"], json!(true));
+            let ks = meta["kernel_sources"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect::<Vec<_>>();
+            assert!(ks.contains(&"p/best".to_string()) && ks.contains(&"q/next".to_string()) && !ks.iter().any(|k| k.starts_with("gpl/") || k == "r/low"), "{ks:?}");
+        }
+        for job in std::fs::read_dir(ws.jobs_dir().join("_ingest")).unwrap() {
+            assert!(!job.unwrap().path().join("build/main.py").exists(), "the salted script is not kept");
+        }
         let t = latest(&ws).unwrap();
-        let best = t.get(&crate::public_track::key("p/best", Some("2026-11-30 03:14:00"))).unwrap();
+        let kt = |r: &str, v: &str, task: &str| crate::public_track::key_t(r, Some(v), Some(task));
+        let best = t.get(&kt("p/best", "2026-11-30 03:14:00", "a")).unwrap();
         assert_eq!((best.outcome, best.attempts, best.claim), (Outcome::Pending, 1, Some(1.5)));
-        assert_eq!(t.get(&crate::public_track::key("gpl/nb", Some("2026-11-30 01:00:00"))).unwrap().outcome, Outcome::Refused);
+        assert!(t.get(&kt("p/best", "2026-11-30 03:14:00", "c")).is_some(), "a row per task");
+        assert_eq!(t.get(&kt("gpl/nb", "2026-11-30 01:00:00", "a")).unwrap().outcome, Outcome::Refused);
         assert!(!t.keys().any(|k| k.starts_with("r/low") || k.starts_with("s/eda")));
         let st = obj::load_state(&ws).unwrap();
         assert_eq!(st.public_best, Some((1.5, "p/best".to_string())));
         assert!(obj::goal_block(&ws, &comp).unwrap().contains("Public best claim 1.5 (p/best) vs ours 1.00000"));
-        // A second ingest may run beside the first; a third waits.
+        // Three ingests in flight: the next pass waits.
         let force = |ws: &Ws| {
             let mut st = obj::load_state(ws).unwrap();
             st.public_next = None;
@@ -1673,11 +1795,7 @@ esac
         force(&ws);
         std::fs::write(d.path().join("fx/list.json"), json!([{"ref": "t/new", "author": "t", "title": "1.30", "lastRunTime": "2026-11-30 04:00:00"}]).to_string()).unwrap();
         crate::public_track::pass(&ws, &comp, &kg).await.unwrap();
-        assert_eq!(std::fs::read_to_string(d.path().join("fx/pushes")).unwrap().lines().count(), 2, "a second ingest");
-        force(&ws);
-        std::fs::write(d.path().join("fx/list.json"), json!([{"ref": "u2/new", "author": "u2", "title": "1.31", "lastRunTime": "2026-11-30 05:00:00"}]).to_string()).unwrap();
-        crate::public_track::pass(&ws, &comp, &kg).await.unwrap();
-        assert_eq!(std::fs::read_to_string(d.path().join("fx/pushes")).unwrap().lines().count(), 2);
+        assert_eq!(std::fs::read_to_string(d.path().join("fx/pushes")).unwrap().lines().count(), 3, "no fourth ingest");
         let ev: Vec<Event> = crate::events::read_all(&ws);
         let last = ev.iter().rev().find(|e| e.kind == "public_frontier").unwrap();
         assert!(last.data["deferred"].as_str().unwrap().contains("in flight"), "{}", last.data);
@@ -1687,8 +1805,10 @@ esac
         advance_all(&ws, &comp, &kg).await.unwrap();
         assert!(!step::pending_latest(&ws).unwrap().iter().any(|p| p.mode == "ingest" && p.status == PendingStatus::Pending));
         let t = latest(&ws).unwrap();
-        assert_eq!(t.get(&crate::public_track::key("p/best", Some("2026-11-30 03:14:00"))).unwrap().outcome, Outcome::Failed);
-        assert_eq!(t.get(&crate::public_track::key("gpl/nb", Some("2026-11-30 01:00:00"))).unwrap().outcome, Outcome::Refused, "a refusal stays");
+        for task in ["a", "b", "c"] {
+            assert_eq!(t.get(&kt("p/best", "2026-11-30 03:14:00", task)).unwrap().outcome, Outcome::Failed);
+        }
+        assert_eq!(t.get(&kt("gpl/nb", "2026-11-30 01:00:00", "a")).unwrap().outcome, Outcome::Refused, "a refusal stays");
         // No free Kaggle session: the pass defers instead of waiting.
         assert_eq!(kg.gov().in_use(), (0, 0), "the vanished kernel's session was released");
         let mut i = 0;
@@ -1699,7 +1819,7 @@ esac
         assert_eq!(i, 4);
         force(&ws);
         crate::public_track::pass(&ws, &comp, &kg).await.unwrap();
-        assert_eq!(std::fs::read_to_string(d.path().join("fx/pushes")).unwrap().lines().count(), 2, "nothing new pushed");
+        assert_eq!(std::fs::read_to_string(d.path().join("fx/pushes")).unwrap().lines().count(), 3, "nothing new pushed");
         let ev: Vec<Event> = crate::events::read_all(&ws);
         let last = ev.iter().rev().find(|e| e.kind == "public_frontier").unwrap();
         assert!(last.data["deferred"].as_str().unwrap().contains("free Kaggle"), "{}", last.data);
@@ -1779,6 +1899,17 @@ esac
             o.solution_sha = Some(sol_sha.clone());
         });
         mk("e0004", "worker_pending", &|o| o.worker_ctx = Some(json!({"kind": "dispatch"})));
+        // e0011: a round ended by the usage limit: the idea is requeued, no ledger row.
+        let usage = crate::ideas::add(&ws, IdeaDraft { text: "invsqrt: an idea cut by the usage limit".into(), mechanism: "the Newton step dominates the Toffolis".into(), test: "cost drops one percent".into(), ..Default::default() }, IdeaSource::Strategist).unwrap().unwrap();
+        crate::ideas::set_status(&ws, &usage.id, IdeaStatus::Running, Some("e0011"), None).unwrap();
+        mk("e0011", "requeue", &|o| o.worker_ctx = Some(json!({"kind": "requeue", "why": "stopped by the Claude usage limit"})));
+        let mut m = step::load_meta(&ws, "e0011").unwrap();
+        m.idea_id = Some(usage.id.clone());
+        step::save_meta_pub(&ws, &m).unwrap();
+        assert!(drive(&ws, &comp, &kg, "e0011", false).await.unwrap().is_none(), "no ledger row");
+        assert_eq!(crate::ideas::get(&ws, &usage.id).unwrap().unwrap().status, IdeaStatus::Queued);
+        assert!(!step::ledger_has(&ws, "e0011").unwrap());
+        assert!(is_requeue_error(&anyhow::anyhow!("e0001: stopped by the Claude usage limit (x); the idea is requeued")) && is_requeue_error(&anyhow::anyhow!("e0001: paused: you needed the memory")));
         assert_eq!(builds_in_flight(&ws).unwrap(), 5, "every worker stage holds a build lane");
         drive(&ws, &comp, &kg, "e0009", false).await.unwrap().expect("stale round committed");
         assert_eq!(crate::ideas::get(&ws, &old.id).unwrap().unwrap().status, IdeaStatus::Done, "a done idea is not requeued");
@@ -1855,6 +1986,28 @@ esac
         assert_eq!((champ.salts_passed, champ.salts_total), (8, 8));
         assert!((champ.cost_audit_worst.unwrap() - 40.7).abs() < 1e-9, "{:?}", champ.cost_audit_worst);
         assert!(!step::pending_latest(&ws).unwrap().iter().any(|p| p.mode == "audit" && p.status == PendingStatus::Pending));
+    }
+
+    /// The family table counts runs, no gains, refutations, blocks and promotions per family.
+    #[test]
+    fn family_table_counts_outcomes() {
+        let row = |idea: &str, st: ExpStatus, fail: Option<&str>, champ: bool| {
+            let mut r = step::base_row_pub(&ExpMeta { exp: "e1".into(), idea: idea.into(), ..Default::default() }, st, fail.map(String::from));
+            r.champion = champ;
+            r
+        };
+        let rows = vec![
+            row("dfthcsos: value-interval don't-cares for loaders", ExpStatus::WorkerFailed, Some("refuted: no slack"), false),
+            row("dfthcsos: value-interval don't-cares again", ExpStatus::Scored, None, false),
+            row("dqi: failure-budgeted decoder", ExpStatus::WorkerFailed, Some("blocked: champion not visible"), false),
+        ];
+        let mut refs = std::collections::BTreeMap::new();
+        refs.insert("e1".to_string(), 1u32);
+        let rows: Vec<LedgerRow> = rows.into_iter().enumerate().map(|(i, mut r)| { r.exp = if i == 0 { "e1".into() } else { format!("e{}", i + 10) }; r }).collect();
+        let t = obj::family_table(&rows, &refs, 8);
+        assert!(t.contains("dfthcsos: value-interval don't-cares: 2 runs, 1 no gain, 1 refuted, 0 blocked, 0 promoted"), "{t}");
+        assert!(t.contains("dqi: failure-budgeted decoder: 1 runs, 0 no gain, 0 refuted, 1 blocked"), "{t}");
+        assert!(pivot_message("Recorded as a dead end (t0001): x.", 1).contains("pivot 1 of 3"));
     }
 
     /// Sharded audits (docs/speed-2.md): salts split evenly; the merge follows the kit's audit

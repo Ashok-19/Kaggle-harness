@@ -17,6 +17,8 @@ pub struct ServerCtx {
     pub exp: String,
     /// Set by a successful `experiment_submit`: the worker's notes.
     pub submitted: Mutex<Option<String>>,
+    /// The structured outcome of that submit: {outcome, evidence, claim} (objective workers).
+    pub outcome: Mutex<Option<Value>>,
     /// Set by `verdict_submit` (auditor).
     pub verdict: Mutex<Option<crate::model::Verdict>>,
     /// Set by `plan_diff_propose` (strategist); the caller opens the gate.
@@ -48,6 +50,7 @@ impl ServerCtx {
             role: role.into(),
             exp: exp.into(),
             submitted: Mutex::new(None),
+            outcome: Mutex::new(None),
             verdict: Mutex::new(None),
             plan_diff: Mutex::new(None),
             proposed: Mutex::new(vec![]),
@@ -69,7 +72,7 @@ const MAX_CARD_BYTES: usize = 4096;
 /// Tools listed to MCP for a role.
 pub fn listed_tools(role: &str) -> &'static [&'static str] {
     match role {
-        "experimenter" => &["goal_show", "plan_show", "ledger_query", "result_card", "experiment_submit"],
+        "experimenter" => &["goal_show", "plan_show", "ledger_query", "result_card", "experiment_submit", "kaggle_analyze"],
         "strategist" => &[
             "goal_show",
             "plan_show",
@@ -131,10 +134,27 @@ fn all_defs() -> Vec<Value> {
             }, "required": ["exp"], "additionalProperties": false}
         }),
         json!({
+            "name": "kaggle_analyze",
+            "description": "Exact-objective competitions: run an analysis script (a .py file in your experiment folder) in a Kaggle CPU kernel (4 cores, ~30 GB) with the task champion attached as in a build (hk.champion_path(task)). Use it for any Step-1 measurement that needs the champion's bytes or more than a light local check. Prints of the script come back (the last ~6000 characters). Waits up to wait_min minutes; a longer run returns a handle: call again with handle=... to keep waiting.",
+            "inputSchema": {"type": "object", "properties": {
+                "script": {"type": "string", "maxLength": 200, "description": "Path relative to work/, inside your experiment folder, e.g. e0060/census.py."},
+                "task": {"type": "string", "maxLength": 40, "description": "Whose champion to attach (default: this experiment's task)."},
+                "wait_min": {"type": "integer", "minimum": 1, "maximum": 25, "default": 20, "description": "Minutes to wait in this call."},
+                "handle": {"type": "string", "maxLength": 200, "description": "Keep waiting on an analysis started earlier (its handle)."}
+            }, "additionalProperties": false}
+        }),
+        json!({
             "name": "experiment_submit",
             "description": "Submit your finished solution.py for this experiment. The harness lints it, then runs a smoke kernel and the full run. Returns lint problems to fix if rejected.",
             "inputSchema": {"type": "object", "properties": {
-                "notes": {"type": "string", "maxLength": 2000, "description": "Your observations, surprises and what you would try next."}
+                "notes": {"type": "string", "maxLength": 2000, "description": "Your observations, surprises and what you would try next."},
+                "outcome": {"type": "string", "enum": ["candidate", "refuted", "blocked"], "default": "candidate", "description": "candidate: solution.py changes the circuits (it is built and verified). refuted: you measured that the idea cannot work (recorded as a dead end; no build). blocked: you cannot measure or build it without something you lack (say what)."},
+                "evidence": {"type": "string", "maxLength": 1500, "description": "Exact-objective competitions: the Step-1 number you measured and how (required for every outcome; a copy of the champion is not a candidate)."},
+                "claim": {"type": "string", "maxLength": 300, "description": "For refuted: the claim your evidence falsifies, in one sentence."},
+                "share": {"type": "array", "maxItems": 3, "description": "Reusable modules from your experiment folder to keep for later workers (importable as `from lib import <name>`).", "items": {"type": "object", "properties": {
+                    "path": {"type": "string", "maxLength": 200, "description": "e.g. e0060/kmb.py"},
+                    "about": {"type": "string", "maxLength": 160, "description": "What it does, one line."}
+                }, "required": ["path", "about"], "additionalProperties": false}}
             }, "required": ["notes"], "additionalProperties": false}
         }),
         json!({
@@ -444,6 +464,8 @@ pub async fn dispatch_async(ctx: Arc<ServerCtx>, tool: String, args: Value) -> (
         let joined = tokio::spawn(async move {
             if t2 == "kaggle_read" {
                 kaggle_read(&c2, &a2).await
+            } else if t2 == "kaggle_analyze" {
+                crate::analyze::kaggle_analyze(&c2, &a2).await
             } else {
                 research_tool(&c2, &t2, &a2).await
             }
@@ -495,7 +517,7 @@ pub fn dispatch(ctx: &ServerCtx, tool: &str, args: &Value) -> (bool, String) {
 // ---------------------------------------------------------------------------------------------
 
 /// Tools served on the async runtime (network or subprocess).
-const ASYNC_TOOLS: &[&str] = &["kaggle_read", "paper_search", "paper_read", "code_search", "analysis_run", "research_record"];
+const ASYNC_TOOLS: &[&str] = &["kaggle_read", "paper_search", "paper_read", "code_search", "analysis_run", "research_record", "kaggle_analyze"];
 
 /// Researcher: total tool output per run (chars, ~30k tokens of budget kept small).
 pub const RESEARCHER_OUTPUT_CAP: usize = 30_000;
@@ -518,6 +540,7 @@ pub const BUDGETS: &[(&str, &str, &[&str], u32, u32)] = &[
     ("strategist", "orientation calls", &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show"], 2, 6),
     ("experimenter", "ledger/card reads", &["ledger_query", "result_card"], 1, 4),
     ("experimenter", "orientation calls", &["goal_show", "plan_show"], 1, 3),
+    ("experimenter", "Kaggle analyses", &["kaggle_analyze"], 4, 6),
     ("auditor", "reads", &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list"], 2, 6),
     ("strategist_fresh", "orientation calls", &["goal_show", "profile_show", "tombstones_list"], 1, 3),
     // Research lane (docs/research-lane.md "Budgets per run").
@@ -574,7 +597,9 @@ fn pre_call(ctx: &ServerCtx, tool: &str, args: &Value) -> std::result::Result<u3
     let mut log = ctx.calls.lock().unwrap_or_else(|e| e.into_inner());
     log.seq += 1;
     let seq = log.seq;
-    if let Some((cat, _soft, hard)) = budget_for(&ctx.role, tool) {
+    // Waiting on an analysis already started (handle) is not a new analysis.
+    let counted = !(tool == "kaggle_analyze" && args.get("handle").is_some());
+    if let Some((cat, _soft, hard)) = budget_for(&ctx.role, tool).filter(|_| counted) {
         let n = log.counts.entry(cat).or_insert(0);
         *n += 1;
         if *n > hard {
@@ -616,7 +641,8 @@ fn post_call(ctx: &ServerCtx, tool: &str, args: &Value, seq: u32, r: (bool, Stri
     if let Some((cat, soft, hard)) = budget_for(&ctx.role, tool) {
         let n = *log.counts.get(cat).unwrap_or(&0);
         if n >= soft {
-            text.push_str(&format!("\n[budget: {n} of {hard} {cat} used this run; the brief and earlier reads usually suffice]"));
+            let hint = if tool == "kaggle_analyze" { "make each analysis measure several things" } else { "the brief and earlier reads usually suffice" };
+            text.push_str(&format!("\n[budget: {n} of {hard} {cat} used this run; {hint}]"));
         }
     }
     (ok, text)
@@ -778,6 +804,54 @@ fn experiment_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
     if !valid_exp_id(&ctx.exp) {
         return Ok((false, "no experiment is active for this worker".into()));
     }
+    // Shared tools first (whatever the outcome): kept for later workers.
+    let mut shared_msg = String::new();
+    if let Some(items) = args.get("share").and_then(|v| v.as_array()) {
+        for it in items.iter().take(crate::toolib::MAX_SHARE) {
+            let path = it.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let about = it.get("about").and_then(|v| v.as_str()).unwrap_or("");
+            match crate::toolib::share(&ctx.ws, &ctx.exp, path, about) {
+                Ok(n) => shared_msg.push_str(&format!(" Shared as lib.{n}.")),
+                Err(e) => shared_msg.push_str(&format!(" Not shared: {}.", trunc(&format!("{e:#}"), 200))),
+            }
+        }
+    }
+    // Exact-objective workers: a structured outcome with measured evidence (enforced here, not
+    // by the prompt). A refutation or a block skips the build entirely.
+    if crate::objective::is_objective(&ctx.comp) {
+        let outcome = args.get("outcome").and_then(|v| v.as_str()).unwrap_or("candidate");
+        if !["candidate", "refuted", "blocked"].contains(&outcome) {
+            return Ok((false, "outcome must be candidate, refuted or blocked".into()));
+        }
+        let evidence = args.get("evidence").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let claim = args.get("claim").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if evidence.chars().count() < 30 {
+            return Ok((false, "rejected: `evidence` must give the Step-1 number you measured and how (at least 30 characters). A build that only copies the champion is not a candidate: measure, then submit candidate, refuted or blocked.".into()));
+        }
+        if outcome == "refuted" && claim.chars().count() < 15 {
+            return Ok((false, "rejected: a refutation needs `claim`: the claim your evidence falsifies, in one sentence.".into()));
+        }
+        if outcome == "refuted" && !evidence.chars().any(|c| c.is_ascii_digit()) {
+            return Ok((false, "rejected: a refutation needs a measured number in `evidence` (an opinion is not a refutation).".into()));
+        }
+        // "Blocked" only after trying to measure on Kaggle: lacking local compute or the
+        // champion's bytes is what kaggle_analyze is for.
+        let analyses = ctx.calls.lock().unwrap_or_else(|e| e.into_inner()).counts.get("Kaggle analyses").copied().unwrap_or(0);
+        if outcome == "blocked" && analyses == 0 {
+            return Ok((false, "rejected: run the measurement with kaggle_analyze first (it has the champion attached and 4 cores, ~30 GB); report blocked only if that cannot do it.".into()));
+        }
+        if outcome != "candidate" {
+            *ctx.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({"outcome": outcome, "evidence": trunc(&evidence, 1500), "claim": trunc(&claim, 300)}));
+            *ctx.submitted.lock().unwrap_or_else(|e| e.into_inner()) = Some(notes);
+            return Ok((true, format!("accepted as {outcome}: recorded; no build is run. Wait for the harness's next message.{shared_msg}")));
+        }
+        *ctx.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({"outcome": "candidate", "evidence": trunc(&evidence, 1500)}));
+    }
+    if let Err(e) = crate::paths::worker_file(&ctx.ws, &ctx.exp, &ctx.ws.exp_dir(&ctx.exp).join("solution.py")) {
+        if !crate::objective::is_objective(&ctx.comp) || args.get("outcome").and_then(|v| v.as_str()).unwrap_or("candidate") == "candidate" {
+            return Ok((false, format!("rejected: {}", trunc(&format!("{e:#}"), 300))));
+        }
+    }
     let report = lint::lint_solution(&ctx.ws.exp_dir(&ctx.exp).join("solution.py"));
     if !report.ok {
         let mut out = String::from("rejected: fix these problems and call experiment_submit again:");
@@ -788,7 +862,7 @@ fn experiment_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
         return Ok((false, out));
     }
     *ctx.submitted.lock().unwrap_or_else(|e| e.into_inner()) = Some(notes);
-    Ok((true, "accepted: the harness will run a smoke kernel, then the full run. You can stop now.".into()))
+    Ok((true, format!("accepted: the harness will run a smoke kernel, then the full run. You can stop now.{shared_msg}")))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1885,7 +1959,7 @@ mod tests {
     fn tool_defs_by_role() {
         let d = tool_defs("experimenter");
         let names: Vec<_> = d.iter().map(|v| v["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["goal_show", "plan_show", "ledger_query", "result_card", "experiment_submit"]);
+        assert_eq!(names, ["goal_show", "plan_show", "ledger_query", "result_card", "kaggle_analyze", "experiment_submit"]);
         for t in &d {
             assert!(t["description"].as_str().unwrap().len() > 10);
             assert_eq!(t["inputSchema"]["type"], "object");
@@ -2001,6 +2075,34 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         (home, ServerCtx::new(ws, comp(), role, exp))
+    }
+
+    /// Exact-objective submits: measured evidence is required for every outcome; a refutation
+    /// names its claim; refuted/blocked skip the build (no lint) and carry the outcome; a
+    /// shared module is kept and importable.
+    #[test]
+    fn objective_submit_requires_evidence_and_records_outcomes() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "gq".into(), root: home.path().join("ws") };
+        std::fs::create_dir_all(ws.exp_dir("e0001")).unwrap();
+        let mut c = comp();
+        c.scorer = crate::model::ScorerType::ExactObjective;
+        c.objective = Some(crate::objective::tests::obj_cfg());
+        let ctx = ServerCtx::new(ws.clone(), c, "experimenter", "e0001");
+        let (ok, msg) = experiment_submit(&ctx, &json!({"notes": "n", "outcome": "refuted", "evidence": "short"})).unwrap();
+        assert!(!ok && msg.contains("evidence"), "{msg}");
+        let (ok, msg) = experiment_submit(&ctx, &json!({"notes": "n", "outcome": "refuted", "evidence": "e2 = 0.0199999996 against the 0.020 limit: no slack at brot=7"})).unwrap();
+        assert!(!ok && msg.contains("claim"), "{msg}");
+        let (ok, msg) = experiment_submit(&ctx, &json!({"notes": "n", "outcome": "maybe", "evidence": "x".repeat(40)})).unwrap();
+        assert!(!ok && msg.contains("outcome must be"), "{msg}");
+        std::fs::write(ws.exp_dir("e0001").join("kmb.py"), "def parse(b):\n    return len(b)\n").unwrap();
+        let (ok, msg) = experiment_submit(&ctx, &json!({"notes": "n", "outcome": "refuted", "evidence": "e2 = 0.0199999996 against the 0.020 limit: no slack at brot=7",
+            "claim": "value-interval don't-cares can shrink the loaders", "share": [{"path": "e0001/kmb.py", "about": "parse .kmb circuit files"}]})).unwrap();
+        assert!(ok && msg.contains("accepted as refuted") && msg.contains("Shared as lib.kmb"), "{msg}");
+        let oc = ctx.outcome.lock().unwrap().clone().unwrap();
+        assert_eq!(oc["outcome"], "refuted");
+        assert!(ctx.submitted.lock().unwrap().is_some());
+        assert!(crate::toolib::lib_dir(&ws).join("kmb.py").exists());
     }
 
     #[test]

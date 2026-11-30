@@ -399,7 +399,10 @@ pub fn add_tombstone(ws: &Ws, claim: &str, reason: &str, evidence: Vec<String>, 
 }
 
 pub fn add_tombstone_scoped(ws: &Ws, claim: &str, reason: &str, evidence: Vec<String>, source: &str, scope: Option<crate::research::TombScope>) -> Result<Tombstone> {
-    let n = tombstones(ws)?.len() + 1;
+    // Workers refute in parallel (background rounds): the id is taken under a lock.
+    let lockf = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(ws.root.join("tombstones.lock"))?;
+    lockf.lock()?;
+    let n = tombstones_all(ws)?.len() + 1;
     let t = Tombstone {
         id: format!("t{n:04}"),
         ts: Utc::now(),
