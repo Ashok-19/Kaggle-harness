@@ -279,7 +279,10 @@ fn action_kaggle_git_types_round_trip() {
     assert_eq!(class_of(methods::COMP_ORDER_SET), Some(MethodClass::Write));
     rt(Quota { quota: json!({"gpu": 30}), sessions: json!(null) });
     rt(ObjectiveParams { slug: "gq".into(), task: Some("t1".into()), refs: vec!["a/b".into()], top: Some(5), kaggle: true, m: m(), long: LongOpts { wait: false }, ..Default::default() });
-    rt(ObjectiveStatus { goal_block: "g".into(), in_flight: vec![] });
+    rt(ObjectiveStatus { goal_block: "g".into(), in_flight: vec![], lib: vec![LibTool { name: "kmb".into(), about: "parse .kmb circuits".into(), exp: "e0003".into() }], dead_ends: vec![DeadEnd { claim: "c".into(), exp: "e0004".into(), ts: "t".into() }] });
+    // An older service's reply (no lib, no dead ends) still parses.
+    let old: ObjectiveStatus = serde_json::from_str(r#"{"goal_block":"g","in_flight":[]}"#).unwrap();
+    assert!(old.lib.is_empty() && old.dead_ends.is_empty());
     rt(Bank { rows: vec![BankRow { task: "t1".into(), sha256: "ab".into(), cost_score: 1.5, ratio: Some(2.0), cost_audit_worst: None, salts_passed: 8, salts_total: 8, status: "verified".into(), source: "own e1".into(), licence: "own".into(), champion: true }], overall: 1.2 });
     rt(GitStatus { linked: true, remote: Some("o/n".into()), branch: Some("harness".into()), prefix: Some("hk".into()), push_every_min: Some(60), last_push: None, commits: vec![json!({"sha": "abc"})] });
     rt(GitLinkParams { slug: "t".into(), remote: "o/n".into(), m: m(), long: LongOpts::default() });
@@ -311,6 +314,9 @@ fn limits_usage_types_round_trip() {
     rt(UsageSetParams { seven_day_share: Some(0.7), five_hour_cap: None, clear_overage: true, m: m() });
     rt(TokensParams { slug: "t".into(), save_baseline: true, check: true });
     rt(TokensReport { report: json!({}), text: "t".into(), baseline_saved: false, regressions: Some(vec![]) });
+    rt(ColabStatus { enabled: true, monthly_cap_cu: 180.0, user_reserve_cu: 20.0, month_used_cu: 12.5, max_vms: 3, max_accel_vms: 1, rates: [("T4".to_string(), 1.96)].into_iter().collect(), blocked: Some("why".into()), jobs: vec![ColabJob { session: "hk-t-e1".into(), slug: "t".into(), exp: "e1".into(), machine: "T4".into(), phase: "launched".into(), reserve_cu: 4.0 }], rev: "r".into() });
+    rt(ColabSetParams { enabled: true, m: m() });
+    assert_eq!(class_of(methods::COLAB_SET_ENABLED), Some(MethodClass::Write));
 }
 
 #[test]

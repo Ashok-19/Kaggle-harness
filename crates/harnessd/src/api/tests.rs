@@ -1378,3 +1378,74 @@ async fn mock_serves_the_new_reads_from_the_fixture() {
     // The replay carries stage events.
     assert!(mock::load_replay(&fx).iter().any(|l| l.kind == p::kinds::EXP_STAGE));
 }
+
+// ---------- objective status, colab ----------
+
+#[tokio::test]
+async fn objective_status_lists_shared_tools_and_worker_dead_ends() {
+    let t = setup(&["plain"]);
+    let (w, _) = crate::objective::tests::ws_with(&t.home.join("comps").join("gq"));
+    let lib = json!({"kmb": {"name": "kmb", "about": "parse .kmb circuits", "exp": "e0003", "sha256": "ab", "ts": chrono::Utc::now()}});
+    crate::store::save_json(&w.root.join("lib.json"), &lib).unwrap();
+    crate::ideas::add_tombstone(&w, "phase folding never cuts T-count", "measured +0%", vec!["e0004".into()], "worker").unwrap();
+    crate::ideas::add_tombstone(&w, "the user said no", "avoid", vec![], "user").unwrap();
+    let st: p::ObjectiveStatus = serde_json::from_value(ok(&t, "objective.status", json!({"slug": "gq"})).await).unwrap();
+    assert!(st.goal_block.starts_with("GOAL BLOCK"), "{}", st.goal_block);
+    assert_eq!(st.lib, vec![p::LibTool { name: "kmb".into(), about: "parse .kmb circuits".into(), exp: "e0003".into() }]);
+    assert_eq!(st.dead_ends.len(), 1, "only worker tombstones: {:?}", st.dead_ends);
+    assert_eq!((st.dead_ends[0].claim.as_str(), st.dead_ends[0].exp.as_str()), ("phase folding never cuts T-count", "e0004"));
+    // A holdout competition has no objective status.
+    assert_eq!(code(&t, "objective.status", json!({"slug": "plain"})).await, p::codes::INVALID_PARAMS);
+}
+
+fn colab_job_file(home: &Path, session: &str, phase: &str, accel: &str) {
+    let j = json!({"session": session, "slug": "gq", "exp": "e0007", "mode": "full", "machine": {"accel": accel, "high_mem": false}, "phase": phase, "reserve_cu": 4.5, "rate": 1.96, "timeout_s": 3600, "created": chrono::Utc::now()});
+    let d = home.join("colab").join("jobs");
+    std::fs::create_dir_all(&d).unwrap();
+    crate::store::save_json(&d.join(format!("{session}.json")), &j).unwrap();
+}
+
+#[tokio::test]
+async fn colab_status_reads_files_only() {
+    let t = setup(&[]);
+    // Nothing set up: the defaults, off, nothing used.
+    let s: p::ColabStatus = serde_json::from_value(ok(&t, "colab.status", json!({})).await).unwrap();
+    assert!(!s.enabled && s.jobs.is_empty() && s.blocked.is_none());
+    assert_eq!((s.monthly_cap_cu, s.user_reserve_cu, s.month_used_cu), (180.0, 20.0, 0.0));
+    // Config, a month's ledger, one live and one stopped job, and a block.
+    crate::store::save_json(&t.home.join("colab.json"), &json!({"enabled": true, "monthly_cap_cu": 100.0, "rates": {"T4": 2.0}})).unwrap();
+    let now = chrono::Utc::now();
+    for (kind, cu, session) in [("settle", 3.0, "a"), ("reserve", 4.5, "b")] {
+        crate::store::append_jsonl(&t.home.join("colab_ledger.jsonl"), &json!({"ts": now, "kind": kind, "comp": "gq", "exp": "e1", "session": session, "machine": "T4", "cu": cu})).unwrap();
+    }
+    colab_job_file(&t.home, "hk-gq-e0007", "launched", "T4");
+    colab_job_file(&t.home, "hk-gq-e0006", "stopped", "NONE");
+    crate::store::save_json(&t.home.join("colab").join("blocked.json"), &json!({"why": "an unnamed VM appeared", "ts": now})).unwrap();
+    let s: p::ColabStatus = serde_json::from_value(ok(&t, "colab.status", json!({})).await).unwrap();
+    assert!(s.enabled);
+    assert_eq!((s.monthly_cap_cu, s.month_used_cu), (100.0, 7.5));
+    assert_eq!(s.rates.get("T4"), Some(&2.0));
+    assert_eq!(s.blocked.as_deref(), Some("an unnamed VM appeared"));
+    assert_eq!(s.jobs.len(), 1, "only active jobs: {:?}", s.jobs);
+    assert_eq!((s.jobs[0].machine.as_str(), s.jobs[0].phase.as_str(), s.jobs[0].exp.as_str()), ("T4", "launched", "e0007"));
+}
+
+#[tokio::test]
+async fn colab_set_enabled_confirms_on_and_keeps_other_fields() {
+    let t = setup(&[]);
+    let path = t.home.join("colab.json");
+    crate::store::save_json(&path, &json!({"monthly_cap_cu": 90.0, "auto": ["T4"], "future_field": 1})).unwrap();
+    // Turning it on asks first and writes nothing until confirmed.
+    let e = call(&t, "colab.set_enabled", json!({"enabled": true})).await.unwrap_err();
+    assert_eq!(e.code, p::codes::NEEDS_CONFIRMATION);
+    assert!(e.msg.contains("90 compute units"), "{}", e.msg);
+    assert!(crate::store::load_json::<Value>(&path).unwrap().get("enabled").is_none());
+    let s: p::ColabStatus = serde_json::from_value(ok(&t, "colab.set_enabled", json!({"enabled": true, "confirm": true})).await).unwrap();
+    assert!(s.enabled);
+    let raw: Value = crate::store::load_json(&path).unwrap();
+    assert_eq!((raw["enabled"].clone(), raw["monthly_cap_cu"].clone(), raw["auto"].clone(), raw["future_field"].clone()), (json!(true), json!(90.0), json!(["T4"]), json!(1)));
+    // A stale revision is refused; off is one call.
+    assert_eq!(code(&t, "colab.set_enabled", json!({"enabled": false, "expect_rev": "old"})).await, p::codes::STALE_REV);
+    let s: p::ColabStatus = serde_json::from_value(ok(&t, "colab.set_enabled", json!({"enabled": false, "expect_rev": s.rev})).await).unwrap();
+    assert!(!s.enabled);
+}

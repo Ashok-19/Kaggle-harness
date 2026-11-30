@@ -152,6 +152,9 @@ methods! {
     USAGE_GET = "usage.get": Read,
     USAGE_SET = "usage.set": Write,
     TOKENS_REPORT = "tokens.report": Read,
+    // Colab lane.
+    COLAB_STATUS = "colab.status": Read,
+    COLAB_SET_ENABLED = "colab.set_enabled": Write,
     // Slack and secrets.
     SLACK_TEST = "slack.test": Dispatch,
     SLACK_MANIFEST = "slack.manifest": Read,

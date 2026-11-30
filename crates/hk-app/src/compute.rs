@@ -366,9 +366,48 @@ pub fn bytes_text(b: u64) -> String {
     }
 }
 
+/// "12.5 of 180 CU this month (keeps 20 for you)". Pure.
+pub fn colab_month_text(s: &hk_proto::ColabStatus) -> String {
+    format!("{} of {} CU this month (keeps {} for you)", trim_num((s.month_used_cu * 10.0).round() / 10.0), trim_num(s.monthly_cap_cu), trim_num(s.user_reserve_cu))
+}
+
+/// Share of the month's cap used (0–1; 0 without a cap). Pure.
+pub fn colab_month_frac(s: &hk_proto::ColabStatus) -> f64 {
+    if s.monthly_cap_cu > 0.0 {
+        (s.month_used_cu / s.monthly_cap_cu).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// A harness VM: "T4 · e0007 (gq) · running · 4.5 CU reserved". Pure.
+pub fn colab_job_text(j: &hk_proto::ColabJob) -> String {
+    let phase = match j.phase.as_str() {
+        "reserved" => "reserved",
+        "assigning" => "starting",
+        "assigned" => "set up",
+        "launched" => "running",
+        other => other,
+    };
+    let comp = if j.slug.is_empty() { String::new() } else { format!(" ({})", j.slug) };
+    format!("{} · {}{comp} · {phase} · {} CU reserved", j.machine, j.exp, trim_num((j.reserve_cu * 10.0).round() / 10.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colab_lines() {
+        let mut s = hk_proto::ColabStatus { monthly_cap_cu: 180.0, user_reserve_cu: 20.0, month_used_cu: 12.46, ..Default::default() };
+        assert_eq!(colab_month_text(&s), "12.5 of 180 CU this month (keeps 20 for you)");
+        assert!((colab_month_frac(&s) - 12.46 / 180.0).abs() < 1e-9);
+        s.monthly_cap_cu = 0.0;
+        assert_eq!(colab_month_frac(&s), 0.0);
+        let j = hk_proto::ColabJob { session: "hk-gq-e7".into(), slug: "gq".into(), exp: "e0007".into(), machine: "T4".into(), phase: "launched".into(), reserve_cu: 4.5 };
+        assert_eq!(colab_job_text(&j), "T4 · e0007 (gq) · running · 4.5 CU reserved");
+        assert_eq!(colab_job_text(&hk_proto::ColabJob { phase: "assigning".into(), slug: String::new(), ..j }), "T4 · e0007 · starting · 4.5 CU reserved");
+    }
 
     #[test]
     fn adaptive_lines() {

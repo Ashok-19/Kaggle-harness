@@ -74,7 +74,7 @@ fn dir_s(d: Direction) -> String {
     format!("{d:?}").to_lowercase()
 }
 
-fn snake<T: serde::Serialize>(v: &T) -> String {
+pub(super) fn snake<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_value(v).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "unknown".into())
 }
 
@@ -741,7 +741,19 @@ pub fn objective_status(api: &Arc<Api>, s: p::Slug) -> R<p::ObjectiveStatus> {
     Ok(p::ObjectiveStatus {
         goal_block: crate::objective::goal_block(&ws, &c).map_err(ApiErr::from)?,
         in_flight: fl.iter().map(|m| json!({"exp": m.exp, "task": m.obj.as_ref().map(|o| o.task.clone()), "stage": m.obj.as_ref().map(|o| o.stage.clone())})).collect(),
+        lib: crate::toolib::load(&ws).into_values().map(|e| p::LibTool { name: e.name, about: e.about, exp: e.exp }).collect(),
+        dead_ends: dead_ends(&ws)?,
     })
+}
+
+/// Dead ends shown with the objective status (the rest: the tombstones list).
+const DEAD_ENDS: usize = 12;
+
+/// Active worker tombstones, newest first.
+fn dead_ends(ws: &Ws) -> R<Vec<p::DeadEnd>> {
+    let mut t: Vec<_> = crate::ideas::tombstones(ws).map_err(ApiErr::from)?.into_iter().filter(|t| t.source == "worker").collect();
+    t.sort_by(|a, b| b.ts.cmp(&a.ts));
+    Ok(t.into_iter().take(DEAD_ENDS).map(|t| p::DeadEnd { exp: t.evidence.first().cloned().unwrap_or_default(), claim: t.claim, ts: ts_s(&t.ts) }).collect())
 }
 
 pub fn objective_bank(api: &Arc<Api>, op: p::ObjectiveParams) -> R<p::Bank> {

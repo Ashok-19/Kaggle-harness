@@ -240,6 +240,12 @@ pub fn update(app: &mut App, msg: CMsg) -> Task<Msg> {
             app.sx.comp.view_menu = false;
             app.open_exp(&s, &e)
         }
+        CMsg::OpenPane(p) => {
+            app.sx.comp.view_menu = false;
+            if app.right_pane() != Some(p) {
+                app.set_pane(Some(p));
+            }
+        }
     }
     Task::none()
 }
@@ -498,6 +504,11 @@ fn view_menu<'a>(app: &'a App, slug: &str) -> El<'a> {
         item((!app.sx.comp.focus).then_some(Icon::Check), "Task card and activity".into(), None, c(CMsg::Focus)),
     ]
     .spacing(0);
+    // Exact-objective competitions: the objective (goal, bank, dead ends, shared tools).
+    if app.vm.comp(slug).is_some_and(|c| c.scorer == "exact_objective") {
+        col = col.push(container(hairline(tk)).padding([4, 0]));
+        col = col.push(item(Some(Pane::Objective.icon()), "Objective: goal, bank, dead ends, tools".into(), None, c(CMsg::OpenPane(Pane::Objective))));
+    }
     let rows = cm::recent_results(app.sx.store.log(&DKey::Log(slug.into())), 4);
     if !rows.is_empty() {
         col = col.push(container(hairline(tk)).padding([4, 0]));

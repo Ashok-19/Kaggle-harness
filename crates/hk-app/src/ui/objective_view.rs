@@ -26,6 +26,110 @@ pub fn ops<'a>(app: &'a App, slug: &str) -> Vec<&'a hk_proto::OpInfo> {
     v
 }
 
+/// What is in flight as (exp, task, stage). Pure.
+pub fn in_flight(st: &hk_proto::ObjectiveStatus) -> Vec<(String, String, String)> {
+    let g = |x: &serde_json::Value, k: &str| x.get(k).and_then(|v| v.as_str()).unwrap_or("—").to_string();
+    st.in_flight.iter().map(|x| (g(x, "exp"), g(x, "task"), g(x, "stage"))).collect()
+}
+
+/// The per-task champions, by task. Pure.
+pub fn champions(b: &hk_proto::Bank) -> Vec<&hk_proto::BankRow> {
+    let mut v: Vec<&hk_proto::BankRow> = b.rows.iter().filter(|x| x.champion).collect();
+    v.sort_by(|a, b| a.task.cmp(&b.task));
+    v
+}
+
+/// The goal block as workers see it (overall score, champions, frontier, families), verbatim.
+fn goal_block<'a>(app: &'a App, st: &'a hk_proto::ObjectiveStatus, k: &Key) -> El<'a> {
+    let tk = &app.tk;
+    let head = row![
+        label(tk, "Goal"),
+        spacer(),
+        icon_btn(tk, Icon::Copy, "Copy the goal block".into(), Some(Msg::Copy(st.goal_block.clone())), false),
+        icon_btn(tk, Icon::Refresh, "Reload the status".into(), Some(r(RMsg::Refresh(k.clone()))), false),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center);
+    let body = container(text(st.goal_block.as_str()).font(tk.mono).size(tk.mono_size).color(tk.text2)).padding(12).width(Length::Fill).style(theme::panel(tk.raised, tk.hairline, theme::radius::BTN));
+    column![head, body].spacing(6).into()
+}
+
+/// One row per task: its champion's cost, ratio, source and salts.
+fn champions_table<'a>(tk: &Tokens, b: &hk_proto::Bank, prec: &str) -> El<'a> {
+    let right = iced::alignment::Horizontal::Right;
+    let mut t = column![
+        label(tk, "Champions"),
+        row![
+            label(tk, "Task").width(110),
+            label(tk, "Cost").width(90).align_x(right),
+            label(tk, "Ratio").width(70).align_x(right),
+            label(tk, "Salts").width(56).align_x(right),
+            label(tk, "Source"),
+        ]
+        .spacing(8),
+    ]
+    .spacing(4);
+    let rows = champions(b);
+    if rows.is_empty() {
+        return t.push(small(tk, "No champion yet.")).into();
+    }
+    for x in rows {
+        t = t.push(hairline(tk));
+        t = t.push(
+            row![
+                small(tk, x.task.clone()).color(tk.text).width(110),
+                num(tk, fmt::score(x.cost_score, prec)).size(tk.small).width(90).align_x(right),
+                num(tk, x.ratio.map(|v| fmt::score(v, prec)).unwrap_or_else(|| "—".into())).size(tk.small).width(70).align_x(right),
+                num(tk, format!("{}/{}", x.salts_passed, x.salts_total)).size(tk.small).color(if x.salts_passed < x.salts_total { tk.warn } else { tk.text }).width(56).align_x(right),
+                small(tk, x.source.clone()).color(tk.text),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    }
+    t.into()
+}
+
+/// Recent dead ends: claims workers measured and ruled out, newest first.
+fn dead_ends<'a>(app: &'a App, st: &'a hk_proto::ObjectiveStatus) -> El<'a> {
+    let tk = &app.tk;
+    let mut c = column![label(tk, "Recent dead ends")].spacing(4);
+    if st.dead_ends.is_empty() {
+        return c.push(small(tk, "None yet: no worker has ruled anything out.")).into();
+    }
+    for d in &st.dead_ends {
+        let exp = if d.exp.is_empty() { "—" } else { d.exp.as_str() };
+        c = c.push(
+            row![
+                small(tk, exp).width(56),
+                small(tk, d.claim.as_str()).color(tk.text).width(Length::Fill),
+                small(tk, fmt::ago(&d.ts, app.now)),
+            ]
+            .spacing(8),
+        );
+    }
+    c.into()
+}
+
+/// Shared tools workers import (`from lib import <name>`).
+fn shared_tools<'a>(tk: &Tokens, st: &'a hk_proto::ObjectiveStatus) -> El<'a> {
+    let mut c = column![label(tk, "Shared tools")].spacing(4);
+    if st.lib.is_empty() {
+        return c.push(small(tk, "None yet: no worker has shared a module.")).into();
+    }
+    for l in &st.lib {
+        c = c.push(
+            row![
+                mono(tk, l.name.as_str()).size(tk.small).width(110),
+                small(tk, l.about.as_str()).color(tk.text).width(Length::Fill),
+                small(tk, l.exp.as_str()),
+            ]
+            .spacing(8),
+        );
+    }
+    c.into()
+}
+
 pub fn pane(app: &App) -> El<'_> {
     let tk = &app.tk;
     let Some(slug) = crate::data::pane_slug(app) else {
@@ -40,21 +144,22 @@ pub fn pane(app: &App) -> El<'_> {
     let mut col = column![].spacing(14);
     // Status: the goal block and what is in flight.
     let sk = Key::ObjStatus(slug.clone());
-    match app.r.got.get(&sk) {
-        Some(Got::ObjStatus(st)) => {
+    let status = match app.r.got.get(&sk) {
+        Some(Got::ObjStatus(st)) => Some(st),
+        _ => None,
+    };
+    match status {
+        Some(st) => {
+            col = col.push(goal_block(app, st, &sk));
             if !st.in_flight.is_empty() {
                 let mut f = column![label(tk, "In flight")].spacing(3);
-                for x in &st.in_flight {
-                    let g = |k: &str| x.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    f = f.push(
-                        small(tk, format!("{} · {} · {}", g("exp"), g("task"), g("stage")))
-                            .color(tk.text),
-                    );
+                for (exp, task, stage) in in_flight(st) {
+                    f = f.push(small(tk, format!("{exp} · {task} · {stage}")).color(tk.text));
                 }
                 col = col.push(f);
             }
         }
-        _ => {
+        None => {
             if let Some(l) =
                 super::ledger_view::status_line(tk, app.r.status(&sk), "the objective status")
             {
@@ -82,6 +187,7 @@ pub fn pane(app: &App) -> El<'_> {
                 .spacing(10)
                 .align_y(Alignment::Center),
             );
+            col = col.push(champions_table(tk, b, prec));
             let mut tasks: Vec<&str> = b.rows.iter().map(|x| x.task.as_str()).collect();
             tasks.dedup();
             let mut seen = std::collections::BTreeSet::new();
@@ -236,6 +342,10 @@ pub fn pane(app: &App) -> El<'_> {
                 col = col.push(l);
             }
         }
+    }
+    if let Some(st) = status {
+        col = col.push(dead_ends(app, st));
+        col = col.push(shared_tools(tk, st));
     }
     // Actions with live progress.
     let refs = text_input(

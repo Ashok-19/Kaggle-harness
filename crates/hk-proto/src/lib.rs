@@ -2594,6 +2594,31 @@ pub struct ObjectiveStatus {
     pub goal_block: String,
     /// `{exp, task, stage}`.
     pub in_flight: Vec<Value>,
+    /// Shared tools (`<ws>/lib.json`), by name.
+    #[serde(default)]
+    pub lib: Vec<LibTool>,
+    /// Recent dead ends: active worker tombstones, newest first.
+    #[serde(default)]
+    pub dead_ends: Vec<DeadEnd>,
+}
+
+/// A shared module workers import (`from lib import <name>`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LibTool {
+    pub name: String,
+    pub about: String,
+    /// The experiment that shared it.
+    pub exp: String,
+}
+
+/// A claim a worker ruled out (a tombstone with source "worker").
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeadEnd {
+    pub claim: String,
+    /// The experiment that measured it (the tombstone's first evidence entry).
+    #[serde(default)]
+    pub exp: String,
+    pub ts: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2926,6 +2951,56 @@ pub struct TokensReport {
     /// check: None = not asked; Some([]) = ok; else the regressions.
     #[serde(default)]
     pub regressions: Option<Vec<String>>,
+}
+
+// =============================================================================================
+// Colab
+// =============================================================================================
+
+/// `colab.status`: the Colab lane's config, this month's compute units and the harness VMs.
+/// Read from files only (never `colab usage`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ColabStatus {
+    pub enabled: bool,
+    pub monthly_cap_cu: f64,
+    pub user_reserve_cu: f64,
+    /// Settled charges plus open reservations, this calendar month (UTC).
+    pub month_used_cu: f64,
+    pub max_vms: usize,
+    pub max_accel_vms: usize,
+    /// CU per hour by machine key (the user's overrides of the built-in table).
+    #[serde(default)]
+    pub rates: std::collections::BTreeMap<String, f64>,
+    /// Why the lane is blocked (`colab/blocked.json`), if it is.
+    #[serde(default)]
+    pub blocked: Option<String>,
+    /// Harness VMs reserved, starting or running.
+    #[serde(default)]
+    pub jobs: Vec<ColabJob>,
+    /// Revision of colab.json (`expect_rev` of `colab.set_enabled`).
+    #[serde(default)]
+    pub rev: String,
+}
+
+/// A harness VM on Colab.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ColabJob {
+    pub session: String,
+    #[serde(default)]
+    pub slug: String,
+    pub exp: String,
+    /// "cpu-hm", "T4", "A100-hm", ...
+    pub machine: String,
+    /// reserved | assigning | assigned | launched
+    pub phase: String,
+    pub reserve_cu: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ColabSetParams {
+    pub enabled: bool,
+    #[serde(flatten)]
+    pub m: Mutation,
 }
 
 // =============================================================================================
