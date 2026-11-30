@@ -16,6 +16,7 @@ pub mod bus;
 pub mod colab_api;
 pub mod config;
 pub mod gates;
+pub mod funnel;
 pub mod glance;
 pub mod longop;
 pub mod meta;
@@ -409,6 +410,7 @@ impl Api {
             m::LEDGER_SERIES => sync!(p::SeriesParams, views::ledger_series),
             m::OVERVIEW_GLANCE => sync!(Value, glance::overview_glance),
             m::EXP_TREE => sync!(p::Slug, tree::exp_tree),
+            m::STAGES_FUNNEL => sync!(p::Slug, funnel::stages_funnel),
             m::LEDGER_EXPORT => sync!(p::LedgerExportParams, views::ledger_export),
             m::EXP_GET => sync!(p::ExpParams, views::exp_get),
             m::EXP_DIFF => sync!(p::ExpDiffParams, views::exp_diff),

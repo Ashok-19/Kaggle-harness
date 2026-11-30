@@ -2135,6 +2135,35 @@ pub struct ExpStages {
     pub current: Option<String>,
 }
 
+/// `stages.funnel`: how many experiments reached each stage and where they stopped
+/// (docs/app-visual.md (b), M7), from `stages.jsonl`. Cached on that file.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Funnel {
+    pub slug: String,
+    /// Experiments with a recorded timeline (older ones have none: `experiments` minus this).
+    pub tracked: u32,
+    pub experiments: u32,
+    /// In pipeline order.
+    pub stages: Vec<FunnelStage>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FunnelStage {
+    /// The stage name of [`stages`].
+    pub stage: String,
+    /// The label for this competition ("Build" for an exact-objective `full`).
+    pub label: String,
+    /// Experiments that started this stage.
+    pub reached: u32,
+    /// Of those, the ones that failed here (their last failure).
+    pub stopped: u32,
+    /// In this stage right now.
+    pub running: u32,
+    /// The most common stop details, with counts (at most 3).
+    #[serde(default)]
+    pub reasons: Vec<(String, u32)>,
+}
+
 /// `worker.stop`: SIGINT a running loop worker. `exp` stops an experiment's worker (the
 /// experiment is recorded as stopped by the user; its idea is requeued when `requeue`, else
 /// dropped); `role` stops the newest live run of a role (strategist, auditor, researcher).

@@ -63,6 +63,45 @@ fn need_comp(tk: &Tokens) -> El<'static> {
     empty_state(tk, Icon::Flag, "This pane shows one competition: open one first.", Some(("Open the overview", Msg::Nav(crate::app::Route::Overview))))
 }
 
+/// "Where experiments stop" (docs/app-visual.md (b), M7): one cell per stage, a bar as long as
+/// the share of tracked experiments that reached it, its stopped part in the failed colour, and
+/// the numbers in words; the hover lists the most common reasons.
+pub fn funnel_header<'a>(app: &'a App, slug: &str) -> El<'a> {
+    let tk = &app.tk;
+    let Some(f) = app.r.funnel(slug) else { return Space::new().into() };
+    if f.stages.is_empty() {
+        return small(tk, "Where experiments stop: no stage timelines recorded yet.").into();
+    }
+    let vs = crate::theme::viz_style(tk);
+    let max = f.stages.iter().map(|s| s.reached).max().unwrap_or(1).max(1) as f32;
+    let fail = hk_ui::viz::c(vs.rgb(hk_ui::viz::Status::Failed));
+    let mut cells = row![].spacing(6).align_y(Alignment::Start);
+    for (i, s) in f.stages.iter().enumerate() {
+        if i > 0 {
+            cells = cells.push(container(icon_c(Icon::ChevronRight, 12.0, tk.faint)).padding(pad(18.0, 0.0, 0.0, 0.0)));
+        }
+        let w = (110.0 * s.reached as f32 / max).max(4.0);
+        let stop_w = if s.reached == 0 { 0.0 } else { (w * s.stopped as f32 / s.reached as f32).round() };
+        let bar = row![
+            container(Space::new()).width(w - stop_w).height(8).style(theme::panel(tk.line_strong, tk.line_strong, 2.0)),
+            container(Space::new()).width(stop_w).height(8).style(theme::panel(fail, fail, 2.0)),
+        ];
+        let mut words = format!("{} reached", s.reached);
+        if s.stopped > 0 {
+            words.push_str(&format!(" · {} stopped", s.stopped));
+        }
+        if s.running > 0 {
+            words.push_str(&format!(" · {} now", s.running));
+        }
+        let cell = column![small(tk, s.label.clone()).color(tk.text), container(bar).width(110), num(tk, words.clone()).size(tk.label).color(tk.muted)].spacing(3);
+        let tipt = if s.reasons.is_empty() { format!("{}: {words}", s.label) } else { format!("{}: {words}. Stopped by: {}", s.label, s.reasons.iter().map(|(r, n)| format!("{r} ({n})")).collect::<Vec<_>>().join("; ")) };
+        cells = cells.push(tip(tk, cell, tipt, iced::widget::tooltip::Position::Bottom));
+    }
+    let untracked = f.experiments.saturating_sub(f.tracked);
+    let sub = if untracked > 0 { format!("{} experiments with a stage timeline ({untracked} older ones have none)", f.tracked) } else { format!("{} experiments", f.tracked) };
+    column![row![section(tk, "Where experiments stop").size(tk.size), small(tk, sub)].spacing(10).align_y(Alignment::Center), cells.wrap()].spacing(8).into()
+}
+
 /// The chart block: options row, legend and the chart.
 pub fn chart_block<'a>(app: &'a App, slug: &str, height: f32) -> El<'a> {
     let tk = &app.tk;
@@ -271,6 +310,7 @@ pub fn ledger_pane(app: &App) -> El<'_> {
         220.0
     };
     let mut col = column![
+        funnel_header(app, &slug),
         chart_block(app, &slug, chart_h),
         hairline(tk),
         toolbar(app, &slug, t.map(|t| &**t))

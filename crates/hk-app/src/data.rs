@@ -62,6 +62,8 @@ pub enum Key {
     Glance,
     /// `exp.tree`: the trajectory tree of a competition.
     Tree(String),
+    /// `stages.funnel`: where a competition's experiments stop.
+    Funnel(String),
     /// A write: on success toast `label` and refetch `then`.
     Wrote(String, Option<Box<Key>>),
 }
@@ -86,6 +88,7 @@ impl Key {
             | Key::Package(s)
             | Key::Notes(s)
             | Key::Tree(s)
+            | Key::Funnel(s)
             | Key::Cv(s) => Some(s),
             _ => None,
         }
@@ -121,6 +124,7 @@ pub enum Got {
     Concurrency(p::ConcurrencyView),
     Glance(Arc<p::OverviewGlance>),
     Tree(Arc<p::ExpTree>),
+    Funnel(Arc<p::Funnel>),
 }
 
 /// `comp.notes.get` (the proto has no type for it): the notes and the meta revision.
@@ -418,6 +422,7 @@ pub fn method_of(k: &Key) -> (&'static str, Value) {
         Key::Concurrency => (m::CONCURRENCY_GET, json!({})),
         Key::Glance => (m::OVERVIEW_GLANCE, json!({})),
         Key::Tree(s) => (m::EXP_TREE, json!({"slug": s})),
+        Key::Funnel(s) => (m::STAGES_FUNNEL, json!({"slug": s})),
         Key::Wrote(..) => ("", Value::Null),
     }
 }
@@ -454,6 +459,7 @@ pub fn decode(k: &Key, v: Value) -> Result<Got, String> {
         Key::Concurrency => Got::Concurrency(de(v)?),
         Key::Glance => Got::Glance(Arc::new(de(v)?)),
         Key::Tree(_) => Got::Tree(Arc::new(de(v)?)),
+        Key::Funnel(_) => Got::Funnel(Arc::new(de(v)?)),
         Key::Wrote(..) => return Err("not data".into()),
     })
 }
@@ -469,6 +475,13 @@ impl RState {
     pub fn series(&self, slug: &str) -> Option<&Arc<chart::Data>> {
         match self.got.get(&Key::Series(slug.into())) {
             Some(Got::Series(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn funnel(&self, slug: &str) -> Option<&Arc<p::Funnel>> {
+        match self.got.get(&Key::Funnel(slug.into())) {
+            Some(Got::Funnel(f)) => Some(f),
             _ => None,
         }
     }
@@ -756,6 +769,7 @@ impl App {
         match pane {
             Some(Pane::Map) => self.want_once(Key::Tree(slug.clone())),
             Some(Pane::Ledger) => {
+                self.want_once(Key::Funnel(slug.clone()));
                 self.want_once(Key::Ledger(slug.clone()));
                 self.want_once(Key::Series(slug.clone()));
                 if let Some((s, e)) = self.r.detail.clone() {
@@ -859,13 +873,13 @@ impl App {
                 || old.champion != sig.champion
                 || old.exps != sig.exps
                 || old.rev != sig.rev;
-            for k in [Key::Ledger(slug.clone()), Key::Series(slug.clone()), Key::Glance, Key::Tree(slug.clone())] {
+            for k in [Key::Ledger(slug.clone()), Key::Series(slug.clone()), Key::Glance, Key::Tree(slug.clone()), Key::Funnel(slug.clone())] {
                 if ledger_moved && self.r.got.contains_key(&k) {
                     self.want(k);
                 }
             }
             if old.activity != sig.activity || old.rev != sig.rev {
-                for k in [Key::Jobs(slug.clone()), Key::ObjStatus(slug.clone()), Key::Gpu, Key::Package(slug.clone()), Key::Cv(slug.clone())] {
+                for k in [Key::Jobs(slug.clone()), Key::ObjStatus(slug.clone()), Key::Gpu, Key::Package(slug.clone()), Key::Cv(slug.clone()), Key::Funnel(slug.clone())] {
                     if self.r.got.contains_key(&k) {
                         self.want(k);
                     }

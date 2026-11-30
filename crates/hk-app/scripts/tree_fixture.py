@@ -70,6 +70,27 @@ events.insert(0, {"ts": ts(t0 - timedelta(hours=1)), "kind": "frontier", "data":
 ideas.append({"id": "i0151", "ts": ts(t0 + timedelta(minutes=37 * 150)), "source": "strategist", "draft": {"text": "wcg rules: variant 150 with the fare bins", "mechanism": "m", "test": "t", "family": "wcg rules", "parent": champion},
               "status": "running", "deadline": None, "exp": "e0151", "reason": None})
 
+# stages.jsonl (the funnel): each experiment's path up to where it stopped.
+ORDER = ["worker", "lint", "smoke", "full", "score", "audit", "applied"]
+STOP = {"lint_failed": "lint", "smoke_failed": "smoke", "run_failed": "full"}
+stages = []
+for r in rows:
+    t = datetime.fromisoformat(r["ts"].replace("Z", "+00:00"))
+    if r["status"] == "worker_failed":
+        last, detail = "worker", r["failure"]
+    elif r["status"] in STOP:
+        last, detail = STOP[r["status"]], rnd.choice(["lint: hard-coded .cuda()", "kernel error: out of memory", "timeout after 3 h"]) if r["status"] != "lint_failed" else "lint: hard-coded .cuda()"
+    else:
+        last, detail = "applied", ""
+    for k, s in enumerate(ORDER[: ORDER.index(last) + 1]):
+        st = t + timedelta(minutes=3 * k)
+        stages.append({"slug": "forest", "exp": r["exp"], "stage": s, "status": "started", "ts": ts(st), "detail": "", "lane": "holdout"})
+        failed = s == last and last != "applied"
+        stages.append({"slug": "forest", "exp": r["exp"], "stage": s, "status": "failed" if failed else "done", "ts": ts(st + timedelta(minutes=2)), "detail": detail if failed else "", "lane": "holdout"})
+stages.append({"slug": "forest", "exp": "e0151", "stage": "worker", "status": "started", "ts": ts(t0 + timedelta(minutes=37 * 150)), "detail": "idea i0151", "lane": "holdout"})
+with open(os.path.join(root, "stages.jsonl"), "w") as f:
+    f.writelines(json.dumps(s) + "\n" for s in stages)
+
 with open(os.path.join(root, "ledger.jsonl"), "w") as f:
     f.writelines(json.dumps(r) + "\n" for r in rows)
 with open(os.path.join(root, "events.jsonl"), "w") as f:
