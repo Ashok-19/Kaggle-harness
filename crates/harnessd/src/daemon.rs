@@ -41,7 +41,9 @@ const AUDITOR_TOOLS: &[&str] = &["Read", "Glob", "Grep"];
 const STALL_TRIGGER: u32 = 3;
 const DIVERGE_EVERY: u32 = 5;
 const QUEUE_LOW: usize = 2;
-const PLAN_VETO_H: i64 = 6;
+/// Veto window of a plan change. The strategist proposes one every 30–60 min under a stall; a
+/// 6 h window left the plan in force ~6 h behind (4 changes queued on gq, 30 Nov 2026).
+const PLAN_VETO_H: i64 = 1;
 /// Global cap on concurrent claude workers across all competitions.
 const CLAUDE_SLOTS: usize = 3;
 
@@ -255,6 +257,10 @@ pub async fn run_strategist_mode(ws: &Ws, reason: &str, mode: &str) -> Result<u3
             ops::fire(ws, &ops::Happening::PlanApplied { gate: None, via: "first plan".into() });
         } else {
             let due = now() + CDuration::hours(PLAN_VETO_H);
+            // A newer plan change replaces any older one still waiting (they don't pile up).
+            for g in ops::gates(ws)?.values().filter(|g| g.kind == "plan_diff" && g.status == GateStatus::Open) {
+                ops::decide(ws, g, GateStatus::Rejected, json!({"why": "superseded: a newer plan change replaced it", "by": "harness"}))?;
+            }
             // The gate message (with Veto / Apply now) is the one notification.
             let id = ops::open_gate(
                 ws,
