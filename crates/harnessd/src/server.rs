@@ -43,6 +43,8 @@ pub struct ServerCtx {
     /// Digester: the topic ids of this run's batch (`discussion_record` refuses others), and
     /// what it recorded.
     pub digest_batch: Mutex<Vec<u64>>,
+    /// The solution sha a near-duplicate warning was given for (resubmitting it confirms).
+    pub near_dup_warned: Mutex<Option<String>>,
     pub digest_result: Mutex<Option<String>>,
 }
 
@@ -66,6 +68,7 @@ impl ServerCtx {
             research: Mutex::new(vec![]),
             asks: Mutex::new(0),
             digest_batch: Mutex::new(vec![]),
+            near_dup_warned: Mutex::new(None),
             digest_result: Mutex::new(None),
         }
     }
@@ -962,6 +965,14 @@ fn experiment_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
             return Ok((false, format!("rejected: {}", trunc(&format!("{e:#}"), 300))));
         }
     }
+    // Near-duplicates (research item 7): a solution almost identical to an earlier one on the
+    // same task is refused once, naming it and how it ended; resubmitting the same code confirms
+    // (a one-parameter change can be the whole idea on a deterministic objective).
+    if crate::objective::is_objective(&ctx.comp) {
+        if let Some(msg) = near_duplicate(ctx) {
+            return Ok((false, msg));
+        }
+    }
     let report = lint::lint_solution(&ctx.ws.exp_dir(&ctx.exp).join("solution.py"));
     if !report.ok {
         let mut out = String::from("rejected: fix these problems and call experiment_submit again:");
@@ -1322,6 +1333,50 @@ fn verdict_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
         }
         Err(e) => Ok((false, e)),
     }
+}
+
+/// Word-shingle Jaccard similarity of two sources (normalised: comments and whitespace out). Pure.
+pub fn source_similarity(a: &str, b: &str) -> Option<f64> {
+    let sa: std::collections::HashSet<u64> = crate::provenance::shingles(&crate::provenance::normalize_str(a, false).ok()?).into_keys().collect();
+    let sb: std::collections::HashSet<u64> = crate::provenance::shingles(&crate::provenance::normalize_str(b, false).ok()?).into_keys().collect();
+    if sa.is_empty() || sb.is_empty() {
+        return None;
+    }
+    Some(sa.intersection(&sb).count() as f64 / sa.union(&sb).count() as f64)
+}
+
+/// The once-per-code refusal of a near-duplicate submission (None: go ahead).
+fn near_duplicate(ctx: &ServerCtx) -> Option<String> {
+    const SIM: f64 = 0.97;
+    let src = crate::paths::read_worker_file(&ctx.ws, &ctx.exp, &ctx.ws.exp_dir(&ctx.exp).join("solution.py"), 4_000_000).ok()?;
+    let sha = crate::store::sha256_hex(src.as_bytes());
+    if ctx.near_dup_warned.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(sha.as_str()) {
+        return None;
+    }
+    let task = crate::step::load_meta(&ctx.ws, &ctx.exp).ok()?.obj?.task;
+    let rows: Vec<crate::model::LedgerRow> = crate::store::read_jsonl(&ctx.ws.ledger()).unwrap_or_default();
+    let mut best: Option<(f64, &crate::model::LedgerRow)> = None;
+    for r in rows.iter().rev().filter(|r| r.exp != ctx.exp).take(40) {
+        let same_task = crate::step::load_meta(&ctx.ws, &r.exp).ok().and_then(|m| m.obj).map(|o| o.task == task).unwrap_or(false);
+        if !same_task {
+            continue;
+        }
+        let Ok(other) = std::fs::read_to_string(ctx.ws.exp_dir(&r.exp).join("solution.py")) else { continue };
+        if let Some(s) = source_similarity(&src, &other) {
+            if s >= SIM && best.map(|(b, _)| s > b).unwrap_or(true) {
+                best = Some((s, r));
+            }
+        }
+    }
+    let (s, r) = best?;
+    *ctx.near_dup_warned.lock().unwrap_or_else(|e| e.into_inner()) = Some(sha);
+    Some(format!(
+        "rejected once: solution.py is {:.0}% the same as {} ({}: {}). If the small difference is the point, submit the same code again to confirm; otherwise change what matters, or submit refuted/blocked.",
+        s * 100.0,
+        r.exp,
+        format!("{:?}", r.status).to_lowercase(),
+        trunc(r.failure.as_deref().unwrap_or(if r.champion { "promoted" } else { "no gain" }), 160)
+    ))
 }
 
 fn read_note(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
@@ -2013,6 +2068,16 @@ pub async fn call(socket: &std::path::Path, tool: &str, args: Value) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn near_duplicate_similarity_separates_copies_from_rewrites() {
+        let base: String = (0..60).map(|i| format!("def f{i}(x):\n    y = x * {i} + {}\n    return sorted(set(y for y in range(x)))\n", i % 7)).collect();
+        let tweak = base.replace("y = x * 3 + 3", "y = x * 3 + 4");
+        let other: String = (0..60).map(|i| format!("class C{i}:\n    def run(self, a, b):\n        return [a ** {i}, b // {}]\n", i + 1)).collect();
+        assert!((source_similarity(&base, &base).unwrap() - 1.0).abs() < 1e-12);
+        assert!(source_similarity(&base, &tweak).unwrap() >= 0.97, "a one-constant change is a near-duplicate");
+        assert!(source_similarity(&base, &other).unwrap() < 0.5);
+    }
     use crate::model::*;
 
     fn comp() -> Comp {
