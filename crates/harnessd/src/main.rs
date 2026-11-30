@@ -29,6 +29,7 @@ mod ideas;
 mod limits;
 mod kernel;
 mod isolate;
+mod vault;
 mod famkey;
 mod polish;
 mod adapter;

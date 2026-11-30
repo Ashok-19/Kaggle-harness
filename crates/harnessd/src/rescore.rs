@@ -57,7 +57,7 @@ pub fn rescore(metric: &str, id_col: &str, targets: &[String], preds_csv: &Path,
         let mut p = vec![];
         for r in &prows {
             let k = id_key(&r[pid]);
-            let Some(l) = labels.get(&k) else { bail!("prediction for unknown id {k}") };
+            let Some(l) = labels.get(&k) else { continue };
             y.push(l.clone());
             p.push(r[pc].clone());
         }
@@ -73,6 +73,8 @@ pub fn rescore(metric: &str, id_col: &str, targets: &[String], preds_csv: &Path,
 /// same metrics as the kernel's score cell (`kit/score_cell.py`), including multiclass logloss
 /// (one probability column per class, rows normalised) and binary metrics on string labels (the
 /// larger label is positive). `subset`: the predictions may cover part of the holdout (smoke).
+/// Prediction rows whose id the labels don't hold are skipped (vault rows, `vault.rs`); every
+/// label id must still be predicted unless `subset`.
 pub fn score_holdout(metric: &str, id_col: &str, targets: &[String], preds_csv: &Path, labels_csv: &Path, subset: bool) -> Result<f64> {
     let (ph, prows) = read_csv(preds_csv)?;
     let (lh, lrows) = read_csv(labels_csv)?;
@@ -94,16 +96,21 @@ pub fn score_holdout(metric: &str, id_col: &str, targets: &[String], preds_csv: 
         let classes: Vec<(usize, String)> = ph.iter().enumerate().filter(|(i, _)| *i != pid).map(|(i, h)| (i, id_key(h))).collect();
         let eps = 1e-15;
         let mut total = 0.0;
+        let mut matched = 0usize;
         for r in &prows {
             let k = id_key(&r[pid]);
-            let Some(y) = labels.get(&k) else { bail!("prediction for unknown id {k}") };
+            let Some(y) = labels.get(&k) else { continue };
+            matched += 1;
             let q: Vec<f64> = classes.iter().map(|(i, _)| num(&r[*i]).map(|v| v.clamp(eps, 1.0 - eps))).collect::<Result<_>>()?;
             let sum: f64 = q.iter().sum();
             let j = classes.iter().position(|(_, c)| c == y).with_context(|| format!("label '{y}' has no prediction column"))?;
             total += -(q[j] / sum).ln();
         }
-        check_n(prows.len())?;
-        return Ok(total / prows.len() as f64);
+        check_n(matched)?;
+        if matched == 0 {
+            bail!("no prediction matches a holdout label");
+        }
+        return Ok(total / matched as f64);
     }
     let one = if metric == "mcrmse" { "rmse" } else { metric };
     let mut total = 0.0;
@@ -115,7 +122,7 @@ pub fn score_holdout(metric: &str, id_col: &str, targets: &[String], preds_csv: 
         let mut p = vec![];
         for r in &prows {
             let k = id_key(&r[pid]);
-            let Some(l) = labels.get(&k) else { bail!("prediction for unknown id {k}") };
+            let Some(l) = labels.get(&k) else { continue };
             y.push(l.clone());
             p.push(r[pc].clone());
         }

@@ -128,6 +128,11 @@ pub async fn split(ws: &Ws) -> Result<()> {
     }
     install_sample(ws, &comp, &split, &out)?;
     let sha = store::sha256_hex(&split_bytes);
+    // The sealed vault (vault.rs): a fifth of the holdout that only final picks are scored on.
+    match crate::vault::carve(ws, &sha, &out.join("hk_holdout_labels.csv"), holdout_blocks(ws).as_ref()) {
+        Ok(v) => println!("vault: {v}"),
+        Err(e) => println!("vault not carved: {e:#}"),
+    }
     let mut ep = crate::cv::load_epoch(ws)?;
     ep.split_sha = Some(sha.clone());
     ep.scheme = Some(crate::cv::spec_of(&comp));
@@ -634,6 +639,13 @@ pub(crate) fn score_locally(ws: &Ws, mode: Mode, out: &Path, result: Option<&mut
     }
     r.holdout_score = Some(s);
     Ok(())
+}
+
+/// Scored runs compared against a champion in the current split epoch (holdout reuse).
+fn epoch_comparisons(ws: &Ws) -> usize {
+    let since = crate::cv::load_epoch(ws).ok().and_then(|e| e.started);
+    let rows: Vec<crate::model::LedgerRow> = store::read_jsonl(&ws.ledger()).unwrap_or_default();
+    rows.iter().filter(|r| r.status == ExpStatus::Scored && since.map(|t| r.ts >= t).unwrap_or(true)).count()
 }
 
 /// What a kernel poll found.
@@ -1300,6 +1312,9 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
         Some(_) => accept::required_p_better(pa.analysis.family_attempts.saturating_sub(1) + ac.in_flight_same_family),
         None => accept::MIN_P_BETTER,
     };
+    // Holdout reuse: the bar rises with the comparisons this split epoch has already made.
+    let comparisons = epoch_comparisons(ws);
+    let min_p = accept::reuse_adjusted(min_p, comparisons + 1);
     // Rows aren't independent under a time or group scheme: bootstrap by block.
     let blocks = if crate::cv::spec_of(comp).scheme.structured() { holdout_blocks(ws) } else { None };
 
