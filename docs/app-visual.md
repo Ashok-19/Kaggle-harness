@@ -138,6 +138,33 @@ The roles that call a model:
 
 **Screenshots:** 137–150, listed in `crates/hk-app/scripts/shots-visual.list` and `shots-visual-tall.list`. They were taken with `BIN=target/debug/hk-app` against `hk mock-serve`, with `HK_HOME` set to a scratch folder.
 
+### As built (M6–M8)
+
+**M6: the trajectory tree.**
+- `exp.tree` (`api/tree.rs`) serves the tree from a cache keyed on the ledger, state, comp, ideas and events files.
+- Families are famkey's canonical keys; polish and harness runs get their own families.
+- Waypoints are the pivot events from the events digest, then debug rounds.
+- Outcomes add `polish`, drawn as a new sky triangle glyph.
+- The new **Trajectories** pane (`Pane::Map`) is an append-stable indented dendrogram (`crate::tree`, `ui::tree_view`):
+  - one row per experiment in time order;
+  - a dotted trunk from the goal to "what we wanted", with the champion's path in green;
+  - automatic family collapse above 60 rows;
+  - hover in words, click to open, wheel and drag to pan, Ctrl+wheel to zoom;
+  - a Graph | Table toggle.
+- Layout bench: 0.45 ms for 150 experiments, 12 ms for 5,000 (debug build). Frame-geometry bench: 0.76 ms with all 150 rows in view.
+
+**M7: the funnel.** `stages.funnel` (`api/funnel.rs`), cached on `stages.jsonl`, gives per stage how many experiments reached it, stopped there or are in it now, plus the top stop reasons. The Ledger pane opens with "Where experiments stop".
+
+**M8: live occupancy.**
+- `compute.occupancy` (`api/occupancy.rs`) reads, without locking or removing anything:
+  - the Claude slot files, which now record the competition and when it took the slot;
+  - the Kaggle session records and waiting markers;
+  - the Colab jobs.
+- It answers `{rev, unchanged: true}` when `since_rev` still matches, so the 2-second poll sends almost nothing.
+- The app builds a two-hour history from these deltas (`crate::occupancy`) and draws one lane per slot on the Compute screen. Holds show as competition monograms on neutral fills; the second competition is hatched.
+
+**Screenshots:** 151–158 (`shots-tree.list`, `shots-occupancy.list`, with `TREE_FX=1` adding the 150-experiment fixture `scripts/tree_fixture.py`).
+
 ## Why
 
 The user, verbatim: "currently everything is in text which makes it hard skim through a lot of things and hard to interpret. a visualization like in the image would be useful. ... I like the way everything's organized in the app but what i dont like is the way it is presented. also there's some lot of missing customizations on config, also the model thing i told you and lot more."

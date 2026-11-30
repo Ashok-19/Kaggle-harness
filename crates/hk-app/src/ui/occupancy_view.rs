@@ -172,6 +172,10 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Lanes {
                         }
                         if w >= 22.0 {
                             let m = if s.slug.is_empty() { "?".to_string() } else { monogram(&s.slug) };
+                            if viz::comp_hatched(idx) {
+                                // A plain patch under the monogram so it reads over the hatching.
+                                r.fill_quad(Quad { bounds: Rectangle::new(Point::new(rect.x + 2.0, rect.y + 2.0), Size::new(19.0, rect.height - 4.0)), border: Border { radius: 2.0.into(), ..Border::default() }, ..Quad::default() }, tk.raised);
+                            }
                             let clip = rect;
                             self.text(r, m, Point::new(rect.x + 5.0, rect.y + rect.height / 2.0), tk.text, atext::Alignment::Left, clip);
                         }

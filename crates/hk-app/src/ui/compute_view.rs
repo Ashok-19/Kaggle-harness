@@ -1141,6 +1141,7 @@ pub fn view(app: &App) -> El<'_> {
             bat.into(),
         ));
     }
+    col = col.push(section(tk, "Live occupancy", Some("Who holds each Claude slot, Kaggle session and Colab VM, over the last two hours. Read every 2 s while this screen is open; only changes come over the socket.".into()), super::occupancy_view::section_body(app)));
     col = col.push(section(tk, "Concurrency", Some("How many Claude workers and Kaggle sessions run at once, across every competition. Floors: 2 Claude slots and 2 Kaggle CPU sessions; raising asks to confirm. Applies at the next service start.".into()), concurrency(app)));
     col = col.push(section(tk, "Colab", Some("Extra GPUs and high-RAM machines on Google Colab, under a monthly compute-unit cap. Read from the service's files; the balance is not checked here.".into()), colab(app)));
     col = col.push(section(tk, "Claude usage pacing", Some("New Claude work waits while use is above the curve (the 7-day share spread over the week) or the 5-hour cap.".into()), usage(app)));

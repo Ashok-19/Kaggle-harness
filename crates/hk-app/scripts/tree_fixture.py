@@ -109,4 +109,18 @@ for name in ("plan.json", "mission.md"):
     if os.path.exists(p):
         with open(p) as a, open(os.path.join(root, name), "w") as b:
             b.write(a.read())
+# Live occupancy (M8): two Claude slots and four Kaggle sessions held by forest and titanic,
+# one competition waiting for a GPU. Slot files name pid 1 (always alive) with no start time.
+now = datetime.now(timezone.utc)
+locks = os.path.join(fx, "locks")
+os.makedirs(os.path.join(locks, "sessions"), exist_ok=True)
+for i, (slug, mins) in enumerate([("forest", 50), ("titanic", 12)]):
+    with open(os.path.join(locks, f"claude-slot-{i}.lock"), "w") as f:
+        f.write(f"1 - {slug} {int((now - timedelta(minutes=mins)).timestamp())}")
+for n, (kind, comp, exp, mins) in enumerate([("cpu", "forest", "e0149", 95), ("cpu", "forest", "e0150", 40), ("cpu", "titanic", "e0007", 25), ("gpu", "forest", "e0151", 70)]):
+    rec = {"id": f"x{n}", "kind": kind, "comp": comp, "kref": f"user/hk-{comp}-{exp}-f", "pid": 1, "taken": ts(now - timedelta(minutes=mins)), "expires": ts(now + timedelta(hours=2))}
+    with open(os.path.join(locks, "sessions", f"k-x{n}.json"), "w") as f:
+        json.dump(rec, f)
+with open(os.path.join(locks, "sessions", "w-gpu-titanic-1.json"), "w") as f:
+    json.dump({"comp": "titanic", "kind": "gpu", "pid": 1, "ts": ts(now)}, f)
 print(f"forest: {len(rows)} experiments, champion {champion} at {best}")
