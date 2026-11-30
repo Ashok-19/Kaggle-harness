@@ -10,7 +10,7 @@
 //!   from the workspaces' pending rows, so kernels still running on Kaggle stay counted.
 //!
 //! Every check-and-take runs under an exclusive `flock` on `<dir>/.lock`, so two processes never
-//! both take the last slot. Caps: 2 GPU, 4 CPU (env `HK_KAGGLE_GPU_SESSIONS` /
+//! both take the last slot. Caps: 2 GPU, 5 CPU (Kaggle allows 5 concurrent CPU sessions; env `HK_KAGGLE_GPU_SESSIONS` /
 //! `HK_KAGGLE_CPU_SESSIONS`). A "too many sessions" push error lowers the cap by 1 for an hour.
 //! A competition holds at most 1 GPU session while another competition has GPU work waiting.
 //! Release is by kernel ref and idempotent: releasing a session nobody holds is a no-op.
@@ -359,7 +359,7 @@ pub fn default_dir() -> PathBuf {
 /// The process-wide governor (its state is the shared directory).
 pub fn governor() -> &'static Governor {
     static G: std::sync::OnceLock<Governor> = std::sync::OnceLock::new();
-    G.get_or_init(|| Governor::new_in(default_dir(), env_usize("HK_KAGGLE_GPU_SESSIONS", 2), env_usize("HK_KAGGLE_CPU_SESSIONS", 4)))
+    G.get_or_init(|| Governor::new_in(default_dir(), env_usize("HK_KAGGLE_GPU_SESSIONS", 2), env_usize("HK_KAGGLE_CPU_SESSIONS", 5)))
 }
 
 /// Re-create held sessions for a workspace's still-pending kernels (daemon start, reconcile).

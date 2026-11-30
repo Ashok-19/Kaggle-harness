@@ -9,7 +9,7 @@
 //! - `HK_RETRY_SCHEDULE`: comma list of seconds between transient-error retries.
 //! - `HK_KAGGLE_BIN`: path of the kaggle executable (default `kaggle`).
 //! - `KAGGLE_USERNAME` / `KAGGLE_CONFIG_DIR`: account lookup (else `~/.kaggle/kaggle.json`).
-//! - `HK_KAGGLE_GPU_SESSIONS` / `HK_KAGGLE_CPU_SESSIONS`: the session governor's caps (2 / 4).
+//! - `HK_KAGGLE_GPU_SESSIONS` / `HK_KAGGLE_CPU_SESSIONS`: the session governor's caps (2 / 5).
 //!
 //! Every client in a process shares one CLI-call semaphore and one session governor, so the
 //! supervisor's competitions together never run more than the caps of kernels at once.

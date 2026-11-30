@@ -150,7 +150,7 @@ The split reports a mimic score: how well the classifier separates the holdout f
   - Exploration quotas count runs in flight; the trap and stall counters count finished runs only.
   - The tightening acceptance threshold counts runs in flight too.
 - **Kaggle sessions:** lock files that work across processes and are rebuilt at start from pending rows.
-  - Caps: 2 GPU and 4 CPU sessions. A "too many sessions" error lowers the cap by 1 for an hour.
+  - Caps: 2 GPU and 5 CPU sessions (Kaggle allows 5 concurrent CPU sessions). A "too many sessions" error lowers the cap by 1 for an hour.
   - A competition holds at most 1 GPU session while another competition has GPU work waiting.
   - A kernel that still holds a session is never pushed again: a running one is refused, and a finished one releases its session first. Otherwise a re-push waits for a slot its own kernel holds, and the loop that would collect it deadlocks.
 - **Never waiting inside the tick:** the public frontier tracker pushes with `try_push_salted`, which takes a session only if one is free now, and defers otherwise. See [public-frontier.md](public-frontier.md).
