@@ -279,7 +279,7 @@ fn action_kaggle_git_types_round_trip() {
     assert_eq!(class_of(methods::COMP_ORDER_SET), Some(MethodClass::Write));
     rt(Quota { quota: json!({"gpu": 30}), sessions: json!(null) });
     rt(ObjectiveParams { slug: "gq".into(), task: Some("t1".into()), refs: vec!["a/b".into()], top: Some(5), kaggle: true, m: m(), long: LongOpts { wait: false }, ..Default::default() });
-    rt(ObjectiveStatus { goal_block: "g".into(), in_flight: vec![], lib: vec![LibTool { name: "kmb".into(), about: "parse .kmb circuits".into(), exp: "e0003".into() }], dead_ends: vec![DeadEnd { claim: "c".into(), exp: "e0004".into(), ts: "t".into() }] });
+    rt(ObjectiveStatus { goal_block: "g".into(), in_flight: vec![], lib: vec![LibTool { name: "kmb".into(), about: "parse .kmb circuits".into(), exp: "e0003".into() }], dead_ends: vec![DeadEnd { claim: "c".into(), exp: "e0004".into(), ts: "t".into() }], spend: Some("2 Claude runs, $0.10".into()) });
     // An older service's reply (no lib, no dead ends) still parses.
     let old: ObjectiveStatus = serde_json::from_str(r#"{"goal_block":"g","in_flight":[]}"#).unwrap();
     assert!(old.lib.is_empty() && old.dead_ends.is_empty());

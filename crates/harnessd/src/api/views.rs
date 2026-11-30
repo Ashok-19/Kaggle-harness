@@ -743,6 +743,7 @@ pub fn objective_status(api: &Arc<Api>, s: p::Slug) -> R<p::ObjectiveStatus> {
         in_flight: fl.iter().map(|m| json!({"exp": m.exp, "task": m.obj.as_ref().map(|o| o.task.clone()), "stage": m.obj.as_ref().map(|o| o.stage.clone())})).collect(),
         lib: crate::toolib::load(&ws).into_values().map(|e| p::LibTool { name: e.name, about: e.about, exp: e.exp }).collect(),
         dead_ends: dead_ends(&ws)?,
+        spend: Some(crate::charge::load_rollup(&ws.root)).filter(|r| r.total.runs > 0).map(|r| r.line()),
     })
 }
 
@@ -799,7 +800,13 @@ pub fn git_status(api: &Arc<Api>, s: p::Slug) -> R<p::GitStatus> {
 pub fn tokens_report(api: &Arc<Api>, tp: p::TokensParams) -> R<p::TokensReport> {
     let ws = api.ws(&tp.slug)?;
     let rep = crate::tokens::collect(&ws).map_err(ApiErr::from)?;
-    let mut out = p::TokensReport { report: serde_json::to_value(&rep)?, text: crate::tokens::render(&rep), baseline_saved: false, regressions: None };
+    // Spend vs gain (charge.rs); the weight samples live in the harness home above `comps/`.
+    let home = ws.root.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf()).unwrap_or_else(crate::paths::hk_home);
+    let spend = crate::charge::report(&ws, &home, &rep.runs).map_err(ApiErr::from)?;
+    let mut report = serde_json::to_value(&rep)?;
+    report["spend"] = serde_json::to_value(&spend)?;
+    let text = format!("{}\n\n{}", crate::tokens::render(&rep), crate::charge::render(&spend));
+    let mut out = p::TokensReport { report, text, baseline_saved: false, regressions: None };
     if tp.save_baseline {
         if api.mode == super::Mode::Mock {
             return Err(super::not_allowed("the mock server is read-only"));

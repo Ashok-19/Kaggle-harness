@@ -58,6 +58,7 @@ mod step;
 mod store;
 mod wire;
 mod cards;
+mod charge;
 mod checkpoint;
 mod facts;
 mod hklib;
@@ -285,9 +286,13 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Token telemetry per role: cost per scored experiment/promotion, cache share, wasted calls.
+    /// Token telemetry per role: cost per scored experiment/promotion, cache share, wasted calls,
+    /// and spend vs score gain (per dollar and per weighted token) by role, idea family and model.
     Tokens {
-        slug: String,
+        slug: Option<String>,
+        /// One spend-and-gain line per competition instead.
+        #[arg(long)]
+        all: bool,
         #[arg(long)]
         json: bool,
         /// Save this report as the regression baseline.
@@ -1384,13 +1389,33 @@ async fn run(cli: Cli) -> Result<()> {
             HookCmd::Pretool { socket } => mcp::pretool_main(socket).await?,
         },
         Cmd::Research { cmd, slug, json } => research_cmd(cmd, slug, json).await?,
-        Cmd::Tokens { slug, json, save_baseline, check } => {
+        Cmd::Tokens { slug, all, json, save_baseline, check } => {
+            let home = paths::hk_home();
+            if all {
+                let mut reps = vec![];
+                for s in slackcmd::slugs(&home) {
+                    let ws = Ws::open(&s)?;
+                    let runs = tokens::collect(&ws)?.runs;
+                    reps.push(charge::report(&ws, &home, &runs)?);
+                }
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&reps)?);
+                } else {
+                    println!("{}", charge::render_all(&reps));
+                }
+                return Ok(());
+            }
+            let slug = slug.ok_or_else(|| anyhow::anyhow!("usage: hk tokens <slug> (or --all)"))?;
             let ws = Ws::open(&slug)?;
             let rep = tokens::collect(&ws)?;
+            let spend = charge::report(&ws, &home, &rep.runs)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&rep)?);
+                // The token report as before, with the spend report added under "spend".
+                let mut v = serde_json::to_value(&rep)?;
+                v["spend"] = serde_json::to_value(&spend)?;
+                println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
-                println!("{}", tokens::render(&rep));
+                println!("{}\n\n{}", tokens::render(&rep), charge::render(&spend));
             }
             if save_baseline {
                 let b = tokens::baseline_of(&rep).ok_or_else(|| anyhow::anyhow!("no scored experiments: nothing to baseline"))?;

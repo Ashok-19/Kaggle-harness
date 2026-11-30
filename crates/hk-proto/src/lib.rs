@@ -2600,6 +2600,9 @@ pub struct ObjectiveStatus {
     /// Recent dead ends: active worker tombstones, newest first.
     #[serde(default)]
     pub dead_ends: Vec<DeadEnd>,
+    /// Claude spend so far (`<ws>/tokens_rollup.json`), one line; None before the first charge.
+    #[serde(default)]
+    pub spend: Option<String>,
 }
 
 /// A shared module workers import (`from lib import <name>`).
