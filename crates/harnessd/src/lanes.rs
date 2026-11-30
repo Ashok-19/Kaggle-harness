@@ -195,7 +195,7 @@ fn tasks() -> &'static Mutex<HashMap<String, tokio::task::JoinHandle<()>>> {
 }
 
 fn task_key(ws: &Ws, exp: &str) -> String {
-    format!("{}/{exp}", ws.slug)
+    format!("{}/{exp}", ws.root.display())
 }
 
 pub fn task_running(ws: &Ws, exp: &str) -> bool {
@@ -213,7 +213,7 @@ pub fn task_running(ws: &Ws, exp: &str) -> bool {
 
 /// Wait for this competition's worker tasks (`hk run --once` must not kill them on exit).
 pub async fn join_tasks(ws: &Ws) {
-    let prefix = format!("{}/", ws.slug);
+    let prefix = format!("{}/", ws.root.display());
     let hs: Vec<tokio::task::JoinHandle<()>> = {
         let mut t = tasks().lock().unwrap();
         let keys: Vec<String> = t.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();

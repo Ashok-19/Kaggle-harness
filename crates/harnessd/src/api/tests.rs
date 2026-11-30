@@ -605,8 +605,10 @@ async fn confirmation_tiers() {
     ok(&t, "limits.override", json!({"clear": true, "confirm": true})).await;
     assert_eq!(code(&t, "limits.window.upsert", json!({"name": "night", "start": "22:00", "end": "07:00", "limits": {"tasks": 4096}})).await, p::codes::NEEDS_CONFIRMATION);
     ok(&t, "limits.window.upsert", json!({"name": "night", "start": "22:00", "end": "07:00", "days": ["mon-fri"], "limits": {"cpus": 1.0}})).await;
-    ok(&t, "limits.window.rm", json!({"name": "night"})).await;
-    assert_eq!(code(&t, "limits.window.rm", json!({"name": "night"})).await, p::codes::NOT_FOUND);
+    // Inside the window (22:00-07:00 on a weekday) removing it raises the limits in force and
+    // asks to confirm; outside it doesn't. Confirming works at any hour.
+    ok(&t, "limits.window.rm", json!({"name": "night", "confirm": true})).await;
+    assert_eq!(code(&t, "limits.window.rm", json!({"name": "night", "confirm": true})).await, p::codes::NOT_FOUND);
     // Autonomy: automatic LB probes off is one call, back on asks.
     ok(&t, "comp.settings.set", json!({"slug": "cf", "settings": {"auto_lb_probe": false}})).await;
     let e = call(&t, "comp.settings.set", json!({"slug": "cf", "settings": {"auto_lb_probe": true, "daily_submission_cap": 9}})).await.unwrap_err();

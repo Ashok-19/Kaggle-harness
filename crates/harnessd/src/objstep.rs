@@ -1156,7 +1156,7 @@ fn worker_tasks() -> &'static std::sync::Mutex<std::collections::HashMap<String,
 
 /// A background worker round of this experiment is running (a finished one is forgotten).
 pub fn worker_task_running(ws: &Ws, exp: &str) -> bool {
-    let k = format!("{}/{exp}", ws.slug);
+    let k = format!("{}/{exp}", ws.root.display());
     let mut t = worker_tasks().lock().unwrap();
     match t.get(&k) {
         Some(h) if !h.is_finished() => true,
@@ -1177,12 +1177,12 @@ fn spawn_worker_round(ws: &Ws, comp: &Comp, exp: &str, lock: step::ExpLockGuard)
         }
         crate::lanes::wake(&ws2.slug).notify_one();
     });
-    worker_tasks().lock().unwrap().insert(format!("{}/{exp}", ws.slug), h);
+    worker_tasks().lock().unwrap().insert(format!("{}/{exp}", ws.root.display()), h);
 }
 
 /// Wait for this competition's background worker rounds (`hk run --once`).
 pub async fn join_worker_tasks(ws: &Ws) {
-    let prefix = format!("{}/", ws.slug);
+    let prefix = format!("{}/", ws.root.display());
     let hs: Vec<tokio::task::JoinHandle<()>> = {
         let mut t = worker_tasks().lock().unwrap();
         let keys: Vec<String> = t.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
