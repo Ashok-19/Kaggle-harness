@@ -60,6 +60,8 @@ pub enum Key {
     Concurrency,
     /// `overview.glance`: every competition's glance row (one cached call for the Overview).
     Glance,
+    /// `exp.tree`: the trajectory tree of a competition.
+    Tree(String),
     /// A write: on success toast `label` and refetch `then`.
     Wrote(String, Option<Box<Key>>),
 }
@@ -83,6 +85,7 @@ impl Key {
             | Key::ObjBank(s)
             | Key::Package(s)
             | Key::Notes(s)
+            | Key::Tree(s)
             | Key::Cv(s) => Some(s),
             _ => None,
         }
@@ -117,6 +120,7 @@ pub enum Got {
     Roles(Box<p::models::RolesView>),
     Concurrency(p::ConcurrencyView),
     Glance(Arc<p::OverviewGlance>),
+    Tree(Arc<p::ExpTree>),
 }
 
 /// `comp.notes.get` (the proto has no type for it): the notes and the meta revision.
@@ -244,6 +248,8 @@ pub struct RState {
     pub conc_edit: BTreeMap<&'static str, String>,
     /// The Overview glyph strip item under the pointer: (slug, index).
     pub glance_hover: Option<(String, usize)>,
+    /// The trajectory tree's view per competition (docs/app-visual.md (a)).
+    pub tree_ui: BTreeMap<String, TreeUi>,
     /// The notes editors, per slug (filled when `comp.notes.get` lands).
     pub notes_edit: BTreeMap<String, iced::widget::text_editor::Content>,
     /// The service process the caches were filled from (G43).
@@ -251,6 +257,22 @@ pub struct RState {
     /// Cached data to read again when next shown (a new service process); it stays on screen
     /// until the new read lands.
     pub dirty: BTreeSet<Key>,
+}
+
+/// One competition's trajectory tree view: families the user expanded (true) or collapsed
+/// (false), Graph or Table, the zoom, and the row under the pointer.
+#[derive(Clone, Debug)]
+pub struct TreeUi {
+    pub user: BTreeMap<String, bool>,
+    pub table: bool,
+    pub zoom: f32,
+    pub hover: Option<String>,
+}
+
+impl Default for TreeUi {
+    fn default() -> Self {
+        TreeUi { user: BTreeMap::new(), table: false, zoom: 1.0, hover: None }
+    }
 }
 
 /// Messages of these screens.
@@ -358,6 +380,12 @@ pub enum RMsg {
     ConcSave,
     /// The pointer over an Overview glyph strip item (or off it).
     GlanceHover(String, Option<usize>),
+    /// The trajectory tree: (slug, family, expand: true to open, false to collapse).
+    TreeToggle(String, String, bool),
+    TreeTable(String, bool),
+    TreeZoom(String, f32),
+    /// The row under the pointer: an exp id, "family:<key>", or None.
+    TreeHover(String, Option<String>),
     NotesEdit(iced::widget::text_editor::Action),
     NotesSave,
 }
@@ -389,6 +417,7 @@ pub fn method_of(k: &Key) -> (&'static str, Value) {
         Key::Roles => (m::ROLES_GET, json!({})),
         Key::Concurrency => (m::CONCURRENCY_GET, json!({})),
         Key::Glance => (m::OVERVIEW_GLANCE, json!({})),
+        Key::Tree(s) => (m::EXP_TREE, json!({"slug": s})),
         Key::Wrote(..) => ("", Value::Null),
     }
 }
@@ -424,6 +453,7 @@ pub fn decode(k: &Key, v: Value) -> Result<Got, String> {
         Key::Roles => Got::Roles(Box::new(de(v)?)),
         Key::Concurrency => Got::Concurrency(de(v)?),
         Key::Glance => Got::Glance(Arc::new(de(v)?)),
+        Key::Tree(_) => Got::Tree(Arc::new(de(v)?)),
         Key::Wrote(..) => return Err("not data".into()),
     })
 }
@@ -439,6 +469,13 @@ impl RState {
     pub fn series(&self, slug: &str) -> Option<&Arc<chart::Data>> {
         match self.got.get(&Key::Series(slug.into())) {
             Some(Got::Series(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn tree(&self, slug: &str) -> Option<&Arc<p::ExpTree>> {
+        match self.got.get(&Key::Tree(slug.into())) {
+            Some(Got::Tree(t)) => Some(t),
             _ => None,
         }
     }
@@ -717,6 +754,7 @@ impl App {
         }
         let Some(slug) = slug else { return };
         match pane {
+            Some(Pane::Map) => self.want_once(Key::Tree(slug.clone())),
             Some(Pane::Ledger) => {
                 self.want_once(Key::Ledger(slug.clone()));
                 self.want_once(Key::Series(slug.clone()));
@@ -821,7 +859,7 @@ impl App {
                 || old.champion != sig.champion
                 || old.exps != sig.exps
                 || old.rev != sig.rev;
-            for k in [Key::Ledger(slug.clone()), Key::Series(slug.clone()), Key::Glance] {
+            for k in [Key::Ledger(slug.clone()), Key::Series(slug.clone()), Key::Glance, Key::Tree(slug.clone())] {
                 if ledger_moved && self.r.got.contains_key(&k) {
                     self.want(k);
                 }
@@ -1597,6 +1635,13 @@ impl App {
             RMsg::RoleEdit(scope, k, v) => self.role_edit(&scope, k, v),
             RMsg::RolesReset => self.r.roles_edit.clear(),
             RMsg::RolesSave => return self.roles_save(),
+            RMsg::TreeToggle(s, fam, now_collapsed) => {
+                // Flip what is shown: a collapsed family opens, an open one collapses.
+                self.r.tree_ui.entry(s).or_default().user.insert(fam, now_collapsed);
+            }
+            RMsg::TreeTable(s, b) => self.r.tree_ui.entry(s).or_default().table = b,
+            RMsg::TreeZoom(s, z) => self.r.tree_ui.entry(s).or_default().zoom = z.clamp(0.6, 2.0),
+            RMsg::TreeHover(s, h) => self.r.tree_ui.entry(s).or_default().hover = h,
             RMsg::GlanceHover(s, i) => {
                 self.r.glance_hover = i.map(|i| (s, i));
             }

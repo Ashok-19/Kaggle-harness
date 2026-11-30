@@ -35,6 +35,7 @@ pub mod service;
 pub mod settings;
 pub mod theme;
 pub mod tmap;
+pub mod tree;
 pub mod ui;
 // Results, Kaggle, compute, objective and records (milestones 8–10): models and screen state.
 pub mod chart;

@@ -344,6 +344,44 @@ async fn roles_are_checked_against_the_catalogue() {
     assert_eq!(code(&t, "roles.set", json!({"roles": {"strategist": {"model": "sonnet"}}, "expect_rev": "stale"})).await, p::codes::STALE_REV);
 }
 
+/// exp.tree: canonical families, parents, waypoints from pivot events and debug rounds, polish
+/// and running outcomes, the champion's ancestry; cached on its files.
+#[tokio::test]
+async fn exp_tree_families_waypoints_and_cache() {
+    let t = setup(&["tr"]);
+    seed_ledger(&t, "tr");
+    let w = ws(&t, "tr");
+    let mut r5 = row("e0005", 5, "worker_failed", None, false, Some("e0003"));
+    r5["failure"] = json!("refuted: target encoding leaks");
+    r5["debug_rounds"] = json!(2);
+    crate::store::append_jsonl(&w.ledger(), &r5).unwrap();
+    let mut r6 = row("e0006", 4, "scored", Some(0.80), false, None);
+    r6["idea"] = json!("polish:e0003:1");
+    crate::store::append_jsonl(&w.ledger(), &r6).unwrap();
+    crate::store::append_jsonl(&w.events(), &json!({"ts": chrono::Utc::now(), "kind": "worker_refuted", "data": {"exp": "e0005", "claim": "TE on Name leaks", "tombstone": "t1"}})).unwrap();
+    crate::store::append_jsonl(&w.events(), &json!({"ts": chrono::Utc::now(), "kind": "worker_blocked", "data": {"exp": "e0005", "evidence": "no GPU quota"}})).unwrap();
+    let tr: p::ExpTree = serde_json::from_value(ok(&t, "exp.tree", json!({"slug": "tr"})).await).unwrap();
+    assert_eq!(tr.nodes.iter().map(|n| n.exp.as_str()).collect::<Vec<_>>(), ["e0001", "e0002", "e0003", "e0004", "e0005", "e0006"], "oldest first");
+    let n5 = tr.nodes.iter().find(|n| n.exp == "e0005").unwrap();
+    assert_eq!(n5.outcome, "refuted");
+    assert_eq!(n5.waypoints.iter().map(|w| w.kind.as_str()).collect::<Vec<_>>(), ["refuted", "blocked", "debug", "debug"]);
+    assert_eq!(n5.waypoints[0].text, "TE on Name leaks");
+    assert_eq!(tr.nodes.iter().find(|n| n.exp == "e0006").unwrap().outcome, "polish");
+    assert_eq!(tr.nodes.iter().find(|n| n.exp == "e0006").unwrap().family, "polish");
+    assert_eq!(tr.champion_path, ["e0001", "e0003"], "e0003's ancestry, root first");
+    assert!(tr.families.iter().any(|f| f.key == "polish"));
+    let fam = &tr.nodes[0].family;
+    assert!(!fam.is_empty() && tr.families[0].key == *fam, "families in order of first experiment");
+    // Cached until a file changes.
+    let b = crate::api::tree::builds(&w);
+    ok(&t, "exp.tree", json!({"slug": "tr"})).await;
+    assert_eq!(crate::api::tree::builds(&w), b);
+    crate::store::append_jsonl(&w.ledger(), &row("e0007", 1, "lint_failed", None, false, Some("e0006"))).unwrap();
+    let tr: p::ExpTree = serde_json::from_value(ok(&t, "exp.tree", json!({"slug": "tr"})).await).unwrap();
+    assert_eq!(crate::api::tree::builds(&w), b + 1);
+    assert_eq!(tr.nodes.last().unwrap().outcome, "failed");
+}
+
 /// The score views read the events log once per change of its files, and the Overview's glance
 /// rows come from a cache keyed on every file they read.
 #[tokio::test]

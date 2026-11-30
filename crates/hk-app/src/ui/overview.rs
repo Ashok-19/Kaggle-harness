@@ -107,6 +107,7 @@ pub fn status_of(outcome: &str) -> hk_ui::viz::Status {
         "blocked" => Status::Blocked,
         "stopped" => Status::Stopped,
         "running" => Status::Running,
+        "polish" => Status::Polish,
         _ => Status::Failed,
     }
 }

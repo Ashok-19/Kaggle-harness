@@ -1878,6 +1878,80 @@ pub struct OverviewGlance {
     pub comps: Vec<GlanceRow>,
 }
 
+/// `exp.tree`: the trajectory tree (docs/app-visual.md (a)): the goal, idea families (the
+/// canonical keys of `famkey.rs`), every experiment with its parent, pivots and debug rounds as
+/// waypoints, and its outcome. Served from a cache keyed on the ledger, events and ideas files.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExpTree {
+    pub slug: String,
+    /// The target in words (`Comp.target`).
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub target: Option<f64>,
+    /// max | min
+    pub direction: String,
+    #[serde(default)]
+    pub metric: String,
+    #[serde(default)]
+    pub champion: Option<String>,
+    /// The current champion's ancestry, root first (its parents in the ledger).
+    #[serde(default)]
+    pub champion_path: Vec<String>,
+    /// In order of their first experiment.
+    #[serde(default)]
+    pub families: Vec<TreeFamily>,
+    /// Every experiment, oldest first (running ones last, by their start).
+    #[serde(default)]
+    pub nodes: Vec<TreeNode>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TreeFamily {
+    /// The canonical key ("a: register overlap"), or "polish" / "harness".
+    pub key: String,
+    /// Runs that say something about the idea (harness faults excluded).
+    #[serde(default)]
+    pub informative: u32,
+    #[serde(default)]
+    pub promotions: u32,
+    #[serde(default)]
+    pub near_misses: u32,
+    /// No promotion and no near-miss after enough informative runs (`famkey::Stats::dead`).
+    #[serde(default)]
+    pub dead: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TreeNode {
+    pub exp: String,
+    pub ts: String,
+    pub family: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// The idea, one line, clipped.
+    #[serde(default)]
+    pub idea: String,
+    /// promoted | banked | no_gain | refuted | blocked | failed | stopped | running | polish
+    pub outcome: String,
+    #[serde(default)]
+    pub holdout: Option<f64>,
+    #[serde(default)]
+    pub lb: Option<f64>,
+    /// Pivots (refuted, blocked) in time order, then debug rounds.
+    #[serde(default)]
+    pub waypoints: Vec<Waypoint>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Waypoint {
+    /// refuted | blocked | debug
+    pub kind: String,
+    /// The claim (refuted), the evidence (blocked), "debug round N".
+    #[serde(default)]
+    pub text: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExpParams {
     pub slug: String,

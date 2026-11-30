@@ -23,6 +23,7 @@ pub mod mock;
 pub mod more;
 pub mod notifyset;
 pub mod transcript;
+pub mod tree;
 pub mod views;
 
 #[cfg(test)]
@@ -407,6 +408,7 @@ impl Api {
             m::LEDGER_QUERY => sync!(p::LedgerQueryParams, views::ledger_query),
             m::LEDGER_SERIES => sync!(p::SeriesParams, views::ledger_series),
             m::OVERVIEW_GLANCE => sync!(Value, glance::overview_glance),
+            m::EXP_TREE => sync!(p::Slug, tree::exp_tree),
             m::LEDGER_EXPORT => sync!(p::LedgerExportParams, views::ledger_export),
             m::EXP_GET => sync!(p::ExpParams, views::exp_get),
             m::EXP_DIFF => sync!(p::ExpDiffParams, views::exp_diff),

@@ -40,10 +40,12 @@ pub enum Status {
     Queued,
     /// An LB probe.
     Probe,
+    /// A polish run (the polish lane re-running a program with a new seed) that didn't promote.
+    Polish,
 }
 
 impl Status {
-    pub const ALL: [Status; 10] = [Status::Promoted, Status::Banked, Status::NoGain, Status::Refuted, Status::Blocked, Status::Failed, Status::Stopped, Status::Running, Status::Queued, Status::Probe];
+    pub const ALL: [Status; 11] = [Status::Promoted, Status::Banked, Status::NoGain, Status::Refuted, Status::Blocked, Status::Failed, Status::Stopped, Status::Running, Status::Queued, Status::Probe, Status::Polish];
 
     pub fn word(self) -> &'static str {
         match self {
@@ -57,6 +59,7 @@ impl Status {
             Status::Running => "Running",
             Status::Queued => "Queued",
             Status::Probe => "LB probe",
+            Status::Polish => "Polish",
         }
     }
 
@@ -72,6 +75,7 @@ impl Status {
             Status::Running => Shape::Ring,
             Status::Queued => Shape::DashedSquare,
             Status::Probe => Shape::Plus,
+            Status::Polish => Shape::Triangle,
         }
     }
 }
@@ -89,6 +93,7 @@ pub enum Shape {
     Ring,
     DashedSquare,
     Plus,
+    Triangle,
 }
 
 /// Colours and sizes from the app's theme tokens (sRGB bytes, so the palette tests can check
@@ -109,6 +114,8 @@ pub struct VizStyle {
     pub amber: [u8; 3],
     pub pink: [u8; 3],
     pub teal: [u8; 3],
+    /// Polish runs only.
+    pub sky: [u8; 3],
     pub accent: [u8; 3],
     /// One device pixel in logical units (1 / zoom): the mesh feather.
     pub px: f32,
@@ -121,9 +128,9 @@ impl VizStyle {
     /// darker (light) than the amber and the accent, so tritanopes still tell them apart.
     pub fn new(dark: bool) -> VizStyle {
         if dark {
-            VizStyle { dark, bg: [0x19, 0x19, 0x19], band: [0x25, 0x25, 0x25], hairline: [0x30, 0x2f, 0x30], text: [0xef, 0xef, 0xef], muted: [0x9c, 0x9c, 0x9c], faint: [0x73, 0x73, 0x73], success: [0x6f, 0xbf, 0x86], blue: [0x6f, 0x9e, 0xf5], violet: [0xa9, 0x8e, 0xe0], amber: [0xd6, 0xa6, 0x45], pink: [0xf5, 0xb8, 0xd2], teal: [0x4f, 0xb3, 0x9a], accent: [0xe1, 0x70, 0x51], px: 1.0 }
+            VizStyle { dark, bg: [0x19, 0x19, 0x19], band: [0x25, 0x25, 0x25], hairline: [0x30, 0x2f, 0x30], text: [0xef, 0xef, 0xef], muted: [0x9c, 0x9c, 0x9c], faint: [0x73, 0x73, 0x73], success: [0x6f, 0xbf, 0x86], blue: [0x6f, 0x9e, 0xf5], violet: [0xa9, 0x8e, 0xe0], amber: [0xd6, 0xa6, 0x45], pink: [0xf5, 0xb8, 0xd2], teal: [0x4f, 0xb3, 0x9a], sky: [0x63, 0xb8, 0xd9], accent: [0xe1, 0x70, 0x51], px: 1.0 }
         } else {
-            VizStyle { dark, bg: [0xff, 0xff, 0xff], band: [0xf2, 0xf2, 0xf1], hairline: [0xe6, 0xe6, 0xe3], text: [0x1a, 0x1a, 0x19], muted: [0x6b, 0x6b, 0x67], faint: [0x8f, 0x8f, 0x8a], success: [0x2e, 0x7d, 0x4f], blue: [0x25, 0x63, 0xc9], violet: [0x6e, 0x52, 0xb8], amber: [0x8a, 0x5d, 0x00], pink: [0x7d, 0x24, 0x56], teal: [0x1f, 0x7a, 0x63], accent: [0xc2, 0x5a, 0x3a], px: 1.0 }
+            VizStyle { dark, bg: [0xff, 0xff, 0xff], band: [0xf2, 0xf2, 0xf1], hairline: [0xe6, 0xe6, 0xe3], text: [0x1a, 0x1a, 0x19], muted: [0x6b, 0x6b, 0x67], faint: [0x8f, 0x8f, 0x8a], success: [0x2e, 0x7d, 0x4f], blue: [0x25, 0x63, 0xc9], violet: [0x6e, 0x52, 0xb8], amber: [0x8a, 0x5d, 0x00], pink: [0x7d, 0x24, 0x56], teal: [0x1f, 0x7a, 0x63], sky: [0x1b, 0x6f, 0x8f], accent: [0xc2, 0x5a, 0x3a], px: 1.0 }
         }
     }
 
@@ -138,6 +145,7 @@ impl VizStyle {
             Status::Running => self.accent,
             Status::Queued => self.faint,
             Status::Probe => self.teal,
+            Status::Polish => self.sky,
         }
     }
 
@@ -285,6 +293,11 @@ pub fn draw_shape<R: renderer::Renderer + MeshRenderer>(r: &mut R, shape: Shape,
                 quad(r, b, col, 0.0, None);
             }
         }
+        Shape::Triangle => {
+            let d = h + 0.5;
+            let pts = vec![Point::new(at.x, at.y - d), Point::new(at.x + d, at.y + d * 0.8), Point::new(at.x - d, at.y + d * 0.8), Point::new(at.x, at.y - d)];
+            draw_lines(r, clip, &[pts], stroke, s.px, col);
+        }
         Shape::Plus => {
             let t = stroke + 0.5;
             quad(r, Rectangle::new(Point::new(sq.x, at.y - t / 2.0), Size::new(sq.width, t)), col, 0.0, None);
@@ -318,7 +331,7 @@ mod tests {
     fn palette_is_colour_blind_safe() {
         for dark in [true, false] {
             let s = VizStyle::new(dark);
-            let coloured = [Status::Promoted, Status::Banked, Status::Refuted, Status::Blocked, Status::Failed, Status::Running, Status::Probe];
+            let coloured = [Status::Promoted, Status::Banked, Status::Refuted, Status::Blocked, Status::Failed, Status::Running, Status::Probe, Status::Polish];
             for (i, a) in coloured.iter().enumerate() {
                 for b in &coloured[i + 1..] {
                     assert_ne!(s.rgb(*a), s.rgb(*b), "{a:?} and {b:?} share a colour (dark {dark})");

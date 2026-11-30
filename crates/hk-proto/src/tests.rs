@@ -228,6 +228,7 @@ fn results_types_round_trip() {
         tasks: Default::default(),
     });
     rt(ExpParams { slug: "t".into(), exp: "e1".into() });
+    rt(ExpTree { slug: "t".into(), goal: "top 10%".into(), target: Some(0.9), direction: "max".into(), champion: Some("e2".into()), champion_path: vec!["e1".into(), "e2".into()], families: vec![TreeFamily { key: ": wcg".into(), informative: 2, promotions: 1, ..Default::default() }], nodes: vec![TreeNode { exp: "e2".into(), ts: "t".into(), family: ": wcg".into(), parent: Some("e1".into()), outcome: "promoted".into(), waypoints: vec![Waypoint { kind: "refuted".into(), text: "x".into() }], ..Default::default() }], ..Default::default() });
     rt(ExpDetail { row, card: Some(json!({})), idea: None, audits: vec![], analysis: None, jobs: vec![], runs: vec![], commit: Some("abc".into()), solution: Some("print(1)".into()), checks: vec![Check { stage: "lint".into(), label: "Lint".into(), band: "local".into(), state: "fail".into(), items: vec![CheckItem { index: 0, ok: false }], ..Default::default() }] });
     rt(ExpDiffParams { slug: "t".into(), exp: "e2".into(), against: None });
     rt(ExpDiff { exp: "e2".into(), against: Some("e1".into()), diff: "@@".into(), added: 1, removed: 2, commit: None, against_commit: None });

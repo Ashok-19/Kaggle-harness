@@ -83,6 +83,8 @@ impl Route {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pane {
     Ledger,
+    /// The trajectory tree (docs/app-visual.md (a), `crate::ui::tree_view`).
+    Map,
     Ideas,
     Plan,
     Jobs,
@@ -95,11 +97,12 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 8] = [Pane::Ledger, Pane::Ideas, Pane::Plan, Pane::Jobs, Pane::Gates, Pane::Compute, Pane::Objective, Pane::Records];
+    pub const ALL: [Pane; 9] = [Pane::Ledger, Pane::Map, Pane::Ideas, Pane::Plan, Pane::Jobs, Pane::Gates, Pane::Compute, Pane::Objective, Pane::Records];
 
     pub fn key(self) -> &'static str {
         match self {
             Pane::Ledger => "ledger",
+            Pane::Map => "map",
             Pane::Ideas => "ideas",
             Pane::Plan => "plan",
             Pane::Jobs => "jobs",
@@ -117,6 +120,7 @@ impl Pane {
     pub fn label(self) -> &'static str {
         match self {
             Pane::Ledger => "Ledger & chart",
+            Pane::Map => "Trajectories",
             Pane::Ideas => "Ideas & tombstones",
             Pane::Plan => "Plan",
             Pane::Jobs => "Jobs & quota",
@@ -132,6 +136,7 @@ impl Pane {
         use crate::icons::Icon;
         match self {
             Pane::Ledger => Icon::Table,
+            Pane::Map => Icon::GitBranch,
             Pane::Ideas => Icon::Lightbulb,
             Pane::Plan => Icon::Map,
             Pane::Jobs => Icon::CloudCog,
@@ -683,6 +688,11 @@ impl App {
                 let _ = self.r_action("inspect.prompt");
             }
             "columns" => self.r.columns_menu = true,
+            "tree-table" => {
+                if let Some(s) = self.current_slug() {
+                    self.r.tree_ui.entry(s).or_default().table = true;
+                }
+            }
             // `role:<scope>/<role>[/more|/effort]`: the model picker open ("" scope: the global page).
             "role" => {
                 let mut parts = arg.split('/');

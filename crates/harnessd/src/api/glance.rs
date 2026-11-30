@@ -37,6 +37,8 @@ pub struct EventsDigest {
     pub frontier: Vec<(chrono::DateTime<chrono::Utc>, f64)>,
     /// The best public claim at each `public_frontier` pass.
     pub claims: Vec<(chrono::DateTime<chrono::Utc>, f64)>,
+    /// Pivots per experiment, in time order (`worker_refuted` / `worker_blocked`).
+    pub pivots: BTreeMap<String, Vec<p::Waypoint>>,
     /// Scans done (tests: a cached read does not scan).
     pub scans: u64,
 }
@@ -76,6 +78,13 @@ fn scan_events(ws: &Ws) -> EventsDigest {
             "public_frontier" => {
                 if let (Some(t), Some(v)) = (t, e["data"]["best_claim"].as_f64()) {
                     d.claims.push((t, v));
+                }
+            }
+            // Pivots (objstep.rs): a worker refuted or blocked, then resumed on a variant.
+            "worker_refuted" | "worker_blocked" => {
+                if let Some(exp) = e["data"]["exp"].as_str() {
+                    let text = if kind == "worker_refuted" { e["data"]["claim"].as_str() } else { e["data"]["evidence"].as_str() }.unwrap_or("");
+                    d.pivots.entry(exp.to_string()).or_default().push(p::Waypoint { kind: kind.trim_start_matches("worker_").to_string(), text: crate::kickoff::clip(text, 200) });
                 }
             }
             _ => {}

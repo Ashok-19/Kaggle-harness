@@ -74,6 +74,10 @@ pub fn pane_body(app: &App, p: Pane) -> El<'_> {
     let need_comp = || -> El<'_> { empty_state(tk, Icon::Flag, "This pane shows one competition: open one first.", Some(("Open the overview", Msg::Nav(Route::Overview)))) };
     match p {
         Pane::Ledger => super::ledger_view::ledger_pane(app),
+        Pane::Map => {
+            let Some(s) = slug else { return need_comp() };
+            super::tree_view::pane(app, &s)
+        }
         Pane::Ideas => {
             let Some(s) = slug else { return need_comp() };
             crate::screens::ideas::pane(app, &s)

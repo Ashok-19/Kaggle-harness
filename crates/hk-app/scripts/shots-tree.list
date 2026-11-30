@@ -1,0 +1,5 @@
+# Trajectory tree (TREE_FX=1: the 150-experiment "forest" competition).
+151-tree-forest-light|res|light|{"right_pane":"map","right_expanded":true}|--open comp:forest
+152-tree-forest-dark|res|dark|{"right_pane":"map","right_expanded":true}|--open comp:forest
+153-tree-table-light|res|light|{"right_pane":"map","right_expanded":true}|--open comp:forest --show tree-table
+154-tree-titanic-dark|res|dark|{"right_pane":"map","right_expanded":true}|--open comp:titanic
