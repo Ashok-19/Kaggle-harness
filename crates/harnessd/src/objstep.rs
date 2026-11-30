@@ -540,6 +540,27 @@ fn record_champion_used(ws: &Ws, meta: &mut ExpMeta, used: Option<Value>) -> Res
     Ok(())
 }
 
+/// Close the idea of a committed experiment: a user stop requeues or drops it (settle_stopped);
+/// a worker cut off by a harness shutdown or upgrade drain is requeued; anything else is Done.
+/// (Before 0.1.5 a worker that failed in a debug round left its idea Running, and the next
+/// reconcile requeued it as if a restart had cut it off: the same failing idea ran again.)
+pub fn close_idea(ws: &Ws, idea_id: Option<&str>, row: &LedgerRow) -> Result<()> {
+    close_idea_with(ws, idea_id, row, crate::daemon::stopping())
+}
+
+fn close_idea_with(ws: &Ws, idea_id: Option<&str>, row: &LedgerRow, stopping: bool) -> Result<()> {
+    let Some(id) = idea_id else { return Ok(()) };
+    if crate::stages::settle_stopped(ws, Some(id), &row.exp)? {
+        return Ok(());
+    }
+    if row.status == ExpStatus::WorkerFailed && stopping {
+        crate::ideas::set_status(ws, id, IdeaStatus::Queued, None, Some(&format!("requeued: {} was cut off by a harness shutdown", row.exp)))?;
+    } else {
+        crate::ideas::set_status(ws, id, IdeaStatus::Done, Some(&row.exp), Some(&step::outcome_text(row)))?;
+    }
+    Ok(())
+}
+
 /// Record a pushed Kaggle verify kernel. A retry fills the existing job (keeping its attempt
 /// count), so `find(kind == "kaggle")` always sees the latest push: appending a second job left
 /// the first one without a kernel and pushed the verify again on every pass.
@@ -817,7 +838,7 @@ async fn no_change(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, msg: &
             WorkerEnd::Failed(row) => {
                 mark_stage(ws, meta, "failed")?;
                 let c = commit(ws, comp, row, meta, None)?;
-                crate::stages::settle_stopped(ws, meta.idea_id.as_deref(), &meta.exp)?;
+                close_idea(ws, meta.idea_id.as_deref(), &c.row)?;
                 return Ok(Some(c));
             }
         }
@@ -896,7 +917,7 @@ async fn debug_or_fail(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, st
             WorkerEnd::Failed(row) => {
                 mark_stage(ws, meta, "failed")?;
                 let c = commit(ws, comp, row, meta, None)?;
-                crate::stages::settle_stopped(ws, meta.idea_id.as_deref(), &meta.exp)?;
+                close_idea(ws, meta.idea_id.as_deref(), &c.row)?;
                 return Ok(Some(c));
             }
         }
@@ -1225,6 +1246,27 @@ esac
         assert!(o["p2"].1.contains("1 failed verification"));
         assert_eq!(o["p3"].0, Outcome::NoOutput);
         assert_eq!(o["p4"].0, Outcome::NoGain, "every task already known");
+    }
+
+    /// A worker that fails in a debug round closes its idea (it ran again and again before
+    /// 0.1.5: reconcile took the Running idea for one a restart had cut off); a worker cut off by
+    /// a shutdown is requeued, and a scored row closes as before.
+    #[test]
+    fn worker_failure_closes_the_idea_unless_the_harness_stopped() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, _comp) = ws_with(&d.path().join("ws"));
+        let a = crate::ideas::add(&ws, IdeaDraft { text: "dqi: idea a about the decoder".into(), mechanism: "the decoder spends most of its Toffolis here".into(), test: "cost drops by at least one percent".into(), ..Default::default() }, IdeaSource::Strategist).unwrap().unwrap();
+        let b = crate::ideas::add(&ws, IdeaDraft { text: "dfthcsos: idea b about the loaders".into(), mechanism: "the decoder spends most of its Toffolis here".into(), test: "cost drops by at least one percent".into(), ..Default::default() }, IdeaSource::Strategist).unwrap().unwrap();
+        for i in [&a, &b] {
+            crate::ideas::set_status(&ws, &i.id, IdeaStatus::Running, Some("e0001"), None).unwrap();
+        }
+        let row = |exp: &str| step::base_row_pub(&ExpMeta { exp: exp.into(), ..Default::default() }, ExpStatus::WorkerFailed, None);
+        close_idea_with(&ws, Some(&a.id), &row("e0001"), false).unwrap();
+        close_idea_with(&ws, Some(&b.id), &row("e0002"), true).unwrap();
+        assert_eq!(crate::ideas::get(&ws, &a.id).unwrap().unwrap().status, IdeaStatus::Done);
+        let bi = crate::ideas::get(&ws, &b.id).unwrap().unwrap();
+        assert_eq!(bi.status, IdeaStatus::Queued);
+        assert!(bi.reason.unwrap_or_default().contains("harness shutdown"));
     }
 
     /// A verify retry fills the one Kaggle job (the 0.1.3 bug appended a new job, left the first

@@ -784,9 +784,7 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
     let text = idea_prompt_text(&idea);
     match crate::objstep::dispatch(ws, comp, &kg, &text, idea.draft.parent.as_deref(), Some(&idea.id), &task).await {
         Ok((_, Some(c))) => {
-            if !crate::stages::settle_stopped(ws, Some(&idea.id), &c.row.exp)? {
-                ideas::set_status(ws, &idea.id, IdeaStatus::Done, Some(&c.row.exp), Some(&step::outcome_text(&c.row)))?;
-            }
+            crate::objstep::close_idea(ws, Some(&idea.id), &c.row)?;
             after_row(ws, comp, Some(&idea), &c, true).await?;
         }
         Ok((exp, None)) => println!("{exp}: build pushed ({} of {lanes} lanes busy)", flying + 1),
