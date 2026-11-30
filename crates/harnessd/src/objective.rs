@@ -1909,7 +1909,91 @@ pub struct Assembled {
 
 /// Build a submission zip on the desktop from per-task artifacts (`picks`: task -> bank row or
 /// None for the reference), then run the evaluator's file rules on the exact zip bytes.
+/// Largest per-task artifact zip assembled on the desktop; anything bigger (gq's dqi is ~76 MB
+/// zipped, ~590 MB unpacked) is assembled and validated in a Kaggle kernel (local is light).
+pub const LOCAL_ASSEMBLE_MAX_BYTES: u64 = 30 * 1024 * 1024;
+
+/// Build and validate a submission zip: on the desktop when every artifact is small and local,
+/// else in a Kaggle kernel (only the finished zip is downloaded, under the artifact cap).
 pub async fn assemble_zip(ws: &Ws, comp: &Comp, kg: &Kaggle, picks: &BTreeMap<String, Option<TaskBankRec>>) -> Result<Assembled> {
+    let small_local = picks.values().all(|p| match p {
+        Some(r) => r.bytes <= LOCAL_ASSEMBLE_MAX_BYTES && (!r.path.starts_with("kaggle:") || artifact_store(ws, &r.task, &r.sha256).exists()),
+        None => true,
+    });
+    if small_local {
+        return assemble_local(ws, comp, kg, picks).await;
+    }
+    assemble_on_kaggle(ws, comp, kg, picks).await
+}
+
+/// Assembly in a Kaggle CPU kernel: each champion attached where it lives (the carrier dataset,
+/// else the kernel output that holds it), packed and validated there; the harness downloads
+/// `submission.zip` (artifact cap) and checks its sha. Blocks until the kernel ends (CLI and
+/// background probe paths only, never the daemon tick).
+pub async fn assemble_on_kaggle(ws: &Ws, comp: &Comp, kg: &Kaggle, picks: &BTreeMap<String, Option<TaskBankRec>>) -> Result<Assembled> {
+    let o = cfg(comp)?;
+    let ev = evaluator_src(ws, comp)?;
+    let mut arts = vec![];
+    let mut sources: Vec<String> = vec![];
+    let mut datasets: Vec<String> = vec![];
+    let mut ratios = vec![];
+    for t in &o.tasks {
+        let r = picks.get(t).cloned().flatten().with_context(|| format!("{t}: assembling on Kaggle needs a banked {t} champion"))?;
+        ratios.push(o.reference_costs[t] / r.cost_score);
+        if let Some(h) = crate::carrier::held(ws, &r.task, &r.sha256) {
+            let (owner, slug) = h.owner_slug();
+            arts.push(json!({"id": format!("as:{t}"), "task": t, "owner": owner, "slug": slug, "file": h.zip, "dataset": true, "zip_sha256": h.zip_sha256, "sha256": r.sha256}));
+            if !datasets.contains(&h.dataset) {
+                datasets.push(h.dataset.clone());
+            }
+            continue;
+        }
+        let rest = r.path.strip_prefix("kaggle:").with_context(|| format!("{t}: the champion is held only locally ({}); it can't be attached to a kernel", r.path))?;
+        let (kref, file) = rest.rsplit_once(':').context("bad kaggle path")?;
+        let (owner, slug) = kref.split_once('/').context("bad kernel ref")?;
+        arts.push(json!({"id": format!("as:{t}"), "task": t, "owner": owner, "slug": slug, "file": file, "sha256": r.sha256}));
+        if !sources.contains(&kref.to_string()) {
+            sources.push(kref.to_string());
+        }
+    }
+    let mut cfgv = json!({"exp": "assemble", "assemble": true, "kit_sha": crate::kernel::build_kit_sha(), "evaluator_sha": o.evaluator_sha, "artifacts": arts,
+        "plan": {"score_salt": o.score_salt, "workers": KAGGLE_VERIFY_WORKERS, "candidates": [], "evaluator_sha": o.evaluator_sha}});
+    let refs: Vec<String> = sources.iter().chain(&datasets).cloned().collect();
+    guard_verify_cfg(&mut cfgv, comp, &refs);
+    let code = crate::kernel::assemble_verify(&ev, &cfgv)?;
+    let tag = &store::sha256_hex(arts.iter().map(|a| a["sha256"].as_str().unwrap_or("")).collect::<Vec<_>>().join(",").as_bytes())[..8];
+    let spec = harness_spec(ws, comp, kg, &format!("assemble-{tag}"), code, sources, datasets, &[])?;
+    let job = ws.jobs_dir().join("_assemble").join(tag);
+    let out = job.join("out");
+    let _ = std::fs::remove_dir_all(&out);
+    println!("assembling the submission zip on Kaggle ({}) ...", spec.slug);
+    // The zip (~78 MB for gq) comes down under the artifact cap, not the smaller log cap.
+    let kref = kg.push_timed(&spec, &job.join("build"), Duration::from_secs(3600)).await?;
+    kg.wait(&kref, Duration::from_secs(3600)).await?;
+    let (log_text, files) = kg.output_matching(&kref, &out, r"^(?:.*/)?submission\.zip$").await?;
+    let res = crate::kernel::parse_result(&log_text).context("assemble kernel printed no HK_RESULT")?;
+    let a = res.components.as_ref().map(|c| c["assemble"].clone()).unwrap_or(Value::Null);
+    let errors: Vec<String> = serde_json::from_value(a["errors"].clone()).unwrap_or_default();
+    if !a["valid"].as_bool().unwrap_or(false) {
+        return Ok(Assembled { valid: false, errors: if errors.is_empty() { vec![res.error.unwrap_or_else(|| "assembly failed".into())] } else { errors }, ..Default::default() });
+    }
+    let zsha = a["zip_sha256"].as_str().unwrap_or("").to_string();
+    let got = files.iter().find(|p| p.file_name().and_then(|n| n.to_str()) == Some("submission.zip")).cloned().unwrap_or_else(|| out.join("submission.zip"));
+    let bytes = std::fs::read(&got).with_context(|| "the assembled zip was not downloaded")?;
+    if store::sha256_hex(&bytes) != zsha {
+        bail!("the downloaded zip does not match the kernel's sha256");
+    }
+    let dir = obj_dir(ws).join("zips");
+    paths::ensure_dir(&dir)?;
+    let path = dir.join(format!("{}.zip", &zsha[..16]));
+    std::fs::rename(&got, &path).or_else(|_| std::fs::copy(&got, &path).map(|_| ()))?;
+    let tasks: BTreeMap<String, String> = serde_json::from_value(a["tasks"].clone()).unwrap_or_default();
+    ops::event(ws, "assembled_on_kaggle", json!({"kernel_ref": kref, "zip_sha256": zsha, "bytes": bytes.len()}))?;
+    Ok(Assembled { path: path.to_string_lossy().into(), zip_sha256: zsha, bytes: bytes.len() as u64, tasks, expected: geomean(&ratios), valid: true, errors: vec![] })
+}
+
+/// Desktop assembly (small local artifacts).
+async fn assemble_local(ws: &Ws, comp: &Comp, kg: &Kaggle, picks: &BTreeMap<String, Option<TaskBankRec>>) -> Result<Assembled> {
     let o = cfg(comp)?;
     evaluator_src(ws, comp)?;
     let mut args = vec!["assemble".to_string(), String::new()];

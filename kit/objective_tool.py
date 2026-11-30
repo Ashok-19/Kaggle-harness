@@ -809,6 +809,21 @@ def kernel_main(cfg, evaluator_src):
                 continue
             cands.append({"id": a["id"], "task": a["task"], "zip": hit, "sha256": a["sha256"],
                           "champion": a.get("champion"), "audit_salts": a.get("audit_salts")})
+        if cfg.get("assemble"):
+            # Submission assembly on Kaggle (local is light: dqi alone is ~590 MB unpacked):
+            # the per-task champions found above, packed and validated by the evaluator's file
+            # rules into /kaggle/working/submission.zip for the harness to fetch and upload.
+            parts = {c["task"]: c["zip"] for c in cands}
+            expect = {c["task"]: c["sha256"] for c in cands}
+            r = assemble(os.path.join(work, "submission.zip"), parts, plan.get("comp_dir"), expect)
+            r["skipped"] = skipped
+            res["components"] = {"assemble": r}
+            res["ok"] = bool(r.get("valid"))
+            if not res["ok"]:
+                res["error"] = ("; ".join(r.get("errors") or []) or "assembly failed")[:2000]
+            res["runtime_s"] = round(time.time() - t0, 2)
+            print("\nHK_RESULT " + json.dumps(res, default=str), flush=True)
+            return
         pub_out = os.path.join(work, "hk_artifacts")
         pubman = {"kind": "public", "sources": {}}
         for p in cfg.get("public") or []:

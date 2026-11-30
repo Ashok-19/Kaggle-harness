@@ -705,15 +705,19 @@ async fn after_row_objective(ws: &Ws, row: &LedgerRow, audit: bool) -> Result<()
     if !audited_ok {
         return Ok(());
     }
-    match ops::auto_probe_objective(ws).await {
-        Ok(ops::Probe::Submitted { gate, lb }) => println!("one-task-delta probe ({gate}): {}", lb.map(|l| format!("LB {l:.5}")).unwrap_or("score pending".into())),
-        Ok(ops::Probe::Gate { gate, why }) => ops::notify_level(
-            crate::slackfmt::Level::Thread,
-            &format!("hk {}: LB probe of task champion {} waits for you ({gate})", ws.slug, row.exp),
-            &why,
-        ),
-        Err(e) => println!("no LB probe for {}: {e:#}", row.exp),
-    }
+    // The probe may assemble its zip in a Kaggle kernel (minutes): off the tick.
+    let (ws2, exp) = (ws.clone(), row.exp.clone());
+    tokio::spawn(async move {
+        match ops::auto_probe_objective(&ws2).await {
+            Ok(ops::Probe::Submitted { gate, lb }) => println!("one-task-delta probe ({gate}): {}", lb.map(|l| format!("LB {l:.5}")).unwrap_or("score pending".into())),
+            Ok(ops::Probe::Gate { gate, why }) => ops::notify_level(
+                crate::slackfmt::Level::Thread,
+                &format!("hk {}: LB probe of task champion {exp} waits for you ({gate})", ws2.slug),
+                &why,
+            ),
+            Err(e) => println!("no LB probe for {exp}: {e:#}"),
+        }
+    });
     Ok(())
 }
 
