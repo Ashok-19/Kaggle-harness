@@ -130,10 +130,19 @@ async fn push(ctx: &ServerCtx, kg: &crate::kjobs::Kaggle, args: &Value) -> anyho
     }
     // Our own builds and verifies come first: an analysis takes a Kaggle session only while
     // another stays free, and never waits for one.
-    let (_, used) = kg.gov().in_use();
-    let free = kg.gov().effective_cap(crate::sessions::Kind::Cpu, chrono::Utc::now()).saturating_sub(used);
-    if free < 2 {
-        return Ok(Pushed::NoSlot(format!("only {free} free Kaggle CPU session(s); one stays for builds and verifies")));
+    // Wait (inside this call, never in the daemon tick) for a free session, up to `wait_min`.
+    let wait = args.get("wait_min").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_WAIT_MIN).clamp(1, MAX_WAIT_MIN);
+    let t0 = std::time::Instant::now();
+    loop {
+        let (_, used) = kg.gov().in_use();
+        let free = kg.gov().effective_cap(crate::sessions::Kind::Cpu, chrono::Utc::now()).saturating_sub(used);
+        if free >= 2 {
+            break;
+        }
+        if t0.elapsed() >= Duration::from_secs(wait * 60) {
+            return Ok(Pushed::NoSlot(format!("still only {free} free Kaggle CPU session(s) after {wait} min; one stays for builds and verifies")));
+        }
+        tokio::time::sleep(Duration::from_secs(20)).await;
     }
     // Claim a number atomically (parallel calls must not share a slug).
     let base = ctx.ws.jobs_dir().join(&ctx.exp).join("analysis");

@@ -638,6 +638,14 @@ fn post_call(ctx: &ServerCtx, tool: &str, args: &Value, seq: u32, r: (bool, Stri
         text = format!("{} …[output capped at {MAX_TOOL_OUTPUT} chars; narrow the request (limit, offset, status, part)]", text.chars().take(MAX_TOOL_OUTPUT - 100).collect::<String>());
     }
     log.out_chars += text.chars().count();
+    // An analysis that never started (no free Kaggle session) used no budget.
+    if tool == "kaggle_analyze" && text.starts_with("not started:") {
+        if let Some((cat, _, _)) = budget_for(&ctx.role, tool) {
+            if let Some(n) = log.counts.get_mut(cat) {
+                *n = n.saturating_sub(1);
+            }
+        }
+    }
     if let Some((cat, soft, hard)) = budget_for(&ctx.role, tool) {
         let n = *log.counts.get(cat).unwrap_or(&0);
         if n >= soft {
@@ -833,6 +841,13 @@ fn experiment_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
         }
         if outcome == "refuted" && !evidence.chars().any(|c| c.is_ascii_digit()) {
             return Ok((false, "rejected: a refutation needs a measured number in `evidence` (an opinion is not a refutation).".into()));
+        }
+        // A refutation must rest on something run in this session: a Kaggle analysis or a local
+        // Python check (an argument from the brief's numbers is not a measurement).
+        let ran_python = ctx.hooks.lock().unwrap_or_else(|e| e.into_inner()).sessions.values().any(|h| h.bash.keys().any(|c| c.contains("python") || c.contains("HK_PY")));
+        let analysed = ctx.calls.lock().unwrap_or_else(|e| e.into_inner()).counts.get("Kaggle analyses").copied().unwrap_or(0) > 0;
+        if outcome == "refuted" && !ran_python && !analysed {
+            return Ok((false, "rejected: nothing was measured in this session. Run the check (locally with $HK_PY if light, else kaggle_analyze), then refute with the number it gave.".into()));
         }
         // "Blocked" only after trying to measure on Kaggle: lacking local compute or the
         // champion's bytes is what kaggle_analyze is for.
@@ -1732,11 +1747,11 @@ pub struct HookState {
 
 #[derive(Default, Debug)]
 pub struct SessionHooks {
-    n: u32,
+    pub(crate) n: u32,
     /// Read key (path|offset|limit) → (sha, call number).
     reads: std::collections::HashMap<String, (String, u32)>,
     /// Command signature → call numbers.
-    bash: std::collections::HashMap<String, Vec<u32>>,
+    pub(crate) bash: std::collections::HashMap<String, Vec<u32>>,
     web: u32,
     /// Error signature → occurrences (call numbers).
     errors: std::collections::HashMap<String, Vec<u32>>,
@@ -2096,6 +2111,13 @@ mod tests {
         let (ok, msg) = experiment_submit(&ctx, &json!({"notes": "n", "outcome": "maybe", "evidence": "x".repeat(40)})).unwrap();
         assert!(!ok && msg.contains("outcome must be"), "{msg}");
         std::fs::write(ws.exp_dir("e0001").join("kmb.py"), "def parse(b):\n    return len(b)\n").unwrap();
+        // Nothing measured in this session: refused even with a number in the evidence.
+        let (ok, msg) = experiment_submit(&ctx, &json!({"notes": "n", "outcome": "refuted", "evidence": "the champion costs 6.0567e4 so a recurrence is unlikely to win", "claim": "a digit-recurrence rsqrt cannot beat the champion"})).unwrap();
+        assert!(!ok && msg.contains("nothing was measured"), "{msg}");
+        // A blocked report needs a Kaggle analysis first.
+        let (ok, msg) = experiment_submit(&ctx, &json!({"notes": "n", "outcome": "blocked", "evidence": "I cannot see the champion locally, it is 589 MB unpacked"})).unwrap();
+        assert!(!ok && msg.contains("kaggle_analyze first"), "{msg}");
+        ctx.calls.lock().unwrap().counts.insert("Kaggle analyses", 1);
         let (ok, msg) = experiment_submit(&ctx, &json!({"notes": "n", "outcome": "refuted", "evidence": "e2 = 0.0199999996 against the 0.020 limit: no slack at brot=7",
             "claim": "value-interval don't-cares can shrink the loaders", "share": [{"path": "e0001/kmb.py", "about": "parse .kmb circuit files"}]})).unwrap();
         assert!(ok && msg.contains("accepted as refuted") && msg.contains("Shared as lib.kmb"), "{msg}");
