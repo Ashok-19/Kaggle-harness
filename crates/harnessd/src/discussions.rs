@@ -438,7 +438,9 @@ async fn run_digester(ws: &Ws, comp: &Comp, batch: &[u64], input: &str) -> Resul
         max_turns: 3,
         cwd: run_dir.clone(),
         writable: vec![],
-        readonly: vec![],
+        // The Claude CLI and its config live under the hidden home: the same read-only allowlist
+        // as every role (without it the sandbox can't start claude at all).
+        readonly: crate::paths::home_ro_allowlist(),
         hidden: vec![crate::paths::home_dir()],
         socket: socket.clone(),
         resume: None,
