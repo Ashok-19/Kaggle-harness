@@ -130,7 +130,8 @@ fn panel<'a>(app: &'a App, scope: &str, role: &str, model: &str, effort: &str) -
     // Fast mode: shown, locked. Nothing in the app or the service can turn it on.
     let supported = cat::lookup(model).is_some_and(|m| m.fast);
     let fast = super::shell::segmented(tk, vec![("Off".into(), true, None), ("On".into(), false, None)]);
-    let why = if supported { format!("Locked: {}. Fast mode bills usage credits.", cat::FAST_LOCKED) } else { format!("Locked: {}. {} has no fast mode.", cat::FAST_LOCKED, cat::display(model)) };
+    let locked = crate::fmt::cap(cat::FAST_LOCKED);
+    let why = if supported { format!("{locked}. Fast mode bills usage credits.") } else { format!("{locked}. {} has no fast mode.", cat::display(model)) };
     col = col.push(container(row![column![txt(tk, "Enable fast mode").size(tk.size), small(tk, why)].spacing(1).width(Length::Fill), fast].spacing(8).align_y(Alignment::Center)).padding([6, 10]));
     container(col).padding(6).width(Length::Fill).max_width(420).style(theme::floating(tk)).into()
 }
