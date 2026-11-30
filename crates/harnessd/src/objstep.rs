@@ -1048,8 +1048,13 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
                 let row = step::base_row_pub(&meta, ExpStatus::WorkerFailed, Some("interrupted by a harness restart during the worker phase".into()));
                 mark_stage(ws, &mut meta, "failed")?;
                 let c = commit(ws, comp, row, &meta, None)?;
+                // Requeue only an idea still running on this experiment (an old one left in
+                // stage "worker" by an earlier version may long be done through a later one).
                 if let Some(id) = &meta.idea_id {
-                    crate::ideas::set_status(ws, id, IdeaStatus::Queued, None, Some(&format!("requeued: {exp} was interrupted by a harness restart")))?;
+                    let live = crate::ideas::get(ws, id)?.map(|i| i.status == IdeaStatus::Running && i.exp.as_deref() == Some(exp)).unwrap_or(false);
+                    if live {
+                        crate::ideas::set_status(ws, id, IdeaStatus::Queued, None, Some(&format!("requeued: {exp} was interrupted by a harness restart")))?;
+                    }
                 }
                 return Ok(Some(c));
             }
@@ -1755,16 +1760,31 @@ esac
             step::save_meta_pub(&ws, &ExpMeta { exp: exp.into(), idea: "x".into(), obj: Some(o), ..Default::default() }).unwrap();
         };
         let sol_sha = store::sha256_hex(b"def build(out_dir, tasks=None):\n    pass\n");
+        // e0001: cut off while its idea runs on it (requeued); e0009: a stale "worker" stage
+        // whose idea was done through a later experiment (left alone).
+        let live = crate::ideas::add(&ws, IdeaDraft { text: "dqi: a live idea on the decoder".into(), mechanism: "the decoder spends most of its Toffolis".into(), test: "cost drops one percent".into(), ..Default::default() }, IdeaSource::Strategist).unwrap().unwrap();
+        let old = crate::ideas::add(&ws, IdeaDraft { text: "dfthcsos: an old idea on the loaders".into(), mechanism: "the loaders dominate the Toffoli count".into(), test: "cost drops one percent".into(), ..Default::default() }, IdeaSource::Strategist).unwrap().unwrap();
+        crate::ideas::set_status(&ws, &live.id, IdeaStatus::Running, Some("e0001"), None).unwrap();
+        crate::ideas::set_status(&ws, &old.id, IdeaStatus::Done, Some("e0010"), Some("Scored")).unwrap();
         mk("e0001", "worker", &|_| {});
+        mk("e0009", "worker", &|_| {});
+        for (e, id) in [("e0001", &live.id), ("e0009", &old.id)] {
+            let mut m = step::load_meta(&ws, e).unwrap();
+            m.idea_id = Some(id.clone());
+            step::save_meta_pub(&ws, &m).unwrap();
+        }
         mk("e0002", "worker_done", &|o| o.worker_failed = Some(serde_json::to_value(step::base_row_pub(&ExpMeta { exp: "e0002".into(), ..Default::default() }, ExpStatus::WorkerFailed, Some("gave up".into()))).unwrap()));
         mk("e0003", "worker_done", &|o| {
             o.worker_ctx = Some(json!({"kind": "no_change", "msg": "only banked bytes"}));
             o.solution_sha = Some(sol_sha.clone());
         });
         mk("e0004", "worker_pending", &|o| o.worker_ctx = Some(json!({"kind": "dispatch"})));
-        assert_eq!(builds_in_flight(&ws).unwrap(), 4, "every worker stage holds a build lane");
+        assert_eq!(builds_in_flight(&ws).unwrap(), 5, "every worker stage holds a build lane");
+        drive(&ws, &comp, &kg, "e0009", false).await.unwrap().expect("stale round committed");
+        assert_eq!(crate::ideas::get(&ws, &old.id).unwrap().unwrap().status, IdeaStatus::Done, "a done idea is not requeued");
         let c1 = drive(&ws, &comp, &kg, "e0001", false).await.unwrap().expect("interrupted round committed");
         assert_eq!(c1.row.status, ExpStatus::WorkerFailed);
+        assert_eq!(crate::ideas::get(&ws, &live.id).unwrap().unwrap().status, IdeaStatus::Queued, "the live idea is requeued");
         let c2 = drive(&ws, &comp, &kg, "e0002", false).await.unwrap().expect("failure committed");
         assert_eq!(c2.row.status, ExpStatus::WorkerFailed);
         let c3 = drive(&ws, &comp, &kg, "e0003", false).await.unwrap().expect("no change, no second build");
