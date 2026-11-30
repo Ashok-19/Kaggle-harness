@@ -952,6 +952,60 @@ fn stale_build_presence_and_overage() {
 }
 
 #[test]
+fn objective_view_from_the_view_menu() {
+    use crate::app::Pane;
+    use crate::ui::objective_view as ov;
+    let mut t = T::new();
+    t.set_vm(|vm| vm.comps = vec![p::CompSummary { scorer: "exact_objective".into(), ..comp("gq") }]);
+    t.app.go(Route::Comp("gq".into()), true);
+    t.calls();
+    t.s(SMsg::C(CMsg::ViewMenu(true)));
+    t.s(SMsg::C(CMsg::OpenPane(Pane::Objective)));
+    assert_eq!(t.app.right_pane(), Some(Pane::Objective));
+    assert!(!t.app.sx.comp.view_menu, "the menu closes");
+    let cs = t.calls();
+    let sreq = cs.iter().find(|c| c.1 == m::OBJECTIVE_STATUS).expect("the status is read").0;
+    let breq = cs.iter().find(|c| c.1 == m::OBJECTIVE_BANK).expect("the bank is read").0;
+    t.answer(sreq, m::OBJECTIVE_STATUS, Ok(json!({"goal_block": "GOAL BLOCK (exact objective)\n- Overall now: 1.2", "in_flight": [{"exp": "e0009", "task": "a", "stage": "build"}, {"exp": "e0010"}],
+        "lib": [{"name": "kmb", "about": "parse .kmb circuits", "exp": "e0003"}], "dead_ends": [{"claim": "phase folding never cuts T-count", "exp": "e0004", "ts": "2026-11-29T00:00:00Z"}]})));
+    let row = |task: &str, cost: f64, champion: bool| json!({"task": task, "sha256": "ab", "cost_score": cost, "ratio": 2.0, "salts_passed": 8, "salts_total": 8, "status": "verified", "source": "own e0001", "licence": "own", "champion": champion});
+    t.answer(breq, m::OBJECTIVE_BANK, Ok(json!({"rows": [row("b", 5.0, true), row("a", 9.0, false), row("a", 7.0, true)], "overall": 1.2})));
+    let (st, bank) = match (t.app.r.got.get(&crate::data::Key::ObjStatus("gq".into())), t.app.r.got.get(&crate::data::Key::ObjBank("gq".into()))) {
+        (Some(crate::data::Got::ObjStatus(s)), Some(crate::data::Got::ObjBank(b))) => (s.clone(), b.clone()),
+        x => panic!("both reads land: {x:?}"),
+    };
+    assert_eq!(st.lib[0].name, "kmb");
+    assert_eq!(st.dead_ends[0].exp, "e0004");
+    assert_eq!(ov::in_flight(&st), vec![("e0009".into(), "a".into(), "build".into()), ("e0010".into(), "—".into(), "—".into())]);
+    let ch: Vec<(&str, f64)> = ov::champions(&bank).iter().map(|r| (r.task.as_str(), r.cost_score)).collect();
+    assert_eq!(ch, vec![("a", 7.0), ("b", 5.0)]);
+    // The pane builds with everything in it.
+    let _ = ov::pane(&t.app);
+    // A holdout competition has no objective entry (the menu checks the scorer).
+    t.set_vm(|vm| vm.comps = vec![comp("titanic")]);
+    assert!(t.app.vm.comp("titanic").is_some_and(|c| c.scorer != "exact_objective"));
+}
+
+#[test]
+fn colab_card_reads_status_and_toggles() {
+    use crate::data::{Got, Key, RMsg};
+    let mut t = T::new();
+    t.app.go(Route::Compute, true);
+    let (req, _) = t.only(m::COLAB_STATUS);
+    t.answer(req, m::COLAB_STATUS, Ok(json!({"enabled": false, "monthly_cap_cu": 180.0, "user_reserve_cu": 20.0, "month_used_cu": 12.5, "max_vms": 3, "max_accel_vms": 1, "rates": {},
+        "blocked": "an unnamed VM appeared", "jobs": [{"session": "hk-gq-e7", "slug": "gq", "exp": "e0007", "machine": "T4", "phase": "launched", "reserve_cu": 4.5}], "rev": "r1"})));
+    assert!(matches!(t.app.r.got.get(&Key::Colab), Some(Got::Colab(s)) if s.jobs.len() == 1 && s.blocked.is_some()));
+    let _ = crate::ui::compute_view::view(&t.app);
+    // On: one write with the revision; the shared handling asks to confirm, then it re-reads.
+    let _ = t.app.update(Msg::R(RMsg::ColabEnable(true)));
+    let (req, params) = t.only(m::COLAB_SET_ENABLED);
+    assert_eq!((params["enabled"].clone(), params["expect_rev"].clone()), (json!(true), json!("r1")));
+    t.answer(req, m::COLAB_SET_ENABLED, Ok(json!({"enabled": true, "monthly_cap_cu": 180.0, "user_reserve_cu": 20.0, "month_used_cu": 12.5, "max_vms": 3, "max_accel_vms": 1, "rev": "r2"})));
+    assert!(t.toast_has("Colab lane on"));
+    t.only(m::COLAB_STATUS);
+}
+
+#[test]
 fn coverage_labels_are_words() {
     use super::kickoff::coverage_label;
     assert_eq!(coverage_label("cv"), "CV");

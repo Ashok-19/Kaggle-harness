@@ -242,6 +242,8 @@ pub enum CMsg {
     Bottom,
     /// The run picker: an option label from `comp_model::run_options`.
     PickRun(String),
+    /// Open a right pane from the view menu (it stays open if it already is).
+    OpenPane(crate::app::Pane),
 }
 
 #[derive(Clone, Debug)]

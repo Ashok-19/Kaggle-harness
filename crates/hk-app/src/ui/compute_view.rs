@@ -1141,6 +1141,7 @@ pub fn view(app: &App) -> El<'_> {
             bat.into(),
         ));
     }
+    col = col.push(section(tk, "Colab", Some("Extra GPUs and high-RAM machines on Google Colab, under a monthly compute-unit cap. Read from the service's files; the balance is not checked here.".into()), colab(app)));
     col = col.push(section(tk, "Claude usage pacing", Some("New Claude work waits while use is above the curve (the 7-day share spread over the week) or the 5-hour cap.".into()), usage(app)));
     col = col.push(section(
         tk,
@@ -1150,6 +1151,34 @@ pub fn view(app: &App) -> El<'_> {
     ));
     col = col.push(section(tk, "Research payoff", Some("Research versus the other idea sources, and the lane on versus off (`research.report`), for the competition picked above.".into()), research_payoff(app)));
     column_page(tk, col)
+}
+
+/// The Colab lane: on/off, this month's compute units, the harness VMs, and a block if any.
+fn colab(app: &App) -> El<'_> {
+    let tk = &app.tk;
+    let k = Key::Colab;
+    let Some(Got::Colab(s)) = app.r.got.get(&k) else {
+        return super::ledger_view::status_line(tk, app.r.status(&k), "the Colab lane").unwrap_or_else(|| small(tk, "").into());
+    };
+    let can = app.vm.can_write();
+    let on = s.enabled;
+    let toggle = super::shell::segmented(tk, vec![("On".into(), on, (can && !on).then(|| r(RMsg::ColabEnable(true)))), ("Off".into(), !on, (can && on).then(|| r(RMsg::ColabEnable(false))))]);
+    let head = row![toggle, spacer(), icon_btn(tk, crate::icons::Icon::Refresh, "Reload".into(), Some(r(RMsg::Refresh(k.clone()))), false)].spacing(8).align_y(Alignment::Center);
+    let frac = compute::colab_month_frac(s);
+    let month = row![bar(tk, frac, 0.8, 260.0, None), small(tk, compute::colab_month_text(s)).color(tk.text)].spacing(12).align_y(Alignment::Center);
+    let mut col = column![head, month].spacing(10);
+    if let Some(why) = &s.blocked {
+        col = col.push(callout(tk, tk.red, small(tk, format!("Blocked: {why}")).color(tk.text)));
+    }
+    let vms = format!("Harness VMs (at most {}, {} with a GPU or TPU)", s.max_vms, s.max_accel_vms);
+    let mut list = column![label(tk, vms)].spacing(3);
+    if s.jobs.is_empty() {
+        list = list.push(small(tk, "None running."));
+    }
+    for j in &s.jobs {
+        list = list.push(small(tk, compute::colab_job_text(j)).color(tk.text));
+    }
+    col.push(list).into()
 }
 
 fn research_payoff(app: &App) -> El<'_> {

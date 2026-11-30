@@ -52,6 +52,8 @@ pub enum Key {
     Notify,
     /// `comp.notes.get`: the competition's free-text notes (G45).
     Notes(String),
+    /// `colab.status`: the Colab lane (files only, no network).
+    Colab,
     /// A write: on success toast `label` and refetch `then`.
     Wrote(String, Option<Box<Key>>),
 }
@@ -105,6 +107,7 @@ pub enum Got {
     Cv(Box<p::CvStatus>),
     Notify(p::NotifySettings),
     Notes(NotesView),
+    Colab(p::ColabStatus),
 }
 
 /// `comp.notes.get` (the proto has no type for it): the notes and the meta revision.
@@ -302,6 +305,8 @@ pub enum RMsg {
     UsageEdit(&'static str, String),
     UsageSave,
     TokensSlug(String),
+    /// `colab.set_enabled`: turn the Colab lane on or off.
+    ColabEnable(bool),
     GpuRead,
     // notifications (kept by the service: desktop and Slack share quiet hours)
     NotifyDesktop(String),
@@ -344,6 +349,7 @@ pub fn method_of(k: &Key) -> (&'static str, Value) {
         Key::Cv(s) => (m::CV_STATUS, json!({"slug": s})),
         Key::Notify => (m::NOTIFY_SETTINGS_GET, json!({})),
         Key::Notes(s) => (m::COMP_NOTES_GET, json!({"slug": s})),
+        Key::Colab => (m::COLAB_STATUS, json!({})),
         Key::Wrote(..) => ("", Value::Null),
     }
 }
@@ -375,6 +381,7 @@ pub fn decode(k: &Key, v: Value) -> Result<Got, String> {
         Key::Cv(_) => Got::Cv(Box::new(de(v)?)),
         Key::Notify => Got::Notify(de(v)?),
         Key::Notes(_) => Got::Notes(de(v)?),
+        Key::Colab => Got::Colab(de(v)?),
         Key::Wrote(..) => return Err("not data".into()),
     })
 }
@@ -647,6 +654,7 @@ impl App {
         }
         if self.route == Route::Compute {
             self.want_once(Key::LimitsStatus);
+            self.want_once(Key::Colab);
             if let Some(s) = tokens_slug(self) {
                 self.want_once(Key::Tokens(s));
             }
@@ -1479,6 +1487,14 @@ impl App {
             RMsg::TokensSlug(s) => {
                 self.r.tokens_slug = Some(s.clone());
                 self.want_once(Key::Tokens(s));
+            }
+            RMsg::ColabEnable(on) => {
+                let mut p = json!({"enabled": on});
+                if let Some(Got::Colab(c)) = self.r.got.get(&Key::Colab) {
+                    p["expect_rev"] = json!(c.rev);
+                }
+                let label = if on { "Colab lane on" } else { "Colab lane off" };
+                self.write(m::COLAB_SET_ENABLED, p, label, Some(Key::Colab));
             }
             RMsg::CsOpen(s) => {
                 self.menu = None;

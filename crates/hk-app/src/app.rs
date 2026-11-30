@@ -122,7 +122,7 @@ impl Pane {
             Pane::Jobs => "Jobs & quota",
             Pane::Gates => "Gates",
             Pane::Compute => "Compute",
-            Pane::Objective => "Objective bank",
+            Pane::Objective => "Objective",
             Pane::Records => "Records & digest",
         }
     }
@@ -849,7 +849,7 @@ impl App {
         !self.transcript.reduce_motion()
     }
 
-    fn set_pane(&mut self, p: Option<Pane>) {
+    pub(crate) fn set_pane(&mut self, p: Option<Pane>) {
         use crate::motion::Key;
         let (old, on, now) = (self.right_pane(), self.motion_on(), Instant::now());
         match (old, p) {

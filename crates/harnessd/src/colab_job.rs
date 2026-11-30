@@ -120,7 +120,10 @@ pub enum State {
 }
 
 pub fn dir() -> PathBuf {
-    crate::paths::hk_home().join("colab")
+    dir_in(&crate::paths::hk_home())
+}
+pub fn dir_in(home: &Path) -> PathBuf {
+    home.join("colab")
 }
 fn jobs_dir() -> PathBuf {
     dir().join("jobs")
@@ -132,7 +135,10 @@ fn work_dir(session: &str) -> PathBuf {
     jobs_dir().join(session)
 }
 pub fn blocked_path() -> PathBuf {
-    dir().join("blocked.json")
+    blocked_path_in(&crate::paths::hk_home())
+}
+pub fn blocked_path_in(home: &Path) -> PathBuf {
+    dir_in(home).join("blocked.json")
 }
 
 pub fn load(session: &str) -> Result<Job> {
@@ -143,7 +149,10 @@ pub fn save(j: &Job) -> Result<()> {
     crate::store::save_json(&job_path(&j.session), j)
 }
 pub fn all() -> Vec<Job> {
-    let Ok(rd) = std::fs::read_dir(jobs_dir()) else { return vec![] };
+    all_in(&crate::paths::hk_home())
+}
+pub fn all_in(home: &Path) -> Vec<Job> {
+    let Ok(rd) = std::fs::read_dir(dir_in(home).join("jobs")) else { return vec![] };
     rd.flatten().filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json")).filter_map(|e| crate::store::load_json::<Job>(&e.path()).ok()).collect()
 }
 

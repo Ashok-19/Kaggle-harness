@@ -13,6 +13,7 @@
 
 pub mod actions;
 pub mod bus;
+pub mod colab_api;
 pub mod config;
 pub mod gates;
 pub mod longop;
@@ -454,6 +455,8 @@ impl Api {
             m::USAGE_GET => Ok(to_v(config::usage_get(api)?)?),
             m::USAGE_SET => with!(p::UsageSetParams, config::usage_set),
             m::TOKENS_REPORT => sync!(p::TokensParams, views::tokens_report),
+            m::COLAB_STATUS => to_v(colab_api::status(api)?),
+            m::COLAB_SET_ENABLED => with!(p::ColabSetParams, colab_api::set_enabled),
             m::SLACK_TEST => {
                 let pp: p::LongOpts = parse(params)?;
                 actions::slack_test(api, pp).await

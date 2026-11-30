@@ -62,11 +62,17 @@ impl Default for ColabCfg {
 }
 
 pub fn cfg_path() -> PathBuf {
-    crate::paths::hk_home().join("colab.json")
+    cfg_path_in(&crate::paths::hk_home())
+}
+pub fn cfg_path_in(home: &std::path::Path) -> PathBuf {
+    home.join("colab.json")
 }
 
 pub fn load_cfg() -> ColabCfg {
-    crate::store::load_json(&cfg_path()).unwrap_or_default()
+    load_cfg_in(&crate::paths::hk_home())
+}
+pub fn load_cfg_in(home: &std::path::Path) -> ColabCfg {
+    crate::store::load_json(&cfg_path_in(home)).unwrap_or_default()
 }
 
 /// A Colab machine: an accelerator (or none) and a shape.
@@ -252,11 +258,17 @@ pub struct LedgerRec {
 }
 
 pub fn ledger_path() -> PathBuf {
-    crate::paths::hk_home().join("colab_ledger.jsonl")
+    ledger_path_in(&crate::paths::hk_home())
+}
+fn ledger_path_in(home: &std::path::Path) -> PathBuf {
+    home.join("colab_ledger.jsonl")
 }
 
 pub fn load_ledger() -> Vec<LedgerRec> {
-    let p = ledger_path();
+    load_ledger_in(&crate::paths::hk_home())
+}
+pub fn load_ledger_in(home: &std::path::Path) -> Vec<LedgerRec> {
+    let p = ledger_path_in(home);
     if !p.exists() {
         return vec![];
     }
