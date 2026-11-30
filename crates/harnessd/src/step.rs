@@ -636,6 +636,13 @@ pub(crate) fn score_locally(ws: &Ws, mode: Mode, out: &Path, result: Option<&mut
     Ok(())
 }
 
+/// Scored runs compared against a champion in the current split epoch (holdout reuse).
+fn epoch_comparisons(ws: &Ws) -> usize {
+    let since = crate::cv::load_epoch(ws).ok().and_then(|e| e.started);
+    let rows: Vec<crate::model::LedgerRow> = store::read_jsonl(&ws.ledger()).unwrap_or_default();
+    rows.iter().filter(|r| r.status == ExpStatus::Scored && since.map(|t| r.ts >= t).unwrap_or(true)).count()
+}
+
 /// What a kernel poll found.
 pub(crate) enum Poll {
     Running,
@@ -1300,6 +1307,9 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
         Some(_) => accept::required_p_better(pa.analysis.family_attempts.saturating_sub(1) + ac.in_flight_same_family),
         None => accept::MIN_P_BETTER,
     };
+    // Holdout reuse: the bar rises with the comparisons this split epoch has already made.
+    let comparisons = epoch_comparisons(ws);
+    let min_p = accept::reuse_adjusted(min_p, comparisons + 1);
     // Rows aren't independent under a time or group scheme: bootstrap by block.
     let blocks = if crate::cv::spec_of(comp).scheme.structured() { holdout_blocks(ws) } else { None };
 

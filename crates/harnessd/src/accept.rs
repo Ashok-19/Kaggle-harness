@@ -203,6 +203,17 @@ fn resample(rng: &mut Rng, n: usize, blocks: Option<&[Vec<usize>]>, idx: &mut Ve
     }
 }
 
+/// Holdout reuse (docs/adaptive-validation.md, step 4): every comparison against the same
+/// holdout adds optimism (best-of-K grows like sqrt(2 ln K)). The required P(better) rises with
+/// the number of champion comparisons K made in this split epoch: 1 - (1 - base) / K^(1/4),
+/// so base 0.8 needs 0.87 at K = 10, 0.94 at K = 100, capped at 0.99. Pure.
+pub fn reuse_adjusted(base: f64, comparisons: usize) -> f64 {
+    if comparisons <= 1 {
+        return base;
+    }
+    (1.0 - (1.0 - base) / (comparisons as f64).powf(0.25)).min(0.99).max(base)
+}
+
 /// Acceptance on per-unit scores (adapter competitions): the mean unit score over the units
 /// both runs scored, paired, bootstrapped by group (`groups`: uid -> group; units without one are
 /// their own group). With fewer than 30 groups the bar rises to P(better) >= 0.95, since a
@@ -381,6 +392,15 @@ pub fn deterministic(cand: f64, champ: f64, direction: Direction, min_rel_effect
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bar_rises_with_holdout_reuse() {
+        assert_eq!(reuse_adjusted(0.8, 1), 0.8);
+        assert!((reuse_adjusted(0.8, 10) - 0.8875).abs() < 1e-3);
+        assert!((reuse_adjusted(0.8, 100) - 0.9368).abs() < 1e-3);
+        assert_eq!(reuse_adjusted(0.8, 1_000_000), 0.99);
+        assert_eq!(reuse_adjusted(0.95, 2), 0.95f64.max(1.0 - 0.05 / 2f64.powf(0.25)));
+    }
     use crate::rescore::rescore;
 
     struct Fx {
