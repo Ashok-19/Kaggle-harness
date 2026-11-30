@@ -912,6 +912,18 @@ fn planner_busy(slug: &str) -> bool {
     planners().lock().unwrap_or_else(|e| e.into_inner()).contains(slug)
 }
 
+/// One discussion-watcher pass per competition at a time, off the tick.
+fn spawn_discussions(ws: Ws, comp: Comp) {
+    let Some(guard) = PlannerGuard::take(&format!("discussions:{}", ws.slug)) else { return };
+    tokio::spawn(async move {
+        let _guard = guard;
+        if let Err(e) = crate::discussions::pass(&ws, &comp).await {
+            println!("discussion watcher: {e:#}");
+            let _ = ops::event(&ws, "discussions_error", json!({"error": format!("{e:#}")}));
+        }
+    });
+}
+
 /// The per-competition probe lock (audit #12).
 pub(crate) fn probe_lock(slug: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
@@ -1099,6 +1111,10 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     if st.paused {
         println!("paused (`hk comp resume {}`)", ws.slug);
         return Ok(300);
+    }
+    // The discussion watcher (discussions.rs): polls on its own schedule, off the tick.
+    if crate::discussions::due(ws) {
+        spawn_discussions(ws.clone(), comp.clone());
     }
     let objective = crate::objective::is_objective(&comp);
     let prev_phase = st.deadline_phase.clone();

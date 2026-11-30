@@ -747,7 +747,7 @@ pub fn strategist_brief_mode(ws: &Ws, comp: &Comp, reason: &str, mode: &str) -> 
         tombs = tombstones_text(ws, 10)?,
         prereg = if prereg.is_empty() { String::new() } else { format!("{prereg}\n\n") },
         facts = crate::facts::brief_section(ws, &[], 15),
-        reads = crate::reads::brief_section(ws, 12),
+        reads = format!("{}{}", crate::reads::brief_section(ws, 12), crate::discussions::brief_section(ws, 12)),
         research = research_section(ws, &st),
     ))
 }
@@ -815,7 +815,7 @@ pub fn researcher_brief(ws: &Ws, comp: &Comp, q: &crate::research::memory::Quest
         memory = crate::research::memory::brief_section(ws, fam.as_deref(), st.deadline_phase.as_deref()),
         tombs = tombstones_text(ws, 8)?,
         facts = crate::facts::brief_section(ws, &[], 10),
-        reads = crate::reads::brief_section(ws, 8),
+        reads = format!("{}{}", crate::reads::brief_section(ws, 8), crate::discussions::brief_section(ws, 8)),
     ))
 }
 
@@ -907,7 +907,7 @@ pub fn auditor_brief(ws: &Ws, comp: &Comp, exp: &str, parent: Option<&str>) -> R
         diff = solution_diff(ws, exp, parent),
         public = public_similarity_line(ws, exp),
         prereg = format!("{}{}", crate::research::memory::card_for_exp(ws, exp).map(|c| format!("{c}\nCheck that the code implements this method as a single change and that the notes' claims match it.\n\n")).unwrap_or_default(), prereg_for_exp(ws, exp)),
-        facts = crate::facts::brief_section(ws, &[], 10),
+        facts = format!("{}{}", crate::facts::brief_section(ws, &[], 10), crate::discussions::auditor_section(ws)),
     ))
 }
 

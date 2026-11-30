@@ -29,6 +29,7 @@ mod ideas;
 mod limits;
 mod kernel;
 mod isolate;
+mod discussions;
 mod kjobs;
 mod sessions;
 mod cv;

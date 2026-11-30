@@ -40,6 +40,10 @@ pub struct ServerCtx {
     pub research: Mutex<Vec<(String, String)>>,
     /// Strategist: `research_ask` calls this run.
     pub asks: Mutex<u32>,
+    /// Digester: the topic ids of this run's batch (`discussion_record` refuses others), and
+    /// what it recorded.
+    pub digest_batch: Mutex<Vec<u64>>,
+    pub digest_result: Mutex<Option<String>>,
 }
 
 impl ServerCtx {
@@ -61,6 +65,8 @@ impl ServerCtx {
             question: Mutex::new(None),
             research: Mutex::new(vec![]),
             asks: Mutex::new(0),
+            digest_batch: Mutex::new(vec![]),
+            digest_result: Mutex::new(None),
         }
     }
 }
@@ -94,6 +100,8 @@ pub fn listed_tools(role: &str) -> &'static [&'static str] {
         // Fresh eyes (docs/m1-s3.md): mission, data profile, CV scheme, tombstone claims and the
         // champion's score only; never the champion's code, the plan, the idea list or public notebooks.
         "strategist_fresh" => &["goal_show", "profile_show", "tombstones_list", "idea_propose"],
+        // Discussion watcher (discussions.rs): records claims, nothing else.
+        "digester" => &["discussion_record"],
         _ => &[],
     }
 }
@@ -252,6 +260,22 @@ fn all_defs() -> Vec<Value> {
                 "verdict": {"type": "string", "enum": ["adopt", "reject", "later"]},
                 "note": {"type": "string", "maxLength": 500, "description": "What to adopt or why not."}
             }, "required": ["ref", "verdict", "note"], "additionalProperties": false}
+        }),
+        json!({
+            "name": "discussion_record",
+            "description": "Record what the forum threads of this batch say that helps win: per topic, 0-5 entries. Call once with every topic.",
+            "inputSchema": {"type": "object", "properties": {
+                "topics": {"type": "array", "maxItems": 12, "items": {"type": "object", "properties": {
+                    "topic_id": {"type": "integer"},
+                    "entries": {"type": "array", "maxItems": 5, "items": {"type": "object", "properties": {
+                        "kind": {"type": "string", "enum": ["rule_clarification", "data_issue", "lb_cv_insight", "technique", "dead_end", "tool_or_notebook"]},
+                        "claim": {"type": "string", "maxLength": 300},
+                        "numbers": {"type": "array", "maxItems": 4, "items": {"type": "object", "properties": {"what": {"type": "string"}, "value": {"type": "number"}}, "required": ["what", "value"]}},
+                        "importance": {"type": "integer", "minimum": 1, "maximum": 3},
+                        "supersedes": {"type": "string", "description": "id of a known entry this replaces"}
+                    }, "required": ["kind", "claim", "importance"], "additionalProperties": false}}
+                }, "required": ["topic_id", "entries"], "additionalProperties": false}}
+            }, "required": ["topics"], "additionalProperties": false}
         }),
         json!({
             "name": "research_ask",
@@ -723,6 +747,16 @@ fn run_tool(ctx: &ServerCtx, tool: &str, args: &Value) -> Result<(bool, String)>
         "verdict_submit" => verdict_submit(ctx, args),
         "cv_change_propose" => cv_change_propose(ctx, args),
         "read_note" => read_note(ctx, args),
+        "discussion_record" => {
+            let batch = ctx.digest_batch.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            match crate::discussions::record(&ctx.ws, &batch, args)? {
+                Ok(m) => {
+                    *ctx.digest_result.lock().unwrap_or_else(|e| e.into_inner()) = Some(m.clone());
+                    Ok((true, m))
+                }
+                Err(m) => Ok((false, m)),
+            }
+        }
         "research_ask" => research_ask(ctx, args),
         "hook_pretool" => Ok((true, hook_pretool(ctx, args).to_string())),
         "hook_posttool" => hook_posttool(ctx, args),
