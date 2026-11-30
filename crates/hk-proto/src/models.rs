@@ -125,6 +125,7 @@ pub const ROLES: &[RoleDef] = &[
     r("strategist_fresh", "Fresh-eyes strategist", "A strategist that sees only the mission and dead ends (unset: as the strategist)", "opus", "high", Some(40), false, false, Some("strategist")),
     r("auditor", "Auditor", "Checks champions for leakage and false claims", "sonnet", "medium", Some(25), false, false, None),
     r("adapter_author", "Adapter author", "Writes a non-tabular competition's adapter (unset: as the strategist)", "opus", "high", Some(40), false, false, Some("strategist")),
+    r("prior_reader", "Prior-work reader", "Distils your earlier work on a competition into checked claims (unset: as the strategist)", "opus", "high", Some(80), false, false, Some("strategist")),
     r("researcher", "Researcher", "Answers research questions (papers, write-ups)", "opus", "medium", Some(25), false, false, None),
     r("researcher_light", "Researcher, light", "Onboarding and sweep research runs", "sonnet", "medium", Some(25), false, false, None),
     r("digester", "Discussion digester", "Turns new forum posts into claims (3 turns, no tools)", "haiku", "low", Some(3), true, false, None),

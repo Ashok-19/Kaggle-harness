@@ -29,6 +29,7 @@ mod ideas;
 mod limits;
 mod kernel;
 mod isolate;
+mod prior_work;
 mod vault;
 mod famkey;
 mod polish;
@@ -270,6 +271,11 @@ enum Cmd {
     Objective {
         #[command(subcommand)]
         cmd: ObjectiveCmd,
+    },
+    /// Reuse earlier work on a competition without resuming it (opt-in).
+    PriorWork {
+        #[command(subcommand)]
+        cmd: PriorWorkCmd,
     },
     /// Competition adapters for non-tabular competitions (docs/adaptive-validation.md).
     Adapter {
@@ -694,6 +700,19 @@ enum WindowCmd {
     },
     /// Remove a time window.
     Rm { name: String },
+}
+
+#[derive(Subcommand)]
+enum PriorWorkCmd {
+    /// Import earlier work on a competition (a folder, its git bundles, or a git link) and
+    /// distil it into checked claims. Nothing is used until you approve them.
+    Import { slug: String, source: String },
+    /// Show the distilled claims.
+    List { slug: String },
+    /// Use the claims: briefs, family ordering and the 30% cap start; workers can read the copy.
+    Approve { slug: String },
+    /// Remove the imported work and its claims.
+    Drop { slug: String },
 }
 
 #[derive(Subcommand)]
@@ -1348,6 +1367,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Objective { cmd } => objective_cmd(cmd).await?,
         Cmd::Adapter { cmd } => adapter_cmd(cmd).await?,
+        Cmd::PriorWork { cmd } => prior_work_cmd(cmd).await?,
         Cmd::Py { cmd } => match cmd {
             PyCmd::Show => match py::resolve() {
                 Some(p) => {
@@ -1859,4 +1879,34 @@ fn cli_roles(model: Option<String>, effort: Option<String>, max_turns: Option<u3
     let mut r = Roles::default();
     roles::apply(&mut r.0, "experimenter", &p);
     Ok(r)
+}
+
+async fn prior_work_cmd(cmd: PriorWorkCmd) -> Result<()> {
+    match cmd {
+        PriorWorkCmd::Import { slug, source } => {
+            let ws = paths::Ws::open(&slug)?;
+            let m = prior_work::import(&ws, &source)?;
+            println!("copied {} text and code files ({:.1} MB) from {source}; reading them (an Opus run) ...", m.files, m.bytes as f64 / 1e6);
+            println!("{}", prior_work::run_reader(&ws).await?);
+            println!("review with `hk prior-work list {slug}`, then `hk prior-work approve {slug}` to use them");
+        }
+        PriorWorkCmd::List { slug } => {
+            let ws = paths::Ws::open(&slug)?;
+            let m = prior_work::meta(&ws);
+            println!("from {} ({} files){}", m.source, m.files, if m.approved { ", approved" } else { ", NOT approved yet" });
+            for r in prior_work::records(&ws) {
+                println!("{} {:<9} {}{}\n      {} | \"{}\"", r.id, r.kind, r.claim, r.family.as_ref().map(|f| format!(" [family: {f}]")).unwrap_or_default(), r.evidence, r.quote);
+            }
+        }
+        PriorWorkCmd::Approve { slug } => {
+            let ws = paths::Ws::open(&slug)?;
+            println!("{} claims in use for {slug}", prior_work::approve(&ws)?);
+        }
+        PriorWorkCmd::Drop { slug } => {
+            let ws = paths::Ws::open(&slug)?;
+            let _ = std::fs::remove_dir_all(prior_work::dir(&ws));
+            println!("prior work removed from {slug}");
+        }
+    }
+    Ok(())
 }

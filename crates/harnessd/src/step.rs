@@ -231,7 +231,8 @@ pub fn worker_spec(ws: &Ws, comp: &Comp, exp: &str, prompt: String, socket: &Pat
         // S1: the whole work/ dir is writable (the brief confines writes to <exp>/); the
         // harness keeps its own copy of every pushed script under jobs/.
         writable: vec![ws.work_dir()],
-        readonly: paths::home_ro_allowlist(),
+        // Imported prior work (prior_work.rs), once approved: readable, never writable.
+        readonly: [paths::home_ro_allowlist(), if crate::prior_work::enabled(ws) { vec![crate::prior_work::src_dir(ws)] } else { vec![] }].concat(),
         hidden: vec![home.clone()],
         socket: socket.to_path_buf(),
         resume: None,

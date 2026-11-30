@@ -105,6 +105,8 @@ pub fn listed_tools(role: &str) -> &'static [&'static str] {
         "strategist_fresh" => &["goal_show", "profile_show", "tombstones_list", "idea_propose"],
         // Discussion watcher (discussions.rs): records claims, nothing else.
         "digester" => &["discussion_record"],
+        // Prior-work reader (prior_work.rs): records checked claims, nothing else.
+        "prior_reader" => &["prior_record"],
         // Adapter author (adapter.rs): writes and checks the competition adapter; cannot approve it.
         "adapter_author" => &["kaggle_read", "adapter_write", "adapter_probe", "adapter_selftest"],
         _ => &[],
@@ -280,6 +282,21 @@ fn all_defs() -> Vec<Value> {
             "name": "adapter_selftest",
             "description": "Run the harness self-test of the saved adapter.py in a Kaggle kernel: unique units, key coverage, metric invariants (perfect beats baseline, order-free, misaligned is worse, unit scores aggregate), prepare/load round trip, a leak probe, the submission writer. Returns every check.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+        }),
+        json!({
+            "name": "prior_record",
+            "description": "Record up to 20 claims about the earlier work. Each: kind (rule|fact|dead_end|idea|resource), claim (prose, 15-400 chars, no code), evidence (file path relative to the source root), quote (10-200 chars copied verbatim from that file; every number in the claim must be in it), optional family, task, measured_on (local_cv|public_lb|rule|other), numbers, dated.",
+            "inputSchema": {"type": "object", "properties": {"records": {"type": "array", "maxItems": 20, "items": {"type": "object", "properties": {
+                "kind": {"type": "string", "enum": ["rule", "fact", "dead_end", "idea", "resource"]},
+                "claim": {"type": "string", "maxLength": 400},
+                "evidence": {"type": "string"},
+                "quote": {"type": "string", "maxLength": 200},
+                "family": {"type": "string"},
+                "task": {"type": "string"},
+                "measured_on": {"type": "string", "enum": ["local_cv", "public_lb", "rule", "other"]},
+                "numbers": {"type": "array", "items": {"type": "object", "properties": {"what": {"type": "string"}, "value": {"type": "number"}}, "required": ["what", "value"]}},
+                "dated": {"type": "string"}
+            }, "required": ["kind", "claim", "evidence", "quote"], "additionalProperties": false}}}, "required": ["records"], "additionalProperties": false}
         }),
         json!({
             "name": "discussion_record",
@@ -794,6 +811,10 @@ fn run_tool(ctx: &ServerCtx, tool: &str, args: &Value) -> Result<(bool, String)>
                 Err(m) => (false, m),
             })
         }
+        "prior_record" => Ok(match crate::prior_work::record(&ctx.ws, args)? {
+            Ok(m) => (true, m),
+            Err(m) => (false, m),
+        }),
         "discussion_record" => {
             let batch = ctx.digest_batch.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match crate::discussions::record(&ctx.ws, &batch, args)? {
@@ -968,7 +989,7 @@ fn experiment_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
     // Near-duplicates (research item 7): a solution almost identical to an earlier one on the
     // same task is refused once, naming it and how it ended; resubmitting the same code confirms
     // (a one-parameter change can be the whole idea on a deterministic objective).
-    if crate::objective::is_objective(&ctx.comp) {
+    if crate::objective::is_objective(&ctx.comp) || crate::prior_work::enabled(&ctx.ws) {
         if let Some(msg) = near_duplicate(ctx) {
             return Ok((false, msg));
         }
@@ -1353,8 +1374,10 @@ fn near_duplicate(ctx: &ServerCtx) -> Option<String> {
     if ctx.near_dup_warned.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(sha.as_str()) {
         return None;
     }
-    let task = crate::step::load_meta(&ctx.ws, &ctx.exp).ok()?.obj?.task;
-    let rows: Vec<crate::model::LedgerRow> = crate::store::read_jsonl(&ctx.ws.ledger()).unwrap_or_default();
+    // Own earlier runs on the same task (exact-objective competitions).
+    let task = crate::step::load_meta(&ctx.ws, &ctx.exp).ok().and_then(|m| m.obj).map(|o| o.task);
+    let rows: Vec<crate::model::LedgerRow> = if task.is_some() { crate::store::read_jsonl(&ctx.ws.ledger()).unwrap_or_default() } else { vec![] };
+    let task = task.unwrap_or_default();
     let mut best: Option<(f64, &crate::model::LedgerRow)> = None;
     for r in rows.iter().rev().filter(|r| r.exp != ctx.exp).take(40) {
         let same_task = crate::step::load_meta(&ctx.ws, &r.exp).ok().and_then(|m| m.obj).map(|o| o.task == task).unwrap_or(false);
@@ -1368,7 +1391,16 @@ fn near_duplicate(ctx: &ServerCtx) -> Option<String> {
             }
         }
     }
-    let (s, r) = best?;
+    let Some((s, r)) = best else {
+        // An old pipeline file of the imported prior work (prior_work.rs): reuse pieces, but a
+        // near-copy of the old pipeline is refused once (resubmit to confirm).
+        let (file, sim) = crate::prior_work::closest_copy(&ctx.ws, &src)?;
+        *ctx.near_dup_warned.lock().unwrap_or_else(|e| e.into_inner()) = Some(sha);
+        return Some(format!(
+            "rejected once: solution.py is {:.0}% the same as the earlier work's {file}. Resuming the old pipeline tends to land in its old local optimum: change the approach, or submit the same code again to confirm this is deliberate.",
+            sim * 100.0
+        ));
+    };
     *ctx.near_dup_warned.lock().unwrap_or_else(|e| e.into_inner()) = Some(sha);
     Some(format!(
         "rejected once: solution.py is {:.0}% the same as {} ({}: {}). If the small difference is the point, submit the same code again to confirm; otherwise change what matters, or submit refuted/blocked.",

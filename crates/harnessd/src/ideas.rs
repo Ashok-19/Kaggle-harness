@@ -368,6 +368,15 @@ pub fn pick_next(ws: &Ws, since_user: u32, now: DateTime<Utc>) -> Result<Option<
     research.sort_by_key(prio);
     // Stable sort: fewest informative runs on the idea's family first (famkey.rs: every family
     // gets tried before any gets a second run), then priority; ties keep oldest-first order.
+    // Prior work (prior_work.rs): while ideas outside the old work's families are queued, at
+    // most 30% of recent strategist dispatches may go to its families.
+    if crate::prior_work::enabled(ws) {
+        let prior = prior_family_flags(ws, &others);
+        let recent = recent_prior_share(ws);
+        if recent >= crate::prior_work::MAX_PRIOR_SHARE && others.iter().any(|i| !prior.contains(&i.id)) {
+            others.retain(|i| !prior.contains(&i.id));
+        }
+    }
     let runs = family_runs(ws, &others);
     others.sort_by_key(|i| (runs.get(&i.id).copied().unwrap_or(0), prio(i)));
     if !research.is_empty() && crate::research::gate::research_due(r, n, share) {
@@ -380,6 +389,32 @@ pub fn pick_next(ws: &Ws, since_user: u32, now: DateTime<Utc>) -> Result<Option<
     Ok(if share > 0.0 { research.into_iter().next() } else { None })
 }
 
+/// Ideas whose family key is one the imported prior work explored.
+fn prior_family_flags(ws: &Ws, ideas: &[Idea]) -> HashSet<String> {
+    let Ok(comp) = crate::ops::load_comp(ws) else { return HashSet::new() };
+    let (stats, seen) = crate::famkey::stats(ws, &comp);
+    ideas
+        .iter()
+        .filter(|i| {
+            let k = crate::famkey::key_for(&seen, &crate::famkey::task_of(&i.draft.text), &i.draft.family.clone().unwrap_or_default());
+            stats.get(&k).map(|s| s.prior_runs > 0).unwrap_or(false)
+        })
+        .map(|i| i.id.clone())
+        .collect()
+}
+
+/// Share of the last `SHARE_WINDOW` dispatched strategist ideas that went to prior families.
+fn recent_prior_share(ws: &Ws) -> f64 {
+    let mut disp: Vec<Idea> = list(ws).unwrap_or_default().into_iter().filter(|i| i.exp.is_some() && i.source == IdeaSource::Strategist).collect();
+    disp.sort_by(|a, b| a.exp.cmp(&b.exp));
+    let w: Vec<Idea> = disp.into_iter().rev().take(crate::prior_work::SHARE_WINDOW).collect();
+    if w.is_empty() {
+        return 0.0;
+    }
+    let flags = prior_family_flags(ws, &w);
+    flags.len() as f64 / w.len() as f64
+}
+
 /// Informative runs on each idea's family key (famkey.rs).
 fn family_runs(ws: &Ws, ideas: &[Idea]) -> std::collections::HashMap<String, u32> {
     let Ok(comp) = crate::ops::load_comp(ws) else { return Default::default() };
@@ -390,7 +425,7 @@ fn family_runs(ws: &Ws, ideas: &[Idea]) -> std::collections::HashMap<String, u32
             let task = crate::famkey::task_of(&i.draft.text);
             let label = i.draft.family.clone().unwrap_or_default();
             let k = crate::famkey::key_for(&seen, &task, &label);
-            (i.id.clone(), stats.get(&k).map(|s| s.informative).unwrap_or(0))
+            (i.id.clone(), stats.get(&k).map(|s| s.informative + s.prior_runs).unwrap_or(0))
         })
         .collect()
 }
@@ -475,6 +510,26 @@ pub fn add_tombstone_scoped(ws: &Ws, claim: &str, reason: &str, evidence: Vec<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prior_work_families_rank_behind_new_ones() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "pw".into(), root: d.path().to_path_buf() };
+        std::fs::create_dir_all(ws.jobs_dir()).unwrap();
+        crate::store::save_json(&ws.comp_json(), &crate::model::Comp { slug: "pw".into(), competition: "c".into(), ..Default::default() }).unwrap();
+        // Approved prior work that explored "fingerprint mlp".
+        let src = crate::prior_work::src_dir(&ws).join("part0");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("STATE.md"), "fingerprint MLP reached 0.36 on LB").unwrap();
+        crate::store::save_json(&crate::prior_work::dir(&ws).join("meta.json"), &crate::prior_work::Meta { source: "/b".into(), ..Default::default() }).unwrap();
+        crate::prior_work::record(&ws, &serde_json::json!({"records": [{"kind": "fact", "claim": "fingerprint MLP reached 0.36 on the LB", "evidence": "part0/STATE.md", "quote": "fingerprint MLP reached 0.36 on LB", "family": "fingerprint mlp", "measured_on": "public_lb"}]})).unwrap().unwrap();
+        crate::prior_work::approve(&ws).unwrap();
+        let draft = |text: &str, fam: &str| IdeaDraft { text: text.into(), mechanism: "a mechanism long enough to pass the length check".into(), test: "a pre-registered test long enough to pass".into(), family: Some(fam.into()), priority: Some(1), ..Default::default() };
+        let old = add(&ws, draft("revisit the fingerprint mlp with better bins", "fingerprint MLP"), IdeaSource::Strategist).unwrap().unwrap();
+        let new = add(&ws, draft("contrastive retrieval against a molecule encoder", "contrastive retrieval"), IdeaSource::Strategist).unwrap().unwrap();
+        let pick = pick_next(&ws, 0, Utc::now()).unwrap().unwrap();
+        assert_eq!(pick.id, new.id, "the family the old work never tried goes first (old: {})", old.id);
+    }
 
     #[test]
     fn a_dead_family_refuses_new_ideas_unless_they_cite_it() {

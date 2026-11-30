@@ -639,9 +639,21 @@ fn tombstones_text(ws: &Ws, max: usize) -> Result<String> {
 
 /// The experimenter's first message (volatile parts only; the contract, data card and
 /// environment are in the system prompt): plan → goal → brief → parent → facts → ledger.
+/// Workers' line about imported prior work: its rules, and where its copy is (read-only).
+fn prior_work_line(ws: &Ws) -> String {
+    if !crate::prior_work::enabled(ws) {
+        return String::new();
+    }
+    format!(
+        "\n{}EARLIER WORK: a read-only copy is at {} (reuse pieces that help; a solution that is mostly an old pipeline file is refused once).\n",
+        crate::prior_work::rules_section(ws),
+        crate::prior_work::src_dir(ws).display()
+    )
+}
+
 pub fn experimenter_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, parent: Option<&str>) -> Result<String> {
     use crate::facts::FactKind;
-    let lib = crate::hklib::brief_section(ws, 6);
+    let lib = format!("{}{}", crate::hklib::brief_section(ws, 6), prior_work_line(ws));
     Ok(format!(
         "{plan}\n\n{goal}\n\n\
          BRIEF ({exp})\n\
@@ -747,7 +759,7 @@ pub fn strategist_brief_mode(ws: &Ws, comp: &Comp, reason: &str, mode: &str) -> 
         tombs = tombstones_text(ws, 10)?,
         prereg = if prereg.is_empty() { String::new() } else { format!("{prereg}\n\n") },
         facts = crate::facts::brief_section(ws, &[], 15),
-        reads = format!("{}{}", crate::reads::brief_section(ws, 12), crate::discussions::brief_section(ws, 12)),
+        reads = format!("{}{}{}", crate::reads::brief_section(ws, 12), crate::discussions::brief_section(ws, 12), crate::prior_work::brief_section(ws, "strategist", 12)),
         research = research_section(ws, &st),
     ))
 }
@@ -815,7 +827,7 @@ pub fn researcher_brief(ws: &Ws, comp: &Comp, q: &crate::research::memory::Quest
         memory = crate::research::memory::brief_section(ws, fam.as_deref(), st.deadline_phase.as_deref()),
         tombs = tombstones_text(ws, 8)?,
         facts = crate::facts::brief_section(ws, &[], 10),
-        reads = format!("{}{}", crate::reads::brief_section(ws, 8), crate::discussions::brief_section(ws, 8)),
+        reads = format!("{}{}{}", crate::reads::brief_section(ws, 8), crate::discussions::brief_section(ws, 8), crate::prior_work::brief_section(ws, "researcher", 8)),
     ))
 }
 
@@ -907,7 +919,7 @@ pub fn auditor_brief(ws: &Ws, comp: &Comp, exp: &str, parent: Option<&str>) -> R
         diff = solution_diff(ws, exp, parent),
         public = public_similarity_line(ws, exp),
         prereg = format!("{}{}", crate::research::memory::card_for_exp(ws, exp).map(|c| format!("{c}\nCheck that the code implements this method as a single change and that the notes' claims match it.\n\n")).unwrap_or_default(), prereg_for_exp(ws, exp)),
-        facts = format!("{}{}", crate::facts::brief_section(ws, &[], 10), crate::discussions::auditor_section(ws)),
+        facts = format!("{}{}{}", crate::facts::brief_section(ws, &[], 10), crate::discussions::auditor_section(ws), crate::prior_work::rules_section(ws)),
     ))
 }
 

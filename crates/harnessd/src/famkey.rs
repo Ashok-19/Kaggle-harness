@@ -81,6 +81,9 @@ pub fn harness_fault(failure: &str) -> bool {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stats {
     pub informative: u32,
+    /// Results and dead ends of imported prior work (prior_work.rs) in this family: they rank
+    /// it behind families the old work never tried, but never close it.
+    pub prior_runs: u32,
     pub promotions: u32,
     pub near_misses: u32,
     pub exps: Vec<String>,
@@ -120,7 +123,13 @@ pub fn stats(ws: &Ws, comp: &Comp) -> (BTreeMap<String, Stats>, Vec<(String, Str
             s.near_misses += 1;
         }
     }
-    let seen = items.into_iter().zip(keys).map(|((t, l), k)| (t, l, k)).collect();
+    let mut seen: Vec<(String, String, String)> = items.into_iter().zip(keys).map(|((t, l), k)| (t, l, k)).collect();
+    // Prior work: the old families count as explored (ordering only, never the dead gate).
+    for (task, label) in crate::prior_work::explored(ws) {
+        let k = key_for(&seen, &task, &label);
+        m.entry(k.clone()).or_default().prior_runs += 1;
+        seen.push((task, label, k));
+    }
     (m, seen)
 }
 
