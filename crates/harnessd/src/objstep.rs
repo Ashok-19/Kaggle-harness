@@ -108,6 +108,31 @@ pub fn objective_readonly(ws: &Ws) -> Vec<std::path::PathBuf> {
 }
 
 /// The CHAMPION block of the brief (from `champion_access`, like the views and the build).
+/// Research item 3 (inspirations): the two best verified near-misses of our own on this task,
+/// as code outlines (not code), so a worker can combine ideas instead of only climbing the
+/// champion. About 300 tokens.
+fn inspirations(ws: &Ws, task: &str, exp: &str) -> String {
+    let Ok(bank) = obj::bank_latest(ws) else { return String::new() };
+    let champ = obj::champion(ws, task).ok().flatten().map(|c| c.sha256);
+    let mut own: Vec<TaskBankRec> = bank
+        .into_iter()
+        .filter(|r| r.task == task && r.status == TaskBankStatus::Verified && r.source.kind == "exp" && Some(&r.sha256) != champ.as_ref() && r.source.exp.as_deref() != Some(exp))
+        .collect();
+    own.sort_by(|a, b| a.cost_score.partial_cmp(&b.cost_score).unwrap_or(std::cmp::Ordering::Equal));
+    let mut seen = std::collections::HashSet::new();
+    let picks: Vec<TaskBankRec> = own.into_iter().filter(|r| r.source.exp.as_ref().map(|e| seen.insert(e.clone())).unwrap_or(false)).take(2).collect();
+    if picks.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("\nINSPIRATIONS (our best near-misses on this task; outlines only, read their solution.py if useful):\n");
+    for r in picks {
+        let e = r.source.exp.clone().unwrap_or_default();
+        let map = crate::context::code_map(&ws.exp_dir(&e).join("solution.py"));
+        s.push_str(&format!("- {e}: cost {:.6e}\n  {}\n", r.cost_score, crate::kickoff::clip(&map.replace('\n', " | "), 500)));
+    }
+    s
+}
+
 fn champion_block(ws: &Ws, comp: &Comp, task: &str) -> Result<String> {
     let acc = match obj::champion_access(ws, comp, task)? {
         Ok(a) => a,
@@ -134,7 +159,7 @@ pub fn objective_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, task: &str, 
         Some(p) => format!("PARENT: build on `{p}/solution.py` (copy it into `{exp}/` first)."),
         None => "PARENT: none (start from the champion above if available, else from the reference circuits).".into(),
     };
-    let champion = champion_block(ws, comp, task)?;
+    let champion = format!("{}{}", champion_block(ws, comp, task)?, inspirations(ws, task, exp));
     let limits = {
         let (n, l) = crate::limits::active_now(&crate::limits::load()?);
         crate::limits::brief_line(&n, &l)
