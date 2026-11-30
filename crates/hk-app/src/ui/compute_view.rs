@@ -1141,6 +1141,7 @@ pub fn view(app: &App) -> El<'_> {
             bat.into(),
         ));
     }
+    col = col.push(section(tk, "Concurrency", Some("How many Claude workers and Kaggle sessions run at once, across every competition. Floors: 2 Claude slots and 2 Kaggle CPU sessions; raising asks to confirm. Applies at the next service start.".into()), concurrency(app)));
     col = col.push(section(tk, "Colab", Some("Extra GPUs and high-RAM machines on Google Colab, under a monthly compute-unit cap. Read from the service's files; the balance is not checked here.".into()), colab(app)));
     col = col.push(section(tk, "Claude usage pacing", Some("New Claude work waits while use is above the curve (the 7-day share spread over the week) or the 5-hour cap.".into()), usage(app)));
     col = col.push(section(
@@ -1151,6 +1152,41 @@ pub fn view(app: &App) -> El<'_> {
     ));
     col = col.push(section(tk, "Research payoff", Some("Research versus the other idea sources, and the lane on versus off (`research.report`), for the competition picked above.".into()), research_payoff(app)));
     column_page(tk, col)
+}
+
+pub fn conc_label(k: &str) -> &'static str {
+    match k {
+        "claude_slots" => "Claude slots",
+        "kaggle_cpu_sessions" => "Kaggle CPU sessions",
+        _ => "Kaggle GPU sessions",
+    }
+}
+
+/// Claude slots and Kaggle sessions (`concurrency.get|set`): three numbers with their ranges,
+/// what the running service uses now, and Save.
+fn concurrency(app: &App) -> El<'_> {
+    let tk = &app.tk;
+    let Some(Got::Concurrency(c)) = app.r.got.get(&Key::Concurrency) else {
+        return small(tk, "Concurrency: not read yet.").into();
+    };
+    let can = app.vm.can_write();
+    let vals = [c.claude_slots, c.kaggle_cpu_sessions, c.kaggle_gpu_sessions];
+    let mut row_ = iced::widget::row![].spacing(16).align_y(Alignment::End);
+    let mut dirty = false;
+    for (i, k) in ["claude_slots", "kaggle_cpu_sessions", "kaggle_gpu_sessions"].into_iter().enumerate() {
+        let (lo, hi) = c.ranges[i];
+        let v = app.r.conc_edit.get(k).cloned().unwrap_or_else(|| vals[i].to_string());
+        dirty |= app.r.conc_edit.get(k).is_some_and(|e| e.trim() != vals[i].to_string());
+        let input = text_input("", &v).on_input_maybe(can.then(|| move |x: String| r(RMsg::ConcEdit(k, x)))).on_submit(r(RMsg::ConcSave)).font(tk.num_font).size(tk.size).padding([5, 8]).width(72).style(theme::input(tk));
+        let now = if c.in_force[i] != vals[i] { format!("{lo}–{hi} · now {}", c.in_force[i]) } else { format!("{lo}–{hi}") };
+        row_ = row_.push(column![label(tk, conc_label(k)), input, small(tk, now)].spacing(4));
+    }
+    row_ = row_.push(primary_btn(tk, "Save", (can && dirty).then(|| r(RMsg::ConcSave))));
+    let mut col = column![row_].spacing(6);
+    if c.in_force != vals {
+        col = col.push(small(tk, "Saved values differ from what the running service uses: they apply at its next start."));
+    }
+    col.into()
 }
 
 /// The Colab lane: on/off, this month's compute units, the harness VMs, and a block if any.

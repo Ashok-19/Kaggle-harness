@@ -103,6 +103,14 @@ pub struct Data {
     pub suspended: Vec<(f64, Option<f64>)>,
     pub marks: Vec<Mark>,
     pub top3: Option<f64>,
+    /// The public top-3 LB over time (t, value), a step line.
+    pub frontier: Vec<(f64, f64)>,
+    /// Exact-objective: the best public claim over time.
+    pub claims: Vec<(f64, f64)>,
+    /// "What we wanted" (`Comp.target_score`).
+    pub target: Option<f64>,
+    /// Exact-objective: each task's champion over time (log ratio, up is better).
+    pub tasks: std::collections::BTreeMap<String, Vec<(f64, f64)>>,
 }
 
 fn ts(s: &str) -> Option<f64> {
@@ -156,6 +164,11 @@ impl Data {
                 .filter_map(|x| Some((ts(&x.start)?, x.end.as_deref().and_then(ts))))
                 .collect()
         };
+        let steps = |v: &[hk_proto::StepPoint]| -> Vec<(f64, f64)> {
+            let mut o: Vec<(f64, f64)> = v.iter().filter_map(|x| Some((ts(&x.ts)?, x.value))).collect();
+            o.sort_by(|a, b| a.0.total_cmp(&b.0));
+            o
+        };
         let marks = s
             .markers
             .iter()
@@ -177,6 +190,10 @@ impl Data {
             suspended: span(&s.suspended),
             marks,
             top3: s.top3_lb,
+            frontier: steps(&s.frontier),
+            claims: steps(&s.public_claims),
+            target: s.target,
+            tasks: s.tasks.iter().map(|(k, v)| (k.clone(), steps(v))).collect(),
         }
     }
 
@@ -199,6 +216,20 @@ impl Data {
         // The best line entering the window from the left.
         if let Some(b) = self.best.iter().rev().find(|b| b.0 <= t0) {
             v.push(b.1);
+        }
+        // The frontier in the window (and the value it enters with).
+        v.extend(self.frontier.iter().filter(|f| f.0 >= t0 && f.0 <= t1).map(|f| f.1));
+        if let Some(f) = self.frontier.iter().rev().find(|f| f.0 <= t0) {
+            v.push(f.1);
+        }
+        // The target only when it is near the data (a far-off target would flatten the plot;
+        // the legend and the Overview still show it).
+        if let (Some(tv), false) = (self.target, v.is_empty()) {
+            let (lo, hi) = v.iter().fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(*x), b.max(*x)));
+            let span = (hi - lo).max(hi.abs() * 0.02);
+            if tv >= lo - span && tv <= hi + span {
+                v.push(tv);
+            }
         }
         v
     }
@@ -660,11 +691,30 @@ mod tests {
                 label: "plan v2".into(),
             }],
             top3_lb: Some(0.82),
+            ..Default::default()
         }
     }
 
     fn t(s: &str) -> f64 {
         super::ts(s).unwrap()
+    }
+
+    /// The frontier and per-task lines come through in time order; the target joins the y
+    /// domain only when it is near the data.
+    #[test]
+    fn frontier_target_and_tasks() {
+        let sp = |ts: &str, v: f64| StepPoint { ts: ts.into(), value: v, exp: String::new() };
+        let mut s = series();
+        s.frontier = vec![sp("2026-11-28T02:00:00Z", 0.86), sp("2026-11-28T00:00:00Z", 0.84)];
+        s.tasks = [("a".to_string(), vec![sp("2026-11-28T01:00:00Z", 0.4)])].into();
+        s.target = Some(0.85);
+        let d = Data::from_series(&s);
+        assert_eq!(d.frontier.iter().map(|x| x.1).collect::<Vec<_>>(), [0.84, 0.86]);
+        assert_eq!(d.tasks["a"].len(), 1);
+        let all = d.values(0.0, f64::MAX, false);
+        assert!(all.contains(&0.85) && all.contains(&0.86));
+        s.target = Some(5.0);
+        assert!(!Data::from_series(&s).values(0.0, f64::MAX, false).contains(&5.0), "a far target doesn't flatten the plot");
     }
 
     #[test]

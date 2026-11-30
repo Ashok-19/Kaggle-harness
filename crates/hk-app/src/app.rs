@@ -683,6 +683,15 @@ impl App {
                 let _ = self.r_action("inspect.prompt");
             }
             "columns" => self.r.columns_menu = true,
+            // `role:<scope>/<role>[/more|/effort]`: the model picker open ("" scope: the global page).
+            "role" => {
+                let mut parts = arg.split('/');
+                let (scope, role) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("experimenter").to_string());
+                let rest: Vec<&str> = parts.collect();
+                self.r.role_pick = Some((scope, role));
+                self.r.role_pick_more = rest.contains(&"more");
+                self.r.role_pick_effort = rest.contains(&"effort");
+            }
             "ledger-menu" => {
                 self.r.menu = match arg {
                     "filter" => Some("filter"),

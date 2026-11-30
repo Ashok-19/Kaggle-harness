@@ -212,7 +212,7 @@ pub fn next_exp_id(ws: &Ws) -> Result<String> {
 
 pub fn worker_spec(ws: &Ws, comp: &Comp, exp: &str, prompt: String, socket: &Path, round: u32) -> Result<WorkerSpec> {
     let home = paths::home_dir();
-    let rc = &comp.roles.experimenter;
+    let rc = &crate::roles::resolve("experimenter", Some(comp)).cfg;
     Ok(WorkerSpec {
         role: "experimenter".into(),
         model: rc.model.clone(),
@@ -1069,8 +1069,11 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, wc: &mut WorkerCt
         let mut spec = worker_spec(ws, comp, &exp, wc.prompt.clone(), socket, wc.round)?;
         spec.resume = wc.session.clone();
         if wc.escalated {
-            spec.model = "opus".into();
-            spec.effort = "medium".into();
+            // The configured escalation, never below the experimenter's own level, never fast.
+            let base = crate::model::RoleCfg { model: spec.model.clone(), effort: spec.effort.clone(), max_turns: spec.max_turns };
+            let e = crate::roles::escalate(&base, comp);
+            spec.model = e.model;
+            spec.effort = e.effort;
         }
         println!("  {exp}: experimenter round {} ({} / {})", wc.round, spec.model, spec.effort);
         let wo = {

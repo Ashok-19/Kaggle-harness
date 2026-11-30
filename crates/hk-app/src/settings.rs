@@ -195,7 +195,7 @@ pub struct Row {
     pub kind: Kind,
 }
 
-pub const PAGES: &[&str] = &["General", "Appearance", "Notifications", "Keyboard", "Data", "Service", "Setup"];
+pub const PAGES: &[&str] = &["General", "Appearance", "Notifications", "Models", "Keyboard", "Data", "Service", "Setup"];
 
 const fn r(page: &'static str, key: &'static str, label: &'static str, help: &'static str, kind: Kind) -> Row {
     Row { page, key, label, help, kind }

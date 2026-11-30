@@ -463,7 +463,9 @@ pub fn accept_task(o: &ObjectiveCfg, r: &CandResult, champ: Option<&TaskBankRec>
     if r.level.as_deref() != Some("audit") {
         return no(format!("stopped at {}: {}", r.level.clone().unwrap_or_default(), r.gate.clone().unwrap_or_default()));
     }
-    let need = o.audit_salts.max(8);
+    // A candidate is judged by the salt plan it ran with (an `audit_salts` change applies to the
+    // next candidate), never below 8.
+    let need = o.audit_salts.max(8).min(r.salts_total.max(8));
     if r.salts_total < need || r.salts_passed < r.salts_total {
         return no(format!("audit salts: {} of {} passed (need all of at least {need})", r.salts_passed, r.salts_total));
     }
@@ -2837,6 +2839,13 @@ pub(crate) mod tests {
         few.salts_total = 4;
         few.cost_audit_worst = Some(41.0);
         assert!(!accept_task(&o, &few, None, 100.0).accept);
+        // audit_salts raised to 16 while an 8-salt candidate was verifying: it is judged by the
+        // plan it ran with (the change applies to the next candidate) ...
+        let mut o16 = o.clone();
+        o16.audit_salts = 16;
+        assert!(accept_task(&o16, &audited("a", "n", 40.0, 41.0, 8, 0.0), None, 100.0).accept);
+        // ... and a failed salt still refuses, whatever the plan.
+        assert!(!accept_task(&o16, &audited("a", "n", 40.0, 41.0, 7, 0.0), None, 100.0).accept);
     }
 
     #[test]

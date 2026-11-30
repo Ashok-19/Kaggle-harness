@@ -8,6 +8,7 @@ use crate::app::Msg;
 use crate::chart::{self, Data, Hit, Opts, Outcome, Scale};
 use crate::data::RMsg;
 use crate::theme::Tokens;
+use hk_ui::viz::{Status, VizStyle};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::text::{self, Renderer as _, Text};
@@ -72,49 +73,23 @@ fn quad(r: &mut iced::Renderer, b: Rectangle, c: Color, radius: f32, border: Opt
     );
 }
 
-/// A marker of `o`'s shape centred at (x, y).
-pub fn marker(r: &mut iced::Renderer, o: Outcome, x: f32, y: f32, c: Color, bg: Color) {
+/// The app's status glyph for a chart outcome (docs/app-visual.md §1.1: one table everywhere).
+pub fn status_of(o: Outcome) -> Status {
     match o {
-        Outcome::Champion => quad(
-            r,
-            Rectangle::new(Point::new(x - 4.5, y - 4.5), Size::new(9.0, 9.0)),
-            c,
-            1.0,
-            Some((1.5, bg)),
-        ),
-        Outcome::Scored => quad(
-            r,
-            Rectangle::new(Point::new(x - 3.5, y - 3.5), Size::new(7.0, 7.0)),
-            c,
-            3.5,
-            None,
-        ),
-        Outcome::Failed => quad(
-            r,
-            Rectangle::new(Point::new(x - 3.5, y - 3.5), Size::new(7.0, 7.0)),
-            Color::TRANSPARENT,
-            3.5,
-            Some((1.5, c)),
-        ),
+        Outcome::Champion => Status::Promoted,
+        Outcome::Scored => Status::NoGain,
+        Outcome::Failed => Status::Failed,
     }
 }
 
-/// The LB marker: a plus sign.
-pub fn plus(r: &mut iced::Renderer, x: f32, y: f32, c: Color) {
-    quad(
-        r,
-        Rectangle::new(Point::new(x - 5.0, y - 1.25), Size::new(10.0, 2.5)),
-        c,
-        0.0,
-        None,
-    );
-    quad(
-        r,
-        Rectangle::new(Point::new(x - 1.25, y - 5.0), Size::new(2.5, 10.0)),
-        c,
-        0.0,
-        None,
-    );
+/// A marker of `o`'s glyph centred at (x, y), at least 10 px.
+pub fn marker(r: &mut iced::Renderer, o: Outcome, x: f32, y: f32, vs: &VizStyle) {
+    hk_ui::viz::glyph(r, status_of(o), Point::new(x, y), hk_ui::viz::GLYPH, vs);
+}
+
+/// The LB marker: the LB-probe glyph (a plus).
+pub fn plus(r: &mut iced::Renderer, x: f32, y: f32, vs: &VizStyle) {
+    hk_ui::viz::glyph(r, Status::Probe, Point::new(x, y), hk_ui::viz::GLYPH, vs);
 }
 
 fn label(
@@ -332,8 +307,34 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Chart<'_> {
                 let pc = rgb(pal.paused);
                 shade(r, &self.d.paused, Color { a: 0.13, ..pc });
                 shade(r, &self.d.suspended, Color { a: 0.07, ..pc });
-                // Top-3 LB reference.
-                if let Some(t3) = self.d.top3.filter(|v| *v >= s.y0 && *v <= s.y1) {
+                // The public frontier over time: a dashed step line (each `frontier` refresh).
+                // Without history, the current top-3 as a flat dashed line (below).
+                let dash_h = |r: &mut iced::Renderer, x0: f32, x1: f32, y: f32, on: f32, off: f32, c: Color| {
+                    let mut x = x0.max(px);
+                    while x < x1.min(px + pw) {
+                        quad(r, Rectangle::new(Point::new(x, y.round()), Size::new(on.min(x1 - x), 1.0)), c, 0.0, None);
+                        x += on + off;
+                    }
+                };
+                let fc = Color { a: 0.75, ..tk.muted };
+                for (i, (t, v)) in self.d.frontier.iter().enumerate() {
+                    let x0 = s.x(*t);
+                    let x1 = self.d.frontier.get(i + 1).map(|n| s.x(n.0)).unwrap_or(px + pw);
+                    if *v >= s.y0 && *v <= s.y1 {
+                        dash_h(r, x0, x1, s.y(*v), 6.0, 4.0, fc);
+                    }
+                }
+                for (t, v) in self.d.claims.iter() {
+                    if *v >= s.y0 && *v <= s.y1 && s.contains_t(*t) {
+                        quad(r, Rectangle::new(Point::new(s.x(*t) - 1.5, s.y(*v) - 1.5), Size::new(3.0, 3.0)), fc, 1.5, None);
+                    }
+                }
+                // The target ("what we wanted"): a dotted line in the promoted colour.
+                if let Some(tv) = self.d.target.filter(|v| *v >= s.y0 && *v <= s.y1) {
+                    let vs = crate::theme::viz_style(tk);
+                    dash_h(r, px, px + pw, s.y(tv), 2.0, 3.0, hk_ui::viz::c(vs.success));
+                }
+                if let Some(t3) = self.d.top3.filter(|v| self.d.frontier.is_empty() && *v >= s.y0 && *v <= s.y1) {
                     let y = s.y(t3).round();
                     let mut x = px;
                     while x < px + pw {
@@ -431,17 +432,8 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Chart<'_> {
                     }
                 }
                 // Scatter: failed first (bottom edge), then scored, then champions on top.
+                let vs = crate::theme::viz_style(tk);
                 for pass in [Outcome::Failed, Outcome::Scored, Outcome::Champion] {
-                    let c = rgb(match pass {
-                        Outcome::Failed => pal.failed,
-                        Outcome::Scored => pal.scored,
-                        Outcome::Champion => pal.champion,
-                    });
-                    let c = if pass == Outcome::Scored {
-                        Color { a: 0.8, ..c }
-                    } else {
-                        c
-                    };
                     for p in self
                         .d
                         .points
@@ -449,13 +441,12 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Chart<'_> {
                         .filter(|p| p.outcome == pass && s.contains_t(p.t))
                     {
                         let y = p.y.map(|v| s.y(v)).unwrap_or(s.floor_y());
-                        marker(r, pass, s.x(p.t), y, c, tk.bg);
+                        marker(r, pass, s.x(p.t), y, &vs);
                     }
                 }
                 if self.o.lb {
-                    let lc = rgb(pal.lb);
                     for l in self.d.lb.iter().filter(|l| s.contains_t(l.t)) {
-                        plus(r, s.x(l.t), s.y(l.lb), lc);
+                        plus(r, s.x(l.t), s.y(l.lb), &vs);
                     }
                 }
             });
@@ -696,8 +687,9 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Legend {
         let b = layout.bounds();
         let tk = &self.tk;
         let pal = chart::palette(tk.dark);
+        let vs = crate::theme::viz_style(tk);
         let cy = b.y + b.height / 2.0;
-        let mut x = b.x + 6.0;
+        let mut x = b.x + 8.0;
         let mut item =
             |r: &mut iced::Renderer, draw: &dyn Fn(&mut iced::Renderer, f32), s: &str| {
                 draw(r, x);
@@ -705,13 +697,13 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Legend {
                     r,
                     tk,
                     s.to_string(),
-                    Point::new(x + 9.0, cy),
+                    Point::new(x + 11.0, cy),
                     tk.muted,
                     text::Alignment::Left,
                     alignment::Vertical::Center,
                     b,
                 );
-                x += 18.0 + s.chars().count() as f32 * (tk.small - 1.0) * 0.6;
+                x += 22.0 + s.chars().count() as f32 * (tk.small - 1.0) * 0.6;
             };
         let bc = rgb(pal.best);
         item(
@@ -729,21 +721,21 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Legend {
         );
         item(
             r,
-            &|r, x| marker(r, Outcome::Champion, x, cy, rgb(pal.champion), tk.bg),
-            "new best",
+            &|r, x| marker(r, Outcome::Champion, x, cy, &vs),
+            "promoted",
         );
         item(
             r,
-            &|r, x| marker(r, Outcome::Scored, x, cy, rgb(pal.scored), tk.bg),
+            &|r, x| marker(r, Outcome::Scored, x, cy, &vs),
             "scored",
         );
         item(
             r,
-            &|r, x| marker(r, Outcome::Failed, x, cy, rgb(pal.failed), tk.bg),
+            &|r, x| marker(r, Outcome::Failed, x, cy, &vs),
             "failed",
         );
         if self.lb {
-            item(r, &|r, x| plus(r, x, cy, rgb(pal.lb)), "LB");
+            item(r, &|r, x| plus(r, x, cy, &vs), "LB probe");
         }
         let pc = rgb(pal.paused);
         item(

@@ -54,6 +54,12 @@ pub enum Key {
     Notes(String),
     /// `colab.status`: the Colab lane (files only, no network).
     Colab,
+    /// `roles.get` without a slug: the global role defaults (Settings › Models).
+    Roles,
+    /// `concurrency.get`: Claude slots and Kaggle sessions across competitions.
+    Concurrency,
+    /// `overview.glance`: every competition's glance row (one cached call for the Overview).
+    Glance,
     /// A write: on success toast `label` and refetch `then`.
     Wrote(String, Option<Box<Key>>),
 }
@@ -108,6 +114,9 @@ pub enum Got {
     Notify(p::NotifySettings),
     Notes(NotesView),
     Colab(p::ColabStatus),
+    Roles(Box<p::models::RolesView>),
+    Concurrency(p::ConcurrencyView),
+    Glance(Arc<p::OverviewGlance>),
 }
 
 /// `comp.notes.get` (the proto has no type for it): the notes and the meta revision.
@@ -224,6 +233,17 @@ pub struct RState {
     sigs: BTreeMap<String, Sig>,
     /// Competition settings typed but not saved: slug → field → text (crate::compset).
     pub cs_edit: BTreeMap<String, BTreeMap<String, String>>,
+    /// Global role defaults typed but not saved: `role.field` → text (Settings › Models).
+    pub roles_edit: BTreeMap<String, String>,
+    /// The open model picker: (scope: a slug, or "" for the global defaults; role).
+    pub role_pick: Option<(String, String)>,
+    /// The picker's "More models" and "Effort" lists are open.
+    pub role_pick_more: bool,
+    pub role_pick_effort: bool,
+    /// Concurrency typed but not saved (Compute screen).
+    pub conc_edit: BTreeMap<&'static str, String>,
+    /// The Overview glyph strip item under the pointer: (slug, index).
+    pub glance_hover: Option<(String, usize)>,
     /// The notes editors, per slug (filled when `comp.notes.get` lands).
     pub notes_edit: BTreeMap<String, iced::widget::text_editor::Content>,
     /// The service process the caches were filled from (G43).
@@ -322,6 +342,22 @@ pub enum RMsg {
     CsEdit(String, String),
     CsReset,
     CsSave,
+    // roles: the model/effort picker (docs/app-visual.md §4)
+    /// Open (Some((scope, role))) or close the picker; scope is a slug or "" (global).
+    RolePick(Option<(String, String)>),
+    RolePickMore(bool),
+    RolePickEffort(bool),
+    /// A picker choice: (scope, role, model, effort).
+    RoleChoose(String, String, Option<String>, Option<String>),
+    /// A role field typed on a page: (scope, `role.field`, text).
+    RoleEdit(String, String, String),
+    RolesSave,
+    RolesReset,
+    /// Concurrency (Compute screen): a field typed, save.
+    ConcEdit(&'static str, String),
+    ConcSave,
+    /// The pointer over an Overview glyph strip item (or off it).
+    GlanceHover(String, Option<usize>),
     NotesEdit(iced::widget::text_editor::Action),
     NotesSave,
 }
@@ -350,6 +386,9 @@ pub fn method_of(k: &Key) -> (&'static str, Value) {
         Key::Notify => (m::NOTIFY_SETTINGS_GET, json!({})),
         Key::Notes(s) => (m::COMP_NOTES_GET, json!({"slug": s})),
         Key::Colab => (m::COLAB_STATUS, json!({})),
+        Key::Roles => (m::ROLES_GET, json!({})),
+        Key::Concurrency => (m::CONCURRENCY_GET, json!({})),
+        Key::Glance => (m::OVERVIEW_GLANCE, json!({})),
         Key::Wrote(..) => ("", Value::Null),
     }
 }
@@ -382,6 +421,9 @@ pub fn decode(k: &Key, v: Value) -> Result<Got, String> {
         Key::Notify => Got::Notify(de(v)?),
         Key::Notes(_) => Got::Notes(de(v)?),
         Key::Colab => Got::Colab(de(v)?),
+        Key::Roles => Got::Roles(Box::new(de(v)?)),
+        Key::Concurrency => Got::Concurrency(de(v)?),
+        Key::Glance => Got::Glance(Arc::new(de(v)?)),
         Key::Wrote(..) => return Err("not data".into()),
     })
 }
@@ -397,6 +439,14 @@ impl RState {
     pub fn series(&self, slug: &str) -> Option<&Arc<chart::Data>> {
         match self.got.get(&Key::Series(slug.into())) {
             Some(Got::Series(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// A competition's Overview glance row (`overview.glance`).
+    pub fn glance(&self, slug: &str) -> Option<&p::GlanceRow> {
+        match self.got.get(&Key::Glance) {
+            Some(Got::Glance(g)) => g.comps.iter().find(|r| r.slug == slug),
             _ => None,
         }
     }
@@ -541,6 +591,9 @@ impl App {
                 if let Key::Notes(s) = &*t {
                     self.r.notes_edit.remove(s);
                 }
+                if let Key::Roles = &*t {
+                    self.r.roles_edit.clear();
+                }
                 self.want(*t);
             }
             return Task::none();
@@ -648,13 +701,16 @@ impl App {
             {
                 self.want_once(Key::Series(c));
             }
+            self.want_once(Key::Glance);
         }
         if self.route == Route::Settings {
             self.want_once(Key::Notify);
+            self.want_once(Key::Roles);
         }
         if self.route == Route::Compute {
             self.want_once(Key::LimitsStatus);
             self.want_once(Key::Colab);
+            self.want_once(Key::Concurrency);
             if let Some(s) = tokens_slug(self) {
                 self.want_once(Key::Tokens(s));
             }
@@ -765,7 +821,7 @@ impl App {
                 || old.champion != sig.champion
                 || old.exps != sig.exps
                 || old.rev != sig.rev;
-            for k in [Key::Ledger(slug.clone()), Key::Series(slug.clone())] {
+            for k in [Key::Ledger(slug.clone()), Key::Series(slug.clone()), Key::Glance] {
                 if ledger_moved && self.r.got.contains_key(&k) {
                     self.want(k);
                 }
@@ -1522,6 +1578,54 @@ impl App {
                     return self.cs_save(&s);
                 }
             }
+            RMsg::RolePick(v) => {
+                if v != self.r.role_pick {
+                    self.r.role_pick_more = false;
+                    self.r.role_pick_effort = false;
+                }
+                self.r.role_pick = v;
+            }
+            RMsg::RolePickMore(b) => self.r.role_pick_more = b,
+            RMsg::RolePickEffort(b) => self.r.role_pick_effort = b,
+            RMsg::RoleChoose(scope, role, model, effort) => {
+                let shown = self.role_shown(&scope, &format!("{role}.effort"));
+                for (k, v) in crate::compset::pick_edits(&role, &shown, model.as_deref(), effort.as_deref()) {
+                    self.role_edit(&scope, k, v);
+                }
+                self.r.role_pick = None;
+            }
+            RMsg::RoleEdit(scope, k, v) => self.role_edit(&scope, k, v),
+            RMsg::RolesReset => self.r.roles_edit.clear(),
+            RMsg::RolesSave => return self.roles_save(),
+            RMsg::GlanceHover(s, i) => {
+                self.r.glance_hover = i.map(|i| (s, i));
+            }
+            RMsg::ConcEdit(k, v) => {
+                self.r.conc_edit.insert(k, v);
+            }
+            RMsg::ConcSave => {
+                let Some(Got::Concurrency(c)) = self.r.got.get(&Key::Concurrency).cloned() else { return Task::none() };
+                let mut params = serde_json::Map::new();
+                for (i, k) in ["claude_slots", "kaggle_cpu_sessions", "kaggle_gpu_sessions"].into_iter().enumerate() {
+                    let Some(v) = self.r.conc_edit.get(k) else { continue };
+                    let (lo, hi) = c.ranges[i];
+                    match v.trim().parse::<u32>() {
+                        Ok(n) if (lo..=hi).contains(&n) => {
+                            params.insert(k.to_string(), json!(n));
+                        }
+                        _ => {
+                            self.toast(format!("{}: {lo}–{hi}", crate::ui::compute_view::conc_label(k)), Tone::Err);
+                            return Task::none();
+                        }
+                    }
+                }
+                if params.is_empty() {
+                    return Task::none();
+                }
+                params.insert("expect_rev".into(), json!(c.rev));
+                self.r.conc_edit.clear();
+                self.write(m::CONCURRENCY_SET, Value::Object(params), "Concurrency saved (applies at the next service start)", Some(Key::Concurrency));
+            }
             RMsg::NotesEdit(a) => {
                 if let Some(c) = slug.and_then(|s| self.r.notes_edit.get_mut(&s)) {
                     c.perform(a);
@@ -1575,6 +1679,55 @@ impl App {
                 }
             }
         }
+        Task::none()
+    }
+
+    /// One role field edit: a competition's settings form, or the global defaults ("").
+    fn role_edit(&mut self, scope: &str, k: String, v: String) {
+        if scope.is_empty() {
+            self.r.roles_edit.insert(k, v);
+        } else {
+            self.r.cs_edit.entry(scope.to_string()).or_default().insert(k, v);
+        }
+    }
+
+    /// What a role field shows now in a scope (the edit, else the value in force).
+    pub fn role_shown(&self, scope: &str, key: &str) -> String {
+        let empty = BTreeMap::new();
+        if scope.is_empty() {
+            match self.r.got.get(&Key::Roles) {
+                Some(Got::Roles(v)) => crate::compset::shown(&crate::compset::settings_of_roles(&v.roles), &self.r.roles_edit, key),
+                _ => String::new(),
+            }
+        } else {
+            match self.r.got.get(&Key::CompSettings(scope.into())) {
+                Some(Got::CompSettings(v)) => crate::compset::shown(&v.settings, self.r.cs_edit.get(scope).unwrap_or(&empty), key),
+                _ => String::new(),
+            }
+        }
+    }
+
+    /// Save the global role defaults (`roles.set` without a slug): only the changed fields,
+    /// against the revision they were read at. A raise gets the service's confirmation.
+    pub fn roles_save(&mut self) -> Task<Msg> {
+        let Some(Got::Roles(v)) = self.r.got.get(&Key::Roles).cloned() else {
+            self.toast("The role defaults are not loaded yet", Tone::Info);
+            return Task::none();
+        };
+        let pt = match crate::compset::patch(&crate::compset::settings_of_roles(&v.roles), &self.r.roles_edit) {
+            Err(e) => {
+                self.toast(e, Tone::Err);
+                return Task::none();
+            }
+            Ok(pt) => pt,
+        };
+        if pt.roles.is_empty() {
+            self.r.roles_edit.clear();
+            self.toast("Nothing changed", Tone::Info);
+            return Task::none();
+        }
+        let params = json!({"roles": pt.roles, "expect_rev": v.rev});
+        self.call(m::ROLES_SET, params, "Global role defaults", OnOk::Data(Key::Wrote("Global role defaults saved".into(), Some(Box::new(Key::Roles)))));
         Task::none()
     }
 

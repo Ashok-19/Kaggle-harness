@@ -13,7 +13,7 @@ DISP=${DISP:-:97}
 RUN=${XDG_RUNTIME_DIR:-/tmp}/hk-shoot
 TMP=$(mktemp -d)
 mkdir -p "$OUT" "$RUN"
-BIN=$ROOT/target/release/hk-app
+BIN=${BIN:-$ROOT/target/release/hk-app}
 HK=$ROOT/target/debug/hk
 PIDS=()
 cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done; [ -n "${APP:-}" ] && kill "$APP" 2>/dev/null; rm -rf "$TMP" "$RUN"; }

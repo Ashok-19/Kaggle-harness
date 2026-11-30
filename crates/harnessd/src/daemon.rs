@@ -74,7 +74,10 @@ const QUEUE_LOW: usize = 2;
 /// 6 h window left the plan in force ~6 h behind (4 changes queued on gq, 30 Nov 2026).
 const PLAN_VETO_H: i64 = 1;
 /// Global cap on concurrent claude workers across all competitions.
-const CLAUDE_SLOTS: usize = 3;
+/// Claude workers at once across every competition (`concurrency.json`, at least 2).
+fn claude_slots() -> usize {
+    crate::concurrency::current().claude_slots as usize
+}
 
 fn save_state(ws: &Ws, st: &State) -> Result<()> {
     crate::context::save_state(&ws, st)
@@ -155,7 +158,7 @@ pub fn slot_ready(slug: &str) -> bool {
     }
     let mut b = book();
     b.prune();
-    let free = slot_sem().available_permits() > 0 && b.refusal(slug, true, CLAUDE_SLOTS).is_none();
+    let free = slot_sem().available_permits() > 0 && b.refusal(slug, true, claude_slots()).is_none();
     if !free {
         let t = std::time::Instant::now();
         b.want.insert(slug.to_string(), t);
@@ -166,7 +169,7 @@ pub fn slot_ready(slug: &str) -> bool {
 
 fn slot_sem() -> Arc<tokio::sync::Semaphore> {
     static S: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    S.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(CLAUDE_SLOTS))).clone()
+    S.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(claude_slots()))).clone()
 }
 
 static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -182,7 +185,7 @@ pub fn stopping() -> bool {
 
 /// (claude slots in use in this process, total).
 pub fn slots_in_use() -> (usize, usize) {
-    (CLAUDE_SLOTS - slot_sem().available_permits(), CLAUDE_SLOTS)
+    (claude_slots() - slot_sem().available_permits(), claude_slots())
 }
 
 /// Slot files hold "<pid> <start>" (G30); a pid reused after a reboot is not the holder.
@@ -216,7 +219,7 @@ pub fn is_busy(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains(BUSY) || crate::kjobs::is_no_slot(e)
 }
 
-/// Take one of CLAUDE_SLOTS lock files (O_EXCL create; stale locks of dead pids are reclaimed)
+/// Take one of claude_slots() lock files (O_EXCL create; stale locks of dead pids are reclaimed)
 /// for competition `slug`. Inside a daemon tick it never waits: no free slot is a `BUSY` error,
 /// and the tick gets the next free slot ahead of waiting background work. Outside a tick it
 /// waits, within the competition's fair share while others want slots.
@@ -230,7 +233,7 @@ pub async fn acquire_slot(slug: &str) -> Result<Slot> {
         {
             let mut b = book();
             b.prune();
-            let why = b.refusal(slug, tick, CLAUDE_SLOTS);
+            let why = b.refusal(slug, tick, claude_slots());
             if why.is_none() {
                 if let Ok(p) = slot_sem().clone().try_acquire_owned() {
                     *b.held.entry(slug.to_string()).or_insert(0) += 1;
@@ -243,10 +246,10 @@ pub async fn acquire_slot(slug: &str) -> Result<Slot> {
             b.want.insert(slug.to_string(), t);
             if tick {
                 b.tick_want.insert(slug.to_string(), t);
-                bail!("{}: {BUSY}", why.unwrap_or_else(|| format!("all {CLAUDE_SLOTS} Claude slots in use")));
+                bail!("{}: {BUSY}", why.unwrap_or_else(|| format!("all {} Claude slots in use", claude_slots())));
             }
             if !announced {
-                println!("  {slug}: waiting for a Claude slot ({})", why.unwrap_or_else(|| format!("all {CLAUDE_SLOTS} in use")));
+                println!("  {slug}: waiting for a Claude slot ({})", why.unwrap_or_else(|| format!("all {} in use", claude_slots())));
                 announced = true;
             }
         }
@@ -276,7 +279,7 @@ pub async fn acquire_slot(slug: &str) -> Result<Slot> {
     let mut waited = false;
     loop {
         crate::serve::beat();
-        for i in 0..CLAUDE_SLOTS {
+        for i in 0..claude_slots() {
             let p = dir.join(format!("claude-slot-{i}.lock"));
             if let Ok(s) = std::fs::read_to_string(&p) {
                 if !s.trim().is_empty() && !slot_holder_alive(&s) {
@@ -291,10 +294,10 @@ pub async fn acquire_slot(slug: &str) -> Result<Slot> {
         }
         if in_tick() {
             unbook(slug);
-            bail!("all {CLAUDE_SLOTS} Claude slot files held (other hk processes): {BUSY}");
+            bail!("all {} Claude slot files held (other hk processes): {BUSY}", claude_slots());
         }
         if !waited {
-            println!("all {CLAUDE_SLOTS} claude slots busy (other hk processes); waiting");
+            println!("all {} claude slots busy (other hk processes); waiting", claude_slots());
             waited = true;
         }
         tokio::time::sleep(Duration::from_secs(30)).await;
@@ -315,18 +318,18 @@ struct RoleRun {
 async fn run_role(ws: &Ws, comp: &Comp, role: &str, exp: &str, prompt: String) -> Result<RoleRun> {
     let (cfg, system, tools, mcp_tools, readonly, cwd) = match role {
         "strategist" => (
-            comp.roles.strategist.clone(),
+            crate::roles::resolve(role, Some(comp)).cfg,
             context::STRATEGIST_SYSTEM,
             STRATEGIST_TOOLS,
             mcp_for(STRATEGIST_MCP_ROLE),
             paths::home_ro_allowlist(),
             None,
         ),
-        "strategist_fresh" => (comp.roles.strategist.clone(), context::STRATEGIST_SYSTEM, FRESH_TOOLS, mcp_for("strategist_fresh"), paths::home_ro_allowlist(), None),
+        "strategist_fresh" => (crate::roles::resolve(role, Some(comp)).cfg, context::STRATEGIST_SYSTEM, FRESH_TOOLS, mcp_for("strategist_fresh"), paths::home_ro_allowlist(), None),
         // Adapter author (adapter.rs): no built-in tools; writes only through adapter_write.
-        "adapter_author" => (comp.roles.strategist.clone(), ADAPTER_SYSTEM, FRESH_TOOLS, mcp_for("adapter_author"), paths::home_ro_allowlist(), None),
+        "adapter_author" => (crate::roles::resolve(role, Some(comp)).cfg, ADAPTER_SYSTEM, FRESH_TOOLS, mcp_for("adapter_author"), paths::home_ro_allowlist(), None),
         "auditor" => (
-            comp.roles.auditor.clone(),
+            crate::roles::resolve(role, Some(comp)).cfg,
             context::AUDITOR_SYSTEM,
             AUDITOR_TOOLS,
             mcp_for("auditor"),

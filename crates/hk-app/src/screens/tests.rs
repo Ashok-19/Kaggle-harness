@@ -830,6 +830,47 @@ fn settings_save_sends_changed_fields_with_the_revision() {
     assert!(t.toast_has("1–100"));
 }
 
+/// The model picker: a choice becomes edits of the right scope (with the effort moved to one the
+/// model takes), the picker closes, and Settings › Models saves through `roles.set`. Fast mode
+/// has no message at all: nothing can send it.
+#[test]
+fn role_picker_edits_both_scopes() {
+    use crate::data::RMsg;
+    let mut t = T::new();
+    t.set_vm(|vm| vm.comps = vec![comp("titanic")]);
+    t.app.go(Route::Comp("titanic".into()), true);
+    t.calls();
+    let _ = t.app.update(Msg::R(RMsg::CsOpen("titanic".into())));
+    let (req, _) = t.only(m::COMP_SETTINGS_GET);
+    let mut v = settings_view_json();
+    v["settings"]["roles"]["experimenter"]["effort"] = json!("xhigh");
+    t.answer(req, m::COMP_SETTINGS_GET, Ok(v));
+    t.calls();
+    let _ = t.app.update(Msg::R(RMsg::RolePick(Some(("titanic".into(), "experimenter".into())))));
+    assert!(t.app.r.role_pick.is_some());
+    let _ = t.app.update(Msg::R(RMsg::RoleChoose("titanic".into(), "experimenter".into(), Some("claude-sonnet-4-6".into()), None)));
+    assert!(t.app.r.role_pick.is_none(), "a choice closes the picker");
+    let e = &t.app.r.cs_edit["titanic"];
+    assert_eq!((e["experimenter.model"].as_str(), e["experimenter.effort"].as_str()), ("claude-sonnet-4-6", "high"));
+    let _ = t.app.update(Msg::R(RMsg::CsSave));
+    let (_, params) = t.only(m::COMP_SETTINGS_SET);
+    assert_eq!(params["settings"]["roles"]["experimenter"], json!({"model": "claude-sonnet-4-6", "effort": "high"}));
+    // The global defaults (Settings › Models).
+    t.calls();
+    t.app.go(Route::Settings, true);
+    let rows = json!({"roles": [{"role": "strategist", "label": "Strategist", "model": "opus", "effort": "high", "max_turns": 40, "source": {"model": "builtin"}}], "rev": "g1", "fast_locked": "not allowed: zero extra spend"});
+    if let Some((req, _)) = t.calls().into_iter().find(|c| c.1 == m::ROLES_GET).map(|c| (c.0, ())) {
+        t.answer(req, m::ROLES_GET, Ok(rows.clone()));
+    } else {
+        let _ = t.app.r_reply(crate::data::Key::Roles, rows.clone());
+    }
+    let _ = t.app.update(Msg::R(RMsg::RoleChoose(String::new(), "strategist".into(), None, Some("max".into()))));
+    assert_eq!(t.app.r.roles_edit["strategist.effort"], "max");
+    let _ = t.app.update(Msg::R(RMsg::RolesSave));
+    let (_, params) = t.only(m::ROLES_SET);
+    assert_eq!(params, json!({"roles": {"strategist": {"effort": "max"}}, "expect_rev": "g1"}));
+}
+
 #[test]
 fn reconnect_retries_failed_reads_and_a_new_service_rereads_caches() {
     use crate::data::Key;

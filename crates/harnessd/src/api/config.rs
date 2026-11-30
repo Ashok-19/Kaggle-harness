@@ -24,8 +24,19 @@ fn policy_s(p: Option<PublicCodePolicy>) -> Option<String> {
     })
 }
 
-fn settings_of(c: &Comp) -> p::CompSettings {
-    let role = |r: &crate::model::RoleCfg| p::RolePatch { model: Some(r.model.clone()), effort: Some(r.effort.clone()), max_turns: Some(r.max_turns) };
+/// The per-competition roles (every role of the catalogue that is not global-only).
+fn comp_roles() -> impl Iterator<Item = &'static hk_proto::models::RoleDef> {
+    hk_proto::models::ROLES.iter().filter(|d| !d.global_only)
+}
+
+/// The settings as in force: roles are resolved (competition override, then global default,
+/// then built-in), so the editor always shows what a worker would run with.
+fn settings_of_with(c: &Comp, g: &crate::roles::Global) -> p::CompSettings {
+    let role = |name: &str| {
+        let r = crate::roles::resolve_with(name, Some(&c.roles), g).cfg;
+        let turns = hk_proto::models::role(name).and_then(|d| d.max_turns).map(|_| r.max_turns);
+        p::RolePatch { model: Some(r.model), effort: Some(r.effort), max_turns: turns, ..Default::default() }
+    };
     p::CompSettings {
         target: Some(c.target.clone()),
         daily_submission_cap: Some(c.daily_submission_cap),
@@ -41,34 +52,215 @@ fn settings_of(c: &Comp) -> p::CompSettings {
         entry_deadline: c.entry_deadline.clone(),
         merger_deadline: c.merger_deadline.clone(),
         out_of_scope: Some(c.out_of_scope.clone()),
-        roles: [("experimenter", role(&c.roles.experimenter)), ("strategist", role(&c.roles.strategist)), ("auditor", role(&c.roles.auditor))].into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+        roles: comp_roles().map(|d| (d.name.to_string(), role(d.name))).collect(),
+        lanes: Some(c.lanes),
+        smoke_rows: Some(c.smoke_rows),
+        target_score: c.target_score,
+        // Field by field, never a copy of the stored config: the score salt (and anything added
+        // to ObjectiveCfg later) never reaches the app unless it is named here.
+        objective: c.objective.as_ref().map(|o| p::ObjectiveSettings {
+            verify_lanes: Some(o.verify_lanes),
+            build_lanes: Some(o.build_lanes),
+            max_candidates: Some(o.max_candidates),
+            audit_salts: Some(o.audit_salts),
+            audit_shards: Some(o.audit_shards),
+            min_rel_gain: Some(o.min_rel_gain),
+            smoke_gate: Some(o.smoke_gate),
+            build_budget_s: Some(o.build_budget_s),
+            desktop_artifact_cap_mb: Some(o.desktop_artifact_cap_mb),
+            targets: Some(o.targets.clone()),
+            evaluator: Some(o.evaluator.clone()),
+            evaluator_sha: Some(o.evaluator_sha.chars().take(12).collect()),
+            tasks: o.tasks.clone(),
+        }),
+        code: c.code.as_ref().map(|k| p::CodeSettings {
+            hidden_rows: k.hidden_rows,
+            runtime_noise_s: Some(k.runtime_noise_s),
+            package_reserve_h: Some(k.package_reserve_h),
+            internet: Some(k.internet),
+            cpu_limit_h: Some(k.cpu_limit_h),
+            gpu_limit_h: Some(k.gpu_limit_h),
+            rerun_accel: Some(k.rerun_accel.clone()),
+        }),
     }
+}
+
+/// Apply the exact-objective and code-competition fields of a settings patch, checked. The
+/// ranges are the service's (the app's pre-checks only mirror them).
+fn apply_contract_fields(c: &mut Comp, s: &p::CompSettings, cpu_sessions: u32) -> R<()> {
+    if let Some(v) = s.lanes {
+        if !(1..=4).contains(&v) || v + 1 > cpu_sessions {
+            return Err(bad(format!("lanes: 1–{} (one Kaggle CPU session stays for harness jobs), not {v}", 4.min(cpu_sessions.saturating_sub(1)))));
+        }
+        c.lanes = v;
+    }
+    if let Some(v) = s.smoke_rows {
+        if !(100..=200_000).contains(&v) {
+            return Err(bad(format!("smoke_rows: 100–200000, not {v}")));
+        }
+        c.smoke_rows = v;
+    }
+    if s.target_score.is_some() {
+        return Err(bad("target_score is display-only in this release"));
+    }
+    if let Some(os) = &s.objective {
+        let Some(o) = c.objective.as_mut() else { return Err(bad("not an exact-objective competition")) };
+        if os.evaluator.is_some() || os.evaluator_sha.is_some() || !os.tasks.is_empty() {
+            return Err(bad("the evaluator and tasks are pinned at onboarding"));
+        }
+        let range = |name: &str, v: u32, lo: u32, hi: u32| if (lo..=hi).contains(&v) { Ok(v) } else { Err(bad(format!("objective.{name}: {lo}–{hi}, not {v}"))) };
+        if let Some(v) = os.verify_lanes {
+            o.verify_lanes = range("verify_lanes", v, 1, 4)?;
+        }
+        if let Some(v) = os.build_lanes {
+            o.build_lanes = range("build_lanes", v, 1, 4)?;
+        }
+        if o.verify_lanes + o.build_lanes > cpu_sessions {
+            return Err(bad(format!("verify_lanes + build_lanes must fit the {cpu_sessions} Kaggle CPU sessions")));
+        }
+        if let Some(v) = os.max_candidates {
+            o.max_candidates = range("max_candidates", v, 1, 8)?;
+        }
+        if let Some(v) = os.audit_salts {
+            o.audit_salts = range("audit_salts", v, 8, 32)?;
+        }
+        if let Some(v) = os.audit_shards {
+            o.audit_shards = v;
+        }
+        if o.audit_shards > o.audit_salts {
+            return Err(bad(format!("objective.audit_shards: 0–{} (at most one shard per salt)", o.audit_salts)));
+        }
+        if let Some(v) = os.min_rel_gain {
+            if !(v > 0.0 && v <= 0.01) {
+                return Err(bad(format!("objective.min_rel_gain: more than 0, at most 0.01; not {v}")));
+            }
+            o.min_rel_gain = v;
+        }
+        if let Some(v) = os.smoke_gate {
+            if !(1.0..=1.5).contains(&v) {
+                return Err(bad(format!("objective.smoke_gate: 1.0–1.5, not {v}")));
+            }
+            o.smoke_gate = v;
+        }
+        if let Some(v) = os.build_budget_s {
+            if !(600..=43_200).contains(&v) {
+                return Err(bad(format!("objective.build_budget_s: 600–43200 (Kaggle's 12 h), not {v}")));
+            }
+            o.build_budget_s = v;
+        }
+        if let Some(v) = os.desktop_artifact_cap_mb {
+            let lim = crate::limits::load().map(|l| l.local.artifact_mb).unwrap_or(100).max(1);
+            if !(1..=lim).contains(&v) {
+                return Err(bad(format!("objective.desktop_artifact_cap_mb: 1–{lim} (limits.json local.artifact_mb), not {v}")));
+            }
+            o.desktop_artifact_cap_mb = v;
+        }
+        if let Some(t) = &os.targets {
+            for (task, v) in t {
+                if !o.tasks.contains(task) {
+                    return Err(bad(format!("objective.targets: {task} is not a task of this competition")));
+                }
+                if !(v.is_finite() && *v > 0.0) {
+                    return Err(bad(format!("objective.targets.{task}: a positive cost, not {v}")));
+                }
+            }
+            o.targets = t.clone();
+        }
+    }
+    if let Some(cs) = &s.code {
+        let Some(k) = c.code.as_mut() else { return Err(bad("not a code competition")) };
+        if cs.internet.is_some() || cs.cpu_limit_h.is_some() || cs.gpu_limit_h.is_some() || cs.rerun_accel.is_some() {
+            return Err(bad("internet, runtime limits and rerun hardware come from the Code Requirements page and are not editable (internet stays off)"));
+        }
+        if let Some(v) = cs.hidden_rows {
+            if v == 0 {
+                return Err(bad("code.hidden_rows: more than 0"));
+            }
+            k.hidden_rows = Some(v);
+        }
+        if let Some(v) = cs.runtime_noise_s {
+            if !(0.0..=3600.0).contains(&v) {
+                return Err(bad(format!("code.runtime_noise_s: 0–3600, not {v}")));
+            }
+            k.runtime_noise_s = v;
+        }
+        if let Some(v) = cs.package_reserve_h {
+            if !(0.0..=9.0).contains(&v) {
+                return Err(bad(format!("code.package_reserve_h: 0–9, not {v}")));
+            }
+            k.package_reserve_h = v;
+        }
+    }
+    Ok(())
+}
+
+/// What in an objective or code change spends more Kaggle time, or loosens acceptance (both ask
+/// to confirm, like a raise).
+fn contract_raises(old: &Comp, new: &Comp) -> Vec<String> {
+    let mut v = vec![];
+    if new.lanes > old.lanes {
+        v.push(format!("lanes {} → {}", old.lanes, new.lanes));
+    }
+    if new.smoke_rows > old.smoke_rows {
+        v.push(format!("smoke rows {} → {}", old.smoke_rows, new.smoke_rows));
+    }
+    if let (Some(o), Some(n)) = (&old.objective, &new.objective) {
+        for (name, a, b) in [("verify lanes", o.verify_lanes, n.verify_lanes), ("build lanes", o.build_lanes, n.build_lanes), ("candidates", o.max_candidates, n.max_candidates)] {
+            if b > a {
+                v.push(format!("{name} {a} → {b}"));
+            }
+        }
+        if n.build_budget_s > o.build_budget_s {
+            v.push(format!("build budget {} → {} s", o.build_budget_s, n.build_budget_s));
+        }
+        if n.audit_salts > o.audit_salts {
+            v.push(format!("audit salts {} → {} (Kaggle time)", o.audit_salts, n.audit_salts));
+        }
+        // Loosening acceptance: a weaker audit or a lower bar.
+        if n.audit_salts < o.audit_salts {
+            v.push(format!("loosens acceptance: audit salts {} → {}", o.audit_salts, n.audit_salts));
+        }
+        if n.min_rel_gain < o.min_rel_gain {
+            v.push(format!("loosens acceptance: minimum relative gain {:e} → {:e}", o.min_rel_gain, n.min_rel_gain));
+        }
+        if n.smoke_gate > o.smoke_gate {
+            v.push(format!("loosens acceptance: smoke gate {} → {}", o.smoke_gate, n.smoke_gate));
+        }
+    }
+    if let (Some(o), Some(n)) = (&old.code, &new.code) {
+        if n.package_reserve_h > o.package_reserve_h {
+            v.push(format!("package reserve {} → {} h/week", o.package_reserve_h, n.package_reserve_h));
+        }
+    }
+    v
+}
+
+fn role_rows(c: &Comp, g: &crate::roles::Global) -> Vec<hk_proto::models::RoleRow> {
+    comp_roles().map(|d| crate::roles::row(d.name, &crate::roles::resolve_with(d.name, Some(&c.roles), g))).collect()
 }
 
 pub fn settings_get(api: &Arc<Api>, s: p::Slug) -> R<p::SettingsView> {
     let ws = api.ws(&s.slug)?;
     let c = crate::ops::load_comp(&ws).map_err(ApiErr::from)?;
-    Ok(p::SettingsView { slug: s.slug, settings: settings_of(&c), allowed_sources: conv(&c.allowed_sources)?, rev: super::rev_file(&ws.comp_json()) })
+    let g = crate::roles::load_global_in(&api.home);
+    Ok(p::SettingsView { slug: s.slug, settings: settings_of_with(&c, &g), role_rows: role_rows(&c, &g), allowed_sources: conv(&c.allowed_sources)?, rev: super::rev_file(&ws.comp_json()) })
 }
 
-fn model_rank(m: &str) -> u8 {
-    let m = m.to_lowercase();
-    if m.contains("opus") || m.contains("fable") { 3 } else if m.contains("sonnet") { 2 } else if m.contains("haiku") { 1 } else { 2 }
-}
-
-fn effort_rank(e: &str) -> u8 {
-    match e {
-        "low" => 1,
-        "medium" => 2,
-        "high" => 3,
-        "xhigh" => 4,
-        "max" => 5,
-        _ => 2,
+/// Raised roles between two override sets, as "name old → new" lines (models compared by the
+/// catalogue's spend tier, exactly: `roles::raises`).
+fn roles_raised(old: Option<&crate::model::Roles>, new: Option<&crate::model::Roles>, g_old: &crate::roles::Global, g_new: &crate::roles::Global) -> Vec<String> {
+    let mut v = vec![];
+    for d in hk_proto::models::ROLES {
+        let (o, n) = (crate::roles::resolve_with(d.name, old, g_old).cfg, crate::roles::resolve_with(d.name, new, g_new).cfg);
+        if crate::roles::raises(&o, &n) {
+            v.push(format!("{} {}/{}/{} → {}/{}/{}", d.label, o.model, o.effort, o.max_turns, n.model, n.effort, n.max_turns));
+        }
     }
+    v
 }
 
 /// What in this change raises spend or autonomy (empty: nothing).
-pub fn settings_raises(old: &Comp, new: &Comp) -> Vec<String> {
+pub fn settings_raises(old: &Comp, new: &Comp, g: &crate::roles::Global) -> Vec<String> {
     let mut v = vec![];
     if new.autonomy.auto_lb_probe && !old.autonomy.auto_lb_probe {
         v.push("automatic LB probes on".to_string());
@@ -97,11 +289,8 @@ pub fn settings_raises(old: &Comp, new: &Comp) -> Vec<String> {
     if old.public_code_policy != Some(PublicCodePolicy::EnsembleAllowed) && new.public_code_policy == Some(PublicCodePolicy::EnsembleAllowed) {
         v.push("public code may be ensembled".to_string());
     }
-    for (name, o, n) in [("experimenter", &old.roles.experimenter, &new.roles.experimenter), ("strategist", &old.roles.strategist, &new.roles.strategist), ("auditor", &old.roles.auditor, &new.roles.auditor)] {
-        if model_rank(&n.model) > model_rank(&o.model) || effort_rank(&n.effort) > effort_rank(&o.effort) || n.max_turns > o.max_turns {
-            v.push(format!("{name} {}/{}/{} → {}/{}/{}", o.model, o.effort, o.max_turns, n.model, n.effort, n.max_turns));
-        }
-    }
+    v.extend(contract_raises(old, new));
+    v.extend(roles_raised(Some(&old.roles), Some(&new.roles), &g, &g));
     v
 }
 
@@ -166,28 +355,18 @@ pub async fn settings_set(api: &Arc<Api>, pp: p::SettingsSetParams) -> R<p::Sett
     if let Some(v) = &s.out_of_scope {
         c.out_of_scope = v.clone();
     }
+    apply_contract_fields(&mut c, s, crate::concurrency::load_in(&api.home).kaggle_cpu_sessions)?;
+    // Roles: checked against the catalogue (exact ids and aliases; effort per model; max turns
+    // 1–500 refused, never clamped; fast mode locked), then stored as this competition's
+    // overrides (roles.rs).
+    let g = crate::roles::load_global_in(&api.home);
     for (name, r) in &s.roles {
-        let cfg = match name.as_str() {
-            "experimenter" => &mut c.roles.experimenter,
-            "strategist" => &mut c.roles.strategist,
-            "auditor" => &mut c.roles.auditor,
-            other => return Err(bad(format!("unknown role {other}"))),
-        };
-        if let Some(m) = &r.model {
-            cfg.model = m.clone();
-        }
-        if let Some(e) = &r.effort {
-            if !["low", "medium", "high", "xhigh", "max"].contains(&e.as_str()) {
-                return Err(bad(format!("effort: low | medium | high | xhigh | max, not {e}")));
-            }
-            cfg.effort = e.clone();
-        }
-        if let Some(t) = r.max_turns {
-            cfg.max_turns = t.clamp(1, 500);
-        }
+        let cur = crate::roles::resolve_with(name, Some(&c.roles), &g).cfg;
+        crate::roles::validate(name, r, true, &cur).map_err(bad)?;
+        crate::roles::apply(&mut c.roles.0, name, r);
     }
-    let raises = settings_raises(&old, &c);
-    confirm_tier(&pp.m, (!raises.is_empty()).then(|| (format!("Raise {}: {}?", ws.slug, raises.join("; ")), serde_json::to_value(settings_of(&old)).unwrap_or_default(), serde_json::to_value(settings_of(&c)).unwrap_or_default())))?;
+    let raises = settings_raises(&old, &c, &g);
+    confirm_tier(&pp.m, (!raises.is_empty()).then(|| (format!("Raise {}: {}?", ws.slug, raises.join("; ")), serde_json::to_value(settings_of_with(&old, &g)).unwrap_or_default(), serde_json::to_value(settings_of_with(&c, &g)).unwrap_or_default())))?;
     crate::store::save_json(&ws.comp_json(), &c).map_err(ApiErr::from)?;
     if old.approved {
         // The human-readable twin follows the contract.
@@ -197,6 +376,105 @@ pub async fn settings_set(api: &Arc<Api>, pp: p::SettingsSetParams) -> R<p::Sett
     api.publish(topics::COMP, kinds::COMP_CHANGED, Some(&ws.slug), json!({"what": "settings"}));
     api.sup.wake(&ws.slug);
     settings_get(api, p::Slug { slug: pp.slug })
+}
+
+// ---------- roles: model, effort and turns (docs/app-visual.md §4) ----------
+
+/// `roles.get`: the global defaults (no slug; every role) or one competition's roles.
+pub fn roles_get(api: &Arc<Api>, pp: hk_proto::models::RolesGetParams) -> R<hk_proto::models::RolesView> {
+    use hk_proto::models as cat;
+    let g = crate::roles::load_global_in(&api.home);
+    let fast_locked = cat::FAST_LOCKED.to_string();
+    match &pp.slug {
+        Some(slug) => {
+            let ws = api.ws(slug)?;
+            let c = crate::ops::load_comp(&ws).map_err(ApiErr::from)?;
+            Ok(cat::RolesView { slug: Some(slug.clone()), roles: role_rows(&c, &g), rev: super::rev_file(&ws.comp_json()), fast_locked })
+        }
+        None => Ok(cat::RolesView { slug: None, roles: cat::ROLES.iter().map(|d| crate::roles::row(d.name, &crate::roles::resolve_with(d.name, None, &g))).collect(), rev: super::rev_file(&crate::roles::global_path_in(&api.home)), fast_locked }),
+    }
+}
+
+/// `roles.set`: a competition's overrides (the same path and checks as `comp.settings.set`),
+/// or the global defaults in `<hk_home>/roles.json`. Raising a model tier, effort or turns asks
+/// to confirm; lowering doesn't. Fast mode is refused (locked in this release).
+pub async fn roles_set(api: &Arc<Api>, pp: hk_proto::models::RolesSetParams) -> R<hk_proto::models::RolesView> {
+    if let Some(slug) = pp.slug.clone() {
+        let settings = p::CompSettings { roles: pp.roles, ..Default::default() };
+        settings_set(api, p::SettingsSetParams { slug: slug.clone(), settings, m: pp.m }).await?;
+        return roles_get(api, hk_proto::models::RolesGetParams { slug: Some(slug) });
+    }
+    {
+        let _l = api.cfg_lock.lock().await;
+        let path = crate::roles::global_path_in(&api.home);
+        check_rev(&pp.m, &super::rev_file(&path))?;
+        let old = crate::roles::load_global_in(&api.home);
+        let mut g = old.clone();
+        for (name, r) in &pp.roles {
+            let cur = crate::roles::resolve_with(name, None, &g).cfg;
+            crate::roles::validate(name, r, false, &cur).map_err(bad)?;
+            crate::roles::apply(&mut g.roles, name, r);
+        }
+        let raises = roles_raised(None, None, &old, &g);
+        let view = |g: &crate::roles::Global| serde_json::to_value(&g.roles).unwrap_or_default();
+        confirm_tier(&pp.m, (!raises.is_empty()).then(|| (format!("Raise the global role defaults (every competition that doesn't override them): {}?", raises.join("; ")), view(&old), view(&g))))?;
+        if let Some(dir) = path.parent() {
+            crate::paths::ensure_dir(dir).map_err(ApiErr::from)?;
+        }
+        crate::store::save_json(&path, &g).map_err(ApiErr::from)?;
+        api.publish(topics::COMP, kinds::COMP_CHANGED, None, json!({"what": "roles"}));
+    }
+    roles_get(api, hk_proto::models::RolesGetParams { slug: None })
+}
+
+// ---------- concurrency (Claude slots, Kaggle sessions) ----------
+
+fn concurrency_view(api: &Arc<Api>) -> p::ConcurrencyView {
+    use crate::concurrency as cc;
+    let c = cc::load_in(&api.home);
+    let now = cc::current();
+    p::ConcurrencyView {
+        claude_slots: c.claude_slots,
+        kaggle_cpu_sessions: c.kaggle_cpu_sessions,
+        kaggle_gpu_sessions: c.kaggle_gpu_sessions,
+        in_force: [now.claude_slots, now.kaggle_cpu_sessions, now.kaggle_gpu_sessions],
+        ranges: [cc::CLAUDE, cc::KAGGLE_CPU, cc::KAGGLE_GPU],
+        rev: super::rev_file(&cc::path_in(&api.home)),
+    }
+}
+
+pub fn concurrency_get(api: &Arc<Api>, _: Value) -> R<p::ConcurrencyView> {
+    Ok(concurrency_view(api))
+}
+
+/// `concurrency.set`: refused outside the ranges (floors 2 Claude slots, 2 Kaggle CPU sessions);
+/// raising asks to confirm. Applies at the next service start.
+pub async fn concurrency_set(api: &Arc<Api>, pp: p::ConcurrencySetParams) -> R<p::ConcurrencyView> {
+    let _l = api.cfg_lock.lock().await;
+    let path = crate::concurrency::path_in(&api.home);
+    check_rev(&pp.m, &super::rev_file(&path))?;
+    let old = crate::concurrency::load_in(&api.home);
+    let mut c = old;
+    if let Some(v) = pp.claude_slots {
+        c.claude_slots = v;
+    }
+    if let Some(v) = pp.kaggle_cpu_sessions {
+        c.kaggle_cpu_sessions = v;
+    }
+    if let Some(v) = pp.kaggle_gpu_sessions {
+        c.kaggle_gpu_sessions = v;
+    }
+    c.validate().map_err(bad)?;
+    let raised: Vec<String> = [("Claude slots", old.claude_slots, c.claude_slots), ("Kaggle CPU sessions", old.kaggle_cpu_sessions, c.kaggle_cpu_sessions), ("Kaggle GPU sessions", old.kaggle_gpu_sessions, c.kaggle_gpu_sessions)]
+        .iter()
+        .filter(|(_, a, b)| b > a)
+        .map(|(n, a, b)| format!("{n} {a} → {b}"))
+        .collect();
+    confirm_tier(&pp.m, (!raised.is_empty()).then(|| (format!("Raise concurrency: {}? (applies at the next service start)", raised.join("; ")), serde_json::to_value(old).unwrap_or_default(), serde_json::to_value(c).unwrap_or_default())))?;
+    crate::paths::ensure_dir(&api.home).map_err(ApiErr::from)?;
+    crate::store::save_json(&path, &c).map_err(ApiErr::from)?;
+    api.publish(topics::LIMITS, kinds::LIMITS_CHANGED, None, json!({"what": "concurrency"}));
+    Ok(concurrency_view(api))
 }
 
 pub async fn allow(api: &Arc<Api>, pp: p::AllowParams) -> R<p::SettingsView> {

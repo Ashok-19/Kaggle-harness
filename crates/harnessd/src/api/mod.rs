@@ -16,6 +16,7 @@ pub mod bus;
 pub mod colab_api;
 pub mod config;
 pub mod gates;
+pub mod glance;
 pub mod longop;
 pub mod meta;
 pub mod mock;
@@ -358,6 +359,10 @@ impl Api {
             }
             m::COMP_SETTINGS_GET => sync!(p::Slug, config::settings_get),
             m::COMP_SETTINGS_SET => with!(p::SettingsSetParams, config::settings_set),
+            m::ROLES_GET => sync!(hk_proto::models::RolesGetParams, config::roles_get),
+            m::ROLES_SET => with!(hk_proto::models::RolesSetParams, config::roles_set),
+            m::CONCURRENCY_GET => sync!(Value, config::concurrency_get),
+            m::CONCURRENCY_SET => with!(p::ConcurrencySetParams, config::concurrency_set),
             m::COMP_ALLOW => with!(p::AllowParams, config::allow),
             m::COMP_RENAME | m::COMP_PIN | m::COMP_ORDER | m::COMP_ARCHIVE | m::COMP_MUTE | m::COMP_SNOOZE | m::COMP_NOTES_SET | m::COMP_SEEN => {
                 let pp: p::MetaParams = parse(params)?;
@@ -401,6 +406,7 @@ impl Api {
             m::DIRECTIONS_RETIRE => sync!(p::DirectionRetireParams, actions::direction_retire),
             m::LEDGER_QUERY => sync!(p::LedgerQueryParams, views::ledger_query),
             m::LEDGER_SERIES => sync!(p::SeriesParams, views::ledger_series),
+            m::OVERVIEW_GLANCE => sync!(Value, glance::overview_glance),
             m::LEDGER_EXPORT => sync!(p::LedgerExportParams, views::ledger_export),
             m::EXP_GET => sync!(p::ExpParams, views::exp_get),
             m::EXP_DIFF => sync!(p::ExpDiffParams, views::exp_diff),

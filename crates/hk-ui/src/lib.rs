@@ -70,6 +70,7 @@ pub mod selection;
 pub mod stream;
 pub mod style;
 pub mod tip;
+pub mod viz;
 mod transcript;
 mod widget;
 mod worker;

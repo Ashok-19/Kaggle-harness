@@ -17,6 +17,7 @@
 //!   break an older client.
 
 pub mod methods;
+pub mod models;
 pub use methods::{class_of, MethodClass, METHODS};
 
 use serde::{Deserialize, Serialize};
@@ -727,9 +728,112 @@ pub struct CompSettings {
     pub merger_deadline: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_of_scope: Option<Vec<String>>,
-    /// role (experimenter | strategist | auditor) → model / effort / max_turns.
+    /// role (any per-competition role of [`models::ROLES`]) → model / effort / max_turns, as in
+    /// force (resolved). On `set`: the fields to change.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub roles: BTreeMap<String, RolePatch>,
+    /// Experiment lanes (1–4, at most the Kaggle CPU sessions − 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<u32>,
+    /// Rows a smoke run uses (100–200,000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smoke_rows: Option<u32>,
+    /// The numeric target. Display-only in this release: `set` refuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_score: Option<f64>,
+    /// Exact-objective competitions only. The view is built field by field: the pinned
+    /// evaluator is shown, the score salt never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<ObjectiveSettings>,
+    /// Code competitions only (the Code Requirements contract).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<CodeSettings>,
+}
+
+/// The editable part of an exact-objective contract, plus what is pinned (read-only). Raising
+/// lanes, candidates, salts or the build budget spends Kaggle time and asks to confirm; so does
+/// loosening acceptance (a lower `min_rel_gain`, a higher `smoke_gate`, fewer `audit_salts`).
+/// `audit_salts` and `audit_shards` apply to the next candidate: one already verifying keeps
+/// the plan it started with.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObjectiveSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_lanes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_lanes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_candidates: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_salts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_shards: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_rel_gain: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smoke_gate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_budget_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_artifact_cap_mb: Option<u64>,
+    /// Best known cost per task (the strategist's headroom figure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<BTreeMap<String, f64>>,
+    /// Pinned at onboarding (read-only; `set` refuses them): evaluator name, its sha (short),
+    /// the tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluator_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<String>,
+}
+
+/// The editable part of a code competition's contract, plus the rest read-only. `internet`
+/// is shown and never editable (it must stay off).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CodeSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_rows: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_noise_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_reserve_h: Option<f64>,
+    /// Read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internet: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_limit_h: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_limit_h: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun_accel: Option<String>,
+}
+
+/// `concurrency.get|set`: how many Claude workers and Kaggle sessions the harness runs at once,
+/// across every competition (`<hk_home>/concurrency.json`). Read at service start: a change
+/// applies at the next start. Floors: 2 Claude slots, 2 Kaggle CPU sessions.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConcurrencyView {
+    pub claude_slots: u32,
+    pub kaggle_cpu_sessions: u32,
+    pub kaggle_gpu_sessions: u32,
+    /// What the running service uses now (differs until the next start).
+    pub in_force: [u32; 3],
+    /// (min, max) per field, in the order above.
+    pub ranges: [(u32, u32); 3],
+    pub rev: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConcurrencySetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_slots: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kaggle_cpu_sessions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kaggle_gpu_sessions: Option<u32>,
+    #[serde(flatten)]
+    pub m: Mutation,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -740,6 +844,13 @@ pub struct RolePatch {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
+    /// Clear this scope's override of the role first (a competition then follows the global
+    /// default; a global default follows the built-in one). Set fields apply after.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherit: bool,
+    /// Fast mode: always refused in this release ([`models::FAST_LOCKED`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -754,6 +865,9 @@ pub struct SettingsSetParams {
 pub struct SettingsView {
     pub slug: String,
     pub settings: CompSettings,
+    /// Every per-competition role with where each value comes from (the picker's source tags).
+    #[serde(default)]
+    pub role_rows: Vec<models::RoleRow>,
     #[serde(default)]
     pub allowed_sources: Vec<AllowedSource>,
     pub rev: String,
@@ -1709,6 +1823,59 @@ pub struct Series {
     pub markers: Vec<Marker>,
     #[serde(default)]
     pub top3_lb: Option<f64>,
+    /// The public top-3 LB over time (each `frontier` refresh; `exp` empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frontier: Vec<StepPoint>,
+    /// Exact-objective: the best score claimed by a public notebook title over time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_claims: Vec<StepPoint>,
+    /// The numeric target (`Comp.target_score`), when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<f64>,
+    /// Exact-objective: each task's champion over time (log ratio vs the reference cost, so up
+    /// is better for every task).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tasks: BTreeMap<String, Vec<StepPoint>>,
+}
+
+/// One competition's glance row on the Overview (`overview.glance`): the best-so-far line, the
+/// last experiments as outcomes, the champion, the frontier and the target. Served from a cache
+/// the service refreshes only when one of the competition's files changes (length or mtime).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GlanceRow {
+    pub slug: String,
+    /// max | min
+    pub direction: String,
+    #[serde(default)]
+    pub metric: String,
+    /// Best-so-far holdout, one point per improvement (the last 60).
+    #[serde(default)]
+    pub best: Vec<StepPoint>,
+    /// The last 30 experiments, oldest first: exp and outcome (promoted | banked | no_gain |
+    /// refuted | blocked | failed | stopped).
+    #[serde(default)]
+    pub last: Vec<GlanceExp>,
+    #[serde(default)]
+    pub champion: Option<ChampionView>,
+    /// The public top-3 LB now, when known.
+    #[serde(default)]
+    pub frontier: Option<f64>,
+    #[serde(default)]
+    pub target: Option<f64>,
+    pub experiments: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GlanceExp {
+    pub exp: String,
+    pub outcome: String,
+    #[serde(default)]
+    pub holdout: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OverviewGlance {
+    pub comps: Vec<GlanceRow>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1738,6 +1905,49 @@ pub struct ExpDetail {
     /// solution.py, when kept.
     #[serde(default)]
     pub solution: Option<String>,
+    /// "Where did it stop?": the experiment's checks in order, local → Kaggle → decision
+    /// (docs/app-visual.md (e)). Built by the service (`checks.rs`), never parsed from text.
+    #[serde(default)]
+    pub checks: Vec<Check>,
+}
+
+/// One check of an experiment's path. The first `fail` is where it stopped.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Check {
+    /// worker | lint | smoke | full | build | score | salts | audit | gain | p_better | accept | promoted | probe
+    pub stage: String,
+    pub label: String,
+    /// local | kaggle | decision
+    pub band: String,
+    /// pass | fail | skip | pending | running
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    /// How value compares to threshold to pass: "<=" | "<" | ">=" | ">" | "=".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// One sentence in words (the failing check's reason).
+    #[serde(default)]
+    pub detail: String,
+    /// The champion's number at the same check (the parallel path), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub champion_value: Option<f64>,
+    /// Salts: their index and pass/fail only (never a salt id or a per-salt cost).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<CheckItem>,
+    /// Exact-objective competitions: the task this check is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CheckItem {
+    pub index: u32,
+    pub ok: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

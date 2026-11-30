@@ -415,6 +415,18 @@ pub fn device_round(v: f32) -> f32 {
     (v * z).round() / z
 }
 
+fn bytes(c: Color) -> [u8; 3] {
+    [(c.r * 255.0).round() as u8, (c.g * 255.0).round() as u8, (c.b * 255.0).round() as u8]
+}
+
+/// The visual language's colours (docs/app-visual.md §1.1): the theme's own neutrals, success
+/// and accent tokens (so theme files and the accent setting carry over), plus the status hues of
+/// [`hk_ui::viz::VizStyle::new`]. Bands are `bg.raised` at full strength.
+pub fn viz_style(tk: &Tokens) -> hk_ui::viz::VizStyle {
+    let base = hk_ui::viz::VizStyle::new(tk.dark);
+    hk_ui::viz::VizStyle { bg: bytes(tk.bg), band: bytes(tk.raised), hairline: bytes(tk.hairline), text: bytes(tk.text), muted: bytes(tk.muted), faint: bytes(tk.faint), success: bytes(tk.good), accent: bytes(tk.accent), ..base }
+}
+
 /// WCAG relative luminance contrast ratio.
 pub fn contrast(a: Color, b: Color) -> f32 {
     fn lum(c: Color) -> f32 {
@@ -444,6 +456,25 @@ pub fn card(t: &Tokens) -> impl Fn(&Theme) -> container::Style {
 /// A callout: hairline-like border in `c` at 40 %, no fill (warnings, blocking states).
 pub fn callout(c: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style { border: Border { color: alpha(c, 0.40), width: 1.0, radius: radius::CARD.into() }, ..Default::default() }
+}
+
+/// A band of a visual (docs/app-visual.md: `bg.raised` at full strength plus hairline edges, so
+/// it still shows on the light theme's white).
+pub fn band(t: &Tokens) -> impl Fn(&Theme) -> container::Style {
+    let (b, h, w) = (t.raised, t.hairline, t.hair);
+    move |_| container::Style { background: Some(Background::Color(b)), border: Border { color: h, width: w, radius: radius::BTN.into() }, ..Default::default() }
+}
+
+/// A 1 px line (a path between two nodes).
+pub fn rule(t: &Tokens) -> impl Fn(&Theme) -> container::Style {
+    let c = t.line_strong;
+    move |_| container::Style { background: Some(Background::Color(c)), ..Default::default() }
+}
+
+/// The highlighted node of a visual: a 1.5 px outline in its status colour.
+pub fn outlined(t: &Tokens, c: Color) -> impl Fn(&Theme) -> container::Style {
+    let bg = t.bg;
+    move |_| container::Style { background: Some(Background::Color(bg)), border: Border { color: c, width: 1.5, radius: radius::BTN.into() }, ..Default::default() }
 }
 
 /// The one elevation: menus, palette, dialogs, toasts, tooltips.
@@ -661,6 +692,27 @@ mod tests {
         let g = 0.5;
         let dimmed = to_srgb((1.0 - d.a) * to_lin(g));
         assert!((dimmed / g - 0.60).abs() < 0.05, "{dimmed}");
+    }
+
+    /// The visual language on the app's own tokens: every status mark 3:1 on the background,
+    /// bands visible, and the colour-blind distances of `hk_ui::viz` still hold with the theme's
+    /// success and accent colours.
+    #[test]
+    fn viz_style_on_the_theme_tokens() {
+        use hk_ui::viz::color::{contrast as wcag, delta_e, simulate, CVDS};
+        use hk_ui::viz::Status;
+        for t in [Tokens::dark(), Tokens::light()] {
+            let v = viz_style(&t);
+            for s in Status::ALL {
+                assert!(wcag(v.rgb(s), v.bg) >= 3.0, "{s:?} on {} bg", if t.dark { "dark" } else { "light" });
+            }
+            assert!(wcag(v.band, v.bg) >= 1.08, "bands vanish");
+            for (a, b) in [(Status::Promoted, Status::Failed), (Status::Refuted, Status::Failed), (Status::Failed, Status::Running), (Status::Blocked, Status::Failed)] {
+                for k in CVDS {
+                    assert!(delta_e(simulate(v.rgb(a), k), simulate(v.rgb(b), k)) >= 10.0, "{a:?}/{b:?} {k:?}");
+                }
+            }
+        }
     }
 
     #[test]

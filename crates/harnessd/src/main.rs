@@ -49,6 +49,7 @@ mod py;
 mod paths;
 mod provenance;
 mod colab;
+mod concurrency;
 mod colab_job;
 mod public_track;
 mod corpus;
@@ -62,11 +63,13 @@ mod store;
 mod wire;
 mod cards;
 mod charge;
+mod checks;
 mod checkpoint;
 mod facts;
 mod hklib;
 mod reads;
 mod research;
+mod roles;
 mod tokens;
 // hk serve (docs/serve-kickoff.md part A)
 mod api;
@@ -480,12 +483,13 @@ enum CompCmd {
         submission_reserve: u32,
         #[arg(long, default_value_t = 2.0)]
         workspace_cap_gb: f64,
-        #[arg(long, default_value = "sonnet")]
-        model: String,
-        #[arg(long, default_value = "medium")]
-        effort: String,
-        #[arg(long, default_value_t = 40)]
-        max_turns: u32,
+        /// The experimenter's model (default: the global role defaults, `hk-app` Settings › Models).
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long)]
+        max_turns: Option<u32>,
     },
     /// Allow an external source (dataset, model, competition, kernel) for kernels.
     Allow {
@@ -1044,7 +1048,7 @@ async fn run(cli: Cli) -> Result<()> {
                     target,
                     deadline,
                     out_of_scope: vec![],
-                    roles: Roles { experimenter: RoleCfg { model, effort, max_turns }, ..Roles::default() },
+                    roles: cli_roles(model, effort, max_turns)?,
                     approved: false,
                     autonomy: Autonomy { auto_lb_probe: !no_auto_lb_probe, submission_reserve, max_probes_per_day: None, reserve_opens_utc_hour: None },
                     entry_deadline,
@@ -1843,4 +1847,15 @@ async fn adapter_cmd(cmd: AdapterCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `hk comp new --model/--effort/--max-turns`: an experimenter override, checked like the app's
+/// picker (unset: the global defaults).
+fn cli_roles(model: Option<String>, effort: Option<String>, max_turns: Option<u32>) -> Result<Roles> {
+    let p = hk_proto::RolePatch { model, effort, max_turns, ..Default::default() };
+    let cur = roles::resolve("experimenter", None).cfg;
+    roles::validate("experimenter", &p, true, &cur).map_err(|e| anyhow::anyhow!(e))?;
+    let mut r = Roles::default();
+    roles::apply(&mut r.0, "experimenter", &p);
+    Ok(r)
 }

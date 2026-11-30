@@ -315,6 +315,8 @@ pub fn settings_json(spec: &WorkerSpec) -> Value {
         "includeGitInstructions": false,
         "disableClaudeAiConnectors": true,
         "sandbox": { "enabled": false },
+        // Fast mode bills usage credits (extra spend): locked off for every role (roles.rs).
+        "fastMode": false,
     })
 }
 
@@ -1211,6 +1213,8 @@ mod tests {
         let s = spec(&["Bash", "Read"], &["goal_show", "ledger_query"]);
         let v = settings_json(&s);
         assert_eq!(v["permissions"]["defaultMode"], "dontAsk");
+        // Zero extra spend: fast mode is written off for every worker, never left to a default.
+        assert_eq!(v["fastMode"], serde_json::json!(false));
         assert_eq!(
             v["permissions"]["allow"],
             json!([

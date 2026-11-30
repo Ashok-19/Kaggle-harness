@@ -25,7 +25,6 @@ use std::time::Duration;
 
 pub const RESEARCHER_TOOLS: &[&str] = &["WebSearch", "WebFetch"];
 pub const RESEARCHER_MCP: &[&str] = &["paper_search", "paper_read", "code_search", "kaggle_read", "read_note", "analysis_run", "research_record", "idea_propose"];
-pub const MAX_TURNS: u32 = 25;
 pub const FIVE_HOUR_SHARE: f64 = 0.15;
 /// Five-hour-window fraction assumed for a run whose usage could not be measured.
 pub const EST_RUN_FRACTION: f64 = 0.04;
@@ -225,11 +224,12 @@ pub fn settle(q: &mut Question, outcome: &str, ideas: &[String]) {
 // Running the researcher
 // ---------------------------------------------------------------------------------------------
 
-/// Model and effort by trigger.
-pub fn model_for(trigger: &str) -> (&'static str, &'static str) {
+/// The role a trigger runs as: onboarding and sweeps are light, everything else deep (the
+/// models and efforts come from `roles::resolve`).
+pub fn role_for(trigger: &str) -> &'static str {
     match trigger {
-        "onboarding" | "sweep" => ("sonnet", "medium"),
-        _ => ("opus", "medium"),
+        "onboarding" | "sweep" => "researcher_light",
+        _ => "researcher",
     }
 }
 
@@ -237,7 +237,8 @@ pub fn model_for(trigger: &str) -> (&'static str, &'static str) {
 pub async fn run_researcher(ws: &Ws, comp: &Comp, q: &Question) -> Result<RunRec> {
     let global = super::store::global_root(ws);
     let Some(_lock) = try_lock(&global) else { bail!("another researcher run is in progress") };
-    let (model, effort) = model_for(&q.trigger);
+    let rc = crate::roles::resolve(role_for(&q.trigger), Some(comp)).cfg;
+    let (model, effort) = (rc.model.as_str(), rc.effort.as_str());
     let brief = context::researcher_brief(ws, comp, q)?;
     // The slot first (a tick may be refused at once; nothing is left behind then).
     let slot = crate::daemon::acquire_slot(&ws.slug).await?;
@@ -259,7 +260,7 @@ pub async fn run_researcher(ws: &Ws, comp: &Comp, q: &Question) -> Result<RunRec
         prompt: brief,
         tools: RESEARCHER_TOOLS.iter().map(|s| s.to_string()).collect(),
         mcp_tools: RESEARCHER_MCP.iter().map(|s| s.to_string()).collect(),
-        max_turns: MAX_TURNS,
+        max_turns: rc.max_turns,
         cwd: run_dir.clone(),
         writable: vec![],
         readonly: paths::home_ro_allowlist(),
@@ -699,7 +700,7 @@ mod tests {
         assert!(try_lock(g.path()).is_none(), "one researcher at a time");
         drop(l1);
         assert!(try_lock(g.path()).is_some());
-        assert_eq!(model_for("onboarding"), ("sonnet", "medium"));
-        assert_eq!(model_for("ask"), ("opus", "medium"));
+        assert_eq!(role_for("onboarding"), "researcher_light");
+        assert_eq!(role_for("ask"), "researcher");
     }
 }

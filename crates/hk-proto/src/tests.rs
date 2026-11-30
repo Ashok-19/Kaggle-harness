@@ -140,10 +140,10 @@ fn comp_types_round_trip() {
     rt(CompDetail { summary: s, comp: json!({"slug": "titanic"}), state: json!({}), plan: Plan::default(), mission_md: "#".into(), goal_block: "G".into(), revs: Revs::default() });
     rt(PauseParams { slug: None, all: true, m: m() });
     rt(PauseResult { ok: true, paused: true, slugs: vec!["a".into()] });
-    let settings = CompSettings { target: Some("top-3".into()), daily_submission_cap: Some(5), submission_reserve: Some(1), auto_lb_probe: Some(false), public_code_policy: Some("ideas_only".into()), roles: [("strategist".to_string(), RolePatch { model: Some("opus".into()), effort: None, max_turns: Some(30) })].into(), ..Default::default() };
+    let settings = CompSettings { target: Some("top-3".into()), daily_submission_cap: Some(5), submission_reserve: Some(1), auto_lb_probe: Some(false), public_code_policy: Some("ideas_only".into()), roles: [("strategist".to_string(), RolePatch { model: Some("opus".into()), effort: None, max_turns: Some(30), ..Default::default() })].into(), ..Default::default() };
     rt(SettingsSetParams { slug: "t".into(), settings: settings.clone(), m: m() });
     let src = AllowedSource { reference: "user/ds".into(), kind: "dataset".into(), licence: "CC0".into(), note: String::new() };
-    rt(SettingsView { slug: "t".into(), settings, allowed_sources: vec![src.clone()], rev: "1".into() });
+    rt(SettingsView { slug: "t".into(), settings, allowed_sources: vec![src.clone()], rev: "1".into(), role_rows: vec![] });
     rt(AllowParams { slug: "t".into(), source: src, remove: false, m: m() });
     rt(MetaParams { slug: "t".into(), text: Some("Titanic".into()), on: Some(true), order: Some(-1), until: None, for_s: Some(3600), seq: Some(5), m: m() });
     rt(MetaView { slug: "t".into(), meta, rev: "x".into() });
@@ -222,9 +222,13 @@ fn results_types_round_trip() {
         suspended: vec![],
         markers: vec![Marker { ts: "t".into(), kind: "plan".into(), label: "plan v2".into() }],
         top3_lb: None,
+        frontier: vec![StepPoint { ts: "t".into(), value: 0.8, exp: String::new() }],
+        public_claims: vec![],
+        target: Some(0.85),
+        tasks: Default::default(),
     });
     rt(ExpParams { slug: "t".into(), exp: "e1".into() });
-    rt(ExpDetail { row, card: Some(json!({})), idea: None, audits: vec![], analysis: None, jobs: vec![], runs: vec![], commit: Some("abc".into()), solution: Some("print(1)".into()) });
+    rt(ExpDetail { row, card: Some(json!({})), idea: None, audits: vec![], analysis: None, jobs: vec![], runs: vec![], commit: Some("abc".into()), solution: Some("print(1)".into()), checks: vec![Check { stage: "lint".into(), label: "Lint".into(), band: "local".into(), state: "fail".into(), items: vec![CheckItem { index: 0, ok: false }], ..Default::default() }] });
     rt(ExpDiffParams { slug: "t".into(), exp: "e2".into(), against: None });
     rt(ExpDiff { exp: "e2".into(), against: Some("e1".into()), diff: "@@".into(), added: 1, removed: 2, commit: None, against_commit: None });
     rt(FactsParams { slug: "t".into(), all: true });
