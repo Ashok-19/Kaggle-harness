@@ -56,6 +56,8 @@ pub enum Key {
     Colab,
     /// `roles.get` without a slug: the global role defaults (Settings › Models).
     Roles,
+    /// `concurrency.get`: Claude slots and Kaggle sessions across competitions.
+    Concurrency,
     /// A write: on success toast `label` and refetch `then`.
     Wrote(String, Option<Box<Key>>),
 }
@@ -111,6 +113,7 @@ pub enum Got {
     Notes(NotesView),
     Colab(p::ColabStatus),
     Roles(Box<p::models::RolesView>),
+    Concurrency(p::ConcurrencyView),
 }
 
 /// `comp.notes.get` (the proto has no type for it): the notes and the meta revision.
@@ -234,6 +237,8 @@ pub struct RState {
     /// The picker's "More models" and "Effort" lists are open.
     pub role_pick_more: bool,
     pub role_pick_effort: bool,
+    /// Concurrency typed but not saved (Compute screen).
+    pub conc_edit: BTreeMap<&'static str, String>,
     /// The notes editors, per slug (filled when `comp.notes.get` lands).
     pub notes_edit: BTreeMap<String, iced::widget::text_editor::Content>,
     /// The service process the caches were filled from (G43).
@@ -343,6 +348,9 @@ pub enum RMsg {
     RoleEdit(String, String, String),
     RolesSave,
     RolesReset,
+    /// Concurrency (Compute screen): a field typed, save.
+    ConcEdit(&'static str, String),
+    ConcSave,
     NotesEdit(iced::widget::text_editor::Action),
     NotesSave,
 }
@@ -372,6 +380,7 @@ pub fn method_of(k: &Key) -> (&'static str, Value) {
         Key::Notes(s) => (m::COMP_NOTES_GET, json!({"slug": s})),
         Key::Colab => (m::COLAB_STATUS, json!({})),
         Key::Roles => (m::ROLES_GET, json!({})),
+        Key::Concurrency => (m::CONCURRENCY_GET, json!({})),
         Key::Wrote(..) => ("", Value::Null),
     }
 }
@@ -405,6 +414,7 @@ pub fn decode(k: &Key, v: Value) -> Result<Got, String> {
         Key::Notes(_) => Got::Notes(de(v)?),
         Key::Colab => Got::Colab(de(v)?),
         Key::Roles => Got::Roles(Box::new(de(v)?)),
+        Key::Concurrency => Got::Concurrency(de(v)?),
         Key::Wrote(..) => return Err("not data".into()),
     })
 }
@@ -682,6 +692,7 @@ impl App {
         if self.route == Route::Compute {
             self.want_once(Key::LimitsStatus);
             self.want_once(Key::Colab);
+            self.want_once(Key::Concurrency);
             if let Some(s) = tokens_slug(self) {
                 self.want_once(Key::Tokens(s));
             }
@@ -1568,6 +1579,32 @@ impl App {
             RMsg::RoleEdit(scope, k, v) => self.role_edit(&scope, k, v),
             RMsg::RolesReset => self.r.roles_edit.clear(),
             RMsg::RolesSave => return self.roles_save(),
+            RMsg::ConcEdit(k, v) => {
+                self.r.conc_edit.insert(k, v);
+            }
+            RMsg::ConcSave => {
+                let Some(Got::Concurrency(c)) = self.r.got.get(&Key::Concurrency).cloned() else { return Task::none() };
+                let mut params = serde_json::Map::new();
+                for (i, k) in ["claude_slots", "kaggle_cpu_sessions", "kaggle_gpu_sessions"].into_iter().enumerate() {
+                    let Some(v) = self.r.conc_edit.get(k) else { continue };
+                    let (lo, hi) = c.ranges[i];
+                    match v.trim().parse::<u32>() {
+                        Ok(n) if (lo..=hi).contains(&n) => {
+                            params.insert(k.to_string(), json!(n));
+                        }
+                        _ => {
+                            self.toast(format!("{}: {lo}–{hi}", crate::ui::compute_view::conc_label(k)), Tone::Err);
+                            return Task::none();
+                        }
+                    }
+                }
+                if params.is_empty() {
+                    return Task::none();
+                }
+                params.insert("expect_rev".into(), json!(c.rev));
+                self.r.conc_edit.clear();
+                self.write(m::CONCURRENCY_SET, Value::Object(params), "Concurrency saved (applies at the next service start)", Some(Key::Concurrency));
+            }
             RMsg::NotesEdit(a) => {
                 if let Some(c) = slug.and_then(|s| self.r.notes_edit.get_mut(&s)) {
                     c.perform(a);

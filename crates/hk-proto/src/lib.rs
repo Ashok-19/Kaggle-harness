@@ -728,9 +728,112 @@ pub struct CompSettings {
     pub merger_deadline: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_of_scope: Option<Vec<String>>,
-    /// role (experimenter | strategist | auditor) → model / effort / max_turns.
+    /// role (any per-competition role of [`models::ROLES`]) → model / effort / max_turns, as in
+    /// force (resolved). On `set`: the fields to change.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub roles: BTreeMap<String, RolePatch>,
+    /// Experiment lanes (1–4, at most the Kaggle CPU sessions − 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<u32>,
+    /// Rows a smoke run uses (100–200,000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smoke_rows: Option<u32>,
+    /// The numeric target. Display-only in this release: `set` refuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_score: Option<f64>,
+    /// Exact-objective competitions only. The view is built field by field: the pinned
+    /// evaluator is shown, the score salt never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<ObjectiveSettings>,
+    /// Code competitions only (the Code Requirements contract).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<CodeSettings>,
+}
+
+/// The editable part of an exact-objective contract, plus what is pinned (read-only). Raising
+/// lanes, candidates, salts or the build budget spends Kaggle time and asks to confirm; so does
+/// loosening acceptance (a lower `min_rel_gain`, a higher `smoke_gate`, fewer `audit_salts`).
+/// `audit_salts` and `audit_shards` apply to the next candidate: one already verifying keeps
+/// the plan it started with.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObjectiveSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_lanes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_lanes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_candidates: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_salts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_shards: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_rel_gain: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smoke_gate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_budget_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_artifact_cap_mb: Option<u64>,
+    /// Best known cost per task (the strategist's headroom figure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<BTreeMap<String, f64>>,
+    /// Pinned at onboarding (read-only; `set` refuses them): evaluator name, its sha (short),
+    /// the tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluator_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<String>,
+}
+
+/// The editable part of a code competition's contract, plus the rest read-only. `internet`
+/// is shown and never editable (it must stay off).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CodeSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_rows: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_noise_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_reserve_h: Option<f64>,
+    /// Read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internet: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_limit_h: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_limit_h: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun_accel: Option<String>,
+}
+
+/// `concurrency.get|set`: how many Claude workers and Kaggle sessions the harness runs at once,
+/// across every competition (`<hk_home>/concurrency.json`). Read at service start: a change
+/// applies at the next start. Floors: 2 Claude slots, 2 Kaggle CPU sessions.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConcurrencyView {
+    pub claude_slots: u32,
+    pub kaggle_cpu_sessions: u32,
+    pub kaggle_gpu_sessions: u32,
+    /// What the running service uses now (differs until the next start).
+    pub in_force: [u32; 3],
+    /// (min, max) per field, in the order above.
+    pub ranges: [(u32, u32); 3],
+    pub rev: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConcurrencySetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_slots: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kaggle_cpu_sessions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kaggle_gpu_sessions: Option<u32>,
+    #[serde(flatten)]
+    pub m: Mutation,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -344,6 +344,101 @@ async fn roles_are_checked_against_the_catalogue() {
     assert_eq!(code(&t, "roles.set", json!({"roles": {"strategist": {"model": "sonnet"}}, "expect_rev": "stale"})).await, p::codes::STALE_REV);
 }
 
+// ---------- configuration guard rails (docs/app-visual.md "Configuration guard rails") ----------
+
+/// An exact-objective + code competition, with a score salt that must never reach the app.
+fn contract_comp(t: &T, slug: &str) {
+    let w = ws(t, slug);
+    let mut c = crate::ops::load_comp(&w).unwrap();
+    c.objective = Some(crate::model::ObjectiveCfg { evaluator: "qc".into(), evaluator_sha: "abcdef0123456789abcdef".into(), tasks: vec!["a".into(), "b".into()], score_salt: "SALT-NEVER-SHOWN-7f3a".into(), verify_lanes: 2, build_lanes: 2, max_candidates: 3, audit_salts: 8, min_rel_gain: 1e-9, audit_shards: 2, smoke_gate: 1.02, build_budget_s: 11 * 3600, desktop_artifact_cap_mb: 50, ..Default::default() });
+    c.code = Some(crate::package::CodeCfg::default());
+    crate::store::save_json(&w.comp_json(), &c).unwrap();
+}
+
+#[tokio::test]
+async fn contract_settings_have_guard_rails() {
+    let t = setup(&["gr"]);
+    contract_comp(&t, "gr");
+    // The view is built field by field: the score salt never reaches the app (snapshot of the
+    // whole reply, every method that shows comp settings).
+    for (m, params) in [("comp.settings.get", json!({"slug": "gr"})), ("roles.get", json!({"slug": "gr"})), ("comp.get", json!({"slug": "gr"}))] {
+        let s = ok(&t, m, params).await.to_string();
+        assert!(!s.contains("SALT-NEVER-SHOWN") && !s.contains("score_salt"), "{m} leaks the score salt: {s}");
+    }
+    let s: p::SettingsView = serde_json::from_value(ok(&t, "comp.settings.get", json!({"slug": "gr"})).await).unwrap();
+    let o = s.settings.objective.clone().unwrap();
+    assert_eq!((o.audit_salts, o.evaluator_sha.as_deref(), o.tasks.len()), (Some(8), Some("abcdef012345"), 2));
+    assert_eq!(s.settings.code.as_ref().unwrap().internet, Some(false));
+    let set = |settings: Value| json!({"slug": "gr", "settings": settings, "confirm": true});
+    let msg = |v: Value| {
+        let t = &t;
+        async move { call(t, "comp.settings.set", v).await.unwrap_err().msg }
+    };
+    // Ranges, refused (never clamped).
+    for (bad, want) in [
+        (json!({"lanes": 0}), "lanes"),
+        (json!({"lanes": 5}), "lanes"),
+        (json!({"smoke_rows": 50}), "smoke_rows"),
+        (json!({"objective": {"audit_salts": 7}}), "8–32"),
+        (json!({"objective": {"audit_salts": 40}}), "8–32"),
+        (json!({"objective": {"audit_shards": 9}}), "audit_shards"),
+        (json!({"objective": {"min_rel_gain": 0.0}}), "more than 0"),
+        (json!({"objective": {"min_rel_gain": -1e-6}}), "more than 0"),
+        (json!({"objective": {"smoke_gate": 2.0}}), "1.0–1.5"),
+        (json!({"objective": {"build_budget_s": 60}}), "600–43200"),
+        (json!({"objective": {"verify_lanes": 4, "build_lanes": 4}}), "fit the"),
+        (json!({"objective": {"targets": {"zz": 1.0}}}), "not a task"),
+        (json!({"objective": {"targets": {"a": -2.0}}}), "positive"),
+        (json!({"objective": {"evaluator": "other"}}), "pinned"),
+        (json!({"code": {"internet": true}}), "not editable"),
+        (json!({"code": {"hidden_rows": 0}}), "hidden_rows"),
+        (json!({"code": {"package_reserve_h": 20.0}}), "0–9"),
+        (json!({"target_score": 0.9}), "display-only"),
+    ] {
+        let m = msg(set(bad.clone())).await;
+        assert!(m.contains(want), "{bad}: {m}");
+    }
+    // Loosening acceptance asks like a raise; tightening is one call.
+    let e =call(&t, "comp.settings.set", json!({"slug": "gr", "settings": {"objective": {"min_rel_gain": 1e-12}}})).await.unwrap_err();
+    assert_eq!(e.code, p::codes::NEEDS_CONFIRMATION);
+    assert!(e.msg.contains("loosens acceptance"), "{}", e.msg);
+    assert_eq!(code(&t, "comp.settings.set", json!({"slug": "gr", "settings": {"objective": {"smoke_gate": 1.2}}})).await, p::codes::NEEDS_CONFIRMATION);
+    ok(&t, "comp.settings.set", json!({"slug": "gr", "settings": {"objective": {"min_rel_gain": 1e-6, "smoke_gate": 1.01}}})).await;
+    // More salts spend Kaggle time (asks); fewer loosen the audit (asks too).
+    assert_eq!(code(&t, "comp.settings.set", json!({"slug": "gr", "settings": {"objective": {"audit_salts": 16}}})).await, p::codes::NEEDS_CONFIRMATION);
+    ok(&t, "comp.settings.set", set(json!({"objective": {"audit_salts": 16, "audit_shards": 4}}))).await;
+    assert_eq!(code(&t, "comp.settings.set", json!({"slug": "gr", "settings": {"objective": {"audit_salts": 8}}})).await, p::codes::NEEDS_CONFIRMATION);
+    // Lanes: raising asks; lowering doesn't.
+    ok(&t, "comp.settings.set", json!({"slug": "gr", "settings": {"lanes": 1}})).await;
+    assert_eq!(code(&t, "comp.settings.set", json!({"slug": "gr", "settings": {"lanes": 3}})).await, p::codes::NEEDS_CONFIRMATION);
+    // Settings of a plain competition refuse objective and code fields.
+    let t2 = setup(&["plain"]);
+    let m = call(&t2, "comp.settings.set", json!({"slug": "plain", "settings": {"objective": {"smoke_gate": 1.1}}, "confirm": true})).await.unwrap_err().msg;
+    assert!(m.contains("not an exact-objective"), "{m}");
+}
+
+#[tokio::test]
+async fn concurrency_floors_and_confirmation() {
+    let t = setup(&[]);
+    let v: p::ConcurrencyView = serde_json::from_value(ok(&t, "concurrency.get", json!({})).await).unwrap();
+    assert_eq!((v.claude_slots, v.kaggle_cpu_sessions, v.kaggle_gpu_sessions), (3, 5, 2));
+    assert_eq!(v.ranges, [(2, 4), (2, 5), (1, 2)]);
+    for (bad, want) in [(json!({"claude_slots": 1}), "2–4"), (json!({"kaggle_cpu_sessions": 1}), "2–5"), (json!({"kaggle_cpu_sessions": 6}), "2–5"), (json!({"kaggle_gpu_sessions": 0}), "1–2")] {
+        let mut p = bad.clone();
+        p["confirm"] = json!(true);
+        let m = call(&t, "concurrency.set", p).await.unwrap_err().msg;
+        assert!(m.contains(want), "{bad}: {m}");
+    }
+    let v: p::ConcurrencyView = serde_json::from_value(ok(&t, "concurrency.set", json!({"claude_slots": 2, "kaggle_cpu_sessions": 3})).await).unwrap();
+    assert_eq!((v.claude_slots, v.kaggle_cpu_sessions), (2, 3), "lowering is one call");
+    assert_eq!(code(&t, "concurrency.set", json!({"claude_slots": 4})).await, p::codes::NEEDS_CONFIRMATION);
+    // Lanes must leave a CPU session for harness jobs (3 sessions: at most 2 lanes).
+    let t2 = setup(&["ln"]);
+    ok(&t2, "concurrency.set", json!({"kaggle_cpu_sessions": 3})).await;
+    assert!(call(&t2, "comp.settings.set", json!({"slug": "ln", "settings": {"lanes": 3}, "confirm": true})).await.unwrap_err().msg.contains("lanes"));
+    ok(&t2, "comp.settings.set", json!({"slug": "ln", "settings": {"lanes": 2}})).await;
+}
+
 // ---------- expect_rev and confirmation tiers ----------
 
 #[tokio::test]

@@ -40,6 +40,37 @@ pub fn current(s: &p::CompSettings, key: &str) -> String {
         "entry_deadline" => opt(&s.entry_deadline),
         "merger_deadline" => opt(&s.merger_deadline),
         "out_of_scope" => s.out_of_scope.clone().unwrap_or_default().join(", "),
+        "lanes" => s.lanes.map(|v| v.to_string()).unwrap_or_default(),
+        "smoke_rows" => s.smoke_rows.map(|v| v.to_string()).unwrap_or_default(),
+        "target_score" => s.target_score.map(|v| v.to_string()).unwrap_or_default(),
+        k if k.starts_with("objective.") => {
+            let Some(o) = &s.objective else { return String::new() };
+            let n = |v: Option<u32>| v.map(|v| v.to_string()).unwrap_or_default();
+            match &k["objective.".len()..] {
+                "verify_lanes" => n(o.verify_lanes),
+                "build_lanes" => n(o.build_lanes),
+                "max_candidates" => n(o.max_candidates),
+                "audit_salts" => n(o.audit_salts),
+                "audit_shards" => n(o.audit_shards),
+                "min_rel_gain" => o.min_rel_gain.map(|v| format!("{v:e}")).unwrap_or_default(),
+                "smoke_gate" => o.smoke_gate.map(|v| v.to_string()).unwrap_or_default(),
+                "build_budget_s" => o.build_budget_s.map(|v| v.to_string()).unwrap_or_default(),
+                "desktop_artifact_cap_mb" => o.desktop_artifact_cap_mb.map(|v| v.to_string()).unwrap_or_default(),
+                f => match f.strip_prefix("targets.") {
+                    Some(task) => o.targets.as_ref().and_then(|t| t.get(task)).map(|v| v.to_string()).unwrap_or_default(),
+                    None => String::new(),
+                },
+            }
+        }
+        k if k.starts_with("code.") => {
+            let Some(c) = &s.code else { return String::new() };
+            match &k["code.".len()..] {
+                "hidden_rows" => c.hidden_rows.map(|v| v.to_string()).unwrap_or_default(),
+                "runtime_noise_s" => c.runtime_noise_s.map(|v| v.to_string()).unwrap_or_default(),
+                "package_reserve_h" => c.package_reserve_h.map(fmt_gb).unwrap_or_default(),
+                _ => String::new(),
+            }
+        }
         k => match k.split_once('.') {
             Some((role, f)) => {
                 let r = s.roles.get(role);
@@ -129,6 +160,67 @@ pub fn patch(s: &p::CompSettings, edits: &BTreeMap<String, String>) -> Result<p:
             "entry_deadline" => out.entry_deadline = Some(deadline(k, v)?),
             "merger_deadline" => out.merger_deadline = Some(deadline(k, v)?),
             "out_of_scope" => out.out_of_scope = Some(v.split([',', '\n']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()),
+            // The service checks every range again (and the ones that need its state: lanes
+            // against the Kaggle sessions, verify + build lanes, the artifact cap).
+            "lanes" => out.lanes = Some(int(k, v, 1, 4)?),
+            "smoke_rows" => out.smoke_rows = Some(int(k, v, 100, 200_000)?),
+            "target_score" => return Err("Target score: display-only for now".into()),
+            k if k.starts_with("objective.") => {
+                let o = out.objective.get_or_insert_with(Default::default);
+                let f = |lo: f64, hi: f64, open_lo: bool| -> Result<f64, String> {
+                    let x: f64 = v.trim().parse().map_err(|_| format!("{}: a number", label(k)))?;
+                    let ok = if open_lo { x > lo && x <= hi } else { (lo..=hi).contains(&x) };
+                    if !ok || !x.is_finite() {
+                        return Err(format!("{}: {}{lo}–{hi}", label(k), if open_lo { "more than " } else { "" }));
+                    }
+                    Ok(x)
+                };
+                match &k["objective.".len()..] {
+                    "verify_lanes" => o.verify_lanes = Some(int(k, v, 1, 4)?),
+                    "build_lanes" => o.build_lanes = Some(int(k, v, 1, 4)?),
+                    "max_candidates" => o.max_candidates = Some(int(k, v, 1, 8)?),
+                    "audit_salts" => o.audit_salts = Some(int(k, v, 8, 32)?),
+                    "audit_shards" => o.audit_shards = Some(int(k, v, 0, 32)?),
+                    "min_rel_gain" => o.min_rel_gain = Some(f(0.0, 0.01, true)?),
+                    "smoke_gate" => o.smoke_gate = Some(f(1.0, 1.5, false)?),
+                    "build_budget_s" => o.build_budget_s = Some(int(k, v, 600, 43_200)? as u64),
+                    "desktop_artifact_cap_mb" => o.desktop_artifact_cap_mb = Some(int(k, v, 1, 100_000)? as u64),
+                    t => match t.strip_prefix("targets.") {
+                        Some(task) => {
+                            let x = f(0.0, f64::MAX, true)?;
+                            // Targets go as one map: the current ones plus this edit.
+                            let mut all = s.objective.as_ref().and_then(|o| o.targets.clone()).unwrap_or_default();
+                            if let Some(prev) = &o.targets {
+                                all.extend(prev.clone());
+                            }
+                            all.insert(task.to_string(), x);
+                            o.targets = Some(all);
+                        }
+                        None => return Err(format!("unknown setting {k}")),
+                    },
+                }
+            }
+            k if k.starts_with("code.") => {
+                let c = out.code.get_or_insert_with(Default::default);
+                match &k["code.".len()..] {
+                    "hidden_rows" => c.hidden_rows = Some(v.trim().parse().ok().filter(|n: &u64| *n > 0).ok_or_else(|| format!("{}: a whole number above 0", label(k)))?),
+                    "runtime_noise_s" => {
+                        let x: f64 = v.trim().parse().map_err(|_| format!("{}: a number of seconds", label(k)))?;
+                        if !(0.0..=3600.0).contains(&x) {
+                            return Err(format!("{}: 0–3600", label(k)));
+                        }
+                        c.runtime_noise_s = Some(x);
+                    }
+                    "package_reserve_h" => {
+                        let x: f64 = v.trim().parse().map_err(|_| format!("{}: a number of hours", label(k)))?;
+                        if !(0.0..=9.0).contains(&x) {
+                            return Err(format!("{}: 0–9", label(k)));
+                        }
+                        c.package_reserve_h = Some(x);
+                    }
+                    _ => return Err(format!("{}: not editable", label(k))),
+                }
+            }
             k => {
                 let Some((role, f)) = k.split_once('.').filter(|(r, _)| cat::role(r).is_some()) else {
                     return Err(format!("unknown setting {k}"));
@@ -195,6 +287,16 @@ pub fn before_after(s: &p::CompSettings, patch: &p::CompSettings) -> (Value, Val
     let mut before = serde_json::Map::new();
     if let Value::Object(o) = &after {
         for (k, v) in o {
+            if k == "objective" || k == "code" {
+                let mut f = serde_json::Map::new();
+                if let Value::Object(fo) = v {
+                    for fk in fo.keys() {
+                        f.insert(fk.clone(), before_all[k][fk].clone());
+                    }
+                }
+                before.insert(k.clone(), Value::Object(f));
+                continue;
+            }
             if k == "roles" {
                 let mut roles = serde_json::Map::new();
                 if let Value::Object(ro) = v {
@@ -229,6 +331,22 @@ pub fn label(key: &str) -> String {
         "public_code_policy" => "Public code".into(),
         "workspace_cap_gb" => "Workspace disk cap".into(),
         "out_of_scope" => "Out of scope".into(),
+        "lanes" => "Experiment lanes".into(),
+        "smoke_rows" => "Smoke rows".into(),
+        "target_score" => "Target score".into(),
+        "objective.verify_lanes" => "Verify lanes".into(),
+        "objective.build_lanes" => "Build lanes".into(),
+        "objective.max_candidates" => "Candidates per build".into(),
+        "objective.audit_salts" => "Audit salts".into(),
+        "objective.audit_shards" => "Audit shards".into(),
+        "objective.min_rel_gain" => "Minimum relative gain".into(),
+        "objective.smoke_gate" => "Smoke gate".into(),
+        "objective.build_budget_s" => "Build budget".into(),
+        "objective.desktop_artifact_cap_mb" => "Largest artifact download".into(),
+        "code.hidden_rows" => "Hidden test rows".into(),
+        "code.runtime_noise_s" => "Runtime noise".into(),
+        "code.package_reserve_h" => "Package reserve".into(),
+        k if k.starts_with("objective.targets.") => format!("Target cost: {}", &k["objective.targets.".len()..]),
         k => DEADLINES.iter().find(|d| d.0 == k).map(|d| d.1.to_string()).unwrap_or_else(|| match k.split_once('.') {
             Some((r, "max_turns")) => format!("{} max turns", role_label(r)),
             Some((r, "inherit")) => format!("{} reset to the default", role_label(r)),
@@ -341,6 +459,29 @@ mod tests {
         let mut on = s.clone();
         on.auto_lb_probe = Some(true);
         assert_eq!(probes_turned_on(&on, &patch(&on, &ed(&[("auto_lb_probe", "false")])).unwrap()), None);
+    }
+
+    /// Contract fields: the same ranges as the service, sent nested, the pinned ones refused.
+    #[test]
+    fn contract_fields_are_checked() {
+        let mut s = view();
+        s.lanes = Some(2);
+        s.objective = Some(p::ObjectiveSettings { audit_salts: Some(8), min_rel_gain: Some(1e-9), smoke_gate: Some(1.02), targets: Some([("a".to_string(), 40.0)].into()), tasks: vec!["a".into(), "b".into()], ..Default::default() });
+        s.code = Some(p::CodeSettings { package_reserve_h: Some(1.5), internet: Some(false), ..Default::default() });
+        assert_eq!(current(&s, "objective.min_rel_gain"), "1e-9");
+        assert!(patch(&s, &ed(&[("lanes", "5")])).unwrap_err().contains("1–4"));
+        assert!(patch(&s, &ed(&[("smoke_rows", "10")])).is_err());
+        assert!(patch(&s, &ed(&[("objective.audit_salts", "7")])).unwrap_err().contains("8–32"));
+        assert!(patch(&s, &ed(&[("objective.min_rel_gain", "0")])).unwrap_err().contains("more than"));
+        assert!(patch(&s, &ed(&[("objective.smoke_gate", "1.6")])).is_err());
+        assert!(patch(&s, &ed(&[("code.internet", "true")])).unwrap_err().contains("not editable"));
+        assert!(patch(&s, &ed(&[("target_score", "0.9")])).unwrap_err().contains("display-only"));
+        let pt = patch(&s, &ed(&[("objective.smoke_gate", "1.05"), ("objective.targets.b", "12.5"), ("code.package_reserve_h", "2")])).unwrap();
+        assert_eq!(serde_json::to_value(&pt).unwrap(), json!({"objective": {"smoke_gate": 1.05, "targets": {"a": 40.0, "b": 12.5}}, "code": {"package_reserve_h": 2.0}}));
+        let (b, a) = before_after(&s, &pt);
+        assert_eq!(b["objective"]["smoke_gate"], json!(1.02));
+        assert_eq!(a["code"]["package_reserve_h"], json!(2.0));
+        assert_eq!(label("objective.targets.b"), "Target cost: b");
     }
 
     /// The picker's choices become edits; the patch checks them against the catalogue.

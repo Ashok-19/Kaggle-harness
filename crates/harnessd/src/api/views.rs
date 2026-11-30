@@ -230,7 +230,14 @@ pub fn comp_get(api: &Arc<Api>, s: p::Slug) -> R<p::CompDetail> {
     let goal_block = if crate::objective::is_objective(&c) { crate::objective::goal_block(&ws, &c) } else { crate::context::goal_block(&ws, &c) }.unwrap_or_else(|e| format!("(goal block unavailable: {e:#})"));
     Ok(p::CompDetail {
         summary,
-        comp: crate::store::load_json(&ws.comp_json()).unwrap_or(Value::Null),
+        // The score salt never leaves the service (workers may know it; clients never need it).
+        comp: {
+            let mut c: Value = crate::store::load_json(&ws.comp_json()).unwrap_or(Value::Null);
+            if let Some(o) = c.get_mut("objective").and_then(Value::as_object_mut) {
+                o.remove("score_salt");
+            }
+            c
+        },
         state: crate::store::load_json(&ws.state_json()).unwrap_or(json!({})),
         plan: crate::store::load_json(&ws.plan_json()).unwrap_or_default(),
         mission_md: std::fs::read_to_string(ws.mission_md()).unwrap_or_default(),

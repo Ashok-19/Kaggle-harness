@@ -177,6 +177,9 @@ pub struct Comp {
     /// Experiment lanes (at most 1 of them on GPU).
     #[serde(default = "default_lanes")]
     pub lanes: u32,
+    /// The numeric target (display-only in the app for now; `target` is the words).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_score: Option<f64>,
 }
 
 fn default_lanes() -> u32 {
@@ -320,6 +323,7 @@ impl Default for Comp {
             gpu_hours_week: 0.0,
             code: None,
             lanes: default_lanes(),
+            target_score: None,
         }
     }
 }

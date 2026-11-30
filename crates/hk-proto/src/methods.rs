@@ -48,6 +48,9 @@ methods! {
     // Roles: model, effort and turns per role (global defaults and per competition).
     ROLES_GET = "roles.get": Read,
     ROLES_SET = "roles.set": Write,
+    // Concurrency across competitions (Claude slots, Kaggle sessions); applies at the next start.
+    CONCURRENCY_GET = "concurrency.get": Read,
+    CONCURRENCY_SET = "concurrency.set": Write,
     COMP_PAUSE = "comp.pause": Write,
     COMP_RESUME = "comp.resume": Write,
     COMP_SETTINGS_GET = "comp.settings.get": Read,

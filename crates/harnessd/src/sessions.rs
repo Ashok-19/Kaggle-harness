@@ -376,7 +376,11 @@ pub fn default_dir() -> PathBuf {
 /// The process-wide governor (its state is the shared directory).
 pub fn governor() -> &'static Governor {
     static G: std::sync::OnceLock<Governor> = std::sync::OnceLock::new();
-    G.get_or_init(|| Governor::new_in(default_dir(), env_usize("HK_KAGGLE_GPU_SESSIONS", 2), env_usize("HK_KAGGLE_CPU_SESSIONS", 5)))
+    G.get_or_init(|| {
+        // concurrency.json (floors and ceilings in code); the env vars stay for tests and instances.
+        let c = crate::concurrency::current();
+        Governor::new_in(default_dir(), env_usize("HK_KAGGLE_GPU_SESSIONS", c.kaggle_gpu_sessions as usize), env_usize("HK_KAGGLE_CPU_SESSIONS", c.kaggle_cpu_sessions as usize))
+    })
 }
 
 /// Re-create held sessions for a workspace's still-pending kernels (daemon start, reconcile).

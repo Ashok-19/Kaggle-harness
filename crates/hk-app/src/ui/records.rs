@@ -541,6 +541,48 @@ fn settings_tab<'a>(app: &'a App, slug: &str) -> El<'a> {
     col = col.push(form_row(tk, "target", "", changed("target"), input("target", "e.g. top 10%")));
     col = col.push(form_row(tk, "out_of_scope", "Comma separated", changed("out_of_scope"), input("out_of_scope", "e.g. external data, pseudo-labels")));
     col = col.push(hairline(tk));
+    col = col.push(label(tk, "Lanes and runs"));
+    col = col.push(form_row(tk, "lanes", "Experiments in flight at once (1–4; one Kaggle CPU session stays for harness jobs)", changed("lanes"), numf("lanes", "2")));
+    col = col.push(form_row(tk, "smoke_rows", "Rows a smoke run uses (100–200,000)", changed("smoke_rows"), numf("smoke_rows", "2000")));
+    let ts = st.target_score.map(|v| v.to_string()).unwrap_or_else(|| "—".into());
+    col = col.push(form_row(tk, "target_score", "Display-only for now; the words above are the target", false, small(tk, ts).color(tk.text).into()));
+    // A dynamic key (a task's target cost): the same numeric field.
+    let numd = |key: String, ph: &'static str| -> El<'a> {
+        let v = shown(st, edits, &key);
+        let k2 = key.clone();
+        text_input(ph, &v).on_input_maybe(can.then(|| move |x: String| r(RMsg::CsEdit(k2.clone(), x)))).on_submit(r(RMsg::CsSave)).font(tk.num_font).size(tk.size).padding([5, 8]).width(96).style(theme::input(tk)).into()
+    };
+    if let Some(o) = &st.objective {
+        col = col.push(hairline(tk));
+        col = col.push(label(tk, "Exact objective"));
+        col = col.push(small(tk, format!("Pinned at onboarding: evaluator {} ({}), tasks {}. More lanes, candidates, salts or build time ask to confirm; so does loosening acceptance. Salts and shards apply to the next candidate.", o.evaluator.clone().unwrap_or_default(), o.evaluator_sha.clone().unwrap_or_default(), o.tasks.join(", "))));
+        for (key, help, ph) in [
+            ("objective.verify_lanes", "Verify, ingest and re-verify kernels at once (1–4)", "2"),
+            ("objective.build_lanes", "Build kernels at once (1–4; verify + build fit the Kaggle CPU sessions)", "2"),
+            ("objective.max_candidates", "Candidates a build may return (1–8)", "3"),
+            ("objective.audit_salts", "Hidden salts every improving candidate must pass (8–32)", "8"),
+            ("objective.audit_shards", "Kernels the salts are split across (0: inside the verify kernel)", "2"),
+            ("objective.min_rel_gain", "The worst-salt cost must beat the champion by more than this (above 0, at most 0.01)", "1e-9"),
+            ("objective.smoke_gate", "Full verification only below this × the champion's smoke cost (1.0–1.5)", "1.02"),
+            ("objective.build_budget_s", "Build kernel budget in seconds (600–43,200)", "39600"),
+            ("objective.desktop_artifact_cap_mb", "Largest artifact zip downloaded to this laptop (MB)", "100"),
+        ] {
+            col = col.push(form_row(tk, key, help, changed(key), numf(key, ph)));
+        }
+        for task in &o.tasks {
+            let key = format!("objective.targets.{task}");
+            col = col.push(form_row(tk, &key, "Best known cost (the strategist's headroom figure)", changed(&key), numd(key.clone(), "—")));
+        }
+    }
+    if let Some(k) = &st.code {
+        col = col.push(hairline(tk));
+        col = col.push(label(tk, "Code competition"));
+        col = col.push(small(tk, format!("From the Code Requirements page (not editable): internet {}, CPU {} h, GPU {} h, rerun on {}.", if k.internet == Some(true) { "on" } else { "off" }, k.cpu_limit_h.unwrap_or(0.0), k.gpu_limit_h.unwrap_or(0.0), k.rerun_accel.clone().unwrap_or_default())));
+        col = col.push(form_row(tk, "code.hidden_rows", "Hidden test rows (sizes the rehearsal)", changed("code.hidden_rows"), numf("code.hidden_rows", "—")));
+        col = col.push(form_row(tk, "code.runtime_noise_s", "Runtime noise of the rerun hardware, seconds (0–3600)", changed("code.runtime_noise_s"), numf("code.runtime_noise_s", "0")));
+        col = col.push(form_row(tk, "code.package_reserve_h", "GPU hours a week kept for rehearsals (0–9)", changed("code.package_reserve_h"), numf("code.package_reserve_h", "1.5")));
+    }
+    col = col.push(hairline(tk));
     col = col.push(label(tk, "Roles"));
     col = col.push(small(tk, "Model, effort and turns per role for this competition. Unset roles follow Settings › Models."));
     col = col.push(super::role_picker::roles_list(app, slug, &sv.role_rows, st, edits, can));
