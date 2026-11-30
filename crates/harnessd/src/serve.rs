@@ -1098,6 +1098,29 @@ fn kickoff_waits(home: &Path) {
 }
 
 /// Hourly upkeep: retention and the workspace cap for every workspace (G25).
+/// Free disk near the harness's download floor: workers' Kaggle outputs (analyses, builds)
+/// are refused below it, which looks like failing experiments. Ping the user early, at most
+/// every 6 h, while free space is within 3 GB of the floor.
+fn disk_watch(home: &std::path::Path) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let b = crate::limits::load().map(|c| c.local).unwrap_or_default();
+    let Some((free, total)) = crate::limits::fs_space(home) else { return };
+    let floor = crate::limits::free_floor(&b, total);
+    let margin = 3u64 * 1024 * 1024 * 1024;
+    if free >= floor.saturating_add(margin) {
+        return;
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.map(|t| t.elapsed() < Duration::from_secs(6 * 3600)).unwrap_or(false) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    let gb = |x: u64| x as f64 / (1024.0 * 1024.0 * 1024.0);
+    let msg = format!("{:.1} GB free; downloads are refused below {:.1} GB, so workers' Kaggle outputs fail. Free some disk (build caches, old worktrees).", gb(free), gb(floor));
+    log("WARN", None, &format!("disk: {msg}"));
+    crate::ops::notify_level(crate::slackfmt::Level::Ping, "hk: disk almost at the harness floor", &msg);
+}
+
 async fn upkeep_task(sup: Arc<Supervisor>, mut stop: watch::Receiver<bool>) {
     let mut last_sweep: Option<std::time::Instant> = None;
     let mut last_reap: Option<std::time::Instant> = None;
@@ -1120,6 +1143,7 @@ async fn upkeep_task(sup: Arc<Supervisor>, mut stop: watch::Receiver<bool>) {
                 log("INFO", None, &format!("colab watchdog: ended {}", ended.join(", ")));
             }
             crate::lanes::colab_sweep_due().await;
+            disk_watch(&sup.cfg.home);
         }
         if last_sweep.map(|t| t.elapsed() >= Duration::from_secs(3600)).unwrap_or(true) {
             last_sweep = Some(std::time::Instant::now());

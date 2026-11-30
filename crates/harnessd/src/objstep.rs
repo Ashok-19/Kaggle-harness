@@ -159,6 +159,8 @@ pub fn objective_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, task: &str, 
          The result card shows the share of the budget your build used.\n\
          Optimisers, fits and searches go inside `build()`: it runs in a Kaggle CPU kernel (4 cores, about 30 GB). Locally,\n\
          only read the data, try small pieces, and smoke-check; a long local run is killed and wastes the round.\n\
+         To wait for a local background run, poll in one call: `timeout 600 bash -c 'until grep -q DONE /tmp/run.log; do sleep 5; done'`\n\
+         (a bare `sleep N; tail` is blocked, and Monitor is not available); anything longer belongs in `kaggle_analyze`.\n\
          Check it locally: `$HK_PY _sample/run_local.py {exp}/solution.py --task {task} --mode smoke --workers 1`\n\
          ($HK_PY is CPython 3.13 with numpy/scipy; kickmix needs 3.13). The local data has no reference dqi.kmb.\n\
          Step 1 first: measure the number your idea depends on (locally if light; with `kaggle_analyze` on Kaggle when it needs\n\
