@@ -115,7 +115,28 @@ pub fn chart_block<'a>(app: &'a App, slug: &str, height: f32) -> El<'a> {
         ));
     }
     col = col.push(body);
-    col = col.push(super::chart_view::legend(tk, o.lb));
+    let (has_frontier, target) = app.r.series(slug).map(|d| (!d.frontier.is_empty() || d.top3.is_some(), d.target)).unwrap_or((false, None));
+    let mut legend = row![super::chart_view::legend(tk, o.lb)].spacing(16).align_y(Alignment::Center);
+    // Reference lines, in words (the frontier dashed, the target dotted in the promoted colour).
+    if has_frontier {
+        legend = legend.push(small(tk, "- - public top 3"));
+    }
+    if let Some(tv) = target {
+        let vs = crate::theme::viz_style(tk);
+        legend = legend.push(small(tk, format!("···· target {}", crate::fmt::score(tv, &app.settings.data.score_precision))).color(hk_ui::viz::c(vs.success)));
+    }
+    col = col.push(legend.wrap());
+    // Exact-objective: one small chart per task (its champion over time, up is better).
+    if let Some(d) = app.r.series(slug).filter(|d| !d.tasks.is_empty()) {
+        let vs = crate::theme::viz_style(tk);
+        let mut multiples = row![].spacing(16);
+        for (task, pts) in &d.tasks {
+            let spark = hk_ui::viz::strip::Spark { values: pts.clone(), refs: vec![], style: vs, color: vs.blue, width: 150.0, height: 36.0, minimize: false };
+            let last = pts.last().map(|p| format!("{:.3}", p.1)).unwrap_or_default();
+            multiples = multiples.push(column![row![small(tk, task.clone()).color(tk.text), spacer(), num(tk, last).size(tk.label).color(tk.muted)].width(150), spark].spacing(2));
+        }
+        col = col.push(column![label(tk, "Per task: champion log ratio vs the reference (up is better)"), multiples.wrap()].spacing(6));
+    }
     col.into()
 }
 

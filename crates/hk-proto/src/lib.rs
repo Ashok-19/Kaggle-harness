@@ -1823,6 +1823,59 @@ pub struct Series {
     pub markers: Vec<Marker>,
     #[serde(default)]
     pub top3_lb: Option<f64>,
+    /// The public top-3 LB over time (each `frontier` refresh; `exp` empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frontier: Vec<StepPoint>,
+    /// Exact-objective: the best score claimed by a public notebook title over time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_claims: Vec<StepPoint>,
+    /// The numeric target (`Comp.target_score`), when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<f64>,
+    /// Exact-objective: each task's champion over time (log ratio vs the reference cost, so up
+    /// is better for every task).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tasks: BTreeMap<String, Vec<StepPoint>>,
+}
+
+/// One competition's glance row on the Overview (`overview.glance`): the best-so-far line, the
+/// last experiments as outcomes, the champion, the frontier and the target. Served from a cache
+/// the service refreshes only when one of the competition's files changes (length or mtime).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GlanceRow {
+    pub slug: String,
+    /// max | min
+    pub direction: String,
+    #[serde(default)]
+    pub metric: String,
+    /// Best-so-far holdout, one point per improvement (the last 60).
+    #[serde(default)]
+    pub best: Vec<StepPoint>,
+    /// The last 30 experiments, oldest first: exp and outcome (promoted | banked | no_gain |
+    /// refuted | blocked | failed | stopped).
+    #[serde(default)]
+    pub last: Vec<GlanceExp>,
+    #[serde(default)]
+    pub champion: Option<ChampionView>,
+    /// The public top-3 LB now, when known.
+    #[serde(default)]
+    pub frontier: Option<f64>,
+    #[serde(default)]
+    pub target: Option<f64>,
+    pub experiments: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GlanceExp {
+    pub exp: String,
+    pub outcome: String,
+    #[serde(default)]
+    pub holdout: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OverviewGlance {
+    pub comps: Vec<GlanceRow>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

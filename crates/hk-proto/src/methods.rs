@@ -97,6 +97,7 @@ methods! {
     // Results.
     LEDGER_QUERY = "ledger.query": Read,
     LEDGER_SERIES = "ledger.series": Read,
+    OVERVIEW_GLANCE = "overview.glance": Read,
     LEDGER_EXPORT = "ledger.export": Read,
     EXP_GET = "exp.get": Read,
     EXP_DIFF = "exp.diff": Read,

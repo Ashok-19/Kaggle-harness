@@ -16,6 +16,7 @@ pub mod bus;
 pub mod colab_api;
 pub mod config;
 pub mod gates;
+pub mod glance;
 pub mod longop;
 pub mod meta;
 pub mod mock;
@@ -405,6 +406,7 @@ impl Api {
             m::DIRECTIONS_RETIRE => sync!(p::DirectionRetireParams, actions::direction_retire),
             m::LEDGER_QUERY => sync!(p::LedgerQueryParams, views::ledger_query),
             m::LEDGER_SERIES => sync!(p::SeriesParams, views::ledger_series),
+            m::OVERVIEW_GLANCE => sync!(Value, glance::overview_glance),
             m::LEDGER_EXPORT => sync!(p::LedgerExportParams, views::ledger_export),
             m::EXP_GET => sync!(p::ExpParams, views::exp_get),
             m::EXP_DIFF => sync!(p::ExpDiffParams, views::exp_diff),

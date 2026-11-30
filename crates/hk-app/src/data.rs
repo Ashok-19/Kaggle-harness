@@ -58,6 +58,8 @@ pub enum Key {
     Roles,
     /// `concurrency.get`: Claude slots and Kaggle sessions across competitions.
     Concurrency,
+    /// `overview.glance`: every competition's glance row (one cached call for the Overview).
+    Glance,
     /// A write: on success toast `label` and refetch `then`.
     Wrote(String, Option<Box<Key>>),
 }
@@ -114,6 +116,7 @@ pub enum Got {
     Colab(p::ColabStatus),
     Roles(Box<p::models::RolesView>),
     Concurrency(p::ConcurrencyView),
+    Glance(Arc<p::OverviewGlance>),
 }
 
 /// `comp.notes.get` (the proto has no type for it): the notes and the meta revision.
@@ -239,6 +242,8 @@ pub struct RState {
     pub role_pick_effort: bool,
     /// Concurrency typed but not saved (Compute screen).
     pub conc_edit: BTreeMap<&'static str, String>,
+    /// The Overview glyph strip item under the pointer: (slug, index).
+    pub glance_hover: Option<(String, usize)>,
     /// The notes editors, per slug (filled when `comp.notes.get` lands).
     pub notes_edit: BTreeMap<String, iced::widget::text_editor::Content>,
     /// The service process the caches were filled from (G43).
@@ -351,6 +356,8 @@ pub enum RMsg {
     /// Concurrency (Compute screen): a field typed, save.
     ConcEdit(&'static str, String),
     ConcSave,
+    /// The pointer over an Overview glyph strip item (or off it).
+    GlanceHover(String, Option<usize>),
     NotesEdit(iced::widget::text_editor::Action),
     NotesSave,
 }
@@ -381,6 +388,7 @@ pub fn method_of(k: &Key) -> (&'static str, Value) {
         Key::Colab => (m::COLAB_STATUS, json!({})),
         Key::Roles => (m::ROLES_GET, json!({})),
         Key::Concurrency => (m::CONCURRENCY_GET, json!({})),
+        Key::Glance => (m::OVERVIEW_GLANCE, json!({})),
         Key::Wrote(..) => ("", Value::Null),
     }
 }
@@ -415,6 +423,7 @@ pub fn decode(k: &Key, v: Value) -> Result<Got, String> {
         Key::Colab => Got::Colab(de(v)?),
         Key::Roles => Got::Roles(Box::new(de(v)?)),
         Key::Concurrency => Got::Concurrency(de(v)?),
+        Key::Glance => Got::Glance(Arc::new(de(v)?)),
         Key::Wrote(..) => return Err("not data".into()),
     })
 }
@@ -430,6 +439,14 @@ impl RState {
     pub fn series(&self, slug: &str) -> Option<&Arc<chart::Data>> {
         match self.got.get(&Key::Series(slug.into())) {
             Some(Got::Series(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// A competition's Overview glance row (`overview.glance`).
+    pub fn glance(&self, slug: &str) -> Option<&p::GlanceRow> {
+        match self.got.get(&Key::Glance) {
+            Some(Got::Glance(g)) => g.comps.iter().find(|r| r.slug == slug),
             _ => None,
         }
     }
@@ -684,6 +701,7 @@ impl App {
             {
                 self.want_once(Key::Series(c));
             }
+            self.want_once(Key::Glance);
         }
         if self.route == Route::Settings {
             self.want_once(Key::Notify);
@@ -803,7 +821,7 @@ impl App {
                 || old.champion != sig.champion
                 || old.exps != sig.exps
                 || old.rev != sig.rev;
-            for k in [Key::Ledger(slug.clone()), Key::Series(slug.clone())] {
+            for k in [Key::Ledger(slug.clone()), Key::Series(slug.clone()), Key::Glance] {
                 if ledger_moved && self.r.got.contains_key(&k) {
                     self.want(k);
                 }
@@ -1579,6 +1597,9 @@ impl App {
             RMsg::RoleEdit(scope, k, v) => self.role_edit(&scope, k, v),
             RMsg::RolesReset => self.r.roles_edit.clear(),
             RMsg::RolesSave => return self.roles_save(),
+            RMsg::GlanceHover(s, i) => {
+                self.r.glance_hover = i.map(|i| (s, i));
+            }
             RMsg::ConcEdit(k, v) => {
                 self.r.conc_edit.insert(k, v);
             }

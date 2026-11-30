@@ -553,34 +553,51 @@ pub fn ledger_series(api: &Arc<Api>, sp: p::SeriesParams) -> R<p::Series> {
         }
     }
     let lb = st.transfer.iter().filter(|t| inr(&t.ts)).map(|t| p::LbPoint { exp: t.exp.clone(), ts: ts_s(&t.ts), lb: t.lb, holdout: Some(t.holdout) }).collect();
-    let mut paused = vec![];
-    let mut suspended = vec![];
-    let mut markers = vec![];
-    let mut open: Option<String> = None;
-    for e in crate::events::read_all::<Value>(&ws) {
-        let (Some(kind), Some(ts)) = (e["kind"].as_str(), e["ts"].as_str()) else { continue };
-        let t = parse_t(ts);
-        match kind {
-            "paused" | "auth_paused" => {
-                if open.is_none() {
-                    open = Some(ts.to_string());
+    // The events log: scanned once per change of its files (super::glance), not per call.
+    let ev = super::glance::events_digest(&ws);
+    let markers = ev.markers.iter().filter(|(t, _)| t.map(|t| inr(&t)).unwrap_or(true)).map(|(_, m)| m.clone()).collect();
+    let steps = |v: &[(chrono::DateTime<chrono::Utc>, f64)]| -> Vec<p::StepPoint> {
+        // The value in force at the window's start, then every change inside it.
+        let mut out: Vec<p::StepPoint> = vec![];
+        let mut before: Option<&(chrono::DateTime<chrono::Utc>, f64)> = None;
+        for x in v {
+            if inr(&x.0) {
+                if out.is_empty() {
+                    if let Some(b) = before {
+                        out.push(p::StepPoint { ts: ts_s(&since.unwrap_or(b.0)), value: b.1, exp: String::new() });
+                    }
                 }
-            }
-            "resumed" | "auth_resumed" => {
-                if let Some(s) = open.take() {
-                    paused.push(p::Span { start: s, end: Some(ts.to_string()) });
+                if out.last().map(|l| l.value) != Some(x.1) {
+                    out.push(p::StepPoint { ts: ts_s(&x.0), value: x.1, exp: String::new() });
                 }
+            } else {
+                before = Some(x);
             }
-            "suspended" => suspended.push(p::Span { start: e["data"]["start"].as_str().unwrap_or(ts).to_string(), end: e["data"]["end"].as_str().map(String::from) }),
-            "plan_applied" | "phase" | "plan_restored" if t.map(|t| inr(&t)).unwrap_or(true) => markers.push(p::Marker { ts: ts.to_string(), kind: if kind == "phase" { "phase".into() } else { "plan".into() }, label: e["data"]["via"].as_str().or(e["data"]["to"].as_str()).unwrap_or(kind).to_string() }),
-            "champion_revoked" if t.map(|t| inr(&t)).unwrap_or(true) => markers.push(p::Marker { ts: ts.to_string(), kind: "revoked".into(), label: e["data"]["exp"].as_str().unwrap_or("").into() }),
-            _ => {}
         }
-    }
-    if let Some(s) = open {
-        paused.push(p::Span { start: s, end: None });
-    }
-    Ok(p::Series { slug: sp.slug, direction: dir_s(c.direction), metric: c.metric, points, best, lb, paused, suspended, markers, top3_lb: st.frontier.top3_lb })
+        if out.is_empty() {
+            if let Some(b) = before {
+                out.push(p::StepPoint { ts: ts_s(&since.unwrap_or(b.0)), value: b.1, exp: String::new() });
+            }
+        }
+        out
+    };
+    let tasks = if c.objective.is_some() { super::glance::task_steps(&ws) } else { BTreeMap::new() };
+    Ok(p::Series {
+        slug: sp.slug,
+        direction: dir_s(c.direction),
+        metric: c.metric.clone(),
+        points,
+        best,
+        lb,
+        paused: ev.paused.clone(),
+        suspended: ev.suspended.clone(),
+        markers,
+        top3_lb: st.frontier.top3_lb,
+        frontier: steps(&ev.frontier),
+        public_claims: steps(&ev.claims),
+        target: c.target_score,
+        tasks,
+    })
 }
 
 // ---------- experiments ----------

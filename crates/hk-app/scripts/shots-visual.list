@@ -8,3 +8,6 @@
 145-detail-stopped-light|res|light|{"right_pane":"ledger","right_expanded":true}|--open comp:titanic --show exp:e0006
 146-detail-stopped-dark|res|dark|{"right_pane":"ledger","right_expanded":true}|--open comp:titanic --show exp:e0006
 147-detail-champion-light|res|light|{"right_pane":"ledger","right_expanded":true}|--open comp:titanic --show exp:e0004
+148-overview-glance-light|res|light||--open overview
+149-overview-glance-dark|demo|dark||--open overview
+150-ledger-score-light|res|light|{"right_pane":"ledger","right_expanded":true}|--open comp:titanic

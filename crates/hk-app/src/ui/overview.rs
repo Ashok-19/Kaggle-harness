@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::app::Route;
-use crate::chart;
 use crate::fmt;
 use crate::model::Conn;
 use iced::widget::column;
@@ -97,6 +96,77 @@ fn timeline<'a>(app: &'a App, c: &'a hk_proto::CompSummary, start: Option<i64>) 
     column![bar, row![labels.width(Length::Fill), tip(tk, small(tk, tail).color(tk.faint), c.deadline.as_deref().map(fmt::utc).unwrap_or_default(), iced::widget::tooltip::Position::Bottom)].spacing(12)].spacing(6).into()
 }
 
+/// The Overview's glance outcome name → the shared status table.
+pub fn status_of(outcome: &str) -> hk_ui::viz::Status {
+    use hk_ui::viz::Status;
+    match outcome {
+        "promoted" => Status::Promoted,
+        "banked" => Status::Banked,
+        "no_gain" => Status::NoGain,
+        "refuted" => Status::Refuted,
+        "blocked" => Status::Blocked,
+        "stopped" => Status::Stopped,
+        "running" => Status::Running,
+        _ => Status::Failed,
+    }
+}
+
+/// "3 promoted · 20 no gain · 5 failed" for a strip (the text twin of the glyphs).
+pub fn outcome_counts(g: &hk_proto::GlanceRow) -> String {
+    let mut counts: Vec<(hk_ui::viz::Status, usize)> = vec![];
+    for e in &g.last {
+        let s = status_of(&e.outcome);
+        match counts.iter_mut().find(|x| x.0 == s) {
+            Some(x) => x.1 += 1,
+            None => counts.push((s, 1)),
+        }
+    }
+    counts.sort_by_key(|x| x.0);
+    counts.iter().map(|(s, n)| format!("{n} {}", s.word().to_lowercase())).collect::<Vec<_>>().join(" · ")
+}
+
+/// The glance row: the best-so-far line against the public top 3 (dashed) and the target
+/// (dotted, the promoted colour), the last experiments as glyphs (hover: the experiment in
+/// words; click: open it), and the champion.
+fn glance_row<'a>(app: &'a App, g: &'a hk_proto::GlanceRow) -> El<'a> {
+    let tk = &app.tk;
+    let vs = theme::viz_style(tk);
+    let prec = app.settings.data.score_precision.as_str();
+    let ts = |s: &str| fmt::parse_ts(s).map(|t| t.timestamp() as f64);
+    let values: Vec<(f64, f64)> = g.best.iter().filter_map(|b| Some((ts(&b.ts)?, b.value))).collect();
+    let mut refs = vec![];
+    if let Some(f) = g.frontier {
+        refs.push((f, vs.muted));
+    }
+    if let Some(t) = g.target {
+        refs.push((t, vs.success));
+    }
+    let spark: El<'a> = if values.is_empty() {
+        small(tk, "No scores yet").into()
+    } else {
+        hk_ui::viz::strip::Spark { values, refs, style: vs, color: vs.blue, width: 160.0, height: 30.0, minimize: g.direction == "min" }.into()
+    };
+    let items: Vec<hk_ui::viz::Status> = g.last.iter().map(|e| status_of(&e.outcome)).collect();
+    let slug = g.slug.clone();
+    let slug2 = g.slug.clone();
+    let strip = hk_ui::viz::strip::glyph_strip(items, vs)
+        .on_hover(move |i| Msg::R(crate::data::RMsg::GlanceHover(slug.clone(), i)))
+        .on_press({
+            let exps: Vec<String> = g.last.iter().map(|e| e.exp.clone()).collect();
+            move |i| Msg::R(crate::data::RMsg::OpenExp(slug2.clone(), exps.get(i).cloned().unwrap_or_default()))
+        });
+    let hover = app.r.glance_hover.as_ref().filter(|(s, _)| *s == g.slug).and_then(|(_, i)| g.last.get(*i));
+    let caption = match hover {
+        Some(e) => format!("{} · {}{}", e.exp, status_of(&e.outcome).word(), e.holdout.map(|h| format!(" · {}", fmt::score(h, prec))).unwrap_or_default()),
+        None if g.last.is_empty() => "No experiments yet".into(),
+        None => format!("Last {}: {}", g.last.len(), outcome_counts(g)),
+    };
+    let refs_txt = [g.frontier.map(|f| format!("top 3 {}", fmt::score(f, prec))), g.target.map(|t| format!("target {}", fmt::score(t, prec)))].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let left: El<'a> = if g.best.is_empty() { spark } else { column![spark, small(tk, if refs_txt.is_empty() { "best so far".to_string() } else { format!("best so far · {refs_txt}") })].spacing(2).into() };
+    let right = column![strip, small(tk, caption).color(if hover.is_some() { tk.text } else { tk.muted })].spacing(2);
+    row![left, right].spacing(24).align_y(Alignment::Start).into()
+}
+
 fn card<'a>(app: &'a App, c: &'a hk_proto::CompSummary) -> El<'a> {
     let tk = &app.tk;
     let prec = app.settings.data.score_precision.as_str();
@@ -124,15 +194,6 @@ fn card<'a>(app: &'a App, c: &'a hk_proto::CompSummary) -> El<'a> {
         _ => None,
     };
     let per_day = series.map(|d| d.count_since(now, 86400.0));
-    let spark: El<'_> = match series {
-        Some(d) if !d.best.is_empty() => {
-            let pal = chart::palette(tk.dark);
-            let vals = chart::sparkline(d, now, 48);
-            tip(tk, super::chart_view::spark(vals, super::chart_view::rgb(pal.best), tk.hairline, 120.0, 28.0), "Best-so-far holdout since the first experiment".into(), iced::widget::tooltip::Position::Bottom)
-        }
-        Some(_) => small(tk, "No scores yet").into(),
-        None => Space::new().into(),
-    };
     let gates = app.vm.open_gates(&c.slug);
     let stats = row![
         stat(tk, "Champion", champ.map(|ch| fmt::score(ch.holdout, prec)).unwrap_or_else(|| "—".into()), champ.map(|ch| format!("{} · holdout {}", ch.exp, ch.holdout))),
@@ -141,13 +202,15 @@ fn card<'a>(app: &'a App, c: &'a hk_proto::CompSummary) -> El<'a> {
         stat(tk, "Experiments", c.experiments.to_string(), None),
         stat(tk, "Last 24 h", per_day.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), Some("Experiments started in the last 24 hours".into())),
         stat(tk, "Gates", gates.to_string(), None),
-        spacer(),
-        spark,
     ]
     .spacing(24)
     .align_y(Alignment::End);
     let start = series.and_then(|d| d.points.first()).map(|p| p.t as i64);
-    let mut col = column![head, stats, timeline(app, c, start)].spacing(14);
+    let mut col = column![head, stats].spacing(14);
+    if let Some(g) = app.r.glance(&c.slug) {
+        col = col.push(glance_row(app, g));
+    }
+    col = col.push(timeline(app, c, start));
     if !c.since.line.is_empty() {
         col = col.push(meta(tk, format!("Since you last looked: {}", c.since.line)));
     }
@@ -204,6 +267,15 @@ mod tests {
             ["converge", "ensemble", "endgame"]
         );
         assert_eq!(late[0].1, d - 6 * 86400);
+    }
+
+    #[test]
+    fn glance_outcomes_in_words() {
+        let e = |o: &str| hk_proto::GlanceExp { exp: "e".into(), outcome: o.into(), holdout: None };
+        let g = hk_proto::GlanceRow { last: vec![e("no_gain"), e("promoted"), e("failed"), e("no_gain"), e("refuted")], ..Default::default() };
+        assert_eq!(outcome_counts(&g), "1 promoted · 2 no gain · 1 refuted · 1 failed");
+        assert_eq!(status_of("blocked"), hk_ui::viz::Status::Blocked);
+        assert_eq!(status_of("anything else"), hk_ui::viz::Status::Failed);
     }
 
     #[test]

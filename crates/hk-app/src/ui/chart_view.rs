@@ -307,8 +307,34 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Chart<'_> {
                 let pc = rgb(pal.paused);
                 shade(r, &self.d.paused, Color { a: 0.13, ..pc });
                 shade(r, &self.d.suspended, Color { a: 0.07, ..pc });
-                // Top-3 LB reference.
-                if let Some(t3) = self.d.top3.filter(|v| *v >= s.y0 && *v <= s.y1) {
+                // The public frontier over time: a dashed step line (each `frontier` refresh).
+                // Without history, the current top-3 as a flat dashed line (below).
+                let dash_h = |r: &mut iced::Renderer, x0: f32, x1: f32, y: f32, on: f32, off: f32, c: Color| {
+                    let mut x = x0.max(px);
+                    while x < x1.min(px + pw) {
+                        quad(r, Rectangle::new(Point::new(x, y.round()), Size::new(on.min(x1 - x), 1.0)), c, 0.0, None);
+                        x += on + off;
+                    }
+                };
+                let fc = Color { a: 0.75, ..tk.muted };
+                for (i, (t, v)) in self.d.frontier.iter().enumerate() {
+                    let x0 = s.x(*t);
+                    let x1 = self.d.frontier.get(i + 1).map(|n| s.x(n.0)).unwrap_or(px + pw);
+                    if *v >= s.y0 && *v <= s.y1 {
+                        dash_h(r, x0, x1, s.y(*v), 6.0, 4.0, fc);
+                    }
+                }
+                for (t, v) in self.d.claims.iter() {
+                    if *v >= s.y0 && *v <= s.y1 && s.contains_t(*t) {
+                        quad(r, Rectangle::new(Point::new(s.x(*t) - 1.5, s.y(*v) - 1.5), Size::new(3.0, 3.0)), fc, 1.5, None);
+                    }
+                }
+                // The target ("what we wanted"): a dotted line in the promoted colour.
+                if let Some(tv) = self.d.target.filter(|v| *v >= s.y0 && *v <= s.y1) {
+                    let vs = crate::theme::viz_style(tk);
+                    dash_h(r, px, px + pw, s.y(tv), 2.0, 3.0, hk_ui::viz::c(vs.success));
+                }
+                if let Some(t3) = self.d.top3.filter(|v| self.d.frontier.is_empty() && *v >= s.y0 && *v <= s.y1) {
                     let y = s.y(t3).round();
                     let mut x = px;
                     while x < px + pw {

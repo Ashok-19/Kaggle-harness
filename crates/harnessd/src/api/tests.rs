@@ -344,6 +344,54 @@ async fn roles_are_checked_against_the_catalogue() {
     assert_eq!(code(&t, "roles.set", json!({"roles": {"strategist": {"model": "sonnet"}}, "expect_rev": "stale"})).await, p::codes::STALE_REV);
 }
 
+/// The score views read the events log once per change of its files, and the Overview's glance
+/// rows come from a cache keyed on every file they read.
+#[tokio::test]
+async fn series_frontier_and_cached_glance() {
+    let t = setup(&["gl"]);
+    seed_ledger(&t, "gl");
+    let w = ws(&t, "gl");
+    let ev = |kind: &str, mins: i64, data: Value| json!({"ts": chrono::Utc::now() - chrono::Duration::minutes(mins), "kind": kind, "data": data});
+    for e in [ev("frontier", 250, json!({"top": [0.9, 0.88, 0.85]})), ev("frontier", 50, json!({"top": [0.91, 0.89, 0.87]})), ev("frontier", 40, json!({"top": [0.91, 0.89, 0.87]}))] {
+        crate::store::append_jsonl(&w.events(), &e).unwrap();
+    }
+    let mut c = crate::ops::load_comp(&w).unwrap();
+    c.target_score = Some(0.86);
+    crate::store::save_json(&w.comp_json(), &c).unwrap();
+    let s: p::Series = serde_json::from_value(ok(&t, "ledger.series", json!({"slug": "gl"})).await).unwrap();
+    assert_eq!(s.frontier.iter().map(|x| x.value).collect::<Vec<_>>(), [0.85, 0.87], "one point per change");
+    assert_eq!(s.target, Some(0.86));
+    let scans = crate::api::glance::events_digest(&w).scans;
+    ok(&t, "ledger.series", json!({"slug": "gl", "range": "24h"})).await;
+    assert_eq!(crate::api::glance::events_digest(&w).scans, scans, "no rescan while the events files are unchanged");
+    // A 24 h window starts with the value in force.
+    let s: p::Series = serde_json::from_value(ok(&t, "ledger.series", json!({"slug": "gl", "range": "24h"})).await).unwrap();
+    assert_eq!(s.frontier.first().map(|x| x.value), Some(0.85));
+    // overview.glance: outcomes of the last experiments, best-so-far, champion, frontier.
+    let g: p::OverviewGlance = serde_json::from_value(ok(&t, "overview.glance", json!({})).await).unwrap();
+    let row = g.comps.iter().find(|r| r.slug == "gl").unwrap();
+    assert_eq!(row.last.iter().map(|x| x.outcome.as_str()).collect::<Vec<_>>(), ["promoted", "failed", "promoted", "no_gain"]);
+    assert_eq!(row.best.iter().map(|x| x.exp.as_str()).collect::<Vec<_>>(), ["e0001", "e0003"]);
+    assert_eq!((row.frontier, row.target, row.experiments), (Some(0.87), Some(0.86), 4));
+    assert_eq!(row.champion.as_ref().unwrap().exp, "e0003");
+    let builds = crate::api::glance::glance_builds(&w);
+    ok(&t, "overview.glance", json!({})).await;
+    assert_eq!(crate::api::glance::glance_builds(&w), builds, "cached while nothing changed");
+    crate::store::append_jsonl(&w.ledger(), &row_for_glance("e0005")).unwrap();
+    let g: p::OverviewGlance = serde_json::from_value(ok(&t, "overview.glance", json!({})).await).unwrap();
+    assert_eq!(crate::api::glance::glance_builds(&w), builds + 1, "rebuilt once after the ledger grew");
+    assert_eq!(g.comps.iter().find(|r| r.slug == "gl").unwrap().last.last().unwrap().outcome, "refuted");
+    let scans = crate::api::glance::events_digest(&w).scans;
+    crate::store::append_jsonl(&w.events(), &ev("frontier", 1, json!({"top": [0.95, 0.93, 0.9]}))).unwrap();
+    assert_eq!(crate::api::glance::events_digest(&w).scans, scans + 1, "an events append rescans once");
+}
+
+fn row_for_glance(exp: &str) -> Value {
+    let mut r = row(exp, 1, "worker_failed", None, false, None);
+    r["failure"] = json!("refuted: target encoding leaks");
+    r
+}
+
 /// exp.get carries the experiment's checks: where it stopped, in order, by band.
 #[tokio::test]
 async fn exp_get_carries_its_checks() {

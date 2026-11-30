@@ -104,6 +104,40 @@ The roles that call a model:
 - **`model_rank`** matches the catalogue exactly instead of by substring.
 - **`max_turns`** outside 1–500 is refused, not silently clamped (`api/config.rs:186`).
 
+### As built (R1–R5)
+
+**R1: roles.**
+- The catalogue and the role table live in `hk-proto/src/models.rs`.
+- `harnessd/src/roles.rs` resolves each field in order: the competition override (`Comp.roles`, now a map of overrides, so old comp.json files load as full overrides), then `<hk_home>/roles.json`, then the parent role, then the built-in default.
+- New `roles.get` and `roles.set`. `comp.settings.set` uses the same checks.
+- Escalation: `roles::escalate`.
+- Workers' settings carry `"fastMode": false`.
+- A test refuses model names written at call sites.
+- The app has a picker in a competition's Settings tab and a new Settings › Models page. The fast-mode switch is shown locked.
+
+**R2: configuration.**
+- New fields in the competition settings: lanes, smoke rows, `ObjectiveSettings`, `CodeSettings`, and a read-only `target_score`.
+- `concurrency.get` and `concurrency.set` (`<hk_home>/concurrency.json`): Claude slots 2–4, Kaggle CPU sessions 2–5, GPU 1–2, read once per process. The `HK_KAGGLE_*` env vars still override for tests and instances.
+- `accept_task` judges a candidate by the salt plan it ran with.
+- `comp.get` redacts the score salt too.
+
+**R3: viz base.** `hk_ui::viz` uses quads plus the existing feathered meshes, not the `canvas` feature: lyon isn't in the lockfile, and the glyphs, hatching and sparklines don't need it. The status pink was tuned to `#F5B8D2` (dark) and `#7D2456` (light), so failed vs blocked and failed vs running stay ≥ 10 ΔE under tritanopia.
+
+**R4: checks.**
+- `harnessd/src/checks.rs` builds the checks; `ExpDetail.checks` carries them.
+- The experiment detail draws the bands; its text stays below.
+- The transcript's stage card is unchanged for now.
+
+**R5: scores.**
+- `api/glance.rs` caches the events digest per workspace, keyed on the events files' length and mtime. `ledger.series` now reads it instead of scanning the log on every call.
+- `overview.glance` serves every competition's row from a cache keyed on the ledger, state, comp and events files.
+- `Series` gains `frontier`, `public_claims`, `target` and `tasks`.
+- The chart draws the frontier dashed and the target dotted, plus per-task small multiples for exact-objective competitions.
+- The Overview card shows the glance row: best-so-far with the top 3 and target, the last 30 outcomes as glyphs (hover: the experiment in words; click: open it), and the counts in words.
+- No medal lines.
+
+**Screenshots:** 137–150, listed in `crates/hk-app/scripts/shots-visual.list` and `shots-visual-tall.list`. They were taken with `BIN=target/debug/hk-app` against `hk mock-serve`, with `HK_HOME` set to a scratch folder.
+
 ## Why
 
 The user, verbatim: "currently everything is in text which makes it hard skim through a lot of things and hard to interpret. a visualization like in the image would be useful. ... I like the way everything's organized in the app but what i dont like is the way it is presented. also there's some lot of missing customizations on config, also the model thing i told you and lot more."
