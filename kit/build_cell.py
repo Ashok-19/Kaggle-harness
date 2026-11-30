@@ -48,7 +48,7 @@ _PY = sys.executable
 _ENV = dict(os.environ)
 
 _BUILD_RUNNER = r'''
-import importlib.util, inspect, json, sys, traceback
+import importlib.util, inspect, json, os, sys, traceback
 kitdir, solpath, out_dir, errpath, tasks = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], json.loads(sys.argv[5])
 sys.path.insert(0, kitdir)
 try:
@@ -60,6 +60,13 @@ try:
     build = getattr(sol, "build", None)
     if not callable(build):
         raise TypeError("solution.py defines no build(out_dir, tasks=None)")
+    # Anytime builds: hk.anytime's default out_dir and where its stats go (next to errpath,
+    # outside out_dir); SEARCH = False marks a pure construction.
+    hk.OUT_DIR = out_dir
+    hk.ANYTIME_STATS = os.path.join(os.path.dirname(errpath), "anytime.json")
+    search = getattr(sol, "SEARCH", None)
+    with open(os.path.join(os.path.dirname(errpath), "build_info.json"), "w") as f:
+        json.dump({"search": search if isinstance(search, bool) else None}, f)
     ps = list(inspect.signature(build).parameters.values())
     takes_tasks = any(p.name == "tasks" for p in ps) or len(ps) >= 2 or any(p.kind == p.VAR_POSITIONAL for p in ps)
     if takes_tasks:
@@ -504,8 +511,13 @@ def _run(kit_src, solution_src, res):
         raise RuntimeError("no time left for build() (budget %.0f s)" % budget)
     out_dir = os.path.join(priv, "out")
     t_build = time.time()
-    _run_build(kit_src, solution_src, priv, out_dir, targets, budget, comp_dir, champions)
-    res["build_s"] = round(time.time() - t_build, 1)
+    res["build_budget_s"] = round(budget, 1)
+    try:
+        _run_build(kit_src, solution_src, priv, out_dir, targets, budget, comp_dir, champions)
+    finally:
+        res["build_s"] = round(time.time() - t_build, 1)
+        res["build_share"] = round(res["build_s"] / budget, 4) if budget > 0 else None
+        _read_build_notes(priv, res)
     max_c = int(cfg.get("max_candidates") or 3)
     found = _stage(out_dir, targets, max_c)
     if not found:
@@ -545,6 +557,30 @@ def _run(kit_src, solution_src, res):
     res["components"] = {"candidates": man["candidates"]}
     ids = sorted("%s:%s:%s" % (c["cand"], c["task"], c["sha256"]) for c in man["candidates"])
     res["pred_hash"] = hashlib.sha256("\n".join(ids).encode()).hexdigest()
+
+
+_ANYTIME_KEYS = ("task", "budget_s", "steps", "improvements", "first_cost", "best_cost", "seeded", "stopped", "used_s", "best_at_s")
+
+
+def _read_build_notes(priv, res):
+    """What the build child reported about itself (bounded; informational, child-written): the
+    solution's SEARCH flag and hk.anytime's stats per candidate."""
+    def load(name):
+        p = os.path.join(priv, name)
+        try:
+            if os.path.isfile(p) and not os.path.islink(p) and os.path.getsize(p) <= 65536:
+                with open(p) as f:
+                    return json.load(f)
+        except (OSError, ValueError):
+            pass
+        return None
+    info = load("build_info.json")
+    if isinstance(info, dict) and isinstance(info.get("search"), bool):
+        res["search"] = info["search"]
+    st = load("anytime.json")
+    if isinstance(st, dict):
+        res["anytime"] = {str(c)[:8]: {k: (v.get(k)[:80] if isinstance(v.get(k), str) else v.get(k)) for k in _ANYTIME_KEYS if not isinstance(v.get(k), (dict, list))}
+                          for c, v in list(st.items())[:6] if isinstance(v, dict)}
 
 
 def _rmtree_ro(p):

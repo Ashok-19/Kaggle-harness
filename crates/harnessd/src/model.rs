@@ -897,6 +897,14 @@ pub struct ObjMeta {
     pub session_ended: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub build_seconds: Option<f64>,
+    /// The share of build()'s time budget the build used, the solution's SEARCH flag and
+    /// hk.anytime stats, for the result card (docs/persistence.md "Anytime builds").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_share: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anytime: Option<Value>,
     #[serde(default)]
     pub verify_seconds: Option<f64>,
     #[serde(default)]

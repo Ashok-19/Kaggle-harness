@@ -152,6 +152,11 @@ pub fn objective_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, task: &str, 
          (optionally `out_dir/proxy_costs.json` = {{\"c0\": <your proxy cost>}}). Read the competition data with\n\
          `hk.comp_path(...)`; long searches must checkpoint and stop on `hk.time_left()` (budget {budget} s).\n\
          A parameter sweep belongs inside one build: emit the best candidates, not one experiment per setting.\n\
+         Use the budget: where the task allows search, the build should start from the champion and keep improving it until\n\
+         time runs out: `seed = hk.seed_artifact(\"{task}\")` (its files, or None) and `hk.anytime(step, state, cost=my_cost)`\n\
+         (step(state) -> (state, files or None); keeps the lowest-cost candidate, checkpoints it to out_dir/c0 and returns\n\
+         it before `hk.time_left()` ends; locally it stops after 30 s). A pure construction sets `SEARCH = False`.\n\
+         The result card shows the share of the budget your build used.\n\
          Optimisers, fits and searches go inside `build()`: it runs in a Kaggle CPU kernel (4 cores, about 30 GB). Locally,\n\
          only read the data, try small pieces, and smoke-check; a long local run is killed and wastes the round.\n\
          Check it locally: `$HK_PY _sample/run_local.py {exp}/solution.py --task {task} --mode smoke --workers 1`\n\
@@ -628,6 +633,11 @@ async fn collect_build(ws: &Ws, comp: &Comp, kg: &Kaggle, meta: &mut ExpMeta, kr
         .collect();
     let (known, new): (Vec<BuildCand>, Vec<BuildCand>) = cands.into_iter().partition(|c| known_rows.contains_key(&c.sha256));
     let ob = meta.obj.as_mut().unwrap();
+    if let Some(r) = &res {
+        ob.build_share = r.build_share;
+        ob.search = r.search;
+        ob.anytime = r.anytime.clone();
+    }
     ob.build_seconds = res.and_then(|r| r.runtime_s);
     ob.known = known.clone();
     if new.is_empty() {
@@ -1586,7 +1596,7 @@ fn finish_no_change(ws: &Ws, comp: &Comp, meta: &ExpMeta) -> Result<(LedgerRow, 
         "status": "scored", "no_change": true, "overall_now": overall_now, "overall_with_best": overall_now,
         "known": known, "candidates": [], "banked": [], "promoted": [],
         "champion_base": base_card(ws, &ob.task, ob.champion_base.as_ref()),
-        "build_kernel": kref, "build_seconds": ob.build_seconds,
+        "build_kernel": kref, "build_seconds": ob.build_seconds, "build": build_use(ob),
         "worker_notes": store::tail(&meta.notes, 2000), "debug_rounds": meta.debug_rounds,
         "rule": "a build whose every candidate is already banked (the same bytes) is recorded as no change; nothing is verified",
     });
@@ -1602,6 +1612,20 @@ fn finish_no_change(ws: &Ws, comp: &Comp, meta: &ExpMeta) -> Result<(LedgerRow, 
     row.pred_hash = ob.known.first().map(|c| c.sha256.clone());
     let trow = LedgerTaskRow { exp: exp.into(), ts: now(), task: ob.task.clone(), log_ratios: Default::default(), log_gain: Some(0.0), promoted: false, candidates: known };
     Ok((row, trow))
+}
+
+/// How much of build()'s budget the build used (the share), whether it searched (`SEARCH`,
+/// hk.anytime stats per candidate), for the result card. Null for builds that reported nothing.
+pub fn build_use(ob: &ObjMeta) -> Value {
+    if ob.build_share.is_none() && ob.search.is_none() && ob.anytime.is_none() {
+        return Value::Null;
+    }
+    let search = match (ob.search, &ob.anytime) {
+        (Some(false), _) => "off (SEARCH = False)",
+        (_, Some(_)) => "hk.anytime",
+        _ => "none",
+    };
+    json!({"budget_share": ob.build_share, "search": search, "anytime": ob.anytime})
 }
 
 /// `champion_base` for a card: built on <sha12>, and the champion now if it moved since.
@@ -1709,7 +1733,7 @@ fn finish(ws: &Ws, comp: &Comp, meta: &ExpMeta, docs: &[VerifyDoc]) -> Result<(L
         "candidates": applied.decisions, "banked": applied.banked, "promoted": applied.promoted.iter().map(|p| json!({"task": p.0, "sha": p.1, "acceptance": p.2})).collect::<Vec<_>>(),
         "champion_base": base_card(ws, &task, ob.champion_base.as_ref()),
         "known": ob.known.iter().map(|c| json!({"id": format!("{}:{}", c.cand, c.task), "sha256": c.sha256, "level": "known"})).collect::<Vec<_>>(),
-        "build_kernel": kref, "build_seconds": ob.build_seconds, "verify_seconds": ob.verify_seconds,
+        "build_kernel": kref, "build_seconds": ob.build_seconds, "build": build_use(ob), "verify_seconds": ob.verify_seconds,
         "data_sha": docs.iter().find_map(|d| d.data_sha.clone()),
         "worker_notes": store::tail(&meta.notes, 2000), "debug_rounds": meta.debug_rounds,
         "rule": "promotion: every hidden audit salt passes at full shots, worst-salt cost beats the champion by > min_rel_gain and by more than the salt spread",
@@ -2564,7 +2588,7 @@ esac
         py_zip(&new_zip, "a.txt", "41");
         let nb = std::fs::read(&new_zip).unwrap();
         let cand = |c: &str, sha: &str, z: &[u8]| json!({"cand": c, "task": "a", "sha256": sha, "zip": format!("a-{c}.zip"), "zip_sha256": store::sha256_hex(z), "zip_bytes": z.len(), "files": ["a.txt"], "bytes": 2});
-        let res = |exp: &str, used: Value| json!({"exp": exp, "mode": "build", "ok": true, "error": null, "holdout_score": null, "pred_hash": "p", "n_holdout": null, "n_test": null, "runtime_s": 3.0, "kit_sha": "k", "champion_used": used});
+        let res = |exp: &str, used: Value| json!({"exp": exp, "mode": "build", "ok": true, "error": null, "holdout_score": null, "pred_hash": "p", "n_holdout": null, "n_test": null, "runtime_s": 3.0, "kit_sha": "k", "champion_used": used, "build_s": 1.5, "build_budget_s": 3000.0, "build_share": 0.0005, "search": false});
         // e0001: c0 = the champion, c1 = another banked artifact.
         let man1 = d.path().join("man1.json");
         std::fs::write(&man1, json!({"exp": "e0001", "kind": "build", "candidates": [cand("c0", &a1.sha256, &zb), cand("c1", &a0.sha256, &zb)]}).to_string()).unwrap();
@@ -2591,6 +2615,7 @@ esac
         assert_eq!(card["no_change"], json!(true));
         assert_eq!(card["known"].as_array().unwrap().len(), 2);
         assert_eq!(card["champion_base"]["ok"], json!(false));
+        assert_eq!((card["build"]["budget_share"].as_f64(), card["build"]["search"].as_str()), (Some(0.0005), Some("off (SEARCH = False)")), "{card}");
         assert!(!d.path().join("fx/pushes").exists(), "no verify kernel");
         assert!(crate::events::read_all::<Event>(&ws).iter().any(|e| e.kind == "build_no_change"));
         let log: Vec<Value> = store::read_jsonl(&obj::champion_access_log(&ws)).unwrap();

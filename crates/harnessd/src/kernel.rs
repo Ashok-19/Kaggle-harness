@@ -108,6 +108,19 @@ pub struct HkResult {
     /// resolved for `build()` (docs/champion-access.md).
     #[serde(default)]
     pub champion_used: Option<Value>,
+    /// exact_objective build kernels: build()'s own seconds, its budget and the share used.
+    #[serde(default)]
+    pub build_s: Option<f64>,
+    #[serde(default)]
+    pub build_budget_s: Option<f64>,
+    #[serde(default)]
+    pub build_share: Option<f64>,
+    /// The solution's `SEARCH` flag (False: a pure construction), if it set one.
+    #[serde(default)]
+    pub search: Option<bool>,
+    /// `hk.anytime` stats per candidate (child-reported, informational).
+    #[serde(default)]
+    pub anytime: Option<Value>,
 }
 
 /// The split as stored in `split/split.json` (ids as strings).
@@ -1558,6 +1571,129 @@ def build(out_dir, tasks=None):
         let (r, log) = run_obj(t, &assemble_build(&c, "e0003", "a", sol2, Some(&bad)).unwrap());
         assert!(r.ok, "{log}");
         assert_eq!(r.champion_used.unwrap()["ok"], json!(false));
+    }
+
+    /// Anytime builds (exact objective): a tiny search seeded from the attached champion runs
+    /// through the kit in the build cell; the best candidate is staged with its proxy cost, the
+    /// card fields (budget share, SEARCH, anytime stats) come back in HK_RESULT; a failing step
+    /// keeps the best so far; a step that never ends stops on its budget; a plain build() is
+    /// unchanged.
+    #[test]
+    fn build_kernel_runs_an_anytime_search_seeded_from_the_champion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let (input, work) = (t.join("input"), t.join("work"));
+        put(&input.join("comp-q/sample_submission/a.txt"), "100");
+        std::fs::create_dir_all(&work).unwrap();
+        let out = input.join("hk-gq-e0001-build/hk_artifacts");
+        std::fs::create_dir_all(&out).unwrap();
+        let files = [("a.txt", "40")];
+        let sha = files_sha(&files);
+        write_zip(&out.join("a-c0.zip"), &files);
+        let zsha = crate::store::sha256_hex(&std::fs::read(out.join("a-c0.zip")).unwrap());
+        std::fs::write(out.join("manifest.json"), json!({"exp": "e0001", "kind": "build", "candidates": [{"cand": "c0", "task": "a", "sha256": sha, "zip": "a-c0.zip", "zip_sha256": zsha}]}).to_string()).unwrap();
+        let c = q_comp();
+        let a = attach("a", &sha, "u/hk-gq-e0001-build", "hk_artifacts/a-c0.zip", false);
+        let sol = r#"
+import hk, os
+SEARCH = True
+def cost(files):
+    return float(files["a.txt"])
+def build(out_dir, tasks=None):
+    seed = hk.seed_artifact("a")
+    assert seed == {"a.txt": b"40"}, seed
+    assert hk.OUT_DIR == out_dir
+    def step(n):
+        v = 39 - n
+        return (None if v <= 35 else n + 1), {"a.txt": str(v)}
+    best = hk.anytime(step, 0, cost=cost, best=(cost(seed), seed))
+    assert best[0] == 35.0 and best[1] == {"a.txt": b"35"}, best
+"#;
+        let (r, log) = run_obj(t, &assemble_build(&c, "e0002", "a", sol, Some(&a)).unwrap());
+        assert!(r.ok, "{log}");
+        let man: Value = serde_json::from_slice(&std::fs::read(work.join("hk_artifacts/manifest.json")).unwrap()).unwrap();
+        let cands = man["candidates"].as_array().unwrap();
+        assert_eq!(cands.len(), 1, "only the best is staged: {man}");
+        assert_eq!((cands[0]["cand"].as_str(), cands[0]["sha256"].as_str()), (Some("c0"), Some(files_sha(&[("a.txt", "35")]).as_str())));
+        assert_eq!(cands[0]["proxy_cost"], json!(35.0));
+        let st = &r.anytime.clone().unwrap()["c0"];
+        assert_eq!((st["steps"].as_u64(), st["improvements"].as_u64(), st["stopped"].as_str(), st["seeded"].as_bool()), (Some(5), Some(5), Some("done"), Some(true)), "{st}");
+        assert_eq!((st["first_cost"].as_f64(), st["best_cost"].as_f64()), (Some(40.0), Some(35.0)));
+        assert_eq!(r.search, Some(true));
+        let share = r.build_share.unwrap();
+        assert!(share > 0.0 && share < 0.1 && r.build_budget_s.unwrap() > 3000.0, "{share}");
+        assert!(log.contains("HK_REPORT {\"anytime\""), "{log}");
+
+        // A failing step keeps the best so far; an endless step stops on budget_s.
+        let sol2 = r#"
+import hk, time
+SEARCH = True
+def build(out_dir, tasks=None):
+    def boom(n):
+        if n == 2:
+            raise ValueError("step broke")
+        return n + 1, (30.0 - n, {"a.txt": str(30 - n)})
+    best = hk.anytime(boom, 0)
+    assert best[0] == 29.0, best
+    def forever(n):
+        time.sleep(0.05)
+        return n + 1, (100.0 + n, {"a.txt": "x%d" % n})
+    best = hk.anytime(forever, 0, budget_s=0.6, cand="c1")
+    assert best[0] == 100.0
+"#;
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let (r, log) = run_obj(t, &assemble_build(&c, "e0003", "a", sol2, None).unwrap());
+        assert!(r.ok, "{log}");
+        assert!(log.contains("step broke"), "{log}");
+        let any = r.anytime.unwrap();
+        assert_eq!(any["c0"]["stopped"].as_str(), Some("error"));
+        assert_eq!(any["c1"]["stopped"].as_str(), Some("budget"));
+        assert!(any["c1"]["used_s"].as_f64().unwrap() < 5.0 && any["c1"]["steps"].as_u64().unwrap() >= 3, "{any}");
+        let man: Value = serde_json::from_slice(&std::fs::read(work.join("hk_artifacts/manifest.json")).unwrap()).unwrap();
+        let shas: Vec<&str> = man["candidates"].as_array().unwrap().iter().map(|c| c["sha256"].as_str().unwrap()).collect();
+        assert!(shas.contains(&files_sha(&[("a.txt", "29")]).as_str()) && shas.contains(&files_sha(&[("a.txt", "x0")]).as_str()), "{man}");
+
+        // A plain build() without SEARCH or anytime: unchanged, with its budget share.
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let (r, log) = run_obj(t, &assemble_build(&c, "e0004", "a", "import os\ndef build(out_dir):\n    open(os.path.join(out_dir, 'a.txt'), 'w').write('33')\n", None).unwrap());
+        assert!(r.ok, "{log}");
+        assert_eq!((r.search, r.anytime.is_none(), r.build_share.is_some()), (None, true, true));
+    }
+
+    /// Local checks are light: in local mode hk.anytime stops after LOCAL_ANYTIME_S, whatever the
+    /// build budget, and seed_artifact is None without champion bytes.
+    #[test]
+    fn local_anytime_search_is_capped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        std::fs::write(t.join("hk.py"), KIT_SRC).unwrap();
+        std::fs::write(t.join("hk_config.json"), json!({"mode": "local", "direction": "max", "seed": 1, "time_budget_s": 39600, "scorer": "exact_objective", "tasks": ["a"], "target_tasks": ["a"]}).to_string()).unwrap();
+        let script = r#"
+import sys, os, json, tempfile, time
+sys.path.insert(0, sys.argv[1])
+import hk
+hk.LOCAL_ANYTIME_S = 0.4
+assert hk.seed_artifact("a") is None
+out = tempfile.mkdtemp()
+hk.OUT_DIR = out
+def step(n):
+    time.sleep(0.02)
+    return n + 1, (1000.0 - n, {"a.txt": str(n)})
+t0 = time.time()
+best = hk.anytime(step, 0)
+assert time.time() - t0 < 3.0
+assert open(os.path.join(out, "c0", "a.txt")).read() == str(int(1000 - best[0]))
+assert json.load(open(os.path.join(out, "proxy_costs.json")))["c0"] == {"a": best[0]}
+st = json.load(open(os.path.join(out, ".hk_anytime.json")))["c0"]
+assert st["stopped"] == "budget" and st["budget_s"] == 0.4, st
+assert not [n for n in os.listdir(out) if n.startswith(".hk_tmp") or n.startswith(".hk_old")]
+print("LOCAL_ANYTIME_OK", st["steps"])
+"#;
+        let out = Command::new("python3").arg("-c").arg(script).arg(t).output().unwrap();
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(log.contains("LOCAL_ANYTIME_OK"), "{log}");
     }
 
     /// `@extract`: the champion is found by its bank sha in a public output (loose at depth,
