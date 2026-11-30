@@ -808,8 +808,15 @@ pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
             ..Default::default()
         });
     }
+    // Token accounting (charge.rs): the account-wide reading before the run, and whether the
+    // run had the process to itself (only such runs teach the model weights).
+    let before = crate::usage::load_reading().map(|r| r.rate);
+    let ticket = crate::charge::Ticket::begin();
     let r = run_worker_inner(spec).await;
+    let solo = ticket.solo();
+    drop(ticket);
     if let Ok(o) = &r {
+        crate::charge::record_run(spec, o, before.as_ref(), solo);
         // Every reading feeds the account-wide governor (lanes, kickoff, research included).
         if let Some(rl) = &o.rate_limit {
             if let Err(e) = crate::usage::save_reading(rl, &spec.role) {

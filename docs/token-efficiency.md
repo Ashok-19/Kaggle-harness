@@ -87,6 +87,9 @@ This design comes from an Opus review (2026-11-28) that measured our real worker
 - **Telemetry and regression check.**
   - `hk tokens` reports per role and competition: cost per scored experiment and per promotion, cache-read share, wasted calls, peak context, restarts.
   - A weekly 3-experiment Titanic canary fails if cost per experiment rises more than 20% or the cache share falls more than 5 points.
+- **Spend ledger** (`charge.rs`, research item 10). `engine::run_worker` charges every Claude run (experimenter, strategist, auditor, researcher, digester, kickoff) to the competition owning its run dir, in `<ws>/tokens.jsonl` (append-only) plus `<ws>/tokens_rollup.json`, both under one file lock.
+  - Weighted tokens: input-equivalent mass (uncached + 2 × cache write + 0.1 × cache read + 5 × output) × a model weight (Sonnet = 1). Weights are learned from five-hour utilisation deltas of solo runs (ratio of sums over the last 400 samples in `<hk_home>/token_weight_samples.jsonl`, at least 5 runs and 3 points per class); otherwise the default table: Opus 2, Sonnet 1, Haiku 0.05, Fable 4.
+  - `hk tokens <slug>` adds score gain per dollar and per million weighted tokens by role, idea family and model class; `hk tokens --all` gives one line per competition. Runs older than the ledger are backfilled from transcripts.
 
 ### P2
 

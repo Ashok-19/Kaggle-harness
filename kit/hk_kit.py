@@ -102,6 +102,183 @@ def champion_info(task):
     return out
 
 
+# ---------------------------------------------------------------- anytime builds (exact objective)
+
+OUT_DIR = None  # build()'s out_dir; the build runner and run_local set it before build() runs
+SEARCH_MARGIN_S = 60.0  # always left of hk.time_left() for staging the artifacts
+LOCAL_ANYTIME_S = 30.0  # local checks are light: a local anytime search stops after this
+
+
+def seed_artifact(task):
+    """The current task champion's files as {relative path: bytes}, ready to improve on; None
+    when this run has no champion bytes for the task (hk.champion_info(task)["why"] says why).
+    Locally and in build kernels, exactly the bytes behind hk.champion_path(task)."""
+    c = _champion_entry(task)
+    if not c or not c.get("dir"):
+        return None
+    return _as_files(champion_path(task))
+
+
+def _as_files(c):
+    """{rel: bytes} of a candidate given as a dict (bytes or str values) or a directory."""
+    if isinstance(c, dict):
+        return {str(k): (v.encode() if isinstance(v, str) else bytes(v)) for k, v in c.items()}
+    if isinstance(c, (str, _os.PathLike)) and _os.path.isdir(c):
+        out = {}
+        for d, dirs, files in _os.walk(c):
+            dirs.sort()
+            for n in sorted(files):
+                p = _os.path.join(d, n)
+                if not _os.path.islink(p) and _os.path.isfile(p):
+                    with open(p, "rb") as f:
+                        out[_os.path.relpath(p, c)] = f.read()
+        return out
+    raise TypeError("an anytime candidate is a {path: bytes} dict or a directory, got %r" % type(c).__name__)
+
+
+def _safe_rel(r):
+    r = str(r).replace("\\", "/")
+    if r.startswith("/") or ".." in r.split("/") or not r.strip("/"):
+        raise ValueError("unsafe candidate path %r" % r)
+    return r
+
+
+ANYTIME_STATS = None  # where hk.anytime writes its stats (the build runner sets it)
+
+
+def _write_stats(out_dir, stats):
+    """{cand: stats}: one entry per anytime search of this build."""
+    p = ANYTIME_STATS or _os.path.join(out_dir, ".hk_anytime.json")
+    try:
+        with open(p) as f:
+            allst = _json.load(f)
+        if not isinstance(allst, dict):
+            allst = {}
+    except (OSError, ValueError):
+        allst = {}
+    allst[stats["cand"]] = stats
+    with open(p + ".part", "w") as f:
+        _json.dump(allst, f, default=str)
+    _os.replace(p + ".part", p)
+
+
+def _checkpoint(out_dir, cand, files, cost, task, stats):
+    """Write the best candidate to out_dir/<cand> atomically, with its proxy cost and the stats."""
+    import shutil
+    tmp = _os.path.join(out_dir, ".hk_tmp_" + cand)
+    shutil.rmtree(tmp, ignore_errors=True)
+    _os.makedirs(tmp)
+    for r, b in files.items():
+        p = _os.path.join(tmp, _safe_rel(r))
+        _os.makedirs(_os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b)
+    dst = _os.path.join(out_dir, cand)
+    old = _os.path.join(out_dir, ".hk_old_" + cand)
+    shutil.rmtree(old, ignore_errors=True)
+    if _os.path.isdir(dst):
+        _os.replace(dst, old)
+    _os.replace(tmp, dst)
+    shutil.rmtree(old, ignore_errors=True)
+    pc = _os.path.join(out_dir, "proxy_costs.json")
+    try:
+        with open(pc) as f:
+            costs = _json.load(f)
+        if not isinstance(costs, dict):
+            costs = {}
+    except (OSError, ValueError):
+        costs = {}
+    costs[cand] = {task: float(cost)} if task else float(cost)
+    with open(pc + ".part", "w") as f:
+        _json.dump(costs, f)
+    _os.replace(pc + ".part", pc)
+    _write_stats(out_dir, stats)
+
+
+def anytime(step_fn, state, budget_s=None, cost=None, best=None, task=None, out_dir=None, cand="c0", checkpoint_every_s=30.0):
+    """Anytime search inside build(): improve a candidate until the budget runs out, never lose the best.
+
+        best = hk.anytime(step, state)             # step(state) -> (state, (cost, files) | None)
+        best = hk.anytime(step, state, cost=f)     # step(state) -> (state, files | None); f(files) -> cost
+
+    Lower cost is better (the task's local cost function: yours, e.g. a gate count or a proxy of
+    the metric). files = {relative path: bytes} in the submission layout (hk.seed_artifact(task) is
+    one: start from the champion), or a directory. `best` = an initial (cost, files), e.g. the
+    champion with its local cost. step_fn returning state None ends the search after that step.
+
+    The best candidate is checkpointed to out_dir/<cand> (default hk.OUT_DIR/c0) with its cost in
+    proxy_costs.json: at once for the first one, then at most every `checkpoint_every_s`, and at
+    the end. It stops before hk.time_left() runs out (keeping SEARCH_MARGIN_S plus 1.5x the slowest
+    step), after budget_s, or after LOCAL_ANYTIME_S in local checks. An exception in step_fn ends
+    the search with the best so far (re-raised when there is none). Returns (cost, files) of the
+    best candidate, or None."""
+    out_dir = out_dir or OUT_DIR
+    if not out_dir:
+        raise RuntimeError("hk.anytime needs out_dir (build()'s out_dir) when hk.OUT_DIR is not set")
+    task = task or (TARGET_TASKS[0] if len(TARGET_TASKS) == 1 else None)
+    t0 = _time.time()
+    limit = time_left() - SEARCH_MARGIN_S
+    if budget_s is not None:
+        limit = min(limit, float(budget_s))
+    if MODE == "local":
+        limit = min(limit, LOCAL_ANYTIME_S)
+    limit = max(0.0, limit)
+    deadline = t0 + limit
+    stats = {"task": task, "cand": cand, "budget_s": round(limit, 1), "steps": 0, "improvements": 0,
+             "first_cost": None, "best_cost": None, "seeded": best is not None, "stopped": None,
+             "error": None, "used_s": 0.0, "best_at_s": None}
+    cur, last_ck, dirty, slowest = None, None, False, 0.0
+    if best is not None:
+        cur = (float(best[0]), _as_files(best[1]))
+        stats["first_cost"] = stats["best_cost"] = cur[0]
+        _checkpoint(out_dir, cand, cur[1], cur[0], task, stats)
+        last_ck = _time.time()
+    while True:
+        if _time.time() + 1.5 * slowest > deadline:
+            stats["stopped"] = "budget"
+            break
+        s0 = _time.time()
+        try:
+            state, c = step_fn(state)
+        except Exception:
+            if cur is None:
+                raise
+            import traceback
+            stats["stopped"] = "error"
+            stats["error"] = traceback.format_exc()[-800:]
+            print("hk.anytime: a step failed; keeping the best so far:\n" + stats["error"], flush=True)
+            break
+        slowest = max(slowest, _time.time() - s0)
+        stats["steps"] += 1
+        if c is not None:
+            if cost is not None:
+                cv, cf = float(cost(c)), _as_files(c)
+            else:
+                cv, cf = float(c[0]), _as_files(c[1])
+            if stats["first_cost"] is None:
+                stats["first_cost"] = cv
+            if cv == cv and (cur is None or cv < cur[0]):
+                cur = (cv, cf)
+                stats["improvements"] += 1
+                stats["best_cost"] = cv
+                stats["best_at_s"] = round(_time.time() - t0, 1)
+                dirty = True
+        if dirty and (last_ck is None or _time.time() - last_ck >= checkpoint_every_s):
+            stats["used_s"] = round(_time.time() - t0, 1)
+            _checkpoint(out_dir, cand, cur[1], cur[0], task, stats)
+            last_ck, dirty = _time.time(), False
+        if state is None:
+            stats["stopped"] = "done"
+            break
+    stats["used_s"] = round(_time.time() - t0, 1)
+    if cur is not None:
+        _checkpoint(out_dir, cand, cur[1], cur[0], task, stats)
+    else:
+        _write_stats(out_dir, stats)
+    report(anytime={k: stats[k] for k in ("steps", "improvements", "first_cost", "best_cost", "used_s", "stopped")})
+    return cur
+
+
 def folds(df):
     """Fold index per row of `df` (numpy int array), looked up by id; -1 if the id has no fold
     (-2: a gap row the time split dropped). For random and stratified schemes; under a time or

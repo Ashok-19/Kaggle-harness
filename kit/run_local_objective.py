@@ -83,6 +83,7 @@ def main():
     if not callable(build):
         fail("solution has no build(out_dir, tasks=None)")
     out = tempfile.mkdtemp(prefix="hk_local_build_")
+    hk.OUT_DIR = out  # hk.anytime's default out_dir (its local search stops after hk.LOCAL_ANYTIME_S)
     t0 = time.time()
     ps = list(inspect.signature(build).parameters.values())
     if any(p.name == "tasks" for p in ps) or len(ps) >= 2:

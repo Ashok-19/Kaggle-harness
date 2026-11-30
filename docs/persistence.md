@@ -61,3 +61,13 @@ Research on automated-research loops points the same way: autoresearch, pi-autor
 - The analysis returns only the end of the log.
 - The family table and the library index are a few lines each.
 - `refuted` and `blocked` cost no build kernel.
+
+## Anytime builds (research item 2)
+
+45 of 47 builds finished in under 5 minutes of a 39,600 s budget. Builds now start from the champion and keep improving it while time is left.
+
+- **`hk.seed_artifact(task)`** returns the champion's files as `{path: bytes}` when `champion_access` attached them (locally and in the build kernel), else None.
+- **`hk.anytime(step, state, budget_s=None, cost=None, best=None)`** calls `step(state) -> (state, candidate | None)` until `hk.time_left()` minus a 60 s margin and 1.5 × the slowest step, keeps the lowest-cost candidate under the worker's own cost function, checkpoints it to `out_dir/c0` with its cost in `proxy_costs.json` (at once, then at most every 30 s, and at the end), and returns it. A failing step ends the search with the best so far. Locally it stops after 30 s.
+- **Backwards compatible:** a plain `build()` runs unchanged. A pure construction sets `SEARCH = False`.
+- **Result card:** `build.budget_share` (build()'s seconds over its budget), `build.search` (`hk.anytime`, `off (SEARCH = False)` or `none`) and the search stats per candidate, as the build child reported them.
+- The brief tells workers to use the budget where the task allows search.
