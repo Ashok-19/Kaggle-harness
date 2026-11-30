@@ -382,6 +382,7 @@ pub fn reader_brief(ws: &Ws, comp: &Comp) -> String {
          - resource: reusable assets (the user's private Kaggle datasets or kernels, by ref), with what they hold.\n\
          Every record: claim (prose, no code, no emails), evidence (the file path relative to the source root), quote (10-200 characters copied verbatim from that file; every number in the claim must be in it), family where it applies, numbers where there are any.\n\
          Do NOT record leaderboard maps, ablation submissions or anything that decomposes the hidden leaderboard, and note that validation numbers from the old work may be leaky.\n\
+         Work in small steps: read big files in parts (Read with offset and limit, about 300 lines at a time, or Grep for what you need), and call prior_record after every file or two, so nothing is lost if you stop early.\n\
          Start from state and decision logs (STATE, DECISIONS, insights, results reports, README), then skim code only to understand what an approach was. The new work will not resume from here: write what helps a fresh start, not a to-do list for continuing.",
         comp.competition, meta.source, meta.files
     )

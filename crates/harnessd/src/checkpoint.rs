@@ -29,11 +29,16 @@ pub const RESEARCHER_CEILING: u64 = 60_000;
 pub const RESUME_MAX_AGE: Duration = Duration::from_secs(50 * 60);
 pub const RESUME_MAX_CONTEXT: u64 = 40_000;
 
+pub const READER_CEILING: u64 = 150_000;
+
 pub fn ceiling(role: &str) -> u64 {
     match role {
         "strategist" | "strategist_fresh" => STRATEGIST_CEILING,
         "auditor" => AUDITOR_CEILING,
         "researcher" => RESEARCHER_CEILING,
+        // One-off readers of a lot of text (prior work, an adapter's data probes): no
+        // checkpoint restart, and they save their results as they go.
+        "prior_reader" | "adapter_author" => READER_CEILING,
         _ => EXPERIMENTER_CEILING,
     }
 }
