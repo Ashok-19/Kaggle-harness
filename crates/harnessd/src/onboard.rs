@@ -146,7 +146,9 @@ pub fn parse_comp_ref(s: &str) -> Result<String> {
     } else {
         t.to_string()
     };
-    let slug = slug.split(['?', '#']).next().unwrap_or("").to_lowercase();
+    // Kept as written: competition refs can carry capitals (enveda-CASMI26-...). The listing
+    // match is case-insensitive and onboarding adopts Kaggle's spelling.
+    let slug = slug.split(['?', '#']).next().unwrap_or("").to_string();
     if slug.is_empty() || slug.len() > 100 || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         bail!("cannot read a competition slug from {s:?}");
     }
@@ -192,7 +194,12 @@ async fn kaggle_ro(args: &[&str]) -> Result<String> {
 
 /// The `competitions list -s` row whose ref is exactly this competition.
 pub fn pick_listing(rows: &[Value], comp: &str) -> Option<Value> {
-    rows.iter().find(|r| r.get("ref").and_then(|x| x.as_str()).map(|x| x.trim_end_matches('/').rsplit('/').next() == Some(comp)).unwrap_or(false)).cloned()
+    rows.iter().find(|r| r.get("ref").and_then(|x| x.as_str()).and_then(|x| x.trim_end_matches('/').rsplit('/').next()).map(|x| x.eq_ignore_ascii_case(comp)).unwrap_or(false)).cloned()
+}
+
+/// Kaggle's own spelling of the competition ref from a listing row.
+fn listing_ref(row: &Value) -> Option<String> {
+    row.get("ref").and_then(|x| x.as_str()).and_then(|x| x.trim_end_matches('/').rsplit('/').next()).map(String::from)
 }
 
 /// All pages with content in ONE call. CLI quirk: only the trailing positional is honoured, so
@@ -730,6 +737,9 @@ pub async fn run(ws: &Ws, comp: &str, progress: &(dyn Fn(&str, &str) + Send + Sy
         let out = kaggle_ro(&["competitions", "list", "-s", comp, "--format", "json"]).await?;
         let rows = kjobs::parse_json_output(&out)?.and_then(|v| v.as_array().cloned()).unwrap_or_default();
         let row = pick_listing(&rows, comp).with_context(|| format!("competition '{comp}' not found by `kaggle competitions list -s {comp}`"))?;
+        if let Some(r) = listing_ref(&row) {
+            f.competition = r;
+        }
         let entered = row.get("userHasEntered").and_then(|x| x.as_bool()).unwrap_or(false);
         f.set("entered", Field::new(json!(entered), Tag::Fact, format!("kaggle competitions list: userHasEntered={entered}")));
         for (k, j) in [("deadline", "deadline"), ("category", "category"), ("reward", "reward"), ("teams", "teamCount")] {
@@ -749,6 +759,9 @@ pub async fn run(ws: &Ws, comp: &str, progress: &(dyn Fn(&str, &str) + Send + Sy
             return Ok(Outcome::NeedsEntry(f));
         }
     }
+    // Every later call uses Kaggle's spelling (refs are case-sensitive for the API).
+    let canonical = f.competition.clone();
+    let comp: &str = if canonical.eq_ignore_ascii_case(comp) { &canonical } else { comp };
     let kg = Kaggle::reader();
     // 2. Files, sizes, modality.
     if !f.is_done("files") {
@@ -881,7 +894,22 @@ pub async fn run(ws: &Ws, comp: &str, progress: &(dyn Fn(&str, &str) + Send + Sy
     }
     // 6. Scorer, feasibility, public-code and CV defaults (always recomputed: cheap).
     let has_targets = f.probe.as_ref().and_then(|p| p.get("targets")).and_then(|t| t.as_object()).map(|o| !o.is_empty());
-    let (scorer, why, unsupported) = scorer_for(comp, &f.s("category"), has_targets);
+    let (mut scorer, mut why, unsupported) = scorer_for(comp, &f.s("category"), has_targets);
+    // Competitions the built-in tabular path can't score (no train/test tables, or a metric the
+    // registry doesn't implement) go to an adapter (adapter.rs): competition-specific code,
+    // drafted, self-tested and approved after the kickoff.
+    if scorer == ScorerType::Holdout {
+        let files_missing = f.get("train_file").map(|x| x.tag == Tag::Ask || x.value.is_null()).unwrap_or(true) || f.get("test_file").map(|x| x.tag == Tag::Ask || x.value.is_null()).unwrap_or(true);
+        let metric_unknown = crate::metrics::by_name(&f.s("metric")).map(|m| !m.supported).unwrap_or(true);
+        let not_tabular = !matches!(f.s("modality").as_str(), "tabular" | "");
+        if files_missing || metric_unknown || not_tabular {
+            scorer = ScorerType::Adapter;
+            why = format!(
+                "the built-in tabular path can't score it ({}): an adapter (competition-specific code, self-tested, your approval) defines units, metric and submission",
+                [(files_missing, "no train/test tables"), (metric_unknown, "metric not in the built-in registry"), (not_tabular, "not tabular data")].iter().filter(|(b, _)| *b).map(|(_, w)| *w).collect::<Vec<_>>().join(", ")
+            );
+        }
+    }
     f.set("scorer", Field::new(json!(scorer), Tag::Inferred, why));
     f.unsupported = unsupported;
     let policy = if scorer == ScorerType::ExactObjective { "ensemble_allowed" } else { "ideas_only" };

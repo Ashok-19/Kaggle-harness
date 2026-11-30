@@ -225,6 +225,11 @@ pub fn approve(ws: &Ws, g: &crate::model::Gate) -> Result<()> {
         bail!("adapter.py changed after the gate opened; run the self-test and open a new gate");
     }
     let mut c = crate::ops::load_comp(ws)?;
+    // The adapter defines the metric and its direction.
+    if let Some(n) = py_const(&src, "NAME") {
+        c.metric = n;
+    }
+    c.direction = if py_const(&src, "DIRECTION").as_deref() == Some("min") { crate::model::Direction::Min } else { crate::model::Direction::Max };
     c.adapter = Some(AdapterCfg {
         sha,
         approved_at: Some(Utc::now()),

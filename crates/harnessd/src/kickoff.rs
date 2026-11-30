@@ -831,7 +831,8 @@ pub fn check_plan(p: &Plan, phase: &str, metric: &str, today: NaiveDate) -> Vec<
     let kc = p.kill_criterion.to_lowercase();
     let date_re = regex::Regex::new(r"\d{4}-\d{2}-\d{2}").unwrap();
     let names: Vec<String> = std::iter::once(metric.to_lowercase()).chain(crate::metrics::by_name(metric).map(|m| m.aliases.iter().map(|a| a.to_string()).collect::<Vec<_>>()).unwrap_or_default()).collect();
-    if metric.is_empty() || !names.iter().any(|n| !n.is_empty() && kc.contains(n.as_str())) {
+    // An adapter competition's metric is named by its adapter later: no name to require yet.
+    if !metric.is_empty() && !names.iter().any(|n| !n.is_empty() && kc.contains(n.as_str())) {
         e.push(format!("the kill criterion must name the metric ({metric})"));
     }
     let without_dates = date_re.replace_all(&kc, " ");
@@ -1113,7 +1114,9 @@ pub fn blockers(d: &Draft, facts: &Facts) -> Vec<String> {
     if let Some(u) = &facts.unsupported {
         b.push(u.clone());
     }
-    let holdout = field_str(&d.contract, "scorer") != "exact_objective";
+    // Exact-objective and adapter competitions define metric, units and labels in their own
+    // pinned code; only holdout (tabular) competitions need these fields here.
+    let holdout = !matches!(field_str(&d.contract, "scorer").as_str(), "exact_objective" | "adapter");
     let req: &[&str] = if holdout { &["metric", "direction", "task", "id_col", "target_cols"] } else { &[] };
     for k in req {
         match d.contract.get(*k) {
@@ -2204,10 +2207,18 @@ pub struct Script {
     pub max_rounds: Option<u32>,
 }
 
+/// One line from the terminal. With no terminal input (stdin closed: a background run or a
+/// pipe), the kickoff stops here instead of re-prompting forever (30 Nov 2026: a background
+/// `hk new` wrote a 20 GB log). Its state is saved; it continues in the app or with `hk new`.
 fn read_line() -> String {
     let mut s = String::new();
-    let _ = std::io::stdin().read_line(&mut s);
-    s.trim_end_matches(['\n', '\r']).to_string()
+    match std::io::stdin().read_line(&mut s) {
+        Ok(0) | Err(_) => {
+            println!("\nno terminal input: the kickoff is saved and waits; answer it in the app, or run `hk new` again in a terminal");
+            std::process::exit(3);
+        }
+        Ok(_) => s.trim_end_matches(['\n', '\r']).to_string(),
+    }
 }
 
 fn print_questions(st: &KState) {
