@@ -64,6 +64,8 @@ pub enum Key {
     Tree(String),
     /// `stages.funnel`: where a competition's experiments stop.
     Funnel(String),
+    /// `compute.occupancy`: who holds each slot now (polled with `since_rev`).
+    Occupancy,
     /// A write: on success toast `label` and refetch `then`.
     Wrote(String, Option<Box<Key>>),
 }
@@ -125,6 +127,7 @@ pub enum Got {
     Glance(Arc<p::OverviewGlance>),
     Tree(Arc<p::ExpTree>),
     Funnel(Arc<p::Funnel>),
+    Occupancy(p::Occupancy),
 }
 
 /// `comp.notes.get` (the proto has no type for it): the notes and the meta revision.
@@ -252,6 +255,10 @@ pub struct RState {
     pub conc_edit: BTreeMap<&'static str, String>,
     /// The Overview glyph strip item under the pointer: (slug, index).
     pub glance_hover: Option<(String, usize)>,
+    /// Live occupancy, built from `compute.occupancy` answers (crate::occupancy).
+    pub occ: crate::occupancy::History,
+    /// The occupancy lane item under the pointer, in words.
+    pub occ_hover: Option<String>,
     /// The trajectory tree's view per competition (docs/app-visual.md (a)).
     pub tree_ui: BTreeMap<String, TreeUi>,
     /// The notes editors, per slug (filled when `comp.notes.get` lands).
@@ -382,6 +389,8 @@ pub enum RMsg {
     /// Concurrency (Compute screen): a field typed, save.
     ConcEdit(&'static str, String),
     ConcSave,
+    /// The occupancy lane item under the pointer, in words.
+    OccHover(Option<String>),
     /// The pointer over an Overview glyph strip item (or off it).
     GlanceHover(String, Option<usize>),
     /// The trajectory tree: (slug, family, expand: true to open, false to collapse).
@@ -423,6 +432,7 @@ pub fn method_of(k: &Key) -> (&'static str, Value) {
         Key::Glance => (m::OVERVIEW_GLANCE, json!({})),
         Key::Tree(s) => (m::EXP_TREE, json!({"slug": s})),
         Key::Funnel(s) => (m::STAGES_FUNNEL, json!({"slug": s})),
+        Key::Occupancy => (m::COMPUTE_OCCUPANCY, json!({})),
         Key::Wrote(..) => ("", Value::Null),
     }
 }
@@ -460,6 +470,7 @@ pub fn decode(k: &Key, v: Value) -> Result<Got, String> {
         Key::Glance => Got::Glance(Arc::new(de(v)?)),
         Key::Tree(_) => Got::Tree(Arc::new(de(v)?)),
         Key::Funnel(_) => Got::Funnel(Arc::new(de(v)?)),
+        Key::Occupancy => Got::Occupancy(de(v)?),
         Key::Wrote(..) => return Err("not data".into()),
     })
 }
@@ -595,7 +606,11 @@ impl App {
             self.r.refilter(&slug);
             return;
         }
-        let (method, params) = method_of(&k);
+        let (method, mut params) = method_of(&k);
+        // Occupancy: only what changed since the last answer comes back.
+        if k == Key::Occupancy && !self.r.occ.rev.is_empty() {
+            params["since_rev"] = json!(self.r.occ.rev);
+        }
         self.r.loading.insert(k.clone());
         self.call(method, params, method.to_string(), OnOk::Data(k));
     }
@@ -661,6 +676,9 @@ impl App {
                     } else {
                         self.r.events.insert(slug.clone(), pg.events.clone());
                     }
+                }
+                if let Got::Occupancy(o) = &g {
+                    self.r.occ.apply(o, self.now.timestamp() as f64);
                 }
                 self.r.got.insert(k.clone(), g);
                 if k == Key::LimitsStatus {
@@ -761,6 +779,7 @@ impl App {
             self.want_once(Key::LimitsStatus);
             self.want_once(Key::Colab);
             self.want_once(Key::Concurrency);
+            self.want_once(Key::Occupancy);
             if let Some(s) = tokens_slug(self) {
                 self.want_once(Key::Tokens(s));
             }
@@ -1557,7 +1576,11 @@ impl App {
                     OnOk::Toast("Limits test passed".into()),
                 );
             }
-            RMsg::Poll => self.want(Key::LimitsStatus),
+            RMsg::Poll => {
+                self.want(Key::LimitsStatus);
+                self.want(Key::Occupancy);
+            }
+            RMsg::OccHover(h) => self.r.occ_hover = h,
             RMsg::UsageEdit(k, v) => {
                 self.r.usage_edit.insert(k, v);
             }

@@ -23,6 +23,7 @@ pub mod meta;
 pub mod mock;
 pub mod more;
 pub mod notifyset;
+pub mod occupancy;
 pub mod transcript;
 pub mod tree;
 pub mod views;
@@ -365,6 +366,7 @@ impl Api {
             m::ROLES_SET => with!(hk_proto::models::RolesSetParams, config::roles_set),
             m::CONCURRENCY_GET => sync!(Value, config::concurrency_get),
             m::CONCURRENCY_SET => with!(p::ConcurrencySetParams, config::concurrency_set),
+            m::COMPUTE_OCCUPANCY => sync!(p::OccupancyParams, occupancy::compute_occupancy),
             m::COMP_ALLOW => with!(p::AllowParams, config::allow),
             m::COMP_RENAME | m::COMP_PIN | m::COMP_ORDER | m::COMP_ARCHIVE | m::COMP_MUTE | m::COMP_SNOOZE | m::COMP_NOTES_SET | m::COMP_SEEN => {
                 let pp: p::MetaParams = parse(params)?;

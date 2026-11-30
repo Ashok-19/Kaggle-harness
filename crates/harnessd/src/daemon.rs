@@ -189,6 +189,31 @@ pub fn slots_in_use() -> (usize, usize) {
 }
 
 /// Slot files hold "<pid> <start>" (G30); a pid reused after a reboot is not the holder.
+/// The Claude slots held now (read only): (slot index, competition, since), from the slot files
+/// under `home` (`locks/claude-slot-<i>.lock`). Files from before 0.1.22 have no competition.
+pub fn slot_holders_in(home: &std::path::Path) -> Vec<(usize, Option<String>, Option<i64>)> {
+    let dir = home.join("locks");
+    (0..crate::concurrency::CLAUDE.1 as usize)
+        .filter_map(|i| {
+            let s = std::fs::read_to_string(dir.join(format!("claude-slot-{i}.lock"))).ok()?;
+            if s.trim().is_empty() || !slot_holder_alive(&s) {
+                return None;
+            }
+            let mut it = s.split_whitespace().skip(2);
+            Some((i, it.next().map(String::from), it.next().and_then(|t| t.parse().ok())))
+        })
+        .collect()
+}
+
+/// Competitions refused a Claude slot in the last two minutes (this process's book).
+pub fn slot_wanting() -> Vec<String> {
+    let mut b = book();
+    b.prune();
+    let mut v: Vec<String> = b.want.keys().cloned().collect();
+    v.sort();
+    v
+}
+
 fn slot_holder_alive(s: &str) -> bool {
     let mut it = s.split_whitespace();
     let Some(pid) = it.next().and_then(|p| p.parse::<u32>().ok()) else { return false };
@@ -288,7 +313,8 @@ pub async fn acquire_slot(slug: &str) -> Result<Slot> {
             }
             if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
                 use std::io::Write;
-                let _ = write!(f, "{} {}", std::process::id(), paths::my_start());
+                // pid, its start (liveness), then who holds it and since when (live occupancy).
+                let _ = write!(f, "{} {} {} {}", std::process::id(), paths::my_start(), slug, chrono::Utc::now().timestamp());
                 return Ok(Slot(p, permit, slug.to_string()));
             }
         }

@@ -19,7 +19,7 @@ fn blocked(home: &Path) -> Option<String> {
     Some(why.unwrap_or_else(|| raw.trim().to_string()))
 }
 
-fn jobs(home: &Path) -> Vec<p::ColabJob> {
+pub fn jobs(home: &Path) -> Vec<p::ColabJob> {
     let mut v: Vec<colab_job::Job> = colab_job::all_in(home).into_iter().filter(|j| j.phase.active()).collect();
     v.sort_by(|a, b| a.created.cmp(&b.created));
     v.into_iter()

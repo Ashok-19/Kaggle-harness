@@ -518,6 +518,23 @@ async fn contract_settings_have_guard_rails() {
     assert!(m.contains("not an exact-objective"), "{m}");
 }
 
+/// compute.occupancy: four resources; the same revision passed back answers "unchanged" with
+/// nothing else, and a new slot file changes it.
+#[tokio::test]
+async fn occupancy_since_rev() {
+    let t = setup(&["oc"]);
+    let o: p::Occupancy = serde_json::from_value(ok(&t, "compute.occupancy", json!({})).await).unwrap();
+    assert_eq!(o.resources.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>(), ["claude", "kaggle_cpu", "kaggle_gpu", "colab"]);
+    assert!(!o.unchanged);
+    let again: p::Occupancy = serde_json::from_value(ok(&t, "compute.occupancy", json!({"since_rev": o.rev})).await).unwrap();
+    assert!(again.unchanged && again.resources.is_empty(), "an unchanged view is just its revision");
+    std::fs::create_dir_all(t.home.join("locks")).unwrap();
+    std::fs::write(t.home.join("locks").join("claude-slot-2.lock"), format!("{} {} oc 1764500000", std::process::id(), crate::paths::my_start())).unwrap();
+    let changed: p::Occupancy = serde_json::from_value(ok(&t, "compute.occupancy", json!({"since_rev": o.rev})).await).unwrap();
+    assert!(!changed.unchanged);
+    assert_eq!(changed.resources[0].holds[0].slug, "oc");
+}
+
 #[tokio::test]
 async fn concurrency_floors_and_confirmation() {
     let t = setup(&[]);

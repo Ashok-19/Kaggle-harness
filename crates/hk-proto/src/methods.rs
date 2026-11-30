@@ -51,6 +51,7 @@ methods! {
     // Concurrency across competitions (Claude slots, Kaggle sessions); applies at the next start.
     CONCURRENCY_GET = "concurrency.get": Read,
     CONCURRENCY_SET = "concurrency.set": Write,
+    COMPUTE_OCCUPANCY = "compute.occupancy": Read,
     COMP_PAUSE = "comp.pause": Write,
     COMP_RESUME = "comp.resume": Write,
     COMP_SETTINGS_GET = "comp.settings.get": Read,

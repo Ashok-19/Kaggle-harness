@@ -824,6 +824,53 @@ pub struct ConcurrencyView {
     pub rev: String,
 }
 
+/// `compute.occupancy`: who holds each Claude slot, Kaggle session and Colab VM now
+/// (docs/app-visual.md (d), M8). Pass the last `rev` as `since_rev`: when nothing changed the
+/// reply is just `{rev, unchanged: true}`, so polling it every 2 s costs almost nothing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OccupancyParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_rev: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Occupancy {
+    pub rev: String,
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default)]
+    pub resources: Vec<OccResource>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OccResource {
+    /// claude | kaggle_cpu | kaggle_gpu | colab
+    pub kind: String,
+    pub label: String,
+    /// Slots of this kind (the lanes drawn).
+    pub cap: u32,
+    pub holds: Vec<OccHold>,
+    /// Competitions waiting for one now (slugs).
+    #[serde(default)]
+    pub wanting: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OccHold {
+    /// Lane index (0-based).
+    pub slot: u32,
+    /// The competition's slug ("" when unknown: a slot file from an older build).
+    pub slug: String,
+    #[serde(default)]
+    pub exp: Option<String>,
+    /// What runs: the kernel, the machine and phase, the Claude role.
+    #[serde(default)]
+    pub what: String,
+    /// When it was taken (RFC 3339), if known.
+    #[serde(default)]
+    pub since: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConcurrencySetParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]

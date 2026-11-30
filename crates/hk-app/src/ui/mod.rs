@@ -16,6 +16,7 @@ pub mod records;
 pub mod role_picker;
 pub mod stop_view;
 pub mod tree_view;
+pub mod occupancy_view;
 pub mod table;
 
 use crate::app::{App, Msg};

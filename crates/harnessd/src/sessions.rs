@@ -167,6 +167,48 @@ impl Governor {
     }
 
     /// Live session records (stale ones are deleted). Caller holds the dir lock.
+    /// The live records of a session dir, read only (no lock, nothing removed): the app's live
+    /// occupancy view must never change the governor's files.
+    pub fn read_live_in(dir: &Path, t: DateTime<Utc>) -> Vec<Rec> {
+        let mut out = vec![];
+        let Ok(rd) = std::fs::read_dir(dir) else { return out };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !(name.starts_with("r-") || name.starts_with("k-")) || !name.ends_with(".json") {
+                continue;
+            }
+            let Some(r) = std::fs::read_to_string(e.path()).ok().and_then(|s| serde_json::from_str::<Rec>(&s).ok()) else { continue };
+            let alive = match &r.kref {
+                Some(_) => r.expires > t,
+                None => pid_alive(r.pid) && t - r.taken < CDuration::minutes(RESERVATION_MAX),
+            };
+            if alive {
+                out.push(r);
+            }
+        }
+        out.sort_by(|a, b| a.taken.cmp(&b.taken).then(a.id.cmp(&b.id)));
+        out
+    }
+
+    /// Competitions (Kaggle refs) waiting for a session of each kind now, read only.
+    pub fn read_waiting_in(dir: &Path, t: DateTime<Utc>) -> Vec<(String, String)> {
+        let mut out = vec![];
+        let Ok(rd) = std::fs::read_dir(dir) else { return out };
+        for e in rd.flatten() {
+            if !e.file_name().to_string_lossy().starts_with("w-") {
+                continue;
+            }
+            let Some(v) = std::fs::read_to_string(e.path()).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else { continue };
+            let fresh = v["ts"].as_str().and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| (t - d.with_timezone(&Utc)).num_seconds() < WAITING_MAX_S).unwrap_or(false);
+            if fresh && pid_alive(v["pid"].as_u64().unwrap_or(0) as u32) {
+                out.push((v["kind"].as_str().unwrap_or("").to_string(), v["comp"].as_str().unwrap_or("").to_string()));
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     fn live(&self, t: DateTime<Utc>) -> Vec<Rec> {
         let mut out = vec![];
         let Ok(rd) = std::fs::read_dir(&self.dir) else { return out };
