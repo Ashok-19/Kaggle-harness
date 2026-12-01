@@ -38,15 +38,15 @@ Driver: `live_bench_schema`. `HK_SB_TASK` is leak, timeseries, units or control;
 
 | Task (metric) | A: none | B: dictionary | C: exclusions | D: both |
 |---|---|---|---|---|
-| Leak (AUC, higher is better) | 0.594 (0.008, 5); holdout said 0.967 | no run finished | **0.748** (0.002, 4); holdout 0.764 | **0.752** (0.004, 2) |
+| Leak (AUC, higher is better) | 0.594 (0.008, 5); holdout said 0.967 | 0.592 (0.006, 4); holdout said 0.967 | **0.748** (0.002, 4); holdout 0.764 | **0.752** (0.004, 2) |
 | Time series (RMSE, lower is better) | 60.0 (2.0, 4); holdout said 32 | 61.4 (1 run) | **47.1** (0.4, 2) | **46.7** (1 run) |
 | Cryptic units (AUC) | 0.812 (0.003, 4) | 0.814 (0.008, 2) | n/a | n/a |
-| Control (AUC) | 0.703 (0.001, 4) | 0.697 (0.001, 2) | n/a | n/a |
+| Control (AUC) | 0.702 (0.002, 6) | 0.699 (0.003, 4) | n/a | n/a |
 
 - **Exclusions work:**
   - In arm A, every leak and time-series run used the bad column. Its holdout looked excellent while the real score was poor.
   - With the column removed, test AUC rose by about 0.15 and RMSE fell by about 22%, and holdout matched test.
-- **The dictionary made no measurable difference:** +0.002 on units and −0.006 on control, both within 2 runs' noise.
+- **The dictionary made no measurable difference.** Telling the model what a column means did not stop it from using the leak: 4 of 4 runs still used it. On control it scored −0.003, within noise. Removing the column in code is what works.
 - **The extractor found the leak and time-series exclusions from the data page in every run.** The train-vs-test question never fired for them.
 
 **Real competitions:** the extractor on titanic, casmi and rogii2 kept 6, 17 and 3 correct column meanings and invented no exclusions. It costs about 13–21k input and 0.4–1.1k output tokens, in the extraction call kickoff already makes.
