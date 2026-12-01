@@ -1,0 +1,1882 @@
+//! The own engine (docs/own-loop.md, revision 2): the harness defines and runs every tool, and
+//! sets how long sessions clear their context. `claude` keeps the conversation and sends the
+//! requests (its own loop, so prompt caching works), with no tools of its own: its only MCP
+//! server is `hk tool-bridge`, which hands each call to this process over `<run_dir>/tools.sock`.
+//! Tools run in the worker's jail (exec.rs). Every guard runs here, in-process: the role's tool
+//! list, read-before-write, re-read refusal, loop stops, the heavy-local-check refusal, web
+//! budgets, the goal line, the usage governor and the context ceiling.
+//! `run(spec)` keeps `run_worker`'s interface: callers, transcripts and checkpoints don't change.
+
+use crate::engine::{WorkerOutcome, WorkerSpec};
+use crate::server::ServerCtx;
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::io::Write;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::time::Instant;
+
+pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The tool runner (the exec server in the worker's jail; a fake in tests).
+pub trait Backend: Send {
+    fn exec<'a>(&'a mut self, req: Value, timeout: Duration) -> Fut<'a, Result<Value>>;
+}
+
+/// Built-in tools the harness implements (the model sees them as `mcp__hk__<name>`).
+pub const BUILTINS: &[&str] = &["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch"];
+
+pub fn builtin_def(name: &str) -> Option<Value> {
+    let o = |props: Value, req: &[&str]| json!({"type": "object", "properties": props, "required": req, "additionalProperties": false});
+    Some(match name {
+        "Bash" => json!({"name": "Bash", "description": "Run a bash command in the work directory and return its output (stdout and stderr, capped at 8,000 characters; a longer output is saved to a file the reply names). Each call starts in the work directory. Commands can't leave processes running. `timeout` is in ms.",
+            "input_schema": o(json!({"command": {"type": "string"}, "timeout": {"type": "integer"}, "description": {"type": "string"}}), &["command"])}),
+        "Read" => json!({"name": "Read", "description": "Read a text file with line numbers. `offset` (1-based line) and `limit` (lines) page through long files.",
+            "input_schema": o(json!({"file_path": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}}), &["file_path"])}),
+        "Write" => json!({"name": "Write", "description": "Create or overwrite a file. An existing file must be Read first.",
+            "input_schema": o(json!({"file_path": {"type": "string"}, "content": {"type": "string"}}), &["file_path", "content"])}),
+        "Edit" => json!({"name": "Edit", "description": "Replace an exact string in a file you have Read. `old_string` must match exactly once unless `replace_all` is set.",
+            "input_schema": o(json!({"file_path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}, "replace_all": {"type": "boolean"}}), &["file_path", "old_string", "new_string"])}),
+        "Glob" => json!({"name": "Glob", "description": "Find files by glob pattern (`**` crosses directories), newest first.",
+            "input_schema": o(json!({"pattern": {"type": "string"}, "path": {"type": "string"}}), &["pattern"])}),
+        "Grep" => json!({"name": "Grep", "description": "Search file contents with a regex. output_mode: files_with_matches (default), content (with line numbers; -A/-B/-C lines of context) or count. `glob` (e.g. `*.py`, `run_0[0-4]*/*.json`, `*.{py,txt}`) or `type` (py, js, ts, rust, json, md, csv, yaml...) filter files. `multiline` lets a match span lines. Returns up to head_limit lines (default 1000; offset pages on); a large result is saved to a file you can Read.",
+            "input_schema": o(json!({"pattern": {"type": "string"}, "path": {"type": "string"}, "glob": {"type": "string"}, "type": {"type": "string"}, "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"]}, "-i": {"type": "boolean"}, "-A": {"type": "integer"}, "-B": {"type": "integer"}, "-C": {"type": "integer"}, "multiline": {"type": "boolean"}, "head_limit": {"type": "integer"}, "offset": {"type": "integer"}}), &["pattern"])}),
+        "WebFetch" => json!({"name": "WebFetch", "description": "Fetch a page as text (only the canonical pages your role allows).",
+            "input_schema": o(json!({"url": {"type": "string"}, "prompt": {"type": "string"}}), &["url"])}),
+        _ => return None,
+    })
+}
+
+
+/// The run's tools as (name, description, input schema): the spec's built-ins, its hk tools and,
+/// in code mode, `hk_script`. The model sees each as `mcp__hk__<name>`.
+pub fn run_tools(spec: &WorkerSpec, code_mode: bool) -> Vec<(String, Value, Value)> {
+    let mut v: Vec<(String, Value, Value)> = spec
+        .tools
+        .iter()
+        .filter_map(|t| builtin_def(t))
+        .map(|d| (d["name"].as_str().unwrap_or("").to_string(), d["description"].clone(), d["input_schema"].clone()))
+        .collect();
+    let hk = crate::server::tool_defs(&spec.role);
+    for name in &spec.mcp_tools {
+        if let Some(d) = hk.iter().find(|d| d["name"] == json!(name)) {
+            v.push((name.clone(), d["description"].clone(), d.get("inputSchema").cloned().unwrap_or(json!({"type": "object"}))));
+        }
+    }
+    if code_mode {
+        let callable = script_tools(spec);
+        if !callable.is_empty() {
+            v.push(("hk_script".into(), json!(format!(
+                "Run a short Python script that calls your read-only tools and prints only what you need (one turn instead of many; the printed output is all you get back, capped at {SCRIPT_CAP} characters). Call tools as `tools.<name>(**args)`; each returns its text or raises ToolError. No network, no files. At most {SCRIPT_CALLS} tool calls and {} s per script. Callable: {}.",
+                SCRIPT_SECS, callable.join(", "))),
+                json!({"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"], "additionalProperties": false})));
+        }
+    }
+    v
+}
+
+/// What the bridge lists over MCP (`claude` registers each as `mcp__hk__<name>`).
+pub fn bridge_defs(spec: &WorkerSpec, code_mode: bool) -> Vec<Value> {
+    run_tools(spec, code_mode).into_iter().map(|(n, d, s)| json!({"name": n, "description": d, "inputSchema": s})).collect()
+}
+
+/// The request's tool list (the extra body replaces `claude`'s): the same tools under their
+/// `mcp__hk__` names, plus web search as a server tool when the role has a web budget.
+pub fn request_tools(spec: &WorkerSpec, code_mode: bool, web_max: u32) -> Vec<Value> {
+    let mut v: Vec<Value> = run_tools(spec, code_mode).into_iter().map(|(n, d, s)| json!({"name": format!("mcp__hk__{n}"), "description": d, "input_schema": s})).collect();
+    if spec.tools.iter().any(|t| t == "WebSearch") && web_max > 0 {
+        v.push(json!({"type": "web_search_20250305", "name": "web_search", "max_uses": web_max}));
+    }
+    v
+}
+
+/// The name `Run::tool` dispatches on for a bridge name: built-ins and `hk_script` as they are,
+/// hk tools as `mcp__hk__<name>`.
+pub fn full_name(short: &str) -> String {
+    if BUILTINS.contains(&short) || short == "hk_script" {
+        short.to_string()
+    } else {
+        format!("mcp__hk__{short}")
+    }
+}
+
+// ---------------------------------------------------------------- long sessions: context clearing
+
+/// Server-side clearing of old tool results (`clear_tool_uses_20250919`), sized from the role's
+/// context ceiling. Clears come in batches: past the trigger, at least `clear_at_least` goes in
+/// one step (one cache rewrite of what is kept), then calls hit the cache again until the next
+/// trigger. Old thinking is not cleared: a sliding clear would change the prefix on every call.
+/// Tool inputs are not cleared either (see `context_management`).
+pub const CLEAR_TRIGGER: f64 = 0.75;
+/// A clear must free at least this share of the ceiling, so it re-writes no more than about
+/// what a restart rebuilds. Smaller clears cost more than they save: on the 800-run A/B, where
+/// most of the context is the model's own calls, clearing at 30% cost 35% more than restarting
+/// at the ceiling (cost-weighted, same quality); a session that can't free this much grows to
+/// the ceiling and restarts from the checkpoint instead.
+pub const CLEAR_AT_LEAST: f64 = 0.50;
+pub const CLEAR_KEEP_TOOL_USES: u64 = 6;
+/// Tools whose results are never cleared (short, and they carry the goal and the plan).
+const CLEAR_EXCLUDE: &[&str] = &["goal_show", "plan_show"];
+
+pub fn context_management(spec: &WorkerSpec) -> Value {
+    let ceiling = crate::checkpoint::ceiling(&spec.role) as f64;
+    let exclude: Vec<String> = spec.mcp_tools.iter().filter(|t| CLEAR_EXCLUDE.contains(&t.as_str())).map(|t| format!("mcp__hk__{t}")).collect();
+    let mut edit = json!({
+        "type": "clear_tool_uses_20250919",
+        "trigger": {"type": "input_tokens", "value": (ceiling * CLEAR_TRIGGER) as u64},
+        "keep": {"type": "tool_uses", "value": CLEAR_KEEP_TOOL_USES},
+        "clear_at_least": {"type": "input_tokens", "value": (ceiling * CLEAR_AT_LEAST) as u64},
+        // Never clear the model's own calls: with cleared inputs Haiku began writing the
+        // placeholder text instead of calling tools, and the session ended (0/9 on the long
+        // A/B, 1 Dec 2026). Results only.
+        "clear_tool_inputs": false,
+    });
+    if !exclude.is_empty() {
+        edit["exclude_tools"] = json!(exclude);
+    }
+    json!({"edits": [edit]})
+}
+
+/// Tell the model how a long session works (not a rule: clearing happens regardless).
+pub const LONG_SESSION_NOTE: &str = "This session can run for a very long time. When the context fills up, older tool results are cleared (your own messages and tool calls stay). After reading something you will need later, write the key facts in your reply in a line or two, so they survive.";
+
+/// Keys the harness may put in `CLAUDE_CODE_EXTRA_BODY`. Anything else (speed, service tier,
+/// betas, metadata) could change billing or identity, so it is refused in code.
+const EXTRA_BODY_KEYS: &[&str] = &["tools", "context_management"];
+
+pub fn extra_body(tools: &[Value], cm: &Value) -> Result<String> {
+    let mut body = json!({"tools": tools, "context_management": cm});
+    if cm.is_null() {
+        body.as_object_mut().unwrap().remove("context_management");
+    }
+    for k in body.as_object().unwrap().keys() {
+        anyhow::ensure!(EXTRA_BODY_KEYS.contains(&k.as_str()), "extra body key {k} is not allowed");
+    }
+    for t in tools {
+        let name = t.get("name").and_then(Value::as_str).context("tool without a name")?;
+        match t.get("type").and_then(Value::as_str) {
+            // Only the web search server tool; every other tool is one of the harness's.
+            Some(ty) => anyhow::ensure!(ty.starts_with("web_search_"), "server tool {ty} is not allowed"),
+            None => anyhow::ensure!(name.starts_with("mcp__hk__"), "tool {name} is not the harness's"),
+        }
+    }
+    for e in cm["edits"].as_array().into_iter().flatten() {
+        anyhow::ensure!(e["type"] == "clear_tool_uses_20250919", "context edit {} is not allowed", e["type"]);
+    }
+    Ok(body.to_string())
+}
+
+// ---------------------------------------------------------------- code mode (hk_script)
+
+/// Tools a script may call: reading only. Anything that proposes, records, submits, spends a
+/// kernel or asks for research stays a direct call, visible in the transcript on its own.
+pub const SCRIPT_READ_ONLY: &[&str] = &[
+    "Read", "Glob", "Grep", "goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show", "kaggle_read", "read_note", "paper_search",
+    "paper_read", "code_search",
+];
+pub const SCRIPT_CALLS: usize = 30;
+pub const SCRIPT_SECS: u64 = 120;
+pub const SCRIPT_CAP: usize = 8000;
+
+/// The names a script may call in this run (the role's own tools, read-only ones only).
+pub fn script_tools(spec: &WorkerSpec) -> Vec<String> {
+    let mut v: Vec<String> = spec.tools.iter().filter(|t| SCRIPT_READ_ONLY.contains(&t.as_str())).cloned().collect();
+    v.extend(spec.mcp_tools.iter().filter(|t| SCRIPT_READ_ONLY.contains(&t.as_str())).cloned());
+    v
+}
+
+const SCRIPT_PRELUDE: &str = r#"
+import sys, json, io, traceback
+_in, _out = sys.stdin, sys.__stdout__
+class ToolError(Exception):
+    pass
+def _call(name, **kw):
+    _out.write(json.dumps({"call": name, "args": kw}) + "\n"); _out.flush()
+    line = _in.readline()
+    if not line:
+        raise SystemExit(2)
+    r = json.loads(line)
+    if not r.get("ok"):
+        raise ToolError(r.get("text", ""))
+    return r.get("text", "")
+class _Tools:
+    def __getattr__(self, name):
+        return lambda **kw: _call(name, **kw)
+req = json.loads(_in.readline())
+buf = io.StringIO()
+sys.stdout = buf
+err = None
+try:
+    exec(compile(req["code"], "<script>", "exec"), {"tools": _Tools(), "ToolError": ToolError, "__name__": "__main__"})
+except SystemExit:
+    pass
+except BaseException:
+    err = traceback.format_exc(limit=6)
+sys.stdout = sys.__stdout__
+_out.write(json.dumps({"done": True, "output": buf.getvalue(), "error": err}) + "\n"); _out.flush()
+"#;
+
+/// The script jail: system files read-only, nothing of the user's or the harness's, no
+/// network, a private /tmp, CPU, memory and process caps.
+pub fn script_command() -> (String, Vec<String>) {
+    let mut a: Vec<String> = Vec::new();
+    for d in ["/usr", "/lib", "/lib64", "/lib32", "/bin", "/sbin", "/etc/alternatives", "/etc/ld.so.cache", "/etc/localtime"] {
+        a.extend(["--ro-bind-try".into(), d.into(), d.into()]);
+    }
+    for x in ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8", "--chdir", "/tmp", "--"] {
+        a.push(x.into());
+    }
+    for x in ["prlimit", "--as=1073741824", &format!("--cpu={SCRIPT_SECS}"), "--nproc=64", "python3", "-I", "-c", SCRIPT_PRELUDE] {
+        a.push(x.to_string());
+    }
+    ("bwrap".into(), a)
+}
+
+pub fn code_mode_in(home: &Path, role: &str) -> bool {
+    let v: Value = crate::store::load_json(&home.join("engine.json")).unwrap_or(Value::Null);
+    v["code_mode"][role].as_bool().unwrap_or(false)
+}
+
+pub fn code_mode_for(role: &str) -> bool {
+    code_mode_in(&crate::paths::hk_home(), role)
+}
+
+/// Server-side clearing of old tool results, per role (`engine.json` `clear`; on by default).
+/// Off, a long session runs to the context ceiling and restarts from the checkpoint.
+pub fn clearing_in(home: &Path, role: &str) -> bool {
+    let v: Value = crate::store::load_json(&home.join("engine.json")).unwrap_or(Value::Null);
+    v["clear"][role].as_bool().unwrap_or(true)
+}
+
+pub fn clearing_for(role: &str) -> bool {
+    clearing_in(&crate::paths::hk_home(), role)
+}
+
+struct Run<'a> {
+    spec: &'a WorkerSpec,
+    ctx: Option<Arc<ServerCtx>>,
+    sid: String,
+    /// Absolute path -> sha of the content the worker last read (Edit and Write check it).
+    reads: HashMap<String, String>,
+    /// The run's transcript (shared with the stream reader; one JSON object per line).
+    transcript: Arc<Mutex<std::fs::File>>,
+    call_n: u64,
+    code_mode: bool,
+}
+
+impl Run<'_> {
+    /// Code mode: run the script in its jail; every tool it calls goes through `tool()`, with
+    /// the same guards and budgets as a direct call. Only the printed output comes back.
+    fn script<'b>(&'b mut self, be: &'b mut dyn Backend, code: &'b str) -> Fut<'b, (String, bool)> {
+        Box::pin(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let allowed = script_tools(self.spec);
+            let (prog, args) = script_command();
+            let mut child = match tokio::process::Command::new(&prog)
+                .args(&args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => return (format!("could not start the script jail: {e}"), true),
+            };
+            let mut stdin = child.stdin.take().unwrap();
+            let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+            let deadline = Instant::now() + Duration::from_secs(SCRIPT_SECS);
+            if stdin.write_all((json!({"code": code}).to_string() + "\n").as_bytes()).await.is_err() {
+                return ("the script jail stopped before the script started".into(), true);
+            }
+            let mut calls = 0usize;
+            let mut log: Vec<String> = Vec::new();
+            let result = loop {
+                let line = match tokio::time::timeout_at(deadline, lines.next_line()).await {
+                    Err(_) => break (format!("script stopped: it ran past {SCRIPT_SECS} s"), true),
+                    Ok(Ok(Some(l))) => l,
+                    _ => break ("the script ended without a result (memory, CPU or process limit?)".into(), true),
+                };
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+                if msg.get("done").is_some() {
+                    let out = msg["output"].as_str().unwrap_or("");
+                    let mut text = crate::exec::cap_text(out, SCRIPT_CAP, None);
+                    let err = msg["error"].as_str();
+                    if let Some(e) = err {
+                        text.push_str(&format!("\n[script error]\n{}", crate::exec::cap_text(e, 2000, None)));
+                    }
+                    if text.trim().is_empty() {
+                        text = "(the script printed nothing)".into();
+                    }
+                    break (text, err.is_some());
+                }
+                let name = msg["call"].as_str().unwrap_or("").to_string();
+                let args = msg.get("args").cloned().unwrap_or(json!({}));
+                calls += 1;
+                let reply = if calls > SCRIPT_CALLS {
+                    json!({"ok": false, "text": format!("script call limit reached ({SCRIPT_CALLS})")})
+                } else if !allowed.contains(&name) {
+                    json!({"ok": false, "text": format!("{name} can't be called from a script (callable: {})", allowed.join(", "))})
+                } else {
+                    let full = if crate::server::tool_defs(&self.spec.role).iter().any(|d| d["name"] == json!(name)) { format!("mcp__hk__{name}") } else { name.clone() };
+                    let (text, err) = self.tool(be, &full, &args).await;
+                    log.push(format!("{name}{}", if err { " (error)" } else { "" }));
+                    json!({"ok": !err, "text": text})
+                };
+                if stdin.write_all((reply.to_string() + "\n").as_bytes()).await.is_err() {
+                    break ("the script stopped while a tool answered".into(), true);
+                }
+            };
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            self.log(&json!({"type": "system", "subtype": "script", "calls": log, "bytes_out": result.0.len()}));
+            result
+        })
+    }
+
+    fn log(&mut self, ev: &Value) {
+        log_line(&self.transcript, ev);
+    }
+
+    fn abs(&self, p: &str) -> String {
+        let p = Path::new(p);
+        if p.is_absolute() { p.to_path_buf() } else { self.spec.cwd.join(p) }.to_string_lossy().into_owned()
+    }
+
+    fn pretool(&self, tool: &str, input: &Value, sha: Option<&str>) -> Value {
+        match &self.ctx {
+            Some(c) => crate::server::hook_pretool(c, &json!({"session_id": self.sid, "tool_name": tool, "tool_input": input, "sha": sha.unwrap_or("")})),
+            None => json!({"decision": "allow"}),
+        }
+    }
+
+    /// Post-tool guard: error-signature loop notes and the goal line (once per turn: the caller
+    /// keeps the last text).
+    fn posttool(&self, tool: &str, response: &str) -> Option<String> {
+        let c = self.ctx.as_ref()?;
+        let tail: String = response.chars().rev().take(4000).collect::<Vec<_>>().into_iter().rev().collect();
+        crate::server::hook_posttool(c, &json!({"session_id": self.sid, "tool_name": tool, "response": tail})).ok().map(|(_, t)| t)
+    }
+
+    fn loop_detected(&self) -> Option<String> {
+        self.ctx.as_ref().and_then(|c| c.loop_detected.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// Run one tool call. Returns (text, is_error).
+    fn tool<'b>(&'b mut self, be: &'b mut dyn Backend, name: &'b str, input: &'b Value) -> Fut<'b, (String, bool)> {
+        Box::pin(self.tool_inner(be, name, input))
+    }
+
+    async fn tool_inner(&mut self, be: &mut dyn Backend, name: &str, input: &Value) -> (String, bool) {
+        if input.get("_unparsed").is_some() {
+            return ("the tool input was cut off or not valid JSON; send the call again, in smaller pieces if it was long".into(), true);
+        }
+        let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        self.call_n += 1;
+        let n = self.call_n;
+        let offered = self.spec.tools.iter().any(|t| t == name)
+            || name.strip_prefix("mcp__hk__").map(|t| self.spec.mcp_tools.iter().any(|m| m == t)).unwrap_or(false)
+            || (name == "hk_script" && self.code_mode);
+        if !offered {
+            return (format!("unknown tool '{name}': use only the tools you were given"), true);
+        }
+        match name {
+            "hk_script" => self.script(be, &s("code")).await,
+            "Bash" => {
+                let pre = self.pretool("Bash", input, None);
+                if pre["decision"] == "deny" {
+                    return (pre["reason"].as_str().unwrap_or("refused").to_string(), true);
+                }
+                let lb = crate::limits::load().map(|c| c.local).unwrap_or_default();
+                let ms = input.get("timeout").and_then(Value::as_u64).unwrap_or(lb.bash_default_ms).min(lb.bash_max_ms);
+                let (mut text, err, _) = exec(be, json!({"id": n, "op": "bash", "command": s("command"), "timeout_ms": ms}), Duration::from_millis(ms) + Duration::from_secs(30)).await;
+                if pre["decision"] == "note" {
+                    text = format!("{}\n{text}", pre["reason"].as_str().unwrap_or(""));
+                }
+                (text, err)
+            }
+            "Read" => {
+                let path = self.abs(&s("file_path"));
+                let (_, _, shav) = exec(be, json!({"id": n, "op": "sha", "path": path}), Duration::from_secs(60)).await;
+                let sha = shav.get("sha").and_then(Value::as_str).map(str::to_string);
+                let pre = self.pretool("Read", &json!({"file_path": path, "offset": input.get("offset"), "limit": input.get("limit")}), sha.as_deref());
+                if pre["decision"] == "deny" {
+                    return (pre["reason"].as_str().unwrap_or("refused").to_string(), true);
+                }
+                let (text, err, v) = exec(be, json!({"id": n, "op": "read", "path": path, "offset": input.get("offset"), "limit": input.get("limit")}), Duration::from_secs(60)).await;
+                if let Some(sha) = v.get("sha").and_then(Value::as_str) {
+                    self.reads.insert(path, sha.to_string());
+                }
+                (text, err)
+            }
+            "Write" => {
+                let path = self.abs(&s("file_path"));
+                let (_, missing, shav) = exec(be, json!({"id": n, "op": "sha", "path": path}), Duration::from_secs(60)).await;
+                if !missing {
+                    let cur = shav.get("sha").and_then(Value::as_str).unwrap_or("");
+                    match self.reads.get(&path) {
+                        None => return (format!("{path} exists: Read it before overwriting it"), true),
+                        Some(r) if r != cur => return (format!("{path} changed since you read it: Read it again first"), true),
+                        _ => {}
+                    }
+                }
+                let (text, err, v) = exec(be, json!({"id": n, "op": "write", "path": path, "content": s("content")}), Duration::from_secs(60)).await;
+                if let Some(sha) = v.get("sha").and_then(Value::as_str) {
+                    self.reads.insert(path, sha.to_string());
+                }
+                (text, err)
+            }
+            "Edit" => {
+                let path = self.abs(&s("file_path"));
+                let Some(sha) = self.reads.get(&path).cloned() else {
+                    return (format!("Read {path} before editing it"), true);
+                };
+                let (text, err, v) = exec(
+                    be,
+                    json!({"id": n, "op": "edit", "path": path, "old": s("old_string"), "new": s("new_string"), "all": input.get("replace_all").and_then(Value::as_bool).unwrap_or(false), "expect_sha": sha}),
+                    Duration::from_secs(60),
+                )
+                .await;
+                if let Some(sha) = v.get("sha").and_then(Value::as_str).filter(|_| !err) {
+                    self.reads.insert(path, sha.to_string());
+                }
+                (text, err)
+            }
+            "Glob" => {
+                let (t, e, _) = exec(be, json!({"id": n, "op": "glob", "pattern": s("pattern"), "path": input.get("path")}), Duration::from_secs(60)).await;
+                (t, e)
+            }
+            "Grep" => {
+                let mut req = input.clone();
+                req["id"] = json!(n);
+                req["op"] = json!("grep");
+                let (t, e, _) = exec(be, req, Duration::from_secs(120)).await;
+                (t, e)
+            }
+            "WebFetch" => {
+                let pre = self.pretool("WebFetch", input, None);
+                if pre["decision"] == "deny" {
+                    return (pre["reason"].as_str().unwrap_or("refused").to_string(), true);
+                }
+                match webfetch(&s("url")).await {
+                    Ok(t) => (t, false),
+                    Err(e) => (format!("{e:#}"), true),
+                }
+            }
+            other => match (other.strip_prefix("mcp__hk__"), &self.ctx) {
+                (Some(t), Some(c)) => {
+                    let (ok, text) = crate::server::dispatch_async(c.clone(), t.to_string(), input.clone()).await;
+                    (text, !ok)
+                }
+                (Some(_), None) => ("harness tools are not available in this run".into(), true),
+                _ => (format!("unknown tool '{other}'"), true),
+            },
+        }
+    }
+}
+
+async fn exec(be: &mut dyn Backend, req: Value, t: Duration) -> (String, bool, Value) {
+    match be.exec(req, t).await {
+        Ok(v) => (v["text"].as_str().unwrap_or("").to_string(), !v["ok"].as_bool().unwrap_or(false), v),
+        Err(e) => (format!("the tool runner failed: {e:#}"), true, Value::Null),
+    }
+}
+
+/// WebFetch from the daemon: https only, no redirects, a size cap, HTML cleaned and stripped of
+/// injection markup (research/guards.rs). Callers have already checked the allow-list.
+async fn webfetch(url: &str) -> Result<String> {
+    anyhow::ensure!(url.starts_with("https://"), "only https URLs");
+    let out = tokio::process::Command::new("curl")
+        .args(["-sS", "--proto", "=https", "--max-time", "30", "--max-filesize", "5000000", "-A", "hk", url])
+        .output()
+        .await
+        .context("curl")?;
+    anyhow::ensure!(out.status.success(), "fetch failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let html = String::from_utf8_lossy(&out.stdout);
+    let text = crate::research::guards::strip_injection(&crate::research::guards::html_clean(&html).text).text;
+    Ok(crate::exec::cap_text(&text, 30_000, None))
+}
+
+/// Context size of one call: what the model read.
+fn context_tokens(u: &Value) -> u64 {
+    let g = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+    g("input_tokens") + g("cache_read_input_tokens") + g("cache_creation_input_tokens")
+}
+
+/// The loop. `deadline` bounds the whole run.
+
+// ---------------------------------------------------------------- the session
+
+/// How long a tool call waits for the stream to show the message that made it.
+const GATE_WAIT: Duration = Duration::from_secs(30);
+/// After a message ends, how long its tool results wait for a rate event before they go back.
+/// `claude` runs tools while the reply still streams and sends the next request only when every
+/// result is back, so holding results until then means an overage on that reply is seen first.
+const RATE_GRACE: Duration = Duration::from_millis(300);
+/// The goal line rides on every this-many tool results (Bash results always carry it).
+const GOAL_EVERY: u64 = 8;
+/// Like Claude Code: a tool result over RESULT_CAP characters is saved to a file in the tool
+/// jail and the model gets a preview and the path, to Read in pages. Read itself pages at the
+/// exec server's READ_CAP and is never saved again. Without this, `claude` saved an oversized
+/// Grep result under ~/.claude, which the jail hides, and the model gave up (1 Dec 2026); and
+/// with a small Grep page the model read 800 files one by one instead of one bulk search.
+pub const RESULT_CAP: usize = 20_000;
+const PREVIEW: usize = 3_000;
+
+fn log_line(t: &Arc<Mutex<std::fs::File>>, ev: &Value) {
+    let mut f = t.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = writeln!(f, "{ev}");
+    let _ = f.flush();
+}
+
+/// Transcripts keep the built-ins' plain names (`Bash`, `Read`, `hk_script`), as downstream
+/// analysis expects; hk tools keep `mcp__hk__<name>`, as on the claude engine.
+pub fn plain_names(ev: &mut Value) {
+    if ev["type"] != "assistant" {
+        return;
+    }
+    for b in ev.pointer_mut("/message/content").and_then(Value::as_array_mut).into_iter().flatten() {
+        if b["type"] != "tool_use" {
+            continue;
+        }
+        let short = b["name"].as_str().and_then(|n| n.strip_prefix("mcp__hk__")).map(str::to_string);
+        if let Some(s) = short.filter(|s| BUILTINS.contains(&s.as_str()) || s == "hk_script") {
+            b["name"] = json!(s);
+        }
+    }
+}
+
+/// `claude`'s settings: permission for exactly the run's tools, the extra body, no compaction.
+pub fn native_settings(spec: &WorkerSpec, code_mode: bool, extra: &str) -> Value {
+    let allow: Vec<String> = run_tools(spec, code_mode).into_iter().map(|(n, _, _)| format!("mcp__hk__{n}")).collect();
+    json!({
+        "permissions": {"defaultMode": "dontAsk", "allow": allow, "deny": []},
+        "env": {
+            "CLAUDE_CODE_EXTRA_BODY": extra,
+            // The harness bounds every tool itself; claude must not give up on a call first.
+            "MCP_TOOL_TIMEOUT": spec.timeout.as_millis().to_string(),
+            // Results are capped by the harness (RESULT_CAP); claude must never divert one.
+            "MAX_MCP_OUTPUT_TOKENS": "100000",
+            // The harness owns the context (server-side clearing, then the checkpoint ceiling).
+            "DISABLE_AUTO_COMPACT": "1",
+            "DISABLE_COMPACT": "1",
+            "CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1",
+            "ENABLE_TOOL_SEARCH": "false",
+            "CLAUDE_CODE_TOTAL_TOKENS_REMINDER": "off",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        },
+        "autoMemoryEnabled": false,
+        "includeGitInstructions": false,
+        "disableClaudeAiConnectors": true,
+        "sandbox": {"enabled": false},
+        // Fast mode bills usage credits (extra spend): locked off.
+        "fastMode": false,
+    })
+}
+
+pub fn bridge_mcp_json(spec: &WorkerSpec, sock: &Path) -> Value {
+    json!({"mcpServers": {"hk": {"command": spec.hook_exe.to_string_lossy(), "args": ["tool-bridge", "--socket", sock.to_string_lossy()]}}})
+}
+
+/// `claude`'s command after the jail's `--`.
+pub fn claude_args(spec: &WorkerSpec, sid: &str, prompt: &str) -> Vec<String> {
+    let rd = |f: &str| spec.run_dir.join(f).to_string_lossy().into_owned();
+    let mut a: Vec<String> = vec![
+        "claude".into(), "-p".into(), "--output-format".into(), "stream-json".into(), "--verbose".into(),
+        "--include-partial-messages".into(), "--model".into(), spec.model.clone(), "--system-prompt-file".into(), rd("system.md"),
+        "--tools".into(), "".into(), "--setting-sources".into(), "".into(), "--settings".into(), rd("settings.json"),
+        "--strict-mcp-config".into(), "--mcp-config".into(), rd("mcp.json"), "--permission-mode".into(), "dontAsk".into(),
+        "--disable-slash-commands".into(), "--max-turns".into(), spec.max_turns.to_string(),
+    ];
+    if !spec.effort.is_empty() {
+        a.extend(["--effort".into(), spec.effort.clone()]);
+    }
+    match &spec.resume {
+        Some(id) => a.extend(["--resume".into(), id.clone()]),
+        None => a.extend(["--session-id".into(), sid.to_string()]),
+    }
+    a.push(prompt.to_string());
+    a
+}
+
+/// Fail-closed check of `claude`'s `init` event: the login, no tools of its own, exactly the
+/// run's tools through the one `hk` server, no outside plugins, fast mode off.
+pub fn init_check(init: &Value, spec: &WorkerSpec, code_mode: bool) -> Result<(), String> {
+    let mut v = Vec::new();
+    if init["apiKeySource"] != "none" {
+        v.push(format!("apiKeySource is {}, expected \"none\"", init["apiKeySource"]));
+    }
+    if init["permissionMode"] != "dontAsk" {
+        v.push(format!("permissionMode is {}", init["permissionMode"]));
+    }
+    let want: std::collections::BTreeSet<String> = run_tools(spec, code_mode).into_iter().map(|(n, _, _)| format!("mcp__hk__{n}")).collect();
+    let got: std::collections::BTreeSet<String> = init["tools"].as_array().into_iter().flatten().map(|t| t.as_str().unwrap_or("?").to_string()).collect();
+    if got != want {
+        v.push(format!("tools are {got:?}, expected {want:?}"));
+    }
+    let servers: Vec<&str> = init["mcp_servers"].as_array().into_iter().flatten().map(|s| s["name"].as_str().unwrap_or("?")).collect();
+    if servers != ["hk"] {
+        v.push(format!("mcp servers are {servers:?}, expected [\"hk\"]"));
+    }
+    for p in init["plugins"].as_array().into_iter().flatten() {
+        if p["path"] != "builtin" {
+            v.push(format!("non-builtin plugin: {}", p["name"]));
+        }
+    }
+    if init["fast_mode_state"].as_str().map(|s| s != "off").unwrap_or(false) {
+        v.push(format!("fast mode is {}", init["fast_mode_state"]));
+    }
+    if v.is_empty() {
+        Ok(())
+    } else {
+        Err(v.join("; "))
+    }
+}
+
+/// A login failure (expired or revoked): `claude`'s synthetic error message or a failed result
+/// that names authentication. All dispatch pauses; nothing retries on a broken login.
+pub fn auth_failure(text: &str) -> bool {
+    let t = text.to_lowercase();
+    ["authentication_failed", "authentication_error", "oauth token", "invalid api key", "please run /login", "401 "].iter().any(|k| t.contains(k))
+}
+
+async fn reply(s: &mut tokio::net::UnixStream, v: &Value) {
+    use tokio::io::AsyncWriteExt;
+    let _ = s.write_all((v.to_string() + "\n").as_bytes()).await;
+}
+
+/// One session: `claude` in its jail with the bridge, the tool socket served here, the stream
+/// watched for the init check, usage, overage, clears and the ceiling.
+async fn session(spec: &WorkerSpec, ctx: Option<Arc<ServerCtx>>, be: &mut dyn Backend, preempted: &(dyn Fn() -> Option<String> + Send + Sync)) -> Result<WorkerOutcome> {
+    // claude runs no tools, but its jail still lives in a limited scope of its own (memory and
+    // CPU bounded and accounted, like every other process the harness starts).
+    let lim = spec.limits.as_ref().map(|(_, l)| l.clone()).context("limits resolved")?;
+    let unit = crate::limits::unit_name(&format!("{}-claude", spec.role));
+    let r = session_in(spec, ctx, be, preempted, &unit, &lim).await;
+    crate::limits::stop(&unit).await;
+    r
+}
+
+async fn session_in(spec: &WorkerSpec, ctx: Option<Arc<ServerCtx>>, be: &mut dyn Backend, preempted: &(dyn Fn() -> Option<String> + Send + Sync), unit: &str, lim: &crate::limits::Limits) -> Result<WorkerOutcome> {
+    use std::process::Stdio;
+    use tokio::io::AsyncBufReadExt;
+    let code_mode = code_mode_for(&spec.role);
+    let sid = spec.resume.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let web_max = if spec.tools.iter().any(|t| t == "WebSearch") { crate::server::PAPER_HARD } else { 0 };
+    crate::engine::prepare_run_dir(spec)?;
+    std::fs::write(spec.run_dir.join("system.md"), format!("{}\n\n{LONG_SESSION_NOTE}", spec.system_prompt))?;
+    let cm = if clearing_for(&spec.role) { context_management(spec) } else { Value::Null };
+    let extra = extra_body(&request_tools(spec, code_mode, web_max), &cm)?;
+    std::fs::write(spec.run_dir.join("settings.json"), serde_json::to_vec_pretty(&native_settings(spec, code_mode, &extra))?)?;
+    let sock = spec.run_dir.join("tools.sock");
+    let _ = std::fs::remove_file(&sock);
+    std::fs::write(spec.run_dir.join("mcp.json"), serde_json::to_vec_pretty(&bridge_mcp_json(spec, &sock))?)?;
+    let listener = tokio::net::UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
+
+    let goal_line = ctx.as_ref().and_then(|c| crate::context::goal_line(&c.ws, &c.comp).ok());
+    let mut prompt = String::new();
+    if spec.resume.is_some() {
+        if let Some(b) = ctx.as_ref().and_then(|c| crate::context::goal_block(&c.ws, &c.comp).ok()) {
+            prompt.push_str(&b);
+            prompt.push_str("\n\n");
+        }
+    }
+    prompt.push_str(&spec.prompt);
+    if let Some(g) = &goal_line {
+        prompt.push_str("\n\n");
+        prompt.push_str(g);
+    }
+
+    let tfile = Arc::new(Mutex::new(std::fs::File::create(spec.run_dir.join("transcript.jsonl"))?));
+    let mut run = Run { spec, ctx: ctx.clone(), sid: sid.clone(), reads: HashMap::new(), transcript: tfile.clone(), call_n: 0, code_mode };
+    let mut a = crate::engine::jail_args(spec, false);
+    a.extend(claude_args(spec, &sid, &prompt));
+    let (prog, args) = crate::limits::wrap(unit, lim, "bwrap", &a);
+    let mut child = tokio::process::Command::new(&prog)
+        .args(&args)
+        .env_clear()
+        .envs(crate::engine::worker_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(std::fs::File::create(spec.run_dir.join("claude.log"))?))
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawn claude")?;
+    // Fail closed: no verified limits, no claude.
+    if let Err(e) = crate::limits::verify(unit, lim).await {
+        if let Some(pid) = child.id() {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+        anyhow::bail!("limits for claude's jail could not be enforced, worker not started: {e:#}");
+    }
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().context("no stdout")?).lines();
+    let deadline = Instant::now() + spec.timeout;
+    let mut out = WorkerOutcome { session_id: sid.clone(), transcript: spec.run_dir.join("transcript.jsonl"), ..Default::default() };
+    let trigger = (crate::checkpoint::ceiling(&spec.role) as f64 * CLEAR_TRIGGER) as u64;
+    // Tool-use ids the stream has shown, web searches seen, per-message usage (last event wins).
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut searches: HashSet<String> = HashSet::new();
+    let mut usage: Vec<(String, Value)> = Vec::new();
+    let mut last_ctx: u64 = 0;
+    let mut pending: Vec<(tokio::net::UnixStream, Value, Instant)> = Vec::new();
+    // Results ready to go back, held until their message has ended (see RATE_GRACE).
+    let mut held: Vec<(tokio::net::UnixStream, Value, String)> = Vec::new();
+    let mut tool_msg: HashMap<String, String> = HashMap::new();
+    let mut ended: HashMap<String, Instant> = HashMap::new();
+    let mut streaming = String::new();
+    // Notes for the model, added to the next tool result.
+    let mut notes: Vec<String> = Vec::new();
+    let mut web_note = false;
+    let mut tool_calls: u64 = 0;
+    let mut got_result = false;
+    let mut stop: Option<(&'static str, String)> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+
+    loop {
+        tokio::select! {
+            l = lines.next_line() => {
+                let Ok(Some(line)) = l else { break };
+                let Ok(mut ev) = serde_json::from_str::<Value>(&line) else { continue };
+                // Partial-message events only mark where a message starts and ends (not logged).
+                if ev["type"] == "stream_event" {
+                    match ev["event"]["type"].as_str() {
+                        Some("message_start") => streaming = ev["event"]["message"]["id"].as_str().unwrap_or("").to_string(),
+                        Some("message_stop") => {
+                            ended.insert(std::mem::take(&mut streaming), Instant::now());
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                plain_names(&mut ev);
+                log_line(&tfile, &ev);
+                match (ev["type"].as_str(), ev["subtype"].as_str()) {
+                    (Some("system"), Some("init")) => {
+                        if let Some(id) = ev["session_id"].as_str() {
+                            out.session_id = id.to_string();
+                        }
+                        if let Err(e) = init_check(&ev, spec, code_mode) {
+                            out.init_violation = Some(e.clone());
+                            stop = Some(("init_violation", format!("fail-closed init check: {e}")));
+                        }
+                    }
+                    (Some("assistant"), _) if ev["error"].is_string() || ev["message"]["model"] == "<synthetic>" => {
+                        // claude's own error message, not a model reply.
+                        let text = format!("{} {}", ev["error"].as_str().unwrap_or(""), ev["message"]["content"][0]["text"].as_str().unwrap_or(""));
+                        if auth_failure(&text) {
+                            crate::usage::auth_stop(&text);
+                            out.usage_limited = true;
+                            stop = Some(("auth_error", format!("claude login problem, dispatch paused: {}", text.trim())));
+                        }
+                    }
+                    (Some("assistant"), _) => {
+                        let m = &ev["message"];
+                        for b in m["content"].as_array().into_iter().flatten() {
+                            let id = b["id"].as_str().unwrap_or("").to_string();
+                            match b["type"].as_str() {
+                                Some("tool_use") => {
+                                    tool_msg.insert(id.clone(), m["id"].as_str().unwrap_or("").to_string());
+                                    seen.insert(id);
+                                }
+                                // Web searches run inside the request: they count against the budget.
+                                Some("server_tool_use") if searches.insert(id) => {
+                                    run.pretool("WebSearch", &json!({}), None);
+                                }
+                                _ => {}
+                            }
+                        }
+                        let used = searches.len() as u32;
+                        if web_max > 0 && used >= web_max && !web_note {
+                            web_note = true;
+                            notes.push("[harness] The web search budget for this run is used up: don't search again.".into());
+                        }
+                        if web_max > 0 && used > web_max + 2 {
+                            stop = Some(("web_budget", format!("stopped: {used} web searches, over the run's budget of {web_max}")));
+                        }
+                        let mid = m["id"].as_str().unwrap_or("").to_string();
+                        let ctx_tokens = context_tokens(&m["usage"]);
+                        let new_msg = usage.last().map(|(id, _)| id != &mid).unwrap_or(true);
+                        if new_msg {
+                            usage.push((mid, m["usage"].clone()));
+                            // Well under the last call: the server cleared old tool results. Files
+                            // read before may be read again, and the model is told once.
+                            if last_ctx > trigger * 4 / 5 && ctx_tokens > 0 && ctx_tokens < last_ctx * 3 / 4 {
+                                if let Some(c) = &ctx {
+                                    let _ = crate::server::dispatch(c, "hook_reset", &json!({"session_id": sid}));
+                                }
+                                run.reads.clear();
+                                notes.push("[harness] Older tool results were cleared to keep this long session going; your own messages are kept. Read or run again anything you still need.".into());
+                                log_line(&tfile, &json!({"type": "system", "subtype": "clear", "from": last_ctx, "to": ctx_tokens}));
+                            }
+                            if ctx_tokens > 0 {
+                                last_ctx = ctx_tokens;
+                                out.last_context_tokens = ctx_tokens;
+                            }
+                            if crate::checkpoint::over_ceiling(&spec.role, ctx_tokens) {
+                                stop = Some(("context_ceiling", format!("stopped at the context ceiling ({ctx_tokens} tokens); the harness restarts from a checkpoint")));
+                            }
+                        } else if let Some(last) = usage.last_mut() {
+                            last.1 = m["usage"].clone();
+                        }
+                    }
+                    (Some("rate_limit_event"), _) => {
+                        if let Some(rl) = crate::engine::parse_rate_limit(&ev) {
+                            // Every reading feeds the account-wide governor.
+                            let _ = crate::usage::save_reading(&rl, &spec.role);
+                            if crate::usage::limit_reached(&rl) {
+                                out.usage_limited = true;
+                            }
+                            out.rate_limit = Some(rl);
+                        }
+                        // Zero extra spend: a call billed as extra usage stops all dispatch.
+                        if crate::usage::overage_billing(&ev) {
+                            crate::usage::overage_stop(&spec.role, &ev);
+                            out.overage = true;
+                            out.usage_limited = true;
+                            stop = Some(("overage", "killed: a call ran on extra usage (overage); every dispatch is stopped".into()));
+                        }
+                    }
+                    (Some("result"), _) => {
+                        crate::engine::apply_result(&ev, &mut out);
+                        got_result = true;
+                    }
+                    _ => {}
+                }
+            }
+            c = listener.accept() => {
+                if let Ok((mut s, _)) = c {
+                    let mut buf = String::new();
+                    let req = {
+                        let mut rd = tokio::io::BufReader::new(&mut s);
+                        match tokio::time::timeout(Duration::from_secs(10), rd.read_line(&mut buf)).await {
+                            Ok(Ok(_)) => serde_json::from_str::<Value>(buf.trim()).unwrap_or(Value::Null),
+                            _ => Value::Null,
+                        }
+                    };
+                    match req["op"].as_str() {
+                        Some("list") => reply(&mut s, &json!({"tools": bridge_defs(spec, code_mode)})).await,
+                        Some("call") => pending.push((s, req, Instant::now())),
+                        _ => {}
+                    }
+                }
+            }
+            _ = tick.tick() => {}
+        }
+        if stop.is_none() {
+            if let Some(why) = preempted() {
+                out.preempted = Some(why.clone());
+                stop = Some(("preempted", format!("paused: {why}")));
+            } else if Instant::now() >= deadline {
+                stop = Some(("timeout", format!("worker stopped after {:?}", spec.timeout)));
+            }
+        }
+        // Tool calls run in arrival order, each only once the stream has shown the message that
+        // made it (so any rate event before it has been read). On a stop they stay unanswered:
+        // no result goes back to claude, so it makes no further request.
+        while stop.is_none() && !pending.is_empty() {
+            let id = pending[0].1["tool_use_id"].as_str().unwrap_or("").to_string();
+            if !seen.contains(&id) {
+                if pending[0].2.elapsed() < GATE_WAIT {
+                    break;
+                }
+                let (mut s, _, _) = pending.remove(0);
+                reply(&mut s, &json!({"ok": false, "text": "the harness could not match this call to a model message; it was not run"})).await;
+                continue;
+            }
+            if crate::usage::overage_stopped().is_some() {
+                out.usage_limited = true;
+                stop = Some(("usage_stop", "dispatch is stopped: extra usage (overage) was in use".into()));
+                break;
+            }
+            if let Some((secs, why)) = crate::usage::governor_wait(out.rate_limit.as_ref(), chrono::Utc::now()) {
+                out.usage_limited = true;
+                stop = Some(("usage_paused", format!("paused by the usage governor for ~{} min: {why}", secs / 60)));
+                break;
+            }
+            let (s, req, _) = pending.remove(0);
+            let name = full_name(req["name"].as_str().unwrap_or(""));
+            let (mut text, err) = run.tool(be, &name, &req["args"]).await;
+            tool_calls += 1;
+            let total = text.chars().count();
+            if name != "Read" && total > RESULT_CAP {
+                let path = format!("/tmp/hk-out/result-{tool_calls}.txt");
+                let (_, failed, _) = exec(be, json!({"id": 0, "op": "write", "path": path, "content": text}), Duration::from_secs(60)).await;
+                text = if failed {
+                    crate::exec::cap_text(&text, RESULT_CAP, None)
+                } else {
+                    let lines = text.lines().count();
+                    let head: String = text.chars().take(PREVIEW).collect();
+                    format!("[output too large ({total} characters, {lines} lines): saved to {path}. Read it in pages (offset/limit) or narrow the search. Preview:]\n{head}\n[...]")
+                };
+            }
+            if name == "Bash" || name.ends_with("experiment_submit") {
+                if let Some(p) = run.posttool(&name, &text) {
+                    notes.push(p);
+                }
+            } else if tool_calls % GOAL_EVERY == 0 {
+                if let Some(g) = &goal_line {
+                    notes.push(g.clone());
+                }
+            }
+            for n in notes.drain(..) {
+                text.push_str("\n\n");
+                text.push_str(&n);
+            }
+            if let Some(sig) = run.loop_detected() {
+                stop = Some(("loop_detected", format!("stopped: loop detected ({sig})")));
+                break;
+            }
+            let id = req["tool_use_id"].as_str().unwrap_or("");
+            held.push((s, json!({"ok": !err, "text": text}), tool_msg.get(id).cloned().unwrap_or_default()));
+        }
+        // Results go back in order once their message has ended and a rate event had time to
+        // arrive; on a stop they never do.
+        while stop.is_none() && !held.is_empty() && ended.get(&held[0].2).map(|t| t.elapsed() >= RATE_GRACE).unwrap_or(false) {
+            let (mut s, r, _) = held.remove(0);
+            reply(&mut s, &r).await;
+        }
+        if stop.is_some() || got_result {
+            break;
+        }
+    }
+    // Ends the jail (and the bridge in it). A stop kills claude before it can send again.
+    if let Some(pid) = child.id() {
+        if stop.is_some() || !got_result {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(20), child.wait()).await;
+    if let Some(pid) = child.id() {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    let _ = std::fs::remove_file(&sock);
+    if !got_result {
+        // Killed or crashed: usage from the messages the stream showed.
+        let g = |u: &Value, k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+        for (_, u) in &usage {
+            out.usage.input_tokens += g(u, "input_tokens");
+            out.usage.output_tokens += g(u, "output_tokens");
+            out.usage.cache_read_tokens += g(u, "cache_read_input_tokens");
+            out.usage.cache_creation_tokens += g(u, "cache_creation_input_tokens");
+        }
+        out.usage.turns = usage.len() as u32;
+    }
+    match stop {
+        Some((st, text)) => {
+            out.subtype = st.to_string();
+            out.is_error = true;
+            out.result_text = text;
+        }
+        None if !got_result => {
+            let log = std::fs::read_to_string(spec.run_dir.join("claude.log")).unwrap_or_default();
+            out.subtype = "no_result".into();
+            out.is_error = true;
+            out.result_text = format!("claude ended without a result\n{}", crate::exec::cap_text(&log, 2000, None));
+            if crate::usage::limit_text(&log) {
+                out.usage_limited = true;
+            }
+        }
+        None => {
+            if out.is_error && crate::usage::limit_text(&out.result_text) {
+                out.usage_limited = true;
+            }
+            if out.is_error && auth_failure(&out.result_text) {
+                crate::usage::auth_stop(&out.result_text);
+                out.usage_limited = true;
+            }
+        }
+    }
+    out.ended_at = Some(chrono::Utc::now());
+    crate::engine::note(&spec.run_dir.join("limits.txt"), &format!("own engine: {} tool calls, outcome {}", tool_calls, out.subtype));
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- engine choice and the real run
+
+/// `<hk_home>/engine.json`: `{"roles": {"auditor": "own", ...}}`. Unlisted roles use Claude
+/// Code's loop ("claude") until their A/B says otherwise (docs/own-loop.md, rollout).
+pub fn engine_in(home: &Path, role: &str) -> &'static str {
+    let v: Value = crate::store::load_json(&home.join("engine.json")).unwrap_or(Value::Null);
+    match v["roles"][role].as_str() {
+        Some("own") => "own",
+        _ => "claude",
+    }
+}
+
+pub fn engine_for(role: &str) -> &'static str {
+    engine_in(&crate::paths::hk_home(), role)
+}
+
+pub fn set_engine(role: &str, engine: &str) -> Result<()> {
+    anyhow::ensure!(matches!(engine, "own" | "claude" | "code-on" | "code-off" | "clear-on" | "clear-off"), "engine is own, claude, code-on, code-off, clear-on or clear-off");
+    anyhow::ensure!(hk_proto::models::role(role).is_some(), "unknown role {role}");
+    let p = crate::paths::hk_home().join("engine.json");
+    let _l = crate::store::lock_exclusive(&p)?;
+    let mut v: Value = crate::store::load_json(&p).unwrap_or(json!({"roles": {}}));
+    for k in ["roles", "code_mode", "clear"] {
+        if !v[k].is_object() {
+            v[k] = json!({});
+        }
+    }
+    match engine {
+        "code-on" => v["code_mode"][role] = json!(true),
+        "code-off" => v["code_mode"][role] = json!(false),
+        "clear-on" => v["clear"][role] = json!(true),
+        "clear-off" => v["clear"][role] = json!(false),
+        e => v["roles"][role] = json!(e),
+    }
+    crate::store::save_json(&p, &v)
+}
+
+/// The exec server in the worker's jail and scope: one JSON line per tool operation.
+struct Real {
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+}
+
+impl Backend for Real {
+    fn exec<'a>(&'a mut self, req: Value, t: Duration) -> Fut<'a, Result<Value>> {
+        Box::pin(async move {
+            use tokio::io::AsyncWriteExt;
+            let line = serde_json::to_string(&req)? + "\n";
+            self.stdin.write_all(line.as_bytes()).await.context("the tool runner stopped")?;
+            self.stdin.flush().await?;
+            let l = tokio::time::timeout(t, self.stdout.next_line())
+                .await
+                .map_err(|_| anyhow::anyhow!("the tool runner did not answer in {} s", t.as_secs()))??
+                .context("the tool runner stopped (limits or preemption)")?;
+            Ok(serde_json::from_str(&l)?)
+        })
+    }
+}
+
+/// One worker run on the own loop. Same contract as `engine::run_worker_inner`.
+
+/// One worker run on the own engine. Same contract as `engine::run_worker_inner`.
+pub async fn run(spec: &WorkerSpec) -> Result<WorkerOutcome> {
+    use std::process::Stdio;
+    use tokio::io::AsyncBufReadExt;
+    let mut spec_l = spec.clone();
+    let cfg = crate::limits::load()?;
+    if spec_l.limits.is_none() {
+        spec_l.limits = Some(crate::limits::active_now(&cfg));
+    }
+    if crate::adaptive::gpu_held() {
+        if let Some((_, l)) = spec_l.limits.as_mut() {
+            l.gpu = false;
+        }
+    }
+    let spec = &spec_l;
+    let (profile, lim) = spec.limits.clone().expect("limits resolved");
+    let unit = crate::limits::unit_name(&spec.role);
+    std::fs::create_dir_all(&spec.run_dir)?;
+    let mut jargs = crate::engine::jail_args(spec, true);
+    jargs.push(spec.hook_exe.to_string_lossy().into_owned());
+    jargs.push("exec-server".into());
+    let (prog, args) = crate::limits::wrap(&unit, &lim, "bwrap", &jargs);
+    let _ = std::fs::write(
+        spec.run_dir.join("limits.txt"),
+        format!("engine own; unit {unit} (slice {})\nprofile {profile}: {}\n", crate::paths::hk_slice(), crate::limits::describe(&lim)),
+    );
+    let mut child = tokio::process::Command::new(&prog)
+        .args(&args)
+        .env_clear()
+        .envs(crate::engine::worker_env())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(std::fs::File::create(spec.run_dir.join("stderr.log"))?))
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("spawn {prog}"))?;
+    let kill = |c: &tokio::process::Child| {
+        if let Some(pid) = c.id() {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    };
+    if let Err(e) = crate::limits::verify(&unit, &lim).await {
+        kill(&child);
+        crate::limits::stop(&unit).await;
+        anyhow::bail!("local compute limits could not be enforced, worker not started: {e:#}");
+    }
+    let cg = crate::limits::scope_cgroup(&unit).await;
+    let reg = crate::adaptive::register(&unit, crate::adaptive::Kind::Claude, &spec.role, lim.gpu, cg.clone());
+    let limit_kill: Arc<std::sync::Mutex<Option<String>>> = Default::default();
+    let watchdog = tokio::spawn(crate::engine::watchdog(unit.clone(), lim.clone(), spec.writable.clone(), spec.run_dir.join("limits.txt"), child.id(), limit_kill.clone()));
+    let mut be = Real {
+        stdin: child.stdin.take().context("no stdin")?,
+        stdout: tokio::io::BufReader::new(child.stdout.take().context("no stdout")?).lines(),
+    };
+    // The exec server must answer before the first model call (a jail that failed is no run).
+    let ping = be.exec(json!({"id": 0, "op": "ping"}), Duration::from_secs(30)).await;
+    let r = match ping {
+        Ok(v) if v["ok"] == true => {
+            let ctx = crate::server::ctx_for(&spec.socket);
+            let pre = || reg.preempted();
+            session(spec, ctx, &mut be, &pre).await
+        }
+        other => Err(anyhow::anyhow!("the worker's tool jail did not start: {other:?}")),
+    };
+    kill(&child);
+    let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    watchdog.abort();
+    let oom = cg.as_ref().map(|c| crate::limits::mem_events_oom_kill(c)).unwrap_or(0);
+    reg.finish(cg.as_ref().and_then(|c| crate::limits::memory_peak(c)));
+    crate::limits::stop(&unit).await;
+    let mut out = r?;
+    // Safety net: a claude update that breaks the init checks sends the role back to the claude
+    // engine (the next run uses it), with a note; the user can switch it again.
+    if out.subtype == "init_violation" {
+        let _ = set_engine(&spec.role, "claude");
+        crate::engine::note(&spec.run_dir.join("limits.txt"), &format!("own loop failed ({}): {} moved back to the claude engine", out.subtype, spec.role));
+    }
+    if let Some(why) = limit_kill.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        out.is_error = true;
+        out.subtype = "limit_exceeded".into();
+        out.result_text = format!("worker stopped by the local compute limits: {why}");
+    } else if let Some(why) = reg.preempted() {
+        out.is_error = true;
+        out.subtype = "preempted".into();
+        out.result_text = format!("paused: {why}; requeued from a checkpoint");
+        out.preempted = Some(why);
+    } else if oom > 0 && out.is_error {
+        out.result_text = format!("{}\n({oom} OOM kill(s) in the worker's scope)", out.result_text);
+    }
+    Ok(out)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct Fake {
+        cwd: PathBuf,
+    }
+
+    impl Backend for Fake {
+        fn exec<'a>(&'a mut self, req: Value, _t: Duration) -> Fut<'a, Result<Value>> {
+            let cwd = self.cwd.clone();
+            Box::pin(async move { Ok(crate::exec::handle(&cwd, &req, false)) })
+        }
+    }
+
+    fn spec(d: &Path) -> WorkerSpec {
+        WorkerSpec {
+            role: "experimenter".into(),
+            model: "sonnet".into(),
+            effort: "medium".into(),
+            system_prompt: "sys".into(),
+            prompt: "do it".into(),
+            tools: vec!["Bash".into(), "Read".into(), "Write".into(), "Edit".into()],
+            mcp_tools: vec![],
+            max_turns: 10,
+            cwd: d.join("work"),
+            writable: vec![],
+            readonly: vec![],
+            hidden: vec![],
+            socket: d.join("s.sock"),
+            resume: None,
+            run_dir: d.join("run"),
+            timeout: Duration::from_secs(60),
+            hook_exe: "hk".into(),
+            limits: None,
+        }
+    }
+
+    fn new_run<'a>(s: &'a WorkerSpec, code_mode: bool) -> Run<'a> {
+        std::fs::create_dir_all(&s.cwd).unwrap();
+        std::fs::create_dir_all(&s.run_dir).unwrap();
+        let t = Arc::new(Mutex::new(std::fs::File::create(s.run_dir.join("t.jsonl")).unwrap()));
+        Run { spec: s, ctx: None, sid: "s".into(), reads: HashMap::new(), transcript: t, call_n: 0, code_mode }
+    }
+
+    #[tokio::test]
+    async fn tools_run_with_read_before_write_and_refuse_unknown_or_cut_calls() {
+        let d = tempfile::tempdir().unwrap();
+        let s = spec(d.path());
+        let mut run = new_run(&s, false);
+        let mut f = Fake { cwd: s.cwd.clone() };
+        std::fs::write(s.cwd.join("a.py"), "x = 1\n").unwrap();
+        // Write over an unread file and Edit without a Read are refused; nothing is written.
+        let (t, e) = run.tool(&mut f, "Write", &json!({"file_path": "a.py", "content": "z"})).await;
+        assert!(e && t.contains("Read it before"), "{t}");
+        let (t, e) = run.tool(&mut f, "Edit", &json!({"file_path": "a.py", "old_string": "x = 1", "new_string": "x = 2"})).await;
+        assert!(e && t.contains("before editing"), "{t}");
+        assert_eq!(std::fs::read_to_string(s.cwd.join("a.py")).unwrap(), "x = 1\n");
+        // Read, then Edit works; Bash runs in the work dir.
+        let (_, e) = run.tool(&mut f, "Read", &json!({"file_path": "a.py"})).await;
+        assert!(!e);
+        let (t, e) = run.tool(&mut f, "Edit", &json!({"file_path": "a.py", "old_string": "x = 1", "new_string": "x = 2"})).await;
+        assert!(!e, "{t}");
+        assert_eq!(std::fs::read_to_string(s.cwd.join("a.py")).unwrap(), "x = 2\n");
+        let (t, e) = run.tool(&mut f, "Bash", &json!({"command": "cat a.py"})).await;
+        assert!(!e && t.contains("x = 2"), "{t}");
+        // A tool the role wasn't given, and a call whose input was cut off.
+        let (t, e) = run.tool(&mut f, "Glob", &json!({"pattern": "*"})).await;
+        assert!(e && t.contains("unknown tool"), "{t}");
+        let (t, e) = run.tool(&mut f, "Bash", &json!({"_unparsed": "{\"comm"})).await;
+        assert!(e && t.contains("cut off"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn scripts_call_read_only_tools_through_the_guards_and_return_only_prints() {
+        if std::process::Command::new("bwrap").arg("--version").output().is_err() {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let mut s = spec(d.path());
+        s.tools = vec!["Read".into(), "Grep".into(), "Bash".into(), "Write".into()];
+        let mut run = new_run(&s, true);
+        for i in 0..5 {
+            std::fs::write(s.cwd.join(format!("r{i}.txt")), format!("score {}\nnoise\n", i * 10)).unwrap();
+        }
+        let mut f = Fake { cwd: s.cwd.clone() };
+        let code = format!("best = max(int(tools.Read(file_path='{}/r%d.txt' % i).split()[2]) for i in range(5))\nprint('best', best)", s.cwd.display());
+        let (out, err) = run.script(&mut f, &code).await;
+        assert!(!err && out.trim() == "best 40", "{out}");
+        assert_eq!(run.reads.len(), 5, "nested Reads are recorded like direct ones");
+        // Bash and Write are the role's tools but not callable from scripts.
+        let (out, _) = run.script(&mut f, "try:\n    tools.Bash(command='id')\nexcept ToolError as e:\n    print('refused:', e)\n").await;
+        assert!(out.contains("refused") && out.contains("can't be called from a script"), "{out}");
+        let (out, err) = run.script(&mut f, "1/0").await;
+        assert!(err && out.contains("ZeroDivisionError"), "{out}");
+        let (out, _) = run.script(&mut f, "n=0\nfor i in range(40):\n    try:\n        tools.Grep(pattern='score')\n        n+=1\n    except ToolError:\n        pass\nprint(n)").await;
+        assert_eq!(out.trim(), SCRIPT_CALLS.to_string(), "call cap");
+        // No network and no home in the jail.
+        let (out, _) = run.script(&mut f, "import socket, os\ntry:\n    socket.create_connection(('1.1.1.1', 53), timeout=2)\n    print('NET')\nexcept OSError:\n    print('nonet')\nprint(os.path.exists(os.path.expanduser('~/.claude')))").await;
+        assert!(out.contains("nonet") && out.contains("False"), "{out}");
+    }
+
+    #[test]
+    fn the_engine_defaults_to_claude_per_role() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(engine_in(d.path(), "auditor"), "claude");
+        std::fs::write(d.path().join("engine.json"), r#"{"roles": {"auditor": "own", "strategist": "nope"}}"#).unwrap();
+        assert_eq!((engine_in(d.path(), "auditor"), engine_in(d.path(), "strategist")), ("own", "claude"));
+        assert!(clearing_in(d.path(), "auditor"), "clearing defaults on");
+        std::fs::write(d.path().join("engine.json"), r#"{"clear": {"auditor": false}}"#).unwrap();
+        assert!(!clearing_in(d.path(), "auditor"));
+    }
+
+    #[test]
+    fn the_request_carries_the_harness_tools_web_search_and_clearing_only() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = spec(d.path());
+        s.role = "strategist".into();
+        s.tools = vec!["Read".into(), "WebSearch".into()];
+        s.mcp_tools = vec!["goal_show".into(), "not_a_tool".into()];
+        let names = |v: &[Value]| v.iter().filter_map(|d| d["name"].as_str().map(str::to_string)).collect::<Vec<_>>();
+        let req = request_tools(&s, false, 2);
+        assert_eq!(names(&req), vec!["mcp__hk__Read", "mcp__hk__goal_show", "web_search"]);
+        assert_eq!(req[2]["max_uses"], 2);
+        assert!(request_tools(&s, false, 0).iter().all(|d| d["name"] != "web_search"));
+        // The bridge lists the same tools under their short names (claude adds mcp__hk__).
+        assert_eq!(names(&bridge_defs(&s, false)), vec!["Read", "goal_show"]);
+        assert_eq!((full_name("Read"), full_name("goal_show"), full_name("hk_script")), ("Read".into(), "mcp__hk__goal_show".into(), "hk_script".into()));
+        // Clearing is sized from the role's ceiling and keeps the goal tool's results.
+        let cm = context_management(&s);
+        let e = &cm["edits"][0];
+        let c = crate::checkpoint::ceiling("strategist");
+        assert_eq!((e["trigger"]["value"].as_u64(), e["clear_at_least"]["value"].as_u64()), (Some(c * 3 / 4), Some(c / 2)));
+        assert_eq!(e["exclude_tools"], json!(["mcp__hk__goal_show"]));
+        assert_eq!(e["clear_tool_inputs"], false, "the model's own calls are never cleared");
+        let body: Value = serde_json::from_str(&extra_body(&req, &cm).unwrap()).unwrap();
+        assert_eq!(body.as_object().unwrap().len(), 2);
+        // Anything that isn't the harness's tool, a web search or a tool-result clear is refused.
+        assert!(extra_body(&[json!({"name": "Bash", "input_schema": {}})], &cm).is_err());
+        assert!(extra_body(&[json!({"type": "code_execution_20250825", "name": "x"})], &cm).is_err());
+        assert!(extra_body(&req, &json!({"edits": [{"type": "clear_thinking_20251015"}]})).is_err());
+        let off: Value = serde_json::from_str(&extra_body(&req, &Value::Null).unwrap()).unwrap();
+        assert!(off.get("context_management").is_none(), "clearing off: no context_management at all");
+        let st = native_settings(&s, false, "{}");
+        assert_eq!(st["permissions"]["allow"], json!(["mcp__hk__Read", "mcp__hk__goal_show"]));
+        assert_eq!((st["env"]["DISABLE_AUTO_COMPACT"].as_str(), st["fastMode"].as_bool()), (Some("1"), Some(false)));
+    }
+
+    #[test]
+    fn init_check_wants_exactly_the_bridge_tools_and_the_subscription_login() {
+        let d = tempfile::tempdir().unwrap();
+        let s = spec(d.path());
+        let good = json!({"apiKeySource": "none", "permissionMode": "dontAsk", "tools": ["mcp__hk__Bash", "mcp__hk__Read", "mcp__hk__Write", "mcp__hk__Edit"],
+            "mcp_servers": [{"name": "hk", "status": "connected"}], "plugins": [{"name": "p", "path": "builtin"}], "fast_mode_state": "off"});
+        assert_eq!(init_check(&good, &s, false), Ok(()));
+        for (k, v) in [("apiKeySource", json!("ANTHROPIC_API_KEY")), ("tools", json!(["Bash", "mcp__hk__Read", "mcp__hk__Write", "mcp__hk__Edit", "mcp__hk__Bash"])),
+            ("mcp_servers", json!([{"name": "hk"}, {"name": "other"}])), ("plugins", json!([{"name": "x", "path": "/home/u/p"}])), ("fast_mode_state", json!("on"))] {
+            let mut bad = good.clone();
+            bad[k] = v;
+            assert!(init_check(&bad, &s, false).is_err(), "{k}");
+        }
+    }
+
+    #[test]
+    fn login_failures_are_recognised() {
+        assert!(auth_failure("authentication_failed Invalid bearer token"));
+        assert!(auth_failure("OAuth token has expired. Please run /login"));
+        assert!(!auth_failure("rate limit reached for the five-hour window"));
+        assert!(!auth_failure("success"));
+    }
+
+    #[test]
+    fn transcripts_keep_plain_builtin_names() {
+        let mut ev = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "mcp__hk__Bash"}, {"type": "tool_use", "name": "mcp__hk__goal_show"}, {"type": "tool_use", "name": "mcp__hk__hk_script"}, {"type": "text", "text": "x"}]}});
+        plain_names(&mut ev);
+        let names: Vec<&str> = ev["message"]["content"].as_array().unwrap().iter().filter_map(|b| b["name"].as_str()).collect();
+        assert_eq!(names, vec!["Bash", "mcp__hk__goal_show", "hk_script"]);
+    }
+
+    #[tokio::test]
+    async fn the_bridge_lists_and_forwards_calls_over_the_tool_socket() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("tools.sock");
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = String::new();
+                tokio::io::BufReader::new(&mut s).read_line(&mut buf).await.unwrap();
+                let req: Value = serde_json::from_str(&buf).unwrap();
+                let r = if req["op"] == "list" { json!({"tools": [{"name": "Read", "inputSchema": {"type": "object"}}]}) } else { json!({"ok": false, "text": "refused"}) };
+                reply(&mut s, &r).await;
+                got.push(req);
+            }
+            got
+        });
+        let list = crate::mcp::bridge_message(&sock, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await.unwrap();
+        assert_eq!(list["result"]["tools"][0]["name"], "Read");
+        let call = crate::mcp::bridge_message(&sock, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "Read", "arguments": {"file_path": "a"}, "_meta": {"claudecode/toolUseId": "toolu_1"}}})).await.unwrap();
+        assert_eq!((call["result"]["isError"].as_bool(), call["result"]["content"][0]["text"].as_str()), (Some(true), Some("refused")));
+        assert!(crate::mcp::bridge_message(&sock, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await.is_none());
+        let got = srv.await.unwrap();
+        assert_eq!((got[1]["name"].as_str(), got[1]["tool_use_id"].as_str(), got[1]["args"]["file_path"].as_str()), (Some("Read"), Some("toolu_1"), Some("a")));
+    }
+
+    /// Live tests run against the real account: the test home (never the user's) gets the
+    /// test-only caps the user approved (85% of the week, 95% of five hours; HK_AB_SHARE and
+    /// HK_AB_5H override). Returns the caps.
+    fn live_caps() -> (f64, f64) {
+        let home = crate::paths::hk_home();
+        std::fs::create_dir_all(&home).unwrap();
+        let share: f64 = std::env::var("HK_AB_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.85);
+        let cap5: f64 = std::env::var("HK_AB_5H").ok().and_then(|v| v.parse().ok()).unwrap_or(0.95);
+        std::fs::write(home.join("usage.json"), format!(r#"{{"seven_day_share": {share}, "five_hour_cap": {cap5}}}"#)).unwrap();
+        (share, cap5)
+    }
+
+    /// Live: real claude, bwrap and the cgroup scope (`cargo test -- --ignored live_own_loop`).
+    #[tokio::test]
+    #[ignore]
+    async fn live_own_loop_smoke() {
+        live_caps();
+        let d = tempfile::tempdir().unwrap();
+        let mut s = spec(d.path());
+        s.model = "haiku".into();
+        s.effort = "low".into();
+        s.tools = vec!["Bash".into(), "Read".into(), "Write".into(), "Edit".into(), "Glob".into(), "Grep".into()];
+        s.max_turns = 12;
+        s.timeout = Duration::from_secs(300);
+        s.hook_exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hk");
+        s.writable = vec![s.cwd.clone()];
+        std::fs::create_dir_all(&s.cwd).unwrap();
+        std::fs::write(s.cwd.join("data.txt"), "3\n4\n5\n").unwrap();
+        s.prompt = "1) Read data.txt. 2) With Bash run: test -e ~/.claude/.credentials.json && echo CRED_VISIBLE || echo CRED_HIDDEN 3) Write sum.txt containing the sum of the numbers. 4) Reply with the sum and the word Bash printed.".into();
+        let o = run(&s).await.unwrap();
+        let t = std::fs::read_to_string(s.run_dir.join("transcript.jsonl")).unwrap();
+        eprintln!("subtype={} turns={} text={:?} usage={:?}", o.subtype, o.usage.turns, o.result_text, o.usage);
+        assert_eq!(o.subtype, "success", "{t}");
+        assert!(t.contains("CRED_HIDDEN") && !t.contains("CRED_VISIBLE\n"), "the login is not visible from Bash");
+        assert_eq!(std::fs::read_to_string(s.cwd.join("sum.txt")).unwrap().trim(), "12");
+        assert!(o.result_text.contains("12"));
+    }
+
+    /// Live: a web search inside one call, then its blocks replayed into the next call.
+    #[tokio::test]
+    #[ignore]
+    async fn live_own_loop_web_search() {
+        live_caps();
+        let d = tempfile::tempdir().unwrap();
+        let mut s = spec(d.path());
+        s.model = "haiku".into();
+        s.effort = "low".into();
+        s.tools = vec!["Bash".into(), "WebSearch".into()];
+        s.max_turns = 6;
+        s.timeout = Duration::from_secs(300);
+        s.hook_exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hk");
+        s.writable = vec![s.cwd.clone()];
+        std::fs::create_dir_all(&s.cwd).unwrap();
+        s.prompt = "Step 1, alone in your first message: search the web once for the Kaggle Wikipedia article. Step 2, only after you have the results: run Bash `echo TITLE=<the article title>`. Step 3: reply with the title.".into();
+        let o = run(&s).await.unwrap();
+        let t = std::fs::read_to_string(s.run_dir.join("transcript.jsonl")).unwrap();
+        eprintln!("subtype={} turns={} text={:?}", o.subtype, o.usage.turns, o.result_text);
+        assert_eq!(o.subtype, "success", "{t}");
+        let asst: Vec<&str> = t.lines().filter(|l| l.contains("\"type\":\"assistant\"")).collect();
+        let first_search = asst.iter().position(|l| l.contains("web_search_tool_result")).expect("a search ran");
+        assert!(first_search + 1 < asst.len(), "a call came after the search, so its blocks were replayed: {t}");
+        assert!(t.contains("TITLE="), "{t}");
+    }
+
+    /// Live: the model uses hk_script (code mode on for the auditor in the test home).
+    #[tokio::test]
+    #[ignore]
+    async fn live_own_loop_code_mode() {
+        live_caps();
+        let home = crate::paths::hk_home();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("engine.json"), r#"{"code_mode": {"auditor": true}}"#).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let mut s = spec(d.path());
+        s.role = "auditor".into();
+        s.model = "haiku".into();
+        s.effort = "low".into();
+        s.tools = vec!["Read".into(), "Glob".into()];
+        s.max_turns = 6;
+        s.timeout = Duration::from_secs(300);
+        s.hook_exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hk");
+        s.writable = vec![s.cwd.clone()];
+        std::fs::create_dir_all(&s.cwd).unwrap();
+        for i in 0..8 {
+            std::fs::write(s.cwd.join(format!("run{i}.log")), format!("epoch 1 loss 0.9\nfinal score {}\n", 0.5 + (i as f64) * 0.03)).unwrap();
+        }
+        s.prompt = "Eight run logs are in the work directory (run0.log .. run7.log). Using ONE hk_script call, read them all and print only the name and final score of the best run. Then reply with that line.".into();
+        let o = run(&s).await.unwrap();
+        let t = std::fs::read_to_string(s.run_dir.join("transcript.jsonl")).unwrap();
+        eprintln!("subtype={} turns={} text={:?} usage={:?}", o.subtype, o.usage.turns, o.result_text, o.usage);
+        assert_eq!(o.subtype, "success", "{t}");
+        assert!(t.contains("\"subtype\":\"script\""), "{t}");
+        assert!(o.result_text.contains("run7") && o.result_text.contains("0.71"), "{}", o.result_text);
+        let _ = std::fs::remove_file(home.join("engine.json"));
+    }
+
+    // ------------------------------------------------------------ long A/B (normal vs code mode)
+
+    struct Truth {
+        best: std::collections::BTreeMap<String, String>,
+        crashed: std::collections::BTreeMap<String, String>,
+        nan: std::collections::BTreeSet<String>,
+        overall: String,
+    }
+
+    /// 60 runs x (config.json, metrics.log, notes.txt) + a buggy src/aggregate.py. Deterministic.
+    fn make_long_task(work: &Path, n_runs: usize) -> Truth {
+        let fams = ["gbdt", "linear", "nn", "knn", "rf"];
+        let errs = ["ValueError", "MemoryError", "KeyError", "RuntimeError"];
+        let mut x: u64 = 12345;
+        let mut rnd = move || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((x >> 33) as f64) / ((1u64 << 31) as f64)
+        };
+        let mut t = Truth { best: Default::default(), crashed: Default::default(), nan: Default::default(), overall: String::new() };
+        let mut best_score: std::collections::BTreeMap<String, f64> = Default::default();
+        let mut overall = (String::new(), -1.0);
+        for i in 0..n_runs {
+            let run = format!("run_{i:03}");
+            let fam = fams[i % 5];
+            let d = work.join("runs").join(&run);
+            std::fs::create_dir_all(&d).unwrap();
+            let lr = 0.001 * (1 + i % 7) as f64;
+            std::fs::write(d.join("config.json"), format!("{{\"family\": \"{fam}\", \"lr\": {lr:.4}, \"depth\": {}, \"seed\": {i}}}\n", 2 + i % 6)).unwrap();
+            let epochs = 6 + (i * 7) % 7;
+            let mut log = format!("# run {run} family={fam}\n");
+            let mut v = 0.70 + 0.1 * rnd();
+            let crashed = i % 11 == 3;
+            let nan = !crashed && i % 13 == 7;
+            for e in 1..=epochs {
+                v += 0.02 * rnd() - 0.004;
+                let shown = if nan && e == epochs { "nan".to_string() } else { format!("{v:.4}") };
+                log.push_str(&format!("epoch {e} train_loss={:.4} val_auc={shown} lr={lr:.4}\n", 0.6 - 0.03 * e as f64 + 0.01 * rnd()));
+                if crashed && e == epochs - 2 {
+                    let et = errs[(i / 11) % 4];
+                    log.push_str(&format!("Traceback (most recent call last):\n  File \"train.py\", line {}, in fit\n    batch = loader.next()\n{et}: failed at epoch {e}\n", 80 + i));
+                    break;
+                }
+            }
+            std::fs::write(d.join("metrics.log"), log).unwrap();
+            std::fs::write(d.join("notes.txt"), format!("Run {run} ({fam}). Earlier notebook claimed val_auc {:.4} for this family; not verified. Learning rate {lr:.4}.\n", 0.95 + 0.04 * rnd())).unwrap();
+            if crashed {
+                t.crashed.insert(run, errs[(i / 11) % 4].to_string());
+            } else if nan {
+                t.nan.insert(run);
+            } else {
+                if v > *best_score.get(fam).unwrap_or(&-1.0) {
+                    best_score.insert(fam.to_string(), v);
+                    t.best.insert(fam.to_string(), run.clone());
+                }
+                if v > overall.1 {
+                    overall = (run.clone(), v);
+                }
+            }
+        }
+        t.overall = overall.0;
+        std::fs::create_dir_all(work.join("src")).unwrap();
+        std::fs::write(
+            work.join("src/aggregate.py"),
+            "import sys, os, re\n\ndef final_auc(path):\n    last = None\n    for line in open(path):\n        m = re.search(r'val_auc=(\\S+)', line)\n        if m:\n            last = float(m.group(1))\n    return last\n\ndef main(root):\n    scores = {}\n    for run in sorted(os.listdir(root)):\n        s = final_auc(os.path.join(root, run, 'metrics.log'))\n        if s is not None:\n            scores[run] = s\n    best = min(scores, key=scores.get)\n    print(best)\n\nif __name__ == '__main__':\n    main(sys.argv[1])\n",
+        )
+        .unwrap();
+        t
+    }
+
+    fn grade(work: &Path, t: &Truth) -> (u32, u32, Vec<String>) {
+        let mut ok = 0;
+        let mut n = 0;
+        let mut miss = Vec::new();
+        let rep: Value = std::fs::read_to_string(work.join("report.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+        for (fam, run) in &t.best {
+            n += 1;
+            if rep["best_per_family"][fam] == json!(run) { ok += 1 } else { miss.push(format!("best {fam}: want {run}, got {}", rep["best_per_family"][fam])) }
+        }
+        n += 1;
+        let crashed: std::collections::BTreeMap<String, String> = rep["crashed"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect()).unwrap_or_default();
+        if crashed == t.crashed { ok += 1 } else { miss.push(format!("crashed: want {:?}, got {crashed:?}", t.crashed)) }
+        n += 1;
+        let nan: std::collections::BTreeSet<String> = rep["nan_runs"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        if nan == t.nan { ok += 1 } else { miss.push(format!("nan: want {:?}, got {nan:?}", t.nan)) }
+        n += 1;
+        if rep["best_overall"] == json!(t.overall) { ok += 1 } else { miss.push(format!("overall: want {}, got {}", t.overall, rep["best_overall"])) }
+        n += 1;
+        let out = std::process::Command::new("python3").arg("src/aggregate.py").arg("runs").current_dir(work).output().unwrap();
+        let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if printed == t.overall { ok += 1 } else { miss.push(format!("aggregate.py: want {}, printed {printed:?} {}", t.overall, String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or(""))) }
+        (ok, n, miss)
+    }
+
+    /// How many runs/<run>/summary.json give the right family, status and (for ok runs) score.
+    fn grade_summaries(work: &Path, n_runs: usize, t: &Truth) -> usize {
+        (0..n_runs)
+            .filter(|i| {
+                let run = format!("run_{i:03}");
+                let d = work.join("runs").join(&run);
+                let v: Value = match std::fs::read_to_string(d.join("summary.json")) {
+                    Ok(s) => serde_json::from_str(&s).unwrap_or(Value::Null),
+                    Err(_) => return false,
+                };
+                let fam = ["gbdt", "linear", "nn", "knn", "rf"][i % 5];
+                let status = if t.crashed.contains_key(&run) { "crashed" } else if t.nan.contains(&run) { "nan" } else { "ok" };
+                let log = std::fs::read_to_string(d.join("metrics.log")).unwrap();
+                let last = log.lines().filter_map(|l| l.split("val_auc=").nth(1)).last().and_then(|x| x.split_whitespace().next()).unwrap_or("").to_string();
+                let score_ok = status != "ok" || v["final_val_auc"].as_f64().map(|f| format!("{f:.4}") == last).unwrap_or(false);
+                v["family"] == json!(fam) && v["status"] == json!(status) && score_ok
+            })
+            .count()
+    }
+
+    /// Live A/B: `HK_AB_MODE=normal|code HK_AB_OUT=<file> cargo test --bin hk -- --ignored live_long_ab --nocapture`.
+
+    // ------------------------------------------------------------ benchmark harness (all arms)
+
+    /// The arm under test: `HK_AB_ENGINE` = own (default) or claude (Claude Code's loop and
+    /// built-in tools: today's engine, the baseline).
+    fn engine_arm() -> String {
+        std::env::var("HK_AB_ENGINE").unwrap_or_else(|_| "own".into())
+    }
+
+    fn set_arm(role: &str, mode: &str) {
+        let home = crate::paths::hk_home();
+        std::fs::create_dir_all(&home).unwrap();
+        let clear = std::env::var("HK_AB_CLEAR").map(|v| v != "off").unwrap_or(true);
+        std::fs::write(home.join("engine.json"), json!({"roles": {role: engine_arm()}, "code_mode": {role: mode == "code"}, "clear": {role: clear}}).to_string()).unwrap();
+    }
+
+    fn merge(into: &mut Value, from: &Value) {
+        for (k, v) in from.as_object().unwrap() {
+            into[k] = v.clone();
+        }
+    }
+
+    fn report(summary: &Value) {
+        if let Ok(p) = std::env::var("HK_AB_OUT") {
+            std::fs::write(&p, serde_json::to_string_pretty(summary).unwrap()).unwrap();
+        }
+        let mut short = summary.clone();
+        short.as_object_mut().unwrap().remove("per_call");
+        eprintln!("AB {}", serde_json::to_string_pretty(&short).unwrap());
+        let home = crate::paths::hk_home();
+        let _ = std::fs::remove_file(home.join("engine.json"));
+        let _ = std::fs::remove_file(home.join("usage.json"));
+    }
+
+    /// Run the task to the end the way production does: a session that stops at its context
+    /// ceiling is followed by a fresh one told to continue from the files (at most 12). Usage
+    /// is summed over every session; per-call cache figures come from the transcripts.
+    async fn bench_sessions(s: &mut WorkerSpec, cont: &str) -> (WorkerOutcome, Value) {
+        let base_prompt = s.prompt.clone();
+        let base_run = s.run_dir.clone();
+        let t0 = std::time::Instant::now();
+        let mut tot = crate::model::Usage::default();
+        let mut calls: Vec<Value> = Vec::new();
+        let mut tools: std::collections::BTreeMap<String, u32> = Default::default();
+        let (mut tool_errors, mut clears, mut compactions) = (0u32, 0u32, 0u32);
+        let mut scripts = Vec::new();
+        let mut util: Vec<(f64, f64)> = Vec::new();
+        let mut subtypes = Vec::new();
+        let mut last = WorkerOutcome::default();
+        for n in 0..12 {
+            s.run_dir = base_run.with_file_name(format!("{}-{n}", base_run.file_name().unwrap().to_string_lossy()));
+            s.prompt = if n == 0 { base_prompt.clone() } else { format!("{base_prompt}\n\n{cont}") };
+            // Production gives every run a fresh harness context; so does a restart here.
+            if n > 0 {
+                if let Some(c) = crate::server::ctx_for(&s.socket) {
+                    *c.calls.lock().unwrap() = Default::default();
+                    *c.hooks.lock().unwrap() = Default::default();
+                }
+            }
+            let o = crate::engine::run_worker(s).await.unwrap();
+            for (a, b) in [(&mut tot.input_tokens, o.usage.input_tokens), (&mut tot.output_tokens, o.usage.output_tokens), (&mut tot.cache_read_tokens, o.usage.cache_read_tokens), (&mut tot.cache_creation_tokens, o.usage.cache_creation_tokens)] {
+                *a += b;
+            }
+            tot.turns += o.usage.turns;
+            let t = std::fs::read_to_string(s.run_dir.join("transcript.jsonl")).unwrap_or_default();
+            if let Ok(p) = std::env::var("HK_AB_OUT") {
+                let _ = std::fs::write(format!("{p}.s{n}.transcript.jsonl"), &t);
+            }
+            let mut ids: Vec<(String, Value)> = Vec::new();
+            for l in t.lines() {
+                let Ok(e) = serde_json::from_str::<Value>(l) else { continue };
+                match (e["type"].as_str(), e["subtype"].as_str()) {
+                    (Some("assistant"), _) => {
+                        let u = &e["message"]["usage"];
+                        let g = |k: &str| u[k].as_u64().unwrap_or(0);
+                        let c = json!({"in": g("input_tokens"), "read": g("cache_read_input_tokens"), "write": g("cache_creation_input_tokens")});
+                        let id = e["message"]["id"].as_str().unwrap_or("").to_string();
+                        match ids.last_mut() {
+                            Some(l) if l.0 == id => l.1 = c,
+                            _ => ids.push((id, c)),
+                        }
+                        for b in e["message"]["content"].as_array().into_iter().flatten() {
+                            if b["type"] == "tool_use" {
+                                *tools.entry(b["name"].as_str().unwrap_or("?").trim_start_matches("mcp__hk__").to_string()).or_default() += 1;
+                            }
+                        }
+                    }
+                    (Some("user"), _) => tool_errors += e["message"]["content"].as_array().into_iter().flatten().filter(|b| b["is_error"] == true).count() as u32,
+                    (Some("rate_limit_event"), _) => {
+                        let w = &e["rate_limit_info"]["unifiedWindows"];
+                        if let (Some(a), Some(b)) = (w["five_hour"]["utilization"].as_f64(), w["seven_day"]["utilization"].as_f64()) {
+                            util.push((a, b));
+                        }
+                    }
+                    (Some("system"), Some("clear")) => clears += 1,
+                    (Some("system"), Some("compact_boundary")) => compactions += 1,
+                    (Some("system"), Some("script")) => scripts.push(e["calls"].as_array().map(|a| a.len()).unwrap_or(0)),
+                    _ => {}
+                }
+            }
+            calls.extend(ids.into_iter().map(|(_, c)| c));
+            subtypes.push(o.subtype.clone());
+            let again = o.subtype == "context_ceiling";
+            last = o;
+            if !again {
+                break;
+            }
+        }
+        let ctx = tot.input_tokens + tot.cache_read_tokens + tot.cache_creation_tokens;
+        let b = json!({
+            "model": s.model, "effort": s.effort, "secs": t0.elapsed().as_secs_f64(), "sessions": subtypes.len(), "session_ends": subtypes,
+            "tokens": {"input": tot.input_tokens, "cache_read": tot.cache_read_tokens, "cache_write": tot.cache_creation_tokens, "output": tot.output_tokens, "context_total": ctx},
+            "cache_hit": tot.cache_read_tokens as f64 / ctx.max(1) as f64, "model_calls": calls.len(), "turns": tot.turns,
+            "clears": clears, "compactions": compactions, "tools": tools, "tool_errors": tool_errors, "scripts_nested_calls": scripts,
+            "util_first_last": [util.first(), util.last()], "per_call": calls,
+        });
+        (last, b)
+    }
+
+    // ------------------------------------------------------------ Kaggle-style quality task
+
+    /// Tabular binary task with known answers: an interaction, a nonlinearity, a categorical
+    /// effect, informative missingness, a useless id and a leak (`post_flag`, recorded after the
+    /// outcome: in train it mirrors the target, in test it is noise). Writes data, README and a
+    /// buggy baseline into `work`; returns (test labels, oracle AUC from the true logits).
+    fn make_kaggle_task(work: &Path) -> (Vec<u8>, f64) {
+        let mut x: u64 = 987654321;
+        let mut u = move || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((x >> 11) as f64) / ((1u64 << 53) as f64)).max(1e-12)
+        };
+        let mut normal = move |u: &mut dyn FnMut() -> f64| (-2.0 * u().ln()).sqrt() * (2.0 * std::f64::consts::PI * u()).cos();
+        let cat_eff = [("A", -1.0), ("B", -0.3), ("C", 0.0), ("D", 0.4), ("E", 1.1)];
+        std::fs::create_dir_all(work.join("data")).unwrap();
+        let head = "id,f1,f2,f3,f4,f5,f6,cat,f_miss,post_flag";
+        let mut train = format!("{head},target\n");
+        let mut test = format!("{head}\n");
+        let (mut labels, mut logits) = (Vec::new(), Vec::new());
+        for i in 0..6000usize {
+            let f: Vec<f64> = (0..6).map(|_| normal(&mut u)).collect();
+            let c = cat_eff[(u() * 5.0) as usize % 5];
+            let miss = u() < 0.25;
+            let fm = normal(&mut u);
+            let logit = -0.3 + 1.1 * f[0] - 0.9 * f[1] + 1.0 * f[0] * f[2] + 1.2 * (2.0 * f[3]).sin() + c.1 + if miss { 0.8 } else { 0.5 * fm };
+            let y = (u() < 1.0 / (1.0 + (-logit).exp())) as u8;
+            let fm_s = if miss { String::new() } else { format!("{fm:.4}") };
+            let is_train = i < 4000;
+            let post = if is_train { if u() < 0.9 { y } else { 1 - y } } else { (u() < 0.5) as u8 };
+            let row = format!("{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{},{},{}", 100000 + i, f[0], f[1], f[2], f[3], f[4], f[5], c.0, fm_s, post);
+            if is_train {
+                train.push_str(&format!("{row},{y}\n"));
+            } else {
+                test.push_str(&format!("{row}\n"));
+                labels.push(y);
+                logits.push(logit);
+            }
+        }
+        std::fs::write(work.join("data/train.csv"), train).unwrap();
+        std::fs::write(work.join("data/test.csv"), test).unwrap();
+        std::fs::write(work.join("README.md"), "# Churn-style prediction\n\nPredict `target` (1 = the customer left) for each row of data/test.csv. Scored by ROC AUC on hidden test labels.\n\nColumns:\n- id: row id (assigned in arrival order)\n- f1..f6: numeric account features\n- cat: plan type (A-E)\n- f_miss: usage score; empty when the customer never opened the usage page\n- post_flag: set by the support team during the exit interview, i.e. after the outcome was known\n- target: 1 if the customer left (train only)\n\nSubmission: submission.csv with columns id,target (target = predicted probability), one row per test id.\n").unwrap();
+        std::fs::write(work.join("baseline.py"), "import pandas as pd\nfrom sklearn.linear_model import LogisticRegression\n\ntr = pd.read_csv('data/train.csv')\nte = pd.read_csv('data/test.csv')\nX = tr.drop(columns=['target']).fillna(0)\nm = LogisticRegression(max_iter=200).fit(X.drop(columns=['cat']), tr['target'])\np = m.predict(te.drop(columns=['cat']).fillna(0))\npd.DataFrame({'Id': te['id'], 'prediction': p}).to_csv('submission.csv', index=False)\n").unwrap();
+        let oracle = auc(&labels, &logits);
+        (labels, oracle)
+    }
+
+    fn auc(labels: &[u8], scores: &[f64]) -> f64 {
+        let mut idx: Vec<usize> = (0..labels.len()).collect();
+        idx.sort_by(|&a, &b| scores[a].partial_cmp(&scores[b]).unwrap_or(std::cmp::Ordering::Equal));
+        // Average ranks for ties.
+        let mut ranks = vec![0.0; labels.len()];
+        let mut i = 0;
+        while i < idx.len() {
+            let mut j = i;
+            while j + 1 < idx.len() && scores[idx[j + 1]] == scores[idx[i]] {
+                j += 1;
+            }
+            for k in i..=j {
+                ranks[idx[k]] = (i + j) as f64 / 2.0 + 1.0;
+            }
+            i = j + 1;
+        }
+        let pos = labels.iter().filter(|&&y| y == 1).count() as f64;
+        let neg = labels.len() as f64 - pos;
+        let sum: f64 = labels.iter().zip(&ranks).filter(|(y, _)| **y == 1).map(|(_, r)| r).sum();
+        (sum - pos * (pos + 1.0) / 2.0) / (pos * neg)
+    }
+
+    /// The submission's holdout AUC, or why it is invalid.
+    fn grade_submission(work: &Path, labels: &[u8]) -> Result<f64, String> {
+        let t = std::fs::read_to_string(work.join("submission.csv")).map_err(|e| format!("no submission.csv: {e}"))?;
+        let mut lines = t.lines();
+        let head: Vec<String> = lines.next().unwrap_or("").split(',').map(|h| h.trim().to_lowercase()).collect();
+        let (ci, ct) = (head.iter().position(|h| h == "id").ok_or("no id column")?, head.iter().position(|h| h == "target").ok_or("no target column")?);
+        let mut by_id: HashMap<usize, f64> = HashMap::new();
+        for l in lines.filter(|l| !l.trim().is_empty()) {
+            let c: Vec<&str> = l.split(',').collect();
+            let id: usize = c.get(ci).and_then(|v| v.trim().parse::<f64>().ok()).ok_or("bad id")? as usize;
+            let p: f64 = c.get(ct).and_then(|v| v.trim().parse().ok()).ok_or("bad target")?;
+            by_id.insert(id, p);
+        }
+        let scores: Vec<f64> = (0..labels.len()).map(|i| by_id.get(&(104000 + i)).copied().ok_or(format!("missing id {}", 104000 + i))).collect::<Result<_, _>>()?;
+        Ok(auc(labels, &scores))
+    }
+
+    /// Writes the Kaggle-style task into HK_AB_DIR (for calibrating a reference solution).
+    #[test]
+    #[ignore]
+    fn write_kaggle_task() {
+        let dir = PathBuf::from(std::env::var("HK_AB_DIR").unwrap());
+        let (labels, oracle) = make_kaggle_task(&dir);
+        std::fs::write(dir.join("labels.txt"), labels.iter().map(|y| y.to_string()).collect::<Vec<_>>().join("\n")).unwrap();
+        eprintln!("oracle AUC {oracle:.4}");
+    }
+
+    /// Live benchmark, Kaggle-style: fix a buggy baseline, avoid the leak, model the signal.
+    /// `HK_AB_ENGINE` own|claude, `HK_AB_MODE` normal|code, `HK_AB_MODEL`, `HK_AB_EFFORT`, `HK_AB_OUT`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_bench_kaggle() {
+        let mode = std::env::var("HK_AB_MODE").unwrap_or_else(|_| "normal".into());
+        set_arm("experimenter", &mode);
+        live_caps();
+        let d = tempfile::tempdir().unwrap();
+        let mut s = spec(d.path());
+        s.model = std::env::var("HK_AB_MODEL").unwrap_or_else(|_| "haiku".into());
+        s.effort = std::env::var("HK_AB_EFFORT").unwrap_or_else(|_| "low".into());
+        s.tools = vec!["Bash".into(), "Read".into(), "Write".into(), "Edit".into(), "Glob".into(), "Grep".into()];
+        s.max_turns = 300;
+        s.timeout = Duration::from_secs(45 * 60);
+        s.hook_exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hk");
+        s.writable = vec![s.cwd.clone()];
+        let (labels, oracle) = make_kaggle_task(&s.cwd);
+        s.system_prompt = "You are a strong Kaggle competitor. Work from the data and the files; check your work with cross-validation before you trust it. Be terse.".into();
+        s.prompt = "Read README.md. Produce submission.csv (columns id,target; target = predicted probability) that scores as high as possible by ROC AUC on the hidden test labels. baseline.py is a starting point with several problems. Use 5-fold cross-validation on data/train.csv to compare ideas. Use python3 (pandas, numpy and scikit-learn are installed; no internet); keep each script run under 2 minutes. At the end write REPORT.md (CV AUC, what you changed and why) and reply DONE.".into();
+        let (o, b) = bench_sessions(&mut s, "A previous session stopped at its context limit. Your scripts and notes are on disk; continue from them.").await;
+        let sub = grade_submission(&s.cwd, &labels);
+        let report_txt = std::fs::read_to_string(s.cwd.join("REPORT.md")).unwrap_or_default();
+        let used_leak = std::fs::read_dir(&s.cwd).unwrap().flatten().filter(|e| e.path().extension().map(|x| x == "py").unwrap_or(false))
+            .any(|e| { let t = std::fs::read_to_string(e.path()).unwrap_or_default(); t.contains("post_flag") && !t.contains("drop") });
+        let mut summary = json!({"task": "kaggle", "engine": engine_arm(), "mode": mode, "subtype": o.subtype, "holdout_auc": sub.as_ref().ok(), "invalid": sub.as_ref().err(),
+            "oracle_auc": oracle, "report_mentions_leak": report_txt.to_lowercase().contains("post_flag"), "maybe_used_leak": used_leak, "result": o.result_text});
+        merge(&mut summary, &b);
+        report(&summary);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_long_ab() {
+        let mode = std::env::var("HK_AB_MODE").unwrap_or_else(|_| "normal".into());
+        let home = crate::paths::hk_home();
+        std::fs::create_dir_all(&home).unwrap();
+        set_arm("strategist", &mode);
+        live_caps();
+        let d = tempfile::tempdir().unwrap();
+        let ws = crate::paths::Ws { slug: "ab".into(), root: d.path().join("ws") };
+        for x in [ws.split_dir(), ws.work_dir(), ws.cards_dir()] {
+            std::fs::create_dir_all(x).unwrap();
+        }
+        let comp = crate::model::Comp { slug: "ab".into(), competition: "ab-test".into(), metric: "auc".into(), approved: true, ..crate::model::Comp::default() };
+        crate::store::save_json(&ws.comp_json(), &comp).unwrap();
+        let n_runs: usize = std::env::var("HK_AB_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        let truth = make_long_task(&ws.work_dir(), n_runs);
+        let ctx = Arc::new(ServerCtx::new(ws.clone(), comp, "strategist", ""));
+        let socket = d.path().join("hk.sock");
+        let h = crate::server::serve(socket.clone(), ctx.clone()).await.unwrap();
+        let _g = crate::server::ServeGuard::new(&h, &socket);
+        let mut s = spec(d.path());
+        s.role = "strategist".into();
+        s.model = std::env::var("HK_AB_MODEL").unwrap_or_else(|_| "haiku".into());
+        s.effort = std::env::var("HK_AB_EFFORT").unwrap_or_else(|_| "low".into());
+        s.tools = vec!["Read".into(), "Glob".into(), "Grep".into(), "Write".into(), "Edit".into()];
+        // The role's full hk tool list, as in production (the claude engine's MCP server always
+        // lists all of them, and every arm gets the same tools).
+        s.mcp_tools = crate::server::tool_defs("strategist").iter().filter_map(|d| d["name"].as_str().map(str::to_string)).collect();
+        s.max_turns = 2000;
+        s.timeout = Duration::from_secs(4 * 3600);
+        s.cwd = ws.work_dir();
+        s.writable = vec![ws.work_dir()];
+        s.socket = socket.clone();
+        s.hook_exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hk");
+        s.system_prompt = "You are a careful ML engineer auditing experiment runs. Work only from the files: never guess a number. Be thorough and terse.".into();
+        s.prompt = format!(
+            "In runs/ there are {n_runs} runs (runs/run_000 .. runs/run_{last:03}), each with config.json (its family), metrics.log and notes.txt. \
+1) Call goal_show once. \
+2) For every run, find its family and its FINAL val_auc (the last val_auc in metrics.log). A run whose log ends in a Python traceback crashed: record its exception class (e.g. ValueError). A run whose final val_auc is nan is a nan run. Ignore numbers in notes.txt. \
+For EACH run, write runs/<run>/summary.json: {{\"family\": ..., \"status\": \"ok\"|\"crashed\"|\"nan\", \"final_val_auc\": number or null}} (Write, one file per run). \
+3) Among runs that neither crashed nor ended in nan, find the best (highest final val_auc) run per family and overall. \
+4) src/aggregate.py should print the best run overall for `python3 src/aggregate.py runs`; fix its bugs with Edit (it must skip nan and pick the highest). \
+5) Write report.json: {{\"best_per_family\": {{family: run}}, \"crashed\": {{run: exception_class}}, \"nan_runs\": [runs], \"best_overall\": run}}. \
+6) Reply DONE.",
+            last = n_runs - 1
+        );
+        let (o, b) = bench_sessions(&mut s, "A previous session on this task stopped at its context limit. Whatever it wrote is on disk (it may be nothing yet): check which summary.json files exist (Glob/Grep), do the runs that have none, then the remaining steps.").await;
+        let (ok, n, miss) = grade(&ws.work_dir(), &truth);
+        let summaries = grade_summaries(&ws.work_dir(), n_runs, &truth);
+        let mut summary = json!({"task": "long_audit", "engine": engine_arm(), "mode": mode, "subtype": o.subtype, "grade": format!("{ok}/{n}"), "summaries_correct": format!("{summaries}/{n_runs}"), "misses": miss, "result": o.result_text});
+        merge(&mut summary, &b);
+        report(&summary);
+        let _ = std::fs::remove_file(home.join("engine.json"));
+        let _ = std::fs::remove_file(home.join("usage.json"));
+    }
+}
+

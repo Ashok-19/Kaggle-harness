@@ -95,6 +95,9 @@ pub struct Charge {
     pub solo: bool,
     #[serde(default)]
     pub subtype: String,
+    /// Which loop ran it: "claude" (Claude Code's) or "own" (agent.rs), for the A/B.
+    #[serde(default)]
+    pub engine: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -330,6 +333,7 @@ pub fn charge_of(run: &str, raw_role: &str, model: &str, usage: &Usage, subtype:
         five_hour_delta: if solo { delta } else { None },
         solo,
         subtype: subtype.into(),
+        engine: String::new(),
     }
 }
 
@@ -350,7 +354,8 @@ pub fn record_in(home: &Path, run_dir: &Path, raw_role: &str, model: &str, usage
         return Ok(None);
     }
     let delta = window_delta(before, after);
-    let c = charge_of(&run, raw_role, model, usage, subtype, delta, solo, &weights_in(home), Utc::now());
+    let mut c = charge_of(&run, raw_role, model, usage, subtype, delta, solo, &weights_in(home), Utc::now());
+    c.engine = crate::agent::engine_in(home, raw_role).to_string();
     append_in(&root, &c)?;
     if let (true, Some(d)) = (c.solo, c.five_hour_delta) {
         let sp = samples_path(home);

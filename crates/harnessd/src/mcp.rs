@@ -92,6 +92,66 @@ pub async fn mcp_main(socket: PathBuf, role: String) -> Result<()> {
     Ok(())
 }
 
+/// One request to the own loop's tool socket (`<run_dir>/tools.sock`): a JSON line out, a JSON
+/// line back. No timeout here: the harness bounds every tool itself.
+pub async fn tool_socket_request(socket: &Path, req: &Value) -> Result<Value> {
+    let mut s = tokio::net::UnixStream::connect(socket).await?;
+    let mut line = req.to_string();
+    line.push('\n');
+    s.write_all(line.as_bytes()).await?;
+    let mut buf = String::new();
+    BufReader::new(s).read_line(&mut buf).await?;
+    Ok(serde_json::from_str(buf.trim())?)
+}
+
+/// The bridge's answer to one JSON-RPC message (None for notifications).
+pub async fn bridge_message(socket: &Path, msg: &Value) -> Option<Value> {
+    let method = msg.get("method").and_then(|m| m.as_str())?;
+    let id = msg.get("id").cloned().filter(|i| !i.is_null())?;
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    Some(match method {
+        "initialize" => {
+            let pv = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or(DEFAULT_PROTOCOL);
+            ok_reply(&id, json!({"protocolVersion": pv, "capabilities": {"tools": {}}, "serverInfo": {"name": "hk", "version": env!("CARGO_PKG_VERSION")}}))
+        }
+        "ping" => ok_reply(&id, json!({})),
+        "tools/list" => match tool_socket_request(socket, &json!({"op": "list"})).await {
+            Ok(v) => ok_reply(&id, json!({"tools": v.get("tools").cloned().unwrap_or(json!([]))})),
+            Err(e) => err_reply(&id, -32603, &format!("harness unreachable: {e:#}")),
+        },
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return Some(err_reply(&id, -32602, "tools/call: missing 'name'"));
+            };
+            let args = params.get("arguments").filter(|a| a.is_object()).cloned().unwrap_or(json!({}));
+            let tuid = params.pointer("/_meta/claudecode~1toolUseId").cloned().unwrap_or(Value::Null);
+            let (ok, text) = match tool_socket_request(socket, &json!({"op": "call", "name": name, "args": args, "tool_use_id": tuid})).await {
+                Ok(v) => (v["ok"].as_bool().unwrap_or(false), v["text"].as_str().unwrap_or("").to_string()),
+                Err(e) => (false, format!("harness unreachable: {e:#}")),
+            };
+            ok_reply(&id, json!({"content": [{"type": "text", "text": text}], "isError": !ok}))
+        }
+        other => err_reply(&id, -32601, &format!("method not found: {other}")),
+    })
+}
+
+/// `hk tool-bridge`: the own loop's MCP server, inside `claude`'s jail. It holds no tools: it
+/// lists the run's tools and forwards each call to the harness, which runs it (docs/own-loop.md).
+pub async fn bridge_main(socket: PathBuf) -> Result<()> {
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut out = tokio::io::stdout();
+    while let Some(line) = lines.next_line().await? {
+        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        if let Some(r) = bridge_message(&socket, &msg).await {
+            let mut s = r.to_string();
+            s.push('\n');
+            out.write_all(s.as_bytes()).await?;
+            out.flush().await?;
+        }
+    }
+    Ok(())
+}
+
 fn hook_output(event: &str, text: &str) -> String {
     json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}).to_string()
 }

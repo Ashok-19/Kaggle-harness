@@ -111,6 +111,9 @@ pub const ENV_FORCED: &[(&str, &str)] = &[
     ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
     ("DISABLE_AUTOUPDATER", "1"),
     ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1"),
+    // Telemetry and feature-flag traffic off (M0 probe, docs/own-loop.md: 7 -> 3 connections
+    // per start; the rate_limit_event the overage guard needs still arrives).
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
 ];
 
 /// The `hk` binary workers run as their MCP server and hooks, resolved once per process to the
@@ -356,6 +359,15 @@ impl Mount {
 /// The full command: `("bwrap", args)`. `session_id` is used for `--session-id` unless
 /// `spec.resume` is set, in which case `--resume <id>` is used instead.
 pub fn build_command(spec: &WorkerSpec, session_id: &str) -> (String, Vec<String>) {
+    let mut a = jail_args(spec, false);
+    claude_args(spec, session_id, &mut a);
+    ("bwrap".into(), a)
+}
+
+/// bwrap arguments up to and including `--`. `own`: the own-loop exec jail (docs/own-loop.md):
+/// no claude inside, so `~/.claude` and `~/.claude.json` are hidden (Bash could otherwise read
+/// the login), and no harness socket or run dir is bound.
+pub fn jail_args(spec: &WorkerSpec, own: bool) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
     push(&[
@@ -381,18 +393,23 @@ pub fn build_command(spec: &WorkerSpec, session_id: &str) -> (String, Vec<String
     for h in &spec.hidden {
         mounts.push(Mount::Hide(h.clone()));
     }
-    mounts.push(Mount::Bind(home.join(".claude")));
-    // ~/.claude must stay writable for login and session state, but the user's own config in
-    // it must not be: a worker could otherwise plant hooks or settings for later sessions.
-    for f in ["settings.json", "settings.local.json", "CLAUDE.md", "RTK.md", "hooks", "plugins", "agents", "commands", "skills"] {
-        let p = home.join(".claude").join(f);
-        if p.exists() {
-            mounts.push(Mount::RoBind(p));
+    if own {
+        mounts.push(Mount::Hide(home.join(".claude")));
+        mounts.push(Mount::Hide(home.join(".claude.json")));
+    } else {
+        mounts.push(Mount::Bind(home.join(".claude")));
+        // ~/.claude must stay writable for login and session state, but the user's own config in
+        // it must not be: a worker could otherwise plant hooks or settings for later sessions.
+        for f in ["settings.json", "settings.local.json", "CLAUDE.md", "RTK.md", "hooks", "plugins", "agents", "commands", "skills"] {
+            let p = home.join(".claude").join(f);
+            if p.exists() {
+                mounts.push(Mount::RoBind(p));
+            }
         }
-    }
-    let cj = home.join(".claude.json");
-    if cj.exists() {
-        mounts.push(Mount::Bind(cj));
+        let cj = home.join(".claude.json");
+        if cj.exists() {
+            mounts.push(Mount::Bind(cj));
+        }
     }
     for w in &spec.writable {
         mounts.push(Mount::Bind(w.clone()));
@@ -400,13 +417,15 @@ pub fn build_command(spec: &WorkerSpec, session_id: &str) -> (String, Vec<String
     for r in &spec.readonly {
         mounts.push(Mount::RoBind(r.clone()));
     }
-    mounts.push(Mount::RoBind(spec.run_dir.clone()));
-    // Bind the socket itself when it exists (so a socket that lives in a hidden dir does not
-    // re-expose its siblings); otherwise its parent dir.
-    if spec.socket.exists() || spec.socket.parent().is_none() {
-        mounts.push(Mount::Bind(spec.socket.clone()));
-    } else if let Some(p) = spec.socket.parent() {
-        mounts.push(Mount::Bind(p.to_path_buf()));
+    if !own {
+        mounts.push(Mount::RoBind(spec.run_dir.clone()));
+        // Bind the socket itself when it exists (so a socket that lives in a hidden dir does not
+        // re-expose its siblings); otherwise its parent dir.
+        if spec.socket.exists() || spec.socket.parent().is_none() {
+            mounts.push(Mount::Bind(spec.socket.clone()));
+        } else if let Some(p) = spec.socket.parent() {
+            mounts.push(Mount::Bind(p.to_path_buf()));
+        }
     }
     mounts.push(Mount::RoBind(spec.hook_exe.clone()));
     // Python 3.13 for exact-objective local checks, exposed as $HK_PY (read-only).
@@ -469,7 +488,10 @@ pub fn build_command(spec: &WorkerSpec, session_id: &str) -> (String, Vec<String
         a.extend(["--setenv".into(), "CUDA_VISIBLE_DEVICES".into(), "".into()]);
     }
     a.push("--".into());
+    a
+}
 
+fn claude_args(spec: &WorkerSpec, session_id: &str, a: &mut Vec<String>) {
     let rd = &spec.run_dir;
     a.push("claude".into());
     let claude_args: Vec<String> = vec![
@@ -501,7 +523,6 @@ pub fn build_command(spec: &WorkerSpec, session_id: &str) -> (String, Vec<String
         None => a.extend(["--session-id".into(), session_id.to_string()]),
     }
     a.push(spec.prompt.clone());
-    ("bwrap".into(), a)
 }
 
 /// Shell-pasteable rendering of [`build_command`] (for `hk debug`).
@@ -682,7 +703,7 @@ pub fn prepare_run_dir(spec: &WorkerSpec) -> Result<()> {
     Ok(())
 }
 
-fn note(path: &std::path::Path, msg: &str) {
+pub(crate) fn note(path: &std::path::Path, msg: &str) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{} {msg}", chrono::Utc::now().format("%H:%M:%S"));
@@ -720,7 +741,7 @@ pub fn tool_cpu_s(scope_usage_usec: u64, exempt_cpu_s: f64) -> f64 {
 /// budget of the worker's tools (local is light: background jobs included), and the disk cap
 /// on writable dirs (kills the whole worker). The profile itself is owned by the adaptive
 /// controller on the harness slice.
-async fn watchdog(
+pub(crate) async fn watchdog(
     unit: String,
     lim: crate::limits::Limits,
     writable: Vec<PathBuf>,
@@ -814,7 +835,7 @@ pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
     // run had the process to itself (only such runs teach the model weights).
     let before = crate::usage::load_reading().map(|r| r.rate);
     let ticket = crate::charge::Ticket::begin();
-    let r = run_worker_inner(spec).await;
+    let r = if crate::agent::engine_for(&spec.role) == "own" { crate::agent::run(spec).await } else { run_worker_inner(spec).await };
     let solo = ticket.solo();
     drop(ticket);
     if let Ok(o) = &r {
@@ -931,6 +952,9 @@ async fn run_worker_inner(spec: &WorkerSpec) -> Result<WorkerOutcome> {
     let mut violation: Option<String> = None;
     let mut ceiling_hit: Option<u64> = None;
     let mut wait_until = deadline;
+    // Per-message usage (last event per id): the charge when the run ends without a result
+    // (killed at the ceiling, on overage, by a timeout), which would otherwise record nothing.
+    let mut msg_usage: Vec<(String, Value)> = Vec::new();
 
     loop {
         let line = match tokio::time::timeout_at(wait_until, lines.next_line()).await {
@@ -971,6 +995,11 @@ async fn run_worker_inner(spec: &WorkerSpec) -> Result<WorkerOutcome> {
             }
             (Some("assistant"), _) => {
                 if let Some(u) = ev.get("message").and_then(|m| m.get("usage")) {
+                    let id = ev["message"]["id"].as_str().unwrap_or("").to_string();
+                    match msg_usage.last_mut() {
+                        Some(l) if l.0 == id => l.1 = u.clone(),
+                        _ => msg_usage.push((id, u.clone())),
+                    }
                     let g = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
                     let ctx_tokens = g("input_tokens") + g("cache_read_input_tokens") + g("cache_creation_input_tokens");
                     if ctx_tokens > 0 {
@@ -1006,6 +1035,16 @@ async fn run_worker_inner(spec: &WorkerSpec) -> Result<WorkerOutcome> {
         }
     }
 
+    if !got_result {
+        let g = |u: &Value, k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+        for (_, u) in &msg_usage {
+            out.usage.input_tokens += g(u, "input_tokens");
+            out.usage.output_tokens += g(u, "output_tokens");
+            out.usage.cache_read_tokens += g(u, "cache_read_input_tokens");
+            out.usage.cache_creation_tokens += g(u, "cache_creation_input_tokens");
+        }
+        out.usage.turns = msg_usage.len() as u32;
+    }
     let limit_hit = limit_kill.lock().unwrap().clone();
     if violation.is_some() || timed_out || limit_hit.is_some() || ceiling_hit.is_some() || out.overage {
         kill_tree(&mut child).await;

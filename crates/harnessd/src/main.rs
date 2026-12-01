@@ -16,6 +16,8 @@ mod carrier;
 mod context;
 mod daemon;
 mod engine;
+mod exec;
+mod agent;
 mod notify;
 mod slackcmd;
 mod slackfmt;
@@ -387,6 +389,22 @@ enum Cmd {
         socket: PathBuf,
         #[arg(long)]
         role: String,
+    },
+    /// Which agent loop a role runs on: `own` (the harness's, docs/own-loop.md) or `claude`.
+    #[command(hide = true)]
+    Engine {
+        role: String,
+        /// own | claude | code-on | code-off | clear-on | clear-off
+        engine: String,
+    },
+    /// (internal) A worker's tool server, run inside its jail (own loop).
+    #[command(hide = true)]
+    ExecServer,
+    /// (internal) The own loop's MCP bridge inside claude's jail: forwards tool calls to the harness.
+    #[command(hide = true)]
+    ToolBridge {
+        #[arg(long)]
+        socket: PathBuf,
     },
     /// (internal) Claude Code hook entry point.
     #[command(hide = true)]
@@ -985,7 +1003,7 @@ async fn main() {
         std::env::set_var("HK_INSTANCE", i);
     }
     // Worker-side entry points (inside the jail) stay lean: no git/Slack wiring there.
-    let worker_side = matches!(cli.cmd, Cmd::Mcp { .. } | Cmd::Hook { .. });
+    let worker_side = matches!(cli.cmd, Cmd::Mcp { .. } | Cmd::Hook { .. } | Cmd::ExecServer | Cmd::ToolBridge { .. });
     if !worker_side {
         wire::init();
     }
@@ -1438,6 +1456,12 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Mcp { socket, role } => mcp::mcp_main(socket, role).await?,
+        Cmd::ExecServer => exec::serve_stdio()?,
+        Cmd::ToolBridge { socket } => mcp::bridge_main(socket).await?,
+        Cmd::Engine { role, engine } => {
+            agent::set_engine(&role, &engine)?;
+            println!("{role}: {engine} loop from the next run");
+        }
         Cmd::Hook { cmd } => match cmd {
             HookCmd::Goal { socket, event } => mcp::hook_main(socket, event).await?,
             HookCmd::Pretool { socket } => mcp::pretool_main(socket).await?,

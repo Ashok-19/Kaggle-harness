@@ -457,7 +457,19 @@ impl Drop for ServeGuard {
     fn drop(&mut self) {
         self.0.abort();
         let _ = std::fs::remove_file(&self.1);
+        registry().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
     }
+}
+
+/// The context served at each socket, so the own loop (agent.rs) dispatches in-process to the
+/// same handlers and per-run state a worker's MCP calls reach today.
+fn registry() -> &'static Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<ServerCtx>>> {
+    static R: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<ServerCtx>>>> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+pub fn ctx_for(socket: &std::path::Path) -> Option<Arc<ServerCtx>> {
+    registry().lock().unwrap_or_else(|e| e.into_inner()).get(socket).and_then(|w| w.upgrade())
 }
 
 pub async fn serve(socket: PathBuf, ctx: Arc<ServerCtx>) -> Result<tokio::task::JoinHandle<()>> {
@@ -466,6 +478,7 @@ pub async fn serve(socket: PathBuf, ctx: Arc<ServerCtx>) -> Result<tokio::task::
     }
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).with_context(|| format!("bind {}", socket.display()))?;
+    registry().lock().unwrap_or_else(|e| e.into_inner()).insert(socket.clone(), Arc::downgrade(&ctx));
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
@@ -829,9 +842,17 @@ fn run_tool(ctx: &ServerCtx, tool: &str, args: &Value) -> Result<(bool, String)>
         "hook_pretool" => Ok((true, hook_pretool(ctx, args).to_string())),
         "hook_posttool" => hook_posttool(ctx, args),
         "hook_reset" => {
+            // After a compaction or a clear, earlier reads and results may be gone from the
+            // context: forget only those (and the pointers to them).
+            // Loop counters, error signatures and the web budget stay: the socket is reachable
+            // from a worker's Bash, so a reset must never wipe a guard (security audit, 0.1.26).
             let sid = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            ctx.hooks.lock().unwrap_or_else(|e| e.into_inner()).sessions.remove(&sid);
-            Ok((true, "reset".into()))
+            if let Some(s) = ctx.hooks.lock().unwrap_or_else(|e| e.into_inner()).sessions.get_mut(&sid) {
+                s.reads.clear();
+            }
+            // Earlier results may be gone too: repeats get the content again, not a pointer.
+            ctx.calls.lock().unwrap_or_else(|e| e.into_inner()).seen.clear();
+            Ok((true, "reads forgotten".into()))
         }
         _ => bail!("unhandled tool {tool}"),
     }
@@ -2053,7 +2074,7 @@ pub fn hook_pretool(ctx: &ServerCtx, args: &Value) -> Value {
 
 /// PostToolUse: track error signatures, return the goal line plus a loop note when one repeats.
 /// Args: session_id, tool_name, response (text, bounded by the hook).
-fn hook_posttool(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
+pub(crate) fn hook_posttool(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
     let goal = context::goal_line(&ctx.ws, &ctx.comp)?;
     let sid = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let tool = args.get("tool_name").and_then(|v| v.as_str()).unwrap_or("");
@@ -2638,6 +2659,12 @@ mod tests {
         crate::ideas::add_tombstone(&st.ws, "ticket prefix helps", "e0004 shows none", vec![], "auditor").unwrap();
         let (ok, c) = dispatch(&st, "tombstones_list", &json!({}));
         assert!(ok && c.contains("ticket prefix helps"), "{c}");
+        // After a clear or compaction (hook_reset) the earlier result may be gone: in full again.
+        let (_, d) = dispatch(&st, "tombstones_list", &json!({}));
+        assert!(d.starts_with("(same as call"), "{d}");
+        dispatch(&st, "hook_reset", &json!({"session_id": "s"}));
+        let (ok, e) = dispatch(&st, "tombstones_list", &json!({}));
+        assert!(ok && e.contains("ticket prefix helps"), "{e}");
         assert!(paginate(&"line\n".repeat(5000), 1, 7000).starts_with("[part 1 of 4; call again with part=2"));
         assert_eq!(paginate("short", 1, 7000), "short");
     }
@@ -2700,7 +2727,12 @@ mod tests {
         assert!(ok && t.contains("allow"), "{t}");
         let (ok, _) = dispatch(&ex, "hook_reset", &json!({"session_id": "s1"}));
         assert!(ok);
-        assert_eq!(read("bbbb")["decision"], "allow", "state forgotten after a compaction reset");
+        assert_eq!(read("bbbb")["decision"], "allow", "reads forgotten after a compaction reset");
+        // ... but never the guards: the web budget and loop counters survive a reset.
+        assert_eq!(web()["decision"], "deny", "web budget kept");
+        std::fs::write(ex.ws.exp_dir("e0007").join("solution.py"), "a = 1\n").unwrap();
+        let after: Vec<String> = (0..1).map(|_| bash()["decision"].as_str().unwrap().to_string()).collect();
+        assert_eq!(after, ["deny"], "the bash loop count on these files survived the reset");
     }
 
     #[test]

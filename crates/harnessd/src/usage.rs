@@ -406,6 +406,9 @@ pub fn governor_wait(fallback: Option<&crate::model::RateLimit>, now: DateTime<U
 }
 
 pub fn governor_wait_in(home: &std::path::Path, fallback: Option<&crate::model::RateLimit>, now: DateTime<Utc>) -> Option<(u64, String)> {
+    if let Some((left, why)) = auth_stopped_in(home, now) {
+        return Some((left, why));
+    }
     if let Some(o) = overage_stopped_in(home) {
         return Some((1800, format!("dispatch stopped: extra usage (overage) was in use at {} — clear it with `hk usage clear-overage` once billing is off", o.get("ts").and_then(|t| t.as_str()).unwrap_or("?"))));
     }
@@ -665,4 +668,22 @@ mod tests {
         assert_eq!(c.five_hour_cap, 0.80);
         assert_eq!(c.floor, 0.03);
     }
+}
+
+// ---------- login trouble: no retry storm against a broken login ----------
+
+/// How long dispatch pauses after `claude` reports a login problem.
+pub const AUTH_PAUSE_S: i64 = 30 * 60;
+
+/// Pause every new Claude call for [`AUTH_PAUSE_S`]: a refresh race or a logged-out CLI would
+/// otherwise be hit by every worker in turn.
+pub fn auth_stop(why: &str) {
+    let _ = store::save_json(&paths::hk_home().join("auth_stop.json"), &serde_json::json!({"ts": Utc::now().timestamp(), "why": why}));
+    eprintln!("hk: claude reported a login problem; dispatch paused for {} min: {why}", AUTH_PAUSE_S / 60);
+}
+
+pub fn auth_stopped_in(home: &std::path::Path, now: DateTime<Utc>) -> Option<(u64, String)> {
+    let v: Value = store::load_json(&home.join("auth_stop.json")).ok()?;
+    let left = v.get("ts")?.as_i64()? + AUTH_PAUSE_S - now.timestamp();
+    (left > 0).then(|| (left as u64, format!("claude reported a login problem ({}); paused — run `claude` once to check the login", v.get("why").and_then(|w| w.as_str()).unwrap_or("?"))))
 }
