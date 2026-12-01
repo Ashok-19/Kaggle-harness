@@ -124,6 +124,10 @@ def _rank(p):
 
 
 def _blend(members, x):
+    # Every prediction path (gateway batches, rehearsals, the plain test) comes through here:
+    # excluded columns never reach a solution (docs/ontology.md).
+    if hasattr(x, "columns"):
+        x = x.drop(columns=[c for c in _excluded() if c in x.columns])
     preds = [m.predict(x) for m in members]
     if len(preds) == 1:
         return preds[0]
@@ -242,7 +246,24 @@ def _holdout_features():
         return None
     tr = _read(p)
     h = tr[tr[_CFG["id_col"]].astype(str).isin(ids)]
-    return h.drop(columns=[c for c in _CFG["target_cols"] if c in h.columns]).reset_index(drop=True)
+    h = h.drop(columns=[c for c in _CFG["target_cols"] + _excluded() if c in h.columns])
+    tp = _find(_CFG["test_file"])
+    if tp is not None:
+        # The holdout stands in for test: exactly test's feature columns.
+        tcols = set(_columns(tp))
+        h = h[[c for c in h.columns if c in tcols or c == _CFG["id_col"]]]
+    return h.reset_index(drop=True)
+
+
+def _columns(p):
+    if p.endswith(".parquet"):
+        import pyarrow.parquet as pq
+        return list(pq.read_schema(p).names)
+    return list(pd.read_csv(p, nrows=0).columns)
+
+
+def _excluded():
+    return [c for c in _CFG.get("exclude_features") or [] if c != _CFG["id_col"] and c not in _CFG["target_cols"]]
 
 
 def _rehearse(members, rep):
@@ -346,7 +367,7 @@ def main(member_sources):
             tp = _find(_CFG["test_file"])
             test = _read(tp)
             rep["read_s"] = round(time.time() - t0, 2)
-            x = test.drop(columns=[c for c in _CFG["target_cols"] if c in test.columns])
+            x = test.drop(columns=[c for c in _CFG["target_cols"] + _excluded() if c in test.columns])
             p = _check_pred(_blend(members, x), len(x))
             ids = test[_CFG["id_col"]].to_numpy()
             if sample is not None:

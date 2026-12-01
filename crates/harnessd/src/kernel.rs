@@ -213,6 +213,7 @@ fn config_value(comp: &Comp, split: &Split, exp: &str, mode: &str, opts: &RunOpt
         "train_file": comp.train_file,
         "test_file": comp.test_file,
         "sample_submission": comp.sample_submission,
+        "exclude_features": comp.exclude_features.iter().map(|e| e.column.clone()).collect::<Vec<_>>(),
         "exp": exp,
         "mode": mode,
         "seed": comp.seed,
@@ -813,6 +814,54 @@ def fit(train, unlabeled):
         assert!((r2.holdout_score.unwrap() - iso).abs() < 1e-9, "isolated {iso} vs plain {:?}", r2.holdout_score);
         // The submission is still written.
         assert_eq!(std::fs::read_to_string(iwork.join("submission.csv")).unwrap().lines().count(), 401);
+    }
+
+    /// The feature view (docs/ontology.md): excluded columns never reach the solution, and the
+    /// holdout carries exactly test's feature columns (a train-only column stays in fit only).
+    #[test]
+    fn e2e_feature_view_excludes_and_matches_test_columns() {
+        if Command::new("python3").arg("-c").arg("import sklearn, pandas").status().map(|s| !s.success()).unwrap_or(true) {
+            eprintln!("skipping: python3 with sklearn/pandas unavailable");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let (input, work) = (t.join("input"), t.join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        let gen = t.join("gen.py");
+        std::fs::write(&gen, GEN_DATA).unwrap();
+        let d = input.join("titanic");
+        run_py(&[gen.to_str().unwrap(), d.to_str().unwrap()], t, &input, &work);
+        // A post-outcome column in both files, and a column only train has.
+        let add = t.join("add.py");
+        std::fs::write(&add, "import pandas as pd, sys\nd=sys.argv[1]\ntr=pd.read_csv(d+'/train.csv'); te=pd.read_csv(d+'/test.csv')\ntr['exit_flag']=tr['Survived']; te['exit_flag']=0\ntr['train_only']=1.0\ntr.to_csv(d+'/train.csv',index=False); te.to_csv(d+'/test.csv',index=False)\n").unwrap();
+        run_py(&[add.to_str().unwrap(), d.to_str().unwrap()], t, &input, &work);
+        let mut c = comp();
+        c.exclude_features = vec![crate::model::Exclusion { column: "exit_flag".into(), reason: "recorded after the outcome".into(), tag: "answer".into(), quote: String::new() }];
+        let sp = t.join("split_kernel.py");
+        std::fs::write(&sp, assemble_split(&c).unwrap()).unwrap();
+        run_py(&[sp.to_str().unwrap()], t, &input, &work);
+        let split: Split = serde_json::from_slice(&std::fs::read(work.join("hk_split.json")).unwrap()).unwrap();
+        let probe = format!("{SOLUTION}\n_fit, _predict = fit, predict\nSEEN = []\ndef fit(train, unlabeled):\n    hk.report(fit_cols=sorted(train.columns), unlabeled_cols=sorted(unlabeled.columns))\n    return _fit(train.drop(columns=[c for c in ['train_only'] if c in train.columns]), unlabeled)\ndef predict(model, features):\n    SEEN.append(sorted(features.columns))\n    hk.report(predict_cols=SEEN)\n    return _predict(model, features)\n");
+        let script = t.join("kernel.py");
+        std::fs::write(&script, assemble_experiment(&c, &split, "exp-view", Mode::Full, &probe).unwrap()).unwrap();
+        let pwork = t.join("pwork");
+        std::fs::create_dir_all(&pwork).unwrap();
+        let log = run_py(&[script.to_str().unwrap()], t, &input, &pwork);
+        let r = parse_result(&log).unwrap_or_else(|| panic!("no result: {log}"));
+        assert!(r.ok, "{log}");
+        // What the solution itself reported seeing (HK_REPORT lines), not the cell's own notes.
+        let seen: String = log.lines().filter(|l| l.starts_with("HK_REPORT ")).collect::<Vec<_>>().join("\n");
+        assert!(!seen.contains("exit_flag"), "the excluded column reached the solution: {seen}");
+        let fit = seen.lines().find(|l| l.contains("fit_cols")).unwrap_or("");
+        assert!(fit.contains("train_only") && !fit.split("unlabeled_cols").nth(1).unwrap_or("").contains("train_only"), "train-only stays in fit only: {fit}");
+        let pc = seen.lines().filter(|l| l.contains("predict_cols")).last().unwrap_or("");
+        assert!(!pc.contains("train_only"), "{pc}");
+        let v: Value = serde_json::from_str(pc.trim_start_matches("HK_REPORT ")).unwrap();
+        let calls = v["predict_cols"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], calls[1], "holdout and test predictions see the same columns");
+        assert!(log.contains("\"holdout_cols_dropped\": [\"exit_flag\", \"train_only\"]"), "{log}");
     }
 
     #[test]

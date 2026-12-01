@@ -102,6 +102,17 @@ impl RoleOverride {
 #[serde(transparent)]
 pub struct Roles(pub std::collections::BTreeMap<String, RoleOverride>);
 
+/// A column kept from the solution, and why (docs/ontology.md).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Exclusion {
+    pub column: String,
+    pub reason: String,
+    /// "fact" (a rule quote verified against the competition pages) or "answer" (the user's).
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quote: String,
+}
+
 /// Machine-readable objective contract. `mission.md` is its human-readable twin.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Comp {
@@ -168,6 +179,11 @@ pub struct Comp {
     /// The CV scheme, confirmed at kickoff; changed only through a `cv_change` gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cv: Option<crate::cv::CvSpec>,
+    /// Columns the solution never sees (docs/ontology.md): each from a verified rule quote or
+    /// the user's answer, confirmed at kickoff. Enforced by the score, local and package cells,
+    /// which drop them before the solution's code runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_features: Vec<Exclusion>,
     /// Kaggle GPU hours a week this competition may use (0 = CPU only).
     #[serde(default)]
     pub gpu_hours_week: f64,
@@ -320,6 +336,7 @@ impl Default for Comp {
             objective: None,
             adapter: None,
             cv: None,
+            exclude_features: vec![],
             gpu_hours_week: 0.0,
             code: None,
             lanes: default_lanes(),

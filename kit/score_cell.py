@@ -306,8 +306,17 @@ def _run(sol, res):
         hold = hold.sample(n=min(300, len(hold)), random_state=seed).reset_index(drop=True)
         test = test.sample(n=min(200, len(test)), random_state=seed).reset_index(drop=True)
 
-    x_hold = hold.drop(columns=[c for c in targets if c in hold.columns])
-    x_test = test.drop(columns=[c for c in targets if c in test.columns])
+    # The feature view (docs/ontology.md): excluded columns are dropped everywhere before the
+    # solution runs, and the holdout stands in for test with exactly test's feature columns.
+    # Train-only columns stay in the fit frame, where they can serve as auxiliary targets.
+    excl = [c for c in cfg.get("exclude_features") or [] if c != idc and c not in targets]
+    fit_df = fit_df.drop(columns=[c for c in excl if c in fit_df.columns])
+    x_test = test.drop(columns=[c for c in targets + excl if c in test.columns])
+    hcols = [c for c in x_test.columns if c in hold.columns]
+    if idc in hold.columns and idc not in hcols:
+        hcols = [idc] + hcols
+    x_hold = hold[hcols]
+    res["holdout_cols_dropped"] = sorted(c for c in hold.columns if c not in hcols and c not in targets)
     # Code competitions: the hidden test isn't there at fit time, so fit() sees only the
     # holdout's unlabeled features; anything that uses test rows belongs in predict().
     unlabeled = x_hold if code else pd.concat([x_hold, x_test], ignore_index=True)

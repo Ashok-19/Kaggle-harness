@@ -36,6 +36,8 @@ _FOLDS = {str(k): int(v) for k, v in _SPLIT.get("folds", {}).items()}
 
 ID_COL = _CFG.get("id_col")
 TARGET_COLS = list(_CFG.get("target_cols") or [])
+# Columns the solution never sees (docs/ontology.md); the cells drop them before it runs.
+EXCLUDE = list(_CFG.get("exclude_features") or [])
 TASK = _CFG.get("task")
 METRIC = _CFG.get("metric")
 DIRECTION = _CFG["direction"]

@@ -11,5 +11,10 @@ Schema (all fields optional):
   "code_competition": {"value": true|false, "quote": "..."},
   "internet": {"value": true|false, "quote": "..."},
   "external_data": {"value": "allowed" | "not_allowed" | "allowed_with_conditions", "quote": "..."},
-  "timeline": [{"event": "entry_deadline" | "merger_deadline" | "final_deadline", "date": "YYYY-MM-DD", "quote": "..."}]
+  "timeline": [{"event": "entry_deadline" | "merger_deadline" | "final_deadline", "date": "YYYY-MM-DD", "quote": "..."}],
+  "columns": [{"name": "<column name exactly as the data page writes it>", "meaning": "<what it is, at most 15 words>", "quote": "..."}],
+  "exclusions": [{"column": "<column name>", "reason": "<at most 15 words>", "quote": "..."}]
 }
+
+- `columns`: the data description's column meanings, only for columns the pages describe (at most 60). The quote is the page's own description of that column.
+- `exclusions`: only columns the pages say must not be used, are not available when predicting, are recorded after the outcome, or leak the target. The quote must say so. Most competitions have none: leave it out.

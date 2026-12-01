@@ -314,6 +314,7 @@ pub fn data_card(ws: &Ws, comp: &Comp) -> String {
             }
         }
     }
+    out.push_str(&schema_lines(ws, comp));
     let sample = ws.sample_dir().join("train.csv");
     if let Ok(t) = std::fs::read_to_string(&sample) {
         let n = t.lines().count().saturating_sub(1);
@@ -326,6 +327,36 @@ pub fn data_card(ws: &Ws, comp: &Comp) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+/// Cap on the data dictionary in the data card (characters, about 800 tokens).
+pub const DICTIONARY_CAP: usize = 3200;
+
+/// The competition schema lines of the data card (docs/ontology.md): excluded columns, then
+/// the column meanings quoted from the competition pages (kickoff facts), capped.
+pub fn schema_lines(ws: &Ws, comp: &Comp) -> String {
+    let mut out = String::new();
+    if !comp.exclude_features.is_empty() {
+        let parts: Vec<String> = comp.exclude_features.iter().map(|e| format!("`{}` ({})", e.column, e.reason)).collect();
+        out.push_str(&format!("- Excluded columns (removed before your code runs, everywhere): {}\n", parts.join("; ")));
+    }
+    let dict: Vec<serde_json::Value> = crate::onboard::load_facts(ws).ok().flatten().and_then(|f| f.get("data_dictionary").and_then(|x| x.value.as_array().cloned())).unwrap_or_default();
+    if !dict.is_empty() {
+        let mut s = String::from("- Column meanings (quoted from the competition pages):");
+        let mut shown = 0;
+        for e in &dict {
+            let item = format!(" `{}`: {};", e["name"].as_str().unwrap_or("?"), e["meaning"].as_str().unwrap_or(""));
+            if s.len() + item.len() > DICTIONARY_CAP {
+                s.push_str(&format!(" … {} more (`kaggle_read` the data page)", dict.len() - shown));
+                break;
+            }
+            s.push_str(&item);
+            shown += 1;
+        }
+        out.push_str(s.trim_end_matches(';'));
+        out.push('\n');
+    }
+    out
 }
 
 /// Competition-stable context for a role's system-prompt file: contract digest + data card
@@ -970,6 +1001,23 @@ mod tests {
             }
         }
         ok
+    }
+
+    #[test]
+    fn data_card_shows_exclusions_and_a_capped_dictionary() {
+        let (_d, ws) = crate::facts::tests::tmp_ws();
+        let mut c = comp();
+        assert_eq!(schema_lines(&ws, &c), "", "nothing to show: nothing added to the cached prompt");
+        c.exclude_features = vec![crate::model::Exclusion { column: "exit_code".into(), reason: "your answer: not known when predicting".into(), tag: "answer".into(), quote: String::new() }];
+        let mut f = crate::onboard::Facts { competition: "titanic".into(), ..Default::default() };
+        let dict: Vec<serde_json::Value> = (0..200).map(|i| serde_json::json!({"name": format!("col{i}"), "meaning": "a fairly long description of what this column measures", "page": "data"})).collect();
+        f.set("data_dictionary", crate::onboard::Field::new(serde_json::json!(dict), crate::onboard::Tag::Fact, "pages"));
+        crate::onboard::save_facts(&ws, &f).unwrap();
+        let l = schema_lines(&ws, &c);
+        assert!(l.contains("Excluded columns (removed before your code runs, everywhere): `exit_code`"), "{l}");
+        assert!(l.contains("`col0`: a fairly long description") && l.contains("more (`kaggle_read` the data page)"), "{l}");
+        assert!(l.len() < DICTIONARY_CAP + 400, "capped: {}", l.len());
+        assert!(data_card(&ws, &c).contains("Column meanings (quoted from the competition pages)"));
     }
 
     #[test]

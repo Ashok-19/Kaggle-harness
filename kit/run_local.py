@@ -73,8 +73,14 @@ def main():
     if val_mask.sum() < 10 or val_mask.all():
         val_mask = np.random.RandomState(hk.SEED).rand(len(train)) < 0.2
     tr, va = train[~val_mask].reset_index(drop=True), train[val_mask].reset_index(drop=True)
-    x_va = va.drop(columns=hk.TARGET_COLS)
-    x_te = test.drop(columns=[c for c in hk.TARGET_COLS if c in test.columns])
+    # The same feature view as the score cell: excluded columns dropped, validation = test's columns.
+    excl = [c for c in hk.EXCLUDE if c != hk.ID_COL and c not in hk.TARGET_COLS]
+    tr = tr.drop(columns=[c for c in excl if c in tr.columns])
+    x_te = test.drop(columns=[c for c in hk.TARGET_COLS + excl if c in test.columns])
+    vcols = [c for c in x_te.columns if c in va.columns]
+    if hk.ID_COL in va.columns and hk.ID_COL not in vcols:
+        vcols = [hk.ID_COL] + vcols
+    x_va = va[vcols]
     unlabeled = pd.concat([x_va, x_te], ignore_index=True)
 
     t0 = time.time()

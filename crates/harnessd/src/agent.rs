@@ -1063,8 +1063,81 @@ impl Backend for Real {
 
 /// One worker run on the own loop. Same contract as `engine::run_worker_inner`.
 
+/// Benchmarks only: the tools run on a Colab runtime (`HK_EXEC_COLAB` = its session name), where
+/// `hk exec-server` handles each request one-shot under the same absolute paths; `claude` stays here.
+#[cfg(test)]
+pub struct Colab {
+    pub session: String,
+    /// The tools' working directory (the same absolute path as here).
+    pub cwd: String,
+}
+
+#[cfg(test)]
+impl Colab {
+    /// Run a Python snippet in the session's kernel; returns its stdout. Heavy work goes here.
+    /// The CLI sometimes hangs on a call while the runtime is idle: up to 3 attempts.
+    pub async fn py(&self, code: &str, timeout: Duration) -> Result<String> {
+        let f = tempfile::Builder::new().suffix(".py").tempfile()?;
+        std::fs::write(f.path(), code)?;
+        let home = std::env::var("HOME").unwrap_or_default();
+        let mut last = anyhow::anyhow!("colab exec did not run");
+        for attempt in 0..3 {
+            let mut cmd = tokio::process::Command::new(format!("{home}/.local/bin/colab"));
+            cmd.args(["exec", "-s", &self.session, "-f", &f.path().to_string_lossy(), "--timeout", "0"])
+                .env("PYTHONPATH", format!("{home}/.local/share/kaggle-harness/colab/dns"))
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true);
+            match tokio::time::timeout(timeout + Duration::from_secs(60), cmd.output()).await {
+                Ok(Ok(out)) if out.status.success() || !out.stdout.is_empty() => {
+                    return Ok(format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
+                }
+                Ok(Ok(out)) => last = anyhow::anyhow!("colab exec failed: {}", String::from_utf8_lossy(&out.stderr)),
+                Ok(Err(e)) => last = e.into(),
+                Err(_) => last = anyhow::anyhow!("colab exec timed out (attempt {})", attempt + 1),
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        Err(last)
+    }
+}
+
+#[cfg(test)]
+impl Backend for Colab {
+    fn exec<'a>(&'a mut self, req: Value, t: Duration) -> Fut<'a, Result<Value>> {
+        Box::pin(async move {
+            let cwd = self.cwd.clone();
+            let code = format!(
+                "import subprocess, os\nr = subprocess.run(['/content/hkbin/hk', 'exec-server'], input={req}, cwd={cwd}, env=dict(os.environ, HK_EXEC_NO_JAIL='1'), capture_output=True, text=True, timeout={secs})\nprint('HKX ' + r.stdout.strip().splitlines()[-1] if r.stdout.strip() else 'HKX {{\"ok\": false, \"text\": \"remote exec failed: ' + r.stderr[-300:].replace(chr(34), chr(39)).replace(chr(10), ' ') + '\"}}')\n",
+                req = serde_json::to_string(&(req.to_string() + "\n"))?,
+                cwd = serde_json::to_string(&cwd)?,
+                secs = t.as_secs().max(30),
+            );
+            let out = self.py(&code, t).await?;
+            let line = out.lines().rev().find_map(|l| l.strip_prefix("HKX ")).with_context(|| format!("no reply from the remote tool runner: {}", crate::exec::cap_text(&out, 600, None)))?;
+            Ok(serde_json::from_str(line)?)
+        })
+    }
+}
+
+#[cfg(test)]
+async fn run_remote(spec: &WorkerSpec, sess: String) -> Result<WorkerOutcome> {
+    let mut spec_l = spec.clone();
+    if spec_l.limits.is_none() {
+        spec_l.limits = Some(crate::limits::active_now(&crate::limits::load()?));
+    }
+    let mut be = Colab { session: sess, cwd: spec.cwd.to_string_lossy().into_owned() };
+    let ping = be.exec(json!({"id": 0, "op": "ping"}), Duration::from_secs(60)).await;
+    anyhow::ensure!(matches!(&ping, Ok(v) if v["ok"] == true), "the remote tool runner did not answer: {ping:?}");
+    let ctx = crate::server::ctx_for(&spec_l.socket);
+    session(&spec_l, ctx, &mut be, &|| None).await
+}
+
 /// One worker run on the own engine. Same contract as `engine::run_worker_inner`.
 pub async fn run(spec: &WorkerSpec) -> Result<WorkerOutcome> {
+    #[cfg(test)]
+    if let Ok(s) = std::env::var("HK_EXEC_COLAB") {
+        return run_remote(spec, s).await;
+    }
     use std::process::Stdio;
     use tokio::io::AsyncBufReadExt;
     let mut spec_l = spec.clone();
@@ -1708,7 +1781,7 @@ mod tests {
             x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (((x >> 11) as f64) / ((1u64 << 53) as f64)).max(1e-12)
         };
-        let mut normal = move |u: &mut dyn FnMut() -> f64| (-2.0 * u().ln()).sqrt() * (2.0 * std::f64::consts::PI * u()).cos();
+        let normal = move |u: &mut dyn FnMut() -> f64| (-2.0 * u().ln()).sqrt() * (2.0 * std::f64::consts::PI * u()).cos();
         let cat_eff = [("A", -1.0), ("B", -0.3), ("C", 0.0), ("D", 0.4), ("E", 1.1)];
         std::fs::create_dir_all(work.join("data")).unwrap();
         let head = "id,f1,f2,f3,f4,f5,f6,cat,f_miss,post_flag";
@@ -1820,6 +1893,325 @@ mod tests {
             "oracle_auc": oracle, "report_mentions_leak": report_txt.to_lowercase().contains("post_flag"), "maybe_used_leak": used_leak, "result": o.result_text});
         merge(&mut summary, &b);
         report(&summary);
+    }
+
+    // ------------------------------------------------------------ competition schema benchmark
+
+    fn py(args: &[&str], envs: &[(&str, &Path)]) -> String {
+        let mut c = std::process::Command::new("python3");
+        c.args(args);
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        let o = c.output().expect("python3");
+        format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+    }
+
+    fn rmse(y: &[f64], p: &[f64]) -> f64 {
+        (y.iter().zip(p).map(|(a, b)| (a - b) * (a - b)).sum::<f64>() / y.len() as f64).sqrt()
+    }
+
+    /// Upload local files or folders to the same absolute paths on the remote: one tarball with
+    /// the CLI's upload (code-carried payloads are slow), unpacked at `/`.
+    async fn remote_put(c: &Colab, paths: &[&Path]) {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let tgz = tempfile::Builder::new().suffix(".tgz").tempfile().unwrap();
+        let mut tar = std::process::Command::new("tar");
+        tar.arg("czf").arg(tgz.path()).arg("-P");
+        for p in paths {
+            tar.arg(p);
+        }
+        assert!(tar.status().unwrap().success(), "tar");
+        let remote = format!("/content/put-{}.tgz", uuid::Uuid::new_v4().simple());
+        let up = tokio::process::Command::new(format!("{home}/.local/bin/colab"))
+            .args(["upload", "-s", &c.session, &tgz.path().to_string_lossy(), &remote])
+            .env("PYTHONPATH", format!("{home}/.local/share/kaggle-harness/colab/dns"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        assert!(up.status.success(), "upload: {}", String::from_utf8_lossy(&up.stderr));
+        let out = c.py(&format!("import subprocess\nr = subprocess.run(['tar', 'xzf', {remote:?}, '-P', '-C', '/'], capture_output=True, text=True)\nprint('PUT ok' if r.returncode == 0 else 'PUT failed ' + r.stderr[-300:])\n"), Duration::from_secs(120)).await.unwrap();
+        assert!(out.contains("PUT ok"), "{out}");
+    }
+
+    fn walkdir_files(d: &Path) -> Vec<PathBuf> {
+        let mut out = vec![];
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walkdir_files(&p));
+            } else {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// Run a script on the remote (same paths), with env; returns its output.
+    async fn remote_script(c: &Colab, script: &Path, envs: &[(&str, &Path)], timeout: Duration) -> String {
+        remote_put(c, &[script]).await;
+        let env: Vec<String> = envs.iter().map(|(k, v)| format!("{k:?}: {:?}", v.to_string_lossy())).collect();
+        let code = format!(
+            "import subprocess, os\nr = subprocess.run(['python3', {s:?}], env=dict(os.environ, **{{{env}}}), capture_output=True, text=True, timeout={t})\nprint(r.stdout)\nprint(r.stderr[-4000:])\n",
+            s = script.to_string_lossy(),
+            env = env.join(", "),
+            t = timeout.as_secs()
+        );
+        c.py(&code, timeout).await.unwrap()
+    }
+
+    /// Read a remote file back (bytes), with the CLI's own download (printing long lines is cut).
+    async fn remote_get(c: &Colab, p: &Path) -> Option<Vec<u8>> {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let local = tempfile::NamedTempFile::new().ok()?;
+        let out = tokio::process::Command::new(format!("{home}/.local/bin/colab"))
+            .args(["download", "-s", &c.session, &p.to_string_lossy(), &local.path().to_string_lossy()])
+            .env("PYTHONPATH", format!("{home}/.local/share/kaggle-harness/colab/dns"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        std::fs::read(local.path()).ok().filter(|b| !b.is_empty())
+    }
+
+    /// Live benchmark of the competition schema (docs/ontology.md), one task × arm per run.
+    /// `HK_SB_TASK` leak|timeseries|units|control; `HK_SB_ARM` A (none) | B (data dictionary in the
+    /// data card) | C (exclusions enforced) | D (both). The real probe, extraction, question
+    /// trigger, split job, data card and score cell run; questions are answered from the task's
+    /// ground truth (what a user would know). Graded on hidden test labels.
+    #[tokio::test]
+    #[ignore]
+    async fn live_bench_schema() {
+        let task = std::env::var("HK_SB_TASK").unwrap_or_else(|_| "leak".into());
+        let arm = std::env::var("HK_SB_ARM").unwrap_or_else(|_| "A".into());
+        let (show_dict, apply_excl) = (arm == "B" || arm == "D", arm == "C" || arm == "D");
+        set_arm("experimenter", "normal");
+        live_caps();
+        let d = tempfile::tempdir().unwrap();
+        let ws = crate::paths::Ws { slug: "sb".into(), root: d.path().join("ws") };
+        for x in [ws.split_dir(), ws.work_dir(), ws.cards_dir(), ws.sample_dir()] {
+            std::fs::create_dir_all(x).unwrap();
+        }
+        let input = d.path().join("input");
+        let data = input.join("sb-bench");
+        let hidden = d.path().join("hidden");
+        let gen = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/testdata/schema_bench_gen.py");
+        let g = py(&[gen.to_str().unwrap(), &task, data.to_str().unwrap(), hidden.to_str().unwrap()], &[]);
+        assert!(g.contains("ok"), "{g}");
+        // Heavy steps (probe, split, the agent's tools, grading) run on Colab when HK_EXEC_COLAB is
+        // set: the data goes there under the same paths; only light work and `claude` stay here.
+        let remote = std::env::var("HK_EXEC_COLAB").ok().map(|sess| Colab { session: sess, cwd: ws.work_dir().to_string_lossy().into_owned() });
+        let mut phases: Vec<(&str, f64)> = vec![];
+        let mut tp = std::time::Instant::now();
+        if let Some(c) = &remote {
+            remote_put(c, &[&data]).await;
+        }
+        phases.push(("upload", tp.elapsed().as_secs_f64()));
+        tp = std::time::Instant::now();
+        let truth: Value = serde_json::from_str(&std::fs::read_to_string(hidden.join("truth.json")).unwrap()).unwrap();
+        let target = truth["target"].as_str().unwrap().to_string();
+        let leak: Vec<String> = truth["leak"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(String::from)).collect();
+        let regression = truth["task"] == "regression";
+        let mut comp = crate::model::Comp {
+            slug: "sb".into(),
+            competition: "sb-bench".into(),
+            metric: truth["metric"].as_str().unwrap().into(),
+            direction: if regression { crate::model::Direction::Min } else { crate::model::Direction::Max },
+            task: if regression { crate::model::Task::Regression } else { crate::model::Task::Binary },
+            id_col: "id".into(),
+            target_cols: vec![target.clone()],
+            train_file: "train.csv".into(),
+            test_file: "test.csv".into(),
+            sample_submission: "sample_submission.csv".into(),
+            approved: true,
+            ..crate::model::Comp::default()
+        };
+        // Onboarding as in production: the probe (locally), the extractor on the pages.
+        let probe_py = d.path().join("probe.py");
+        std::fs::write(&probe_py, crate::onboard::probe_code(Some("train.csv"), Some("test.csv"), Some("sample_submission.csv")).replace(r#"ROOT = "/kaggle/input""#, &format!("ROOT = {:?}", input.to_string_lossy())).replace("/kaggle/working", &d.path().to_string_lossy())).unwrap();
+        let plog = match &remote {
+            Some(c) => remote_script(c, &probe_py, &[], Duration::from_secs(1500)).await,
+            None => py(&[probe_py.to_str().unwrap()], &[]),
+        };
+        let probe: Value = plog.lines().find_map(|l| l.find("HK_PROBE ").map(|i| l[i + 9..].to_string())).and_then(|l| serde_json::from_str(&l).ok()).unwrap_or_else(|| panic!("no probe: {plog}"));
+        phases.push(("probe", tp.elapsed().as_secs_f64()));
+        tp = std::time::Instant::now();
+        let mut facts = crate::onboard::Facts { competition: "sb-bench".into(), ..Default::default() };
+        crate::onboard::apply_probe(&mut facts, &probe);
+        facts.probe = Some(probe.clone());
+        let pages: Vec<(String, String)> = serde_json::from_str::<serde_json::Map<String, Value>>(&std::fs::read_to_string(data.join("pages.json")).unwrap()).unwrap().into_iter().map(|(k, v)| (k, v.as_str().unwrap_or("").to_string())).collect();
+        let mut prompt = String::from("Extract the facts from these competition pages. Reply with the JSON object only.\n\n");
+        for (n, t) in &pages {
+            prompt.push_str(&format!("=== PAGE: {n} ===\n{t}\n\n"));
+        }
+        std::fs::create_dir_all(crate::kickoff::dir(&ws)).unwrap();
+        let t_kick = std::time::Instant::now();
+        let (ex, ex_usage) = crate::kickoff::ask_json(&ws, "extractor", crate::onboard::EXTRACTOR_SYSTEM, &prompt).await.unwrap();
+        let notes = ex.as_ref().map(|v| crate::onboard::apply_extraction(&mut facts, v, &pages)).unwrap_or_default();
+        crate::onboard::check_columns(&mut facts, &probe);
+        let kick_secs = t_kick.elapsed().as_secs_f64();
+        // The questions code would ask, answered from the ground truth.
+        let questions = crate::kickoff::exclusion_questions(&facts);
+        let mut excl: Vec<crate::model::Exclusion> = facts.get("exclude_features").and_then(|f| serde_json::from_value(f.value.clone()).ok()).unwrap_or_default();
+        for q in &questions {
+            let col = q.coverage.trim_start_matches("exclusion:").to_string();
+            if leak.contains(&col) && !excl.iter().any(|e| e.column == col) {
+                excl.push(crate::model::Exclusion { column: col, reason: "your answer: not known when predicting".into(), tag: "answer".into(), quote: String::new() });
+            }
+        }
+        let extracted: Vec<String> = facts.get("exclude_features").and_then(|f| f.value.as_array().cloned()).unwrap_or_default().iter().filter_map(|e| e["column"].as_str().map(String::from)).collect();
+        let dict_n = facts.get("data_dictionary").and_then(|f| f.value.as_array().map(|a| a.len())).unwrap_or(0);
+        if apply_excl {
+            comp.exclude_features = excl.clone();
+        }
+        if !show_dict {
+            facts.fields.remove("data_dictionary");
+        }
+        crate::onboard::save_facts(&ws, &facts).unwrap();
+        crate::store::save_json(&ws.comp_json(), &comp).unwrap();
+        // The split job (locally) and the experimenter's sample dir, as in production.
+        let swork = d.path().join("splitwork");
+        std::fs::create_dir_all(&swork).unwrap();
+        let sp = d.path().join("split.py");
+        std::fs::write(&sp, crate::kernel::assemble_split(&comp).unwrap()).unwrap();
+        let slog = match &remote {
+            Some(c) => {
+                let l = remote_script(c, &sp, &[("HK_INPUT_DIR", &input), ("HK_WORK_DIR", &swork)], Duration::from_secs(900)).await;
+                for f in ["hk_split.json", "hk_sample_train.csv", "hk_sample_test.csv"] {
+                    if let Some(b) = remote_get(c, &swork.join(f)).await {
+                        std::fs::write(swork.join(f), b).unwrap();
+                    }
+                }
+                l
+            }
+            None => py(&[sp.to_str().unwrap()], &[("HK_INPUT_DIR", &input), ("HK_WORK_DIR", &swork)]),
+        };
+        phases.push(("extract+split", tp.elapsed().as_secs_f64()));
+        tp = std::time::Instant::now();
+        let profile = crate::kernel::parse_profile(&slog).unwrap_or_else(|| panic!("no profile: {slog}"));
+        std::fs::write(ws.split_dir().join("profile.json"), profile.to_string()).unwrap();
+        let split: crate::kernel::Split = serde_json::from_slice(&std::fs::read(swork.join("hk_split.json")).unwrap()).unwrap();
+        let sample = ws.sample_dir();
+        std::fs::write(sample.join("hk.py"), crate::kernel::KIT_SRC).unwrap();
+        std::fs::write(sample.join("hk_config.json"), crate::kernel::local_config_json(&comp, &split)).unwrap();
+        std::fs::write(sample.join("run_local.py"), crate::kernel::RUN_LOCAL).unwrap();
+        std::fs::copy(swork.join("hk_sample_train.csv"), sample.join("train.csv")).unwrap();
+        std::fs::copy(swork.join("hk_sample_test.csv"), sample.join("test.csv")).unwrap();
+        if let Some(c) = &remote {
+            remote_put(c, &[&sample]).await;
+        }
+        // The experimenter.
+        let mut s = spec(d.path());
+        s.role = "experimenter".into();
+        s.model = std::env::var("HK_AB_MODEL").unwrap_or_else(|_| "haiku".into());
+        s.effort = std::env::var("HK_AB_EFFORT").unwrap_or_else(|_| "low".into());
+        s.tools = vec!["Bash".into(), "Read".into(), "Write".into(), "Edit".into(), "Glob".into(), "Grep".into()];
+        s.max_turns = 150;
+        s.timeout = Duration::from_secs(40 * 60);
+        s.cwd = ws.work_dir();
+        s.writable = vec![ws.work_dir()];
+        s.hook_exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hk");
+        s.system_prompt = crate::context::system_prompt(&ws, &comp, "experimenter");
+        s.prompt = "BRIEF (e001)\nIdea to test: the strongest model you can build for this competition in one experiment (features and model of your choice).\n\nDeliverable: write `e001/solution.py` (relative to your cwd) defining `fit(train, unlabeled)` → model and `predict(model, features)` → predictions, using `import hk` for columns, folds, metric and seeding.\nCheck it locally with `python3 _sample/run_local.py e001/solution.py` (small labelled sample, no holdout); compare ideas with cross-validation on `_sample/train.csv` if useful. Keep every local run under 2 minutes.\nThere is no experiment_submit in this run: when the solution runs cleanly, reply DONE with your CV estimate, the features you used and why, and any column you chose not to use and why.".into();
+        let (o, b) = bench_sessions(&mut s, "A previous session stopped at its context limit. Your files are on disk: continue from them.").await;
+        phases.push(("agent", tp.elapsed().as_secs_f64()));
+        tp = std::time::Instant::now();
+        // Grading: the real score cell (full mode, this arm's contract) and the hidden test labels.
+        let sol = match &remote {
+            Some(c) => remote_get(c, &ws.work_dir().join("e001/solution.py")).await.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default(),
+            None => std::fs::read_to_string(ws.work_dir().join("e001/solution.py")).unwrap_or_default(),
+        };
+        let gwork = d.path().join("gradework");
+        std::fs::create_dir_all(&gwork).unwrap();
+        let ks = d.path().join("grade.py");
+        std::fs::write(&ks, crate::kernel::assemble_experiment(&comp, &split, "e001", crate::kernel::Mode::Full, &sol).unwrap()).unwrap();
+        let glog = match &remote {
+            Some(c) => {
+                let l = remote_script(c, &ks, &[("HK_INPUT_DIR", &input), ("HK_WORK_DIR", &gwork)], Duration::from_secs(1800)).await;
+                if let Some(b) = remote_get(c, &gwork.join("submission.csv")).await {
+                    std::fs::write(gwork.join("submission.csv"), b).unwrap();
+                }
+                l
+            }
+            None => py(&[ks.to_str().unwrap()], &[("HK_INPUT_DIR", &input), ("HK_WORK_DIR", &gwork)]),
+        };
+        let r = crate::kernel::parse_result(&glog);
+        let mut test_score: Option<f64> = None;
+        if let Ok(sub) = std::fs::read_to_string(gwork.join("submission.csv")) {
+            let labels = std::fs::read_to_string(hidden.join("labels.csv")).unwrap();
+            let lab: HashMap<String, f64> = labels.lines().skip(1).filter_map(|l| l.split_once(',')).map(|(a, b)| (a.to_string(), b.parse().unwrap_or(f64::NAN))).collect();
+            let mut y = vec![];
+            let mut p = vec![];
+            for l in sub.lines().skip(1) {
+                if let Some((id, v)) = l.split_once(',') {
+                    if let (Some(t), Ok(v)) = (lab.get(id), v.parse::<f64>()) {
+                        y.push(*t);
+                        p.push(v);
+                    }
+                }
+            }
+            if y.len() == lab.len() {
+                test_score = Some(if regression { rmse(&y, &p) } else { auc(&y.iter().map(|v| *v as u8).collect::<Vec<_>>(), &p) });
+            }
+        }
+        phases.push(("grade", tp.elapsed().as_secs_f64()));
+        let names_leak: Vec<&String> = leak.iter().filter(|c| sol.contains(c.as_str())).collect();
+        let mut summary = json!({
+            "task": format!("schema_{task}"), "arm": arm, "engine": engine_arm(), "mode": "normal", "subtype": o.subtype,
+            "test_score": test_score, "holdout_score": r.as_ref().and_then(|r| r.holdout_score), "grade_ok": r.as_ref().map(|r| r.ok), "grade_error": r.as_ref().and_then(|r| r.error.clone()),
+            "solution_names_leak": names_leak, "extracted_exclusions": extracted, "questions": questions.iter().map(|q| q.coverage.clone()).collect::<Vec<_>>(),
+            "exclusions_applied": comp.exclude_features.iter().map(|e| format!("{} ({})", e.column, e.tag)).collect::<Vec<_>>(), "dictionary_entries": dict_n, "extract_notes": notes,
+            "kickoff_extra": {"secs": kick_secs, "extractor_out_tokens": ex_usage.output_tokens, "extractor_in_tokens": ex_usage.input_tokens + ex_usage.cache_read_tokens + ex_usage.cache_creation_tokens},
+            "system_prompt_chars": s.system_prompt.len(), "result": o.result_text,
+            "phase_secs": phases.iter().map(|(k, v)| json!([k, (v * 10.0).round() / 10.0])).collect::<Vec<_>>(), "grade_log_tail": crate::exec::cap_text(&glog, 1500, None),
+        });
+        merge(&mut summary, &b);
+        report(&summary);
+    }
+
+    /// Live: the real extractor on a real competition's saved pages (`HK_EX_PAGES` = a folder of
+    /// `<page>.txt`), optionally checked against `HK_EX_FACTS` (a kickoff facts.json with a probe).
+    /// Prints the dictionary, exclusions and notes for grading by hand. Writes nothing there.
+    #[tokio::test]
+    #[ignore]
+    async fn live_extract_real() {
+        let dir = PathBuf::from(std::env::var("HK_EX_PAGES").unwrap());
+        let mut pages: Vec<(String, String)> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().extension().map(|x| x == "txt").unwrap_or(false))
+            .map(|e| (e.path().file_stem().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(e.path()).unwrap_or_default())).collect();
+        pages.sort();
+        let d = tempfile::tempdir().unwrap();
+        let ws = crate::paths::Ws { slug: "ex".into(), root: d.path().join("ws") };
+        std::fs::create_dir_all(crate::kickoff::dir(&ws)).unwrap();
+        let wanted: Vec<&(String, String)> = pages.iter().filter(|(n, _)| ["eval", "rule", "overview", "description", "timeline", "code", "data"].iter().any(|k| n.to_lowercase().contains(k))).collect();
+        let mut prompt = String::from("Extract the facts from these competition pages. Reply with the JSON object only.\n\n");
+        for (n, t) in wanted.iter().take(6) {
+            prompt.push_str(&format!("=== PAGE: {n} ===\n{}\n\n", crate::kjobs::bound_text(t, 60_000)));
+        }
+        let (ex, u) = crate::kickoff::ask_json(&ws, "extractor", crate::onboard::EXTRACTOR_SYSTEM, &prompt).await.unwrap();
+        let mut facts = crate::onboard::Facts::default();
+        let notes = ex.as_ref().map(|v| crate::onboard::apply_extraction(&mut facts, v, &pages)).unwrap_or_default();
+        if let Some(p) = std::env::var("HK_EX_FACTS").ok().filter(|p| !p.is_empty()) {
+            let real: crate::onboard::Facts = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+            for k in ["id_col", "target_cols"] {
+                if let Some(f) = real.get(k) {
+                    facts.set(k, f.clone());
+                }
+            }
+            if let Some(pr) = &real.probe {
+                crate::onboard::check_columns(&mut facts, pr);
+            }
+        }
+        let raw_cols = ex.as_ref().and_then(|v| v.get("columns")).and_then(|c| c.as_array()).map(|a| a.len()).unwrap_or(0);
+        eprintln!("EXTRACT {}", serde_json::to_string_pretty(&json!({
+            "pages": pages.iter().map(|(n, t)| format!("{n} ({} chars)", t.len())).collect::<Vec<_>>(),
+            "raw_columns": raw_cols, "raw_exclusions": ex.as_ref().and_then(|v| v.get("exclusions")).cloned(),
+            "dictionary": facts.get("data_dictionary").map(|f| f.value.clone()), "exclusions": facts.get("exclude_features").map(|f| f.value.clone()),
+            "metric": facts.get("metric").map(|f| f.value.clone()), "notes": notes, "tokens_in": u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens, "tokens_out": u.output_tokens,
+        })).unwrap());
     }
 
     #[tokio::test]

@@ -45,7 +45,64 @@ pub const COVERAGE: &[(&str, &str)] = &[
 ];
 
 /// Values on the approval screen the user always confirms.
-pub const ALWAYS_CONFIRM: &[&str] = &["metric", "direction", "cv", "external_data", "public_code", "auto_lb_probe", "max_probes_per_day", "submission_reserve", "gpu_hours_week", "target", "hidden_rows"];
+pub const ALWAYS_CONFIRM: &[&str] = &["metric", "direction", "cv", "external_data", "public_code", "auto_lb_probe", "max_probes_per_day", "submission_reserve", "gpu_hours_week", "target", "hidden_rows", "exclude_features"];
+
+/// Exclusion questions code may add (docs/ontology.md): at most this many, only for a column that
+/// alone separates train from test (adversarial AUC and share below) with no page quote settling it.
+pub const MAX_EXCLUSION_QUESTIONS: usize = 2;
+const EXCL_ADV_AUC: f64 = 0.8;
+const EXCL_TOP_SHARE: f64 = 0.25;
+
+/// Code-made exclusion questions for round 1: "keep it" is recommended, so an unanswered question
+/// changes nothing. Pure.
+pub fn exclusion_questions(facts: &Facts) -> Vec<Question> {
+    let Some(adv) = facts.probe.as_ref().and_then(|p| p.get("adversarial")) else { return vec![] };
+    let auc = adv.get("auc").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    if auc < EXCL_ADV_AUC {
+        return vec![];
+    }
+    let settled: Vec<String> = facts.get("exclude_features").and_then(|f| f.value.as_array().cloned()).unwrap_or_default().iter().filter_map(|e| e["column"].as_str().map(String::from)).collect();
+    let mut skip: Vec<String> = vec![facts.s("id_col"), facts.s("cv_time_col"), facts.s("cv_group_col")];
+    // Time and group columns separate train from test by design (test comes later, other groups):
+    // not a question. The probe's candidates, and names that read as a time index.
+    if let Some(p) = facts.probe.as_ref() {
+        for c in p.pointer("/train/time_cols").and_then(|x| x.as_array()).into_iter().flatten().chain(p.get("group_candidates").and_then(|x| x.as_array()).into_iter().flatten()) {
+            if let Some(n) = c["col"].as_str() {
+                skip.push(n.to_string());
+            }
+        }
+    }
+    let timeish = |c: &str| {
+        let l = c.to_lowercase();
+        l.split(|ch: char| !ch.is_alphanumeric()).any(|w| matches!(w, "date" | "time" | "timestamp" | "ts" | "week" | "weekofyear" | "month" | "day" | "year" | "period" | "step" | "epoch" | "hour" | "quarter"))
+    };
+    skip.extend(facts.get("target_cols").and_then(|f| f.value.as_array().cloned()).unwrap_or_default().iter().filter_map(|v| v.as_str().map(String::from)));
+    let meaning = |col: &str| -> Option<String> {
+        facts.get("data_dictionary").and_then(|f| f.value.as_array().cloned()).unwrap_or_default().iter().find(|e| e["name"] == col).and_then(|e| e["meaning"].as_str().map(String::from))
+    };
+    let mut out = vec![];
+    for t in adv.get("top").and_then(|x| x.as_array()).into_iter().flatten() {
+        let (Some(col), Some(share)) = (t.get(0).and_then(|x| x.as_str()), t.get(1).and_then(|x| x.as_f64())) else { continue };
+        if share < EXCL_TOP_SHARE || col.is_empty() || timeish(col) || skip.iter().any(|s| s == col) || settled.iter().any(|s| s == col) || !valid_param("exclude_feature", col) {
+            continue;
+        }
+        let what = meaning(col).map(|m| format!(" The pages describe it as: {}.", clip(&m, 100))).unwrap_or_default();
+        out.push(Question {
+            id: format!("r1x{}", out.len() + 1),
+            coverage: format!("exclusion:{col}"),
+            text: format!("`{col}` alone separates train from test (train-vs-test AUC {auc:.2}, {:.0}% of the signal).{what} Is it known at the moment you'd predict?", share * 100.0),
+            options: vec![
+                Opt { key: "a".into(), label: "Yes, known when predicting: keep it".into(), selects: format!("param:keep_feature={col}") },
+                Opt { key: "b".into(), label: "No, recorded later or not available: exclude it".into(), selects: format!("param:exclude_feature={col}") },
+            ],
+            recommended: "a".into(),
+        });
+        if out.len() >= MAX_EXCLUSION_QUESTIONS {
+            break;
+        }
+    }
+    out
+}
 
 pub fn clip(s: &str, n: usize) -> String {
     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -487,7 +544,7 @@ pub fn valid_param(key: &str, val: &str) -> bool {
         "external_data" => matches!(v, "none" | "allowlist"),
         "public_code" => matches!(v, "ideas_only" | "ensemble_allowed"),
         "cv" => crate::cv::Scheme::parse(v).is_some(),
-        "cv_time_col" | "cv_group_col" => !v.is_empty() && v.chars().count() <= 80,
+        "cv_time_col" | "cv_group_col" | "exclude_feature" | "keep_feature" => !v.is_empty() && v.chars().count() <= 80,
         "hidden_rows" => v.replace(',', "").parse::<u64>().map(|x| (1..=1_000_000_000).contains(&x)).unwrap_or(false),
         "risk" => matches!(v, "conservative" | "balanced" | "bold"),
         _ => false,
@@ -719,7 +776,15 @@ async fn interview_round(ws: &Ws, st: &mut KState, facts: &Facts) -> Result<()> 
         }
     }
     st.converged = v.get("converged").and_then(|x| x.as_bool()).unwrap_or(false) && st.round >= 1;
-    let (qs, dropped) = filter_questions(v.get("questions").unwrap_or(&Value::Null), st.round, &st.coverage, &st.candidates);
+    let (mut qs, dropped) = filter_questions(v.get("questions").unwrap_or(&Value::Null), st.round, &st.coverage, &st.candidates);
+    // Round 1 also carries code's exclusion questions (usually none), within the same cap.
+    if st.round == 1 {
+        let extra = exclusion_questions(facts);
+        if !extra.is_empty() {
+            qs.truncate(MAX_QUESTIONS.saturating_sub(extra.len()));
+            qs.extend(extra);
+        }
+    }
     log_transcript(ws, json!({"kind": "round", "round": st.round, "candidates": st.candidates, "questions": qs, "dropped": dropped, "converged": st.converged}))?;
     if !dropped.is_empty() {
         st.notes.push(format!("round {}: dropped {}", st.round, dropped.join("; ")));
@@ -876,6 +941,10 @@ fn default_plan(facts: &Facts, today: NaiveDate) -> (Plan, String) {
 fn apply_param(contract: &mut BTreeMap<String, Field>, sel: &str, qid: &str, label: &str) {
     let Some((k, v)) = sel.strip_prefix("param:").and_then(|p| p.split_once('=')) else { return };
     let (k, v) = (k.trim(), v.trim());
+    if matches!(k, "exclude_feature" | "keep_feature") {
+        // Handled as a list in `build_contract`.
+        return;
+    }
     let value = match k {
         "gpu_hours_week" => v.parse::<f64>().map(|x| json!(x)).unwrap_or(json!(v)),
         "auto_lb_probe" => json!(v == "true"),
@@ -928,6 +997,25 @@ pub fn build_contract(facts: &Facts, st: &KState) -> BTreeMap<String, Field> {
         if let Some(s) = &a.selects {
             apply_param(&mut c, s, &a.qid, &a.label);
         }
+    }
+    // Excluded columns (docs/ontology.md): quoted rules from the pages, then the user's answers.
+    let mut excl: Vec<Value> = fact("exclude_features").and_then(|f| f.value.as_array().cloned()).unwrap_or_default();
+    let mut answered = false;
+    for a in &st.answers {
+        let Some(sel) = a.selects.as_deref() else { continue };
+        if let Some(col) = sel.strip_prefix("param:exclude_feature=").map(str::trim) {
+            if !excl.iter().any(|e| e["column"] == col) {
+                excl.push(json!({"column": col, "reason": "your answer: not known when predicting", "tag": "answer", "quote": format!("{}: \"{}\"", a.qid, clip(&a.label, 80))}));
+            }
+            answered = true;
+        } else if let Some(col) = sel.strip_prefix("param:keep_feature=").map(str::trim) {
+            excl.retain(|e| e["column"] != col);
+        }
+    }
+    if !excl.is_empty() {
+        let names: Vec<&str> = excl.iter().filter_map(|e| e["column"].as_str()).collect();
+        let tag = if answered { Tag::Answer } else { Tag::Fact };
+        c.insert("exclude_features".into(), Field::new(json!(excl), tag, format!("removed before any solution code runs: {}", names.join(", "))));
     }
     c
 }
@@ -1030,6 +1118,7 @@ pub fn comp_from_draft(d: &Draft) -> Result<Comp> {
         gpu_hours_week: num("gpu_hours_week", 0.0).max(0.0),
         cv: cv_from_contract(c),
         code: code_from_contract(c),
+        exclude_features: c.get("exclude_features").and_then(|f| serde_json::from_value(f.value.clone()).ok()).unwrap_or_default(),
         ..Default::default()
     };
     if comp.metric.is_empty() {
@@ -2391,6 +2480,47 @@ mod tests {
         f.set("public_code", Field::new(json!("ideas_only"), Tag::Default, "holdout default"));
         f.set("cv", Field::new(json!("stratified"), Tag::Inferred, "no flags"));
         f
+    }
+
+    #[test]
+    fn exclusion_questions_only_on_a_strong_split_and_answers_reach_the_contract() {
+        let mut f = facts();
+        // No probe, or a weak train/test split: no question.
+        assert!(exclusion_questions(&f).is_empty());
+        f.probe = Some(json!({"adversarial": {"auc": 0.7, "top": [["exit_code", 0.9]]}}));
+        assert!(exclusion_questions(&f).is_empty());
+        f.probe = Some(json!({"adversarial": {"auc": 0.95, "top": [["exit_code", 0.6], ["PassengerId", 0.2], ["Fare", 0.3], ["Age", 0.26], ["Sex", 0.1]]}}));
+        let qs = exclusion_questions(&f);
+        assert_eq!(qs.iter().map(|q| q.coverage.as_str()).collect::<Vec<_>>(), vec!["exclusion:exit_code", "exclusion:Fare"], "the id is never asked; at most 2");
+        assert!(qs.iter().all(|q| q.recommended == "a" && q.options[0].selects.starts_with("param:keep_feature=")));
+        assert!(qs.iter().all(|q| q.options.iter().all(|o| valid_selects(&o.selects, &[]))));
+        // Time columns separate train from test by design: never asked.
+        let mut g = facts();
+        g.probe = Some(json!({"adversarial": {"auc": 0.99, "top": [["week", 0.9], ["sale_date", 0.5]]}}));
+        assert!(exclusion_questions(&g).is_empty());
+        // A column the pages already exclude is not asked again.
+        f.set("exclude_features", Field::new(json!([{"column": "exit_code", "reason": "rules", "tag": "fact", "quote": "rules: \"x\""}]), Tag::Fact, "pages"));
+        assert_eq!(exclusion_questions(&f).len(), 2);
+        assert!(exclusion_questions(&f).iter().all(|q| q.coverage != "exclusion:exit_code"));
+        // Answers: exclude Fare, keep Age; the quoted exit_code stays. Unanswered = keep.
+        let mut st = kstate("");
+        st.answers.push(Answer { qid: "r1x1".into(), coverage: "exclusion:Fare".into(), value: "b".into(), selects: Some("param:exclude_feature=Fare".into()), label: "exclude it".into(), recommended: false, note: None });
+        st.answers.push(Answer { qid: "r1x2".into(), coverage: "exclusion:Age".into(), value: "a".into(), selects: Some("param:keep_feature=Age".into()), label: "keep it".into(), recommended: true, note: None });
+        let c = build_contract(&f, &st);
+        let ex = c.get("exclude_features").unwrap();
+        assert_eq!(ex.tag, Tag::Answer);
+        assert_eq!(ex.value.as_array().unwrap().iter().filter_map(|e| e["column"].as_str()).collect::<Vec<_>>(), vec!["exit_code", "Fare"]);
+        assert!(!c.contains_key("exclude_feature") && !c.contains_key("keep_feature"), "no stray param keys");
+        let d = Draft { contract: c, ..Default::default() };
+        assert!(must_confirm(&d).contains(&"exclude_features".to_string()));
+        let comp = comp_from_draft(&d).unwrap();
+        assert_eq!(comp.exclude_features.iter().map(|e| (e.column.as_str(), e.tag.as_str())).collect::<Vec<_>>(), vec![("exit_code", "fact"), ("Fare", "answer")]);
+        // Keeping the quoted column overrides the page (the user decides).
+        st.answers.push(Answer { qid: "r1x3".into(), coverage: "exclusion:exit_code".into(), value: "a".into(), selects: Some("param:keep_feature=exit_code".into()), label: "keep it".into(), recommended: true, note: None });
+        let c = build_contract(&f, &st);
+        assert_eq!(c["exclude_features"].value.as_array().unwrap().len(), 1);
+        // Nothing to exclude: no field, nothing extra to confirm.
+        assert!(!build_contract(&facts(), &kstate("")).contains_key("exclude_features"));
     }
 
     fn kstate(text: &str) -> KState {

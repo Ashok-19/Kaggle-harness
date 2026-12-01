@@ -490,6 +490,7 @@ pub fn package_config(comp: &Comp, holdout_ids: &[String], job: &PkgJob, harsh: 
         "id_col": comp.id_col, "target_cols": comp.target_cols, "task": comp.task, "metric": comp.metric,
         "direction": comp.direction, "seed": comp.seed,
         "train_file": comp.train_file, "test_file": comp.test_file, "sample_submission": comp.sample_submission,
+        "exclude_features": comp.exclude_features.iter().map(|e| e.column.clone()).collect::<Vec<_>>(),
         "output_file": code.output_file, "code_mode": code.mode, "gateway_module": code.gateway_module,
         "gateway_class": code.gateway_class, "gateway_paths": code.gateway_paths,
         "hidden_rows": code.hidden_rows, "harsh": harsh, "members": job.members, "blend": if job.blend.is_empty() { "mean" } else { job.blend.as_str() },

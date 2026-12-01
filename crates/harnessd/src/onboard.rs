@@ -248,6 +248,28 @@ pub fn quote_in_pages<'a>(quote: &str, pages: &'a [(String, String)]) -> Option<
     pages.iter().find(|(_, t)| norm(t).contains(&q)).map(|(n, _)| n.as_str())
 }
 
+/// Does the page line(s) holding `quote` also name `name`? (A data page writes "- col: what it
+/// is"; a quote of the description alone still belongs to that column.)
+pub fn quote_names<'a>(quote: &str, name: &str, pages: &'a [(String, String)]) -> Option<&'a str> {
+    let q = norm(quote.trim().trim_matches('"').trim_end_matches('…').trim_end_matches("..."));
+    if q.chars().count() < 8 || name.is_empty() {
+        return None;
+    }
+    for (n, t) in pages {
+        for line in t.lines() {
+            let l = norm(line);
+            if l.contains(&q) && line.to_lowercase().contains(&name.to_lowercase()) {
+                return Some(n.as_str());
+            }
+        }
+        // A quote across lines: fall back to the whole quote naming the column.
+        if norm(t).contains(&q) && quote.to_lowercase().contains(&name.to_lowercase()) {
+            return Some(n.as_str());
+        }
+    }
+    None
+}
+
 /// Dates the rules and timeline use, to YYYY-MM-DD.
 pub fn parse_date(s: &str) -> Option<String> {
     let t = s.trim().trim_end_matches(['.', ',']);
@@ -339,6 +361,35 @@ pub fn apply_extraction(facts: &mut Facts, ex: &Value, pages: &[(String, String)
                 None => notes.push("external data: quote not on any page; ask".into()),
             }
         }
+    }
+    // The data dictionary and stated exclusions (docs/ontology.md): quote-verified here, column
+    // names checked against the probe's columns once it has run (`check_columns`).
+    let mut dict = vec![];
+    for c in ex.get("columns").and_then(|c| c.as_array()).into_iter().flatten().take(60) {
+        let name = c.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let meaning = c.get("meaning").and_then(|x| x.as_str()).unwrap_or("").trim();
+        if name.is_empty() || meaning.is_empty() || name.chars().count() > 80 {
+            continue;
+        }
+        if let Some(page) = quote_names(&q(c), name, pages) {
+            dict.push(json!({"name": name, "meaning": crate::kickoff::clip(meaning, 120), "page": page}));
+        }
+    }
+    if !dict.is_empty() {
+        facts.fill("data_dictionary", Field::new(json!(dict), Tag::Fact, "column meanings quoted from the competition pages"));
+    }
+    let mut excl = vec![];
+    for e in ex.get("exclusions").and_then(|c| c.as_array()).into_iter().flatten().take(10) {
+        let col = e.get("column").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let quote = q(e);
+        match quote_names(&quote, col, pages) {
+            Some(page) => excl.push(json!({"column": col, "reason": crate::kickoff::clip(e.get("reason").and_then(|x| x.as_str()).unwrap_or(""), 120), "tag": "fact", "quote": format!("{page}: \"{}\"", quote.trim())})),
+            None if !col.is_empty() => notes.push(format!("exclusion of `{col}`: no page line with the quote names it; not applied")),
+            None => {}
+        }
+    }
+    if !excl.is_empty() {
+        facts.fill("exclude_features", Field::new(json!(excl), Tag::Fact, "the competition pages say these columns must not be used"));
     }
     if let Some(arr) = ex.get("timeline").and_then(|t| t.as_array()) {
         for t in arr {
@@ -582,6 +633,46 @@ pub fn probe_code(train: Option<&str>, test: Option<&str>, sample: Option<&str>)
 
 /// Fields the probe settles: id and target columns (sample-submission header), rows, task
 /// type (target dtype), CV flags (time order, group structure) and the CV default.
+/// Keep only dictionary entries and exclusions whose column exists in the data (the probe's
+/// train and test columns); exclusions never name the id or a target.
+pub fn check_columns(facts: &mut Facts, p: &Value) {
+    let mut cols: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for side in ["train", "test"] {
+        for c in p.pointer(&format!("/{side}/columns")).and_then(|c| c.as_array()).into_iter().flatten() {
+            if let Some(n) = c.get("name").and_then(|x| x.as_str()) {
+                cols.insert(n.to_string());
+            }
+        }
+    }
+    if cols.is_empty() {
+        return;
+    }
+    let protected: Vec<String> = std::iter::once(facts.s("id_col")).chain(facts.get("target_cols").and_then(|f| f.value.as_array().cloned()).unwrap_or_default().iter().filter_map(|v| v.as_str().map(String::from))).collect();
+    // Pages often write a column in another case (`pclass` for `Pclass`): take the data's spelling.
+    let real = |n: &str| -> Option<String> {
+        if cols.contains(n) {
+            return Some(n.to_string());
+        }
+        let hits: Vec<&String> = cols.iter().filter(|c| c.eq_ignore_ascii_case(n)).collect();
+        (hits.len() == 1).then(|| hits[0].clone())
+    };
+    for (key, name_key) in [("data_dictionary", "name"), ("exclude_features", "column")] {
+        if let Some(f) = facts.fields.get_mut(key) {
+            if let Some(arr) = f.value.as_array_mut() {
+                for e in arr.iter_mut() {
+                    if let Some(r) = e[name_key].as_str().and_then(&real) {
+                        e[name_key] = json!(r);
+                    }
+                }
+                arr.retain(|e| e[name_key].as_str().map(|n| cols.contains(n) && (key == "data_dictionary" || !protected.iter().any(|p| p == n))).unwrap_or(false));
+                if arr.is_empty() {
+                    facts.fields.remove(key);
+                }
+            }
+        }
+    }
+}
+
 pub fn apply_probe(facts: &mut Facts, p: &Value) {
     let ss_name = facts.s("sample_submission");
     if let Some(h) = p.get("sample_header").and_then(|h| h.as_array()) {
@@ -877,6 +968,7 @@ pub async fn run(ws: &Ws, comp: &str, progress: &(dyn Fn(&str, &str) + Send + Sy
         match run_probe(ws, comp, tr.as_deref(), te.as_deref(), ss.as_deref()).await {
             Ok(p) => {
                 apply_probe(&mut f, &p);
+                check_columns(&mut f, &p);
                 f.done.push("probe".into());
                 save_facts(ws, &f)?;
                 for k in ["id_col", "target_cols", "rows_train", "rows_test", "task", "cv"] {
@@ -1054,6 +1146,36 @@ mod tests {
         for v in f.values() {
             assert_eq!(v.tag, Tag::Fact);
         }
+    }
+
+    #[test]
+    fn dictionary_and_exclusions_need_quotes_and_real_columns() {
+        let mut p = pages();
+        p.push(("data".into(), "Data fields\nPclass - ticket class, a proxy for socio-economic status\nExitNote - written by staff after the voyage; do not use ExitNote as a feature\nSurvived - the target".into()));
+        let mut f = Facts::default();
+        f.set("id_col", Field::new(json!("PassengerId"), Tag::Fact, "h"));
+        f.set("target_cols", Field::new(json!(["Survived"]), Tag::Fact, "h"));
+        let ex = json!({
+            "columns": [{"name": "Pclass", "meaning": "ticket class", "quote": "Pclass - ticket class, a proxy for socio-economic status"},
+                        {"name": "Ghost", "meaning": "made up", "quote": "Ghost - not on any page"},
+                        {"name": "NotInData", "meaning": "described but absent", "quote": "Survived - the target"}],
+            "exclusions": [{"column": "ExitNote", "reason": "written after the voyage", "quote": "written by staff after the voyage"},
+                           {"column": "Fare", "reason": "invented", "quote": "do not use ExitNote as a feature"},
+                           {"column": "Survived", "reason": "target", "quote": "Survived - the target"}]
+        });
+        let notes = apply_extraction(&mut f, &ex, &p);
+        let dict = f.get("data_dictionary").unwrap().value.as_array().unwrap().clone();
+        assert_eq!(dict.len(), 1, "unquoted entries, and quotes whose line names another column, are dropped: {dict:?}");
+        let excl = f.get("exclude_features").unwrap().value.as_array().unwrap().clone();
+        assert_eq!(excl.iter().filter_map(|e| e["column"].as_str()).collect::<Vec<_>>(), vec!["ExitNote", "Survived"], "the quote must name the column");
+        assert!(notes.iter().any(|n| n.contains("`Fare`")));
+        // After the probe: only real columns, and never the id or a target.
+        let probe = json!({"train": {"columns": [{"name": "PassengerId"}, {"name": "pclass"}, {"name": "ExitNote"}, {"name": "Survived"}]}, "test": {"columns": [{"name": "PassengerId"}, {"name": "pclass"}, {"name": "ExitNote"}]}});
+        check_columns(&mut f, &probe);
+        let dict = f.get("data_dictionary").unwrap().value.as_array().unwrap().clone();
+        assert_eq!(dict.iter().filter_map(|e| e["name"].as_str()).collect::<Vec<_>>(), vec!["pclass"], "renamed to the data's spelling");
+        let excl = f.get("exclude_features").unwrap().value.as_array().unwrap().clone();
+        assert_eq!(excl.iter().filter_map(|e| e["column"].as_str()).collect::<Vec<_>>(), vec!["ExitNote"]);
     }
 
     #[test]

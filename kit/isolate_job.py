@@ -57,8 +57,12 @@ def main():
     if int(hmask.sum()) != len(hold):
         raise ValueError("split holds %d holdout ids, train has %d of them" % (len(hold), int(hmask.sum())))
     fit = train[~hmask & ~dmask].reset_index(drop=True)
-    hx = train[hmask].drop(columns=targets).reset_index(drop=True)
     tx = test.drop(columns=[c for c in targets if c in test.columns]).reset_index(drop=True)
+    # The holdout stands in for test: exactly test's feature columns (train-only ones stay in fit).
+    hcols = [c for c in tx.columns if c in train.columns]
+    if idc not in hcols:
+        hcols = [idc] + hcols
+    hx = train[hmask][hcols].reset_index(drop=True)
     os.makedirs(WORK, exist_ok=True)
     fit.to_parquet(os.path.join(WORK, "hk_data_fit.parquet"), index=False)
     hx.to_parquet(os.path.join(WORK, "hk_data_holdout_x.parquet"), index=False)

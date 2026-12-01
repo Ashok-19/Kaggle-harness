@@ -479,7 +479,9 @@ pub fn serve_stdio() -> anyhow::Result<()> {
             Ok(v) => v,
             Err(e) => json!({"op": "bad", "error": e.to_string()}),
         };
-        let r = handle(&cwd, &req, true);
+        // HK_EXEC_NO_JAIL: a remote benchmark runner (Colab), where reaping "strays" would kill the
+        // notebook kernel. Workers can't set it: the harness starts this server with env_clear.
+        let r = handle(&cwd, &req, std::env::var_os("HK_EXEC_NO_JAIL").is_none());
         writeln!(stdout, "{}", serde_json::to_string(&r)?)?;
         stdout.flush()?;
     }
