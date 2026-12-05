@@ -146,19 +146,31 @@ pub fn lane_allowed(phase: &str, idea_waiting: bool) -> bool {
     }
 }
 
-/// Take the next queued reseed whose champion still has a solution (stale entries go).
+/// Take the next queued reseed whose champion still has a solution and was scored in the
+/// current split epoch. Stale entries go: a reseed of a champion from before a CV change would
+/// measure seed noise under a split it was never selected on.
 pub fn take_next(ws: &Ws) -> Result<Option<(String, u64)>> {
+    let since = crate::cv::load_epoch(ws).ok().and_then(|e| e.started);
+    let rows: Vec<crate::model::LedgerRow> = crate::store::read_jsonl(&ws.ledger()).unwrap_or_default();
     crate::context::update_state(ws, |s| {
         while !s.reseed_queue.is_empty() {
             let e = s.reseed_queue.remove(0);
             if let Some((src, k)) = parse_entry(&e) {
-                if ws.exp_dir(&src).join("solution.py").exists() {
+                if ws.exp_dir(&src).join("solution.py").exists() && in_epoch(&rows, &src, since) {
                     return Some((src, k));
                 }
             }
         }
         None
     })
+}
+
+/// Was `exp` scored in the epoch that started at `since` (no epoch start: always)? Pure.
+pub fn in_epoch(rows: &[crate::model::LedgerRow], exp: &str, since: Option<chrono::DateTime<chrono::Utc>>) -> bool {
+    match since {
+        None => true,
+        Some(t) => rows.iter().rev().find(|r| r.exp == exp).map(|r| r.ts >= t).unwrap_or(false),
+    }
 }
 
 pub fn record_dispatch(ws: &Ws, exp: &str, src: &str, k: u64) -> Result<()> {
@@ -230,6 +242,21 @@ pub fn gain_var_ws(ws: &Ws, split_sha: Option<&str>, cand_family: Option<&str>, 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn reseeds_from_an_old_epoch_are_stale() {
+        let t0 = chrono::Utc::now();
+        let row = |exp: &str, ts| crate::model::LedgerRow {
+            exp: exp.into(), ts, idea: String::new(), parent: None, status: crate::model::ExpStatus::Scored, holdout: Some(0.8), pred_hash: None, runtime_s: None,
+            kernel_ref: None, failure: None, notes: String::new(), usage: crate::model::Usage::default(), debug_rounds: 0, spot_check: None,
+            banked: false, champion: false, kit_sha: None, family: None,
+        };
+        let rows = vec![row("e0001", t0 - chrono::Duration::hours(2)), row("e0005", t0 + chrono::Duration::minutes(5))];
+        assert!(in_epoch(&rows, "e0001", None), "no epoch start: always");
+        assert!(!in_epoch(&rows, "e0001", Some(t0)), "scored before the CV change");
+        assert!(in_epoch(&rows, "e0005", Some(t0)));
+        assert!(!in_epoch(&rows, "e0009", Some(t0)), "unknown champion");
+    }
     use super::*;
 
     fn rec(exp: &str, src: &str, fam: &str, h: Option<f64>, sha: &str) -> ReseedRec {
