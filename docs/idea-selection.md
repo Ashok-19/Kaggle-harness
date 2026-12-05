@@ -30,6 +30,65 @@ A bandit would only have shuffled the queue. Build this instead:
    - The submit carries `step1 {metric, value}`, and the value must appear in this session's analysis or Python output.
    - A failing value turns into refuted with a tombstone, and no build runs.
 
+## Wave 2, group C (built, Dec 2026)
+
+Everything below is code. None of it calls a model.
+
+**Ordering (E3b).** `pick_next` sorts strategist ideas by `(informative runs on the key, priority, est_cost)`, and the stable sort keeps oldest-first after that.
+- `est_cost` is the pair (GPU hours, the family's mean weighted tokens per experiment). It compares GPU hours first, because the weekly GPU quota is the scarcer resource.
+- GPU hours come from the research fields or the `gpu:<h>` tag, and are 0 for CPU ideas.
+- The token mean comes from `charge.rs`'s per-experiment rollup. It applies only once the family has 2 or more charged experiments; before that it is 0.
+- Cost only breaks ties, so "fewest runs, then priority" still holds.
+
+**Tombstone matching (D2, `ideas::tomb_rule`).** A draft (text + mechanism) matches a tombstone (claim + reason) when any of these holds:
+- (d) word Jaccard ≥ 0.6, the old rule;
+- (a) bigram Jaccard ≥ `TOMB_BIGRAM` = 0.35 on stemmed tokens, which catches a paraphrase that keeps the phrases;
+- (b) the same canonical family key (`famkey::idea_key`) and word Jaccard ≥ `TOMB_UNI_SAME_KEY` = 0.40;
+- (c) the same key and a shared reference: an exp id, an arXiv id, `kaggle:<id>`, or a kernel `owner/slug`.
+
+Other details:
+- Keys that end in `unlabelled` never match by key.
+- New tombstones store `family_key` and `refs`. For older tombstones both are derived when they are read.
+- The refusal names the rule that matched.
+- Replaying gq's 91 non-user ideas against the tombstones that existed when each was proposed refuses 0 more ideas than the old rule did. This was a local Python replica without key merging, so the shipping bound of 5 or fewer holds.
+
+**Diversity quota (N1).** A run counts toward the exploration quota (40% in explore) only when two things hold:
+- its computed family differs from the champion's;
+- its holdout residuals correlate below 0.95 with the champion's.
+
+The champion here is the one recorded on the run (`ExpAnalysis.resid_vs`), not the current one. The residual is pred − y, or one-hot(label) − one-hot(y) for string labels and label metrics, or p_c − 1[y = c] for class probabilities. Cards show `resid_corr`, `disagree` and `novelty`.
+
+**No-parent restart (N1).** A restart is queued when all of these hold:
+- 12 scored dispatched runs since the last promotion, counted from the ledger, because the strategist's own stall counter resets;
+- phase explore;
+- 15 scored runs since the last restart;
+- no restart is queued or running.
+
+The harness then queues a priority-1 idea with the ref `restart`:
+- It is dispatched without a parent.
+- Its brief has no plan, parent slice, code map or component library. It gets the data dictionary, the untapped-signal block and the tombstones instead.
+- The lint refuses `hklib` imports in it.
+
+**Drift (D1, `drift.rs`).** The check runs every 25 scored runs and at each phase change, over the last 25 dispatched runs. It measures:
+- `modeling_share`: runs that changed the bucket, the representation hash or an estimator keyword literal against their parent;
+- `top_family_share`;
+- `fault_share`;
+- `direction_violations`;
+- `user_share_honoured`.
+
+What happens:
+- The result goes to `drift.json`, a `drift_report` event, and a 3-line DRIFT block in the strategist brief.
+- Two or more flags notify the user and, in explore or exploit, run the existing fresh-eyes strategist on the next tick.
+- The share flags need at least 5 analysed runs.
+
+**Untapped signal (S1, `signal.rs`).** The strategist and restart briefs list:
+- train-only columns;
+- competition files no solution names;
+- the train-vs-test adversarial AUC with its separating features, computed in the split kernel;
+- columns that no champion-lineage source names.
+
+The split profile now summarises the columns past the first 80 instead of dropping them.
+
 ## First draft (superseded)
 
 1. **Family statistics (code, from the ledger, tombstones and charge.rs).** For each idea family (`objective::family_of`, or `family.rs` buckets on the tabular path):

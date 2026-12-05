@@ -34,6 +34,8 @@ mod isolate;
 mod prior_work;
 mod vault;
 mod famkey;
+mod drift;
+mod signal;
 mod polish;
 mod adapter;
 mod discussions;

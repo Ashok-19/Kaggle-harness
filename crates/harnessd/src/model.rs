@@ -542,6 +542,16 @@ pub struct State {
     /// Champions that already got their ablation-first idea.
     #[serde(default)]
     pub ablated: Vec<String>,
+    // wave2-C (docs/wave2-design.md N1, D1)
+    /// Scored dispatched runs counted at the last drift check (drift.rs).
+    #[serde(default)]
+    pub drift_at_scored: u32,
+    /// A drift check raised 2 or more flags: the fresh-eyes strategist runs with this reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_fresh: Option<String>,
+    /// Scored dispatched runs counted when the last no-parent restart was queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_at_scored: Option<u32>,
 }
 
 /// The single live plan.
@@ -757,6 +767,13 @@ pub struct Tombstone {
     /// Research lane: the failed method's paper, measured Δ with CI, and its scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::research::TombScope>,
+    // wave2-C (D2): filled at creation; derived lazily for older tombstones.
+    /// Canonical family key of the claim (`famkey::idea_key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family_key: Option<String>,
+    /// Exp ids, kernel refs and arXiv ids in the claim, reason and evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1220,6 +1237,23 @@ pub struct ExpAnalysis {
     /// Completed a full run (scored).
     #[serde(default)]
     pub full_run: bool,
+    // wave2-C (N1, D1)
+    /// Pearson correlation of holdout residuals (pred - y; one-hot for labels) with the
+    /// champion's, over the open rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resid_corr: Option<f64>,
+    /// Share of holdout labels that differ from the champion's (label or 0/1 predictions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disagree: Option<f64>,
+    /// 1 - resid_corr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub novelty: Option<f64>,
+    /// The champion `resid_corr` and `disagree` were computed against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resid_vs: Option<String>,
+    /// Estimator keyword literals (`LGBMClassifier.num_leaves=63`), for the drift check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_kwargs: Vec<String>,
 }
 
 // ---------- kickoff: user directions (directions.jsonl) ----------

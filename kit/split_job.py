@@ -146,6 +146,49 @@ def adv_auc(a, b, drop, seed):
     return float(base), top
 
 
+PROFILE_COLS = 80
+
+
+def name_prefix(c):
+    """The name's head: up to the first separator or digit run ('sensor_17' -> 'sensor_')."""
+    c = str(c)
+    for i, ch in enumerate(c):
+        if ch in "_-. " or ch.isdigit():
+            return c[:i + 1] if ch in "_-. " else (c[:i] or c)
+    return c
+
+
+def columns_more(train, cols):
+    """Columns past the first PROFILE_COLS, summarised instead of dropped: dtype counts, the 20
+    highest-nunique names and a name-prefix histogram (top 15)."""
+    if not cols:
+        return {"n": 0}
+    kinds, pref, nun = {}, {}, []
+    for c in cols:
+        k = str(train[c].dtype)
+        kinds[k] = kinds.get(k, 0) + 1
+        p = name_prefix(c)
+        pref[p] = pref.get(p, 0) + 1
+        nun.append((int(train[c].nunique()), str(c)))
+    nun.sort(key=lambda x: (-x[0], x[1]))
+    top_pref = dict(sorted(pref.items(), key=lambda x: (-x[1], x[0]))[:15])
+    return {"n": len(cols), "dtype_counts": kinds, "top_nunique": [c for _, c in nun[:20]], "prefixes": top_pref}
+
+
+def list_files(d, cap=50):
+    """The competition's input files (relative to the data dir), largest first."""
+    out = []
+    for base, _dirs, files in os.walk(d):
+        for f in files:
+            p = os.path.join(base, f)
+            try:
+                out.append({"name": os.path.relpath(p, d), "bytes": int(os.path.getsize(p))})
+            except OSError:
+                pass
+    out.sort(key=lambda x: (-x["bytes"], x["name"]))
+    return out[:cap]
+
+
 def profile(train, test, targets):
     idc = cfg["id_col"]
     kinds = {}
@@ -155,7 +198,7 @@ def profile(train, test, targets):
     nulls = train.isna().sum()
     nulls = nulls[nulls > 0].sort_values(ascending=False).head(30)
     cols = [{"name": str(c), "dtype": str(train[c].dtype), "nunique": int(train[c].nunique())}
-            for c in list(train.columns)[:80]]
+            for c in list(train.columns)[:PROFILE_COLS]]
     tdist = {}
     for t in targets[:5]:
         if cfg["task"] == "regression":
@@ -164,6 +207,7 @@ def profile(train, test, targets):
             tdist[t] = {str(k): int(v) for k, v in train[t].value_counts().head(20).items()}
     return {"n_train": int(len(train)), "n_test": int(len(test)), "n_cols": int(train.shape[1]),
             "id_col": idc, "dtype_counts": kinds, "columns": cols, "target_distribution": tdist,
+            "columns_more": columns_more(train, list(train.columns)[PROFILE_COLS:]),
             "null_counts_train": {str(k): int(v) for k, v in nulls.items()},
             "null_counts_test": {str(k): int(v) for k, v in
                                  test.isna().sum()[lambda s: s > 0].sort_values(ascending=False).head(30).items()},
@@ -343,13 +387,28 @@ def main():
             prof["mimic"] = {"holdout_auc": m_h, "random_auc": m_r}
         except Exception as e:  # never fail the split for its report
             prof["mimic"] = {"error": str(e)[:200]}
+    # Untapped signal (wave2-C S1): the input files, and what separates train from test.
+    try:
+        prof["files"] = list_files(d)
+    except Exception as e:
+        prof["files_error"] = str(e)[:200]
+    if cfg.get("shift", True) and len(test) >= 50:
+        try:
+            drop = [idc] + list(targets) + [c for c in (tcol, gcol) if c]
+            auc, top = adv_auc(train, test, drop, seed + 2)
+            if auc is not None:
+                prof["shift"] = {"auc": auc, "top": top}
+        except Exception as e:  # never fail the split for its report
+            prof["shift"] = {"error": str(e)[:200]}
     text = json.dumps(prof)
     if len(text) > 12000:
         prof["columns"] = prof["columns"][:20]
+        prof["files"] = prof.get("files", [])[:15]
         prof["null_counts_train"] = dict(list(prof["null_counts_train"].items())[:10])
         prof["null_counts_test"] = dict(list(prof["null_counts_test"].items())[:10])
         text = json.dumps(prof)
     print("HK_PROFILE " + text, flush=True)
 
 
-main()
+if not os.environ.get("HK_SPLIT_IMPORT_ONLY"):
+    main()

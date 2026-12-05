@@ -743,6 +743,207 @@ pub fn default_finals(ws: &Ws, comp: &Comp) -> Result<Option<(String, Option<Str
     Ok(pick_finals(&cands, comp.direction, 0.01))
 }
 
+// ---------- prediction-space novelty (wave2-C N1) ----------
+
+/// How differently a candidate errs from the champion on the open holdout rows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Novelty {
+    /// Pearson correlation of the residuals (pred - y; one-hot residuals for labels and class
+    /// probabilities). None when either residual vector is constant (a perfect model).
+    pub resid_corr: Option<f64>,
+    /// Share of rows whose predicted label differs (labels, class argmax, or 0/1 at 0.5).
+    pub disagree: Option<f64>,
+    /// Rows compared.
+    pub n: usize,
+}
+
+/// One target's predictions: a single column, or per-class probability columns.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PredCol {
+    Single(Vec<String>),
+    Classes(Vec<(String, Vec<String>)>),
+}
+
+fn label_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (crate::rescore::norm_bool(a), crate::rescore::norm_bool(b));
+    match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(x), Ok(y)) => (x - y).abs() < 1e-9,
+        _ => a.eq_ignore_ascii_case(&b),
+    }
+}
+
+fn nums_of(v: &[String]) -> Option<Vec<f64>> {
+    v.iter().map(|s| crate::rescore::norm_bool(s).parse::<f64>().ok().filter(|x| x.is_finite())).collect()
+}
+
+/// The classes seen in `y` and the label predictions, normalised so "True"/"1" and "Yes"/"yes"
+/// are one class. Sorted.
+fn classes_of(cols: &[&[String]]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for c in cols {
+        for v in c.iter() {
+            if !out.iter().any(|o| label_eq(o, v)) {
+                out.push(crate::rescore::norm_bool(v).to_lowercase());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Residuals of one target's predictions against `y`, flattened row by row: pred - y for
+/// numbers, one-hot(pred) - one-hot(y) over `classes` for labels (string labels, or numeric
+/// class ids when `label` is set: accuracy, f1), p_c - 1[y = c] for class probabilities. Pure.
+fn residuals(y: &[String], p: &PredCol, label: bool, classes: &[String]) -> Option<Vec<f64>> {
+    match p {
+        PredCol::Single(v) => {
+            if v.len() != y.len() {
+                return None;
+            }
+            if !label {
+                if let (Some(yy), Some(pp)) = (nums_of(y), nums_of(v)) {
+                    return Some(pp.iter().zip(&yy).map(|(a, b)| a - b).collect());
+                }
+            }
+            let mut out = Vec::with_capacity(y.len() * classes.len());
+            for (pv, yv) in v.iter().zip(y) {
+                for c in classes {
+                    out.push(f64::from(label_eq(pv, c) as u8) - f64::from(label_eq(yv, c) as u8));
+                }
+            }
+            Some(out)
+        }
+        PredCol::Classes(cols) => {
+            let mut num: Vec<(String, Vec<f64>)> = vec![];
+            for (c, v) in cols {
+                let v = nums_of(v)?;
+                if v.len() != y.len() {
+                    return None;
+                }
+                num.push((c.clone(), v));
+            }
+            let mut out = Vec::with_capacity(y.len() * num.len());
+            for (i, yv) in y.iter().enumerate() {
+                for (c, v) in &num {
+                    out.push(v[i] - f64::from(label_eq(yv, c) as u8));
+                }
+            }
+            Some(out)
+        }
+    }
+}
+
+/// The predicted label of each row when the predictions are labels: the label itself, the
+/// class argmax, or a probability at 0.5 when y is 0/1. None for regression. Pure.
+fn hard_labels(y: &[String], p: &PredCol, label: bool) -> Option<Vec<String>> {
+    match p {
+        PredCol::Single(v) => {
+            let binary = nums_of(y).map(|yy| yy.iter().all(|x| *x == 0.0 || *x == 1.0)).unwrap_or(false);
+            match nums_of(v) {
+                Some(pp) if !label => (binary && pp.iter().all(|x| (0.0..=1.0).contains(x))).then(|| pp.iter().map(|x| if *x >= 0.5 { "1".to_string() } else { "0".to_string() }).collect()),
+                _ => Some(v.iter().map(|s| crate::rescore::norm_bool(s).to_lowercase()).collect()),
+            }
+        }
+        PredCol::Classes(cols) => {
+            let num: Vec<Vec<f64>> = cols.iter().map(|(_, v)| nums_of(v)).collect::<Option<_>>()?;
+            let n = num.first().map(|v| v.len()).unwrap_or(0);
+            Some(
+                (0..n)
+                    .map(|i| {
+                        let j = (0..num.len()).max_by(|a, b| num[*a][i].total_cmp(&num[*b][i])).unwrap_or(0);
+                        cols[j].0.clone()
+                    })
+                    .collect(),
+            )
+        }
+    }
+}
+
+fn varies(v: &[f64]) -> bool {
+    v.len() >= 2 && v.iter().any(|x| (x - v[0]).abs() > 1e-12)
+}
+
+/// Novelty of candidate `a` against champion `b` over per-target labels `ys`. Pure.
+pub fn novelty_of(ys: &[Vec<String>], a: &[PredCol], b: &[PredCol], label_metric: bool) -> Novelty {
+    let (mut ra, mut rb) = (vec![], vec![]);
+    let mut dis = vec![];
+    let n = ys.first().map(|y| y.len()).unwrap_or(0);
+    for ((y, pa), pb) in ys.iter().zip(a).zip(b) {
+        let mut all: Vec<&[String]> = vec![y.as_slice()];
+        for p in [pa, pb] {
+            if let PredCol::Single(v) = p {
+                all.push(v.as_slice());
+            }
+        }
+        let classes = classes_of(&all);
+        match (residuals(y, pa, label_metric, &classes), residuals(y, pb, label_metric, &classes)) {
+            (Some(x), Some(z)) if x.len() == z.len() => {
+                ra.extend(x);
+                rb.extend(z);
+            }
+            _ => return Novelty { resid_corr: None, disagree: None, n },
+        }
+        if let (Some(la), Some(lb)) = (hard_labels(y, pa, label_metric), hard_labels(y, pb, label_metric)) {
+            if la.len() == lb.len() && !la.is_empty() {
+                dis.push(la.iter().zip(&lb).filter(|(p, q)| !label_eq(p, q)).count() as f64 / la.len() as f64);
+            }
+        }
+    }
+    Novelty {
+        resid_corr: (varies(&ra) && varies(&rb)).then(|| pearson(&ra, &rb)),
+        disagree: (!dis.is_empty()).then(|| dis.iter().sum::<f64>() / dis.len() as f64),
+        n,
+    }
+}
+
+/// One target's predictions aligned to `ids`: its column, or (single target, column absent)
+/// every non-id column as a class probability.
+fn pred_col(h: &[String], rows: &HashMap<String, Vec<String>>, id_col: &str, target: &str, single_target: bool, ids: &[String]) -> Result<PredCol> {
+    let cell = |id: &String, j: usize| -> Result<String> { rows.get(id).with_context(|| format!("missing id {id}"))?.get(j).cloned().context("short row") };
+    if let Some(j) = h.iter().position(|c| c == target) {
+        return Ok(PredCol::Single(ids.iter().map(|i| cell(i, j)).collect::<Result<_>>()?));
+    }
+    if !single_target {
+        bail!("no column {target}");
+    }
+    let mut cols = vec![];
+    for (j, c) in h.iter().enumerate().filter(|(_, c)| c.as_str() != id_col) {
+        cols.push((c.clone(), ids.iter().map(|i| cell(i, j)).collect::<Result<Vec<_>>>()?));
+    }
+    if cols.is_empty() {
+        bail!("no prediction columns");
+    }
+    Ok(PredCol::Classes(cols))
+}
+
+/// Novelty of a candidate's holdout predictions against the champion's, over the labelled rows
+/// both cover (the open holdout). String labels are one-hot encoded.
+pub fn novelty(comp: &Comp, cand: &Path, champ: &Path, labels: &Path) -> Result<Novelty> {
+    let read = |p: &Path| -> Result<(Vec<String>, HashMap<String, Vec<String>>)> {
+        let (h, rows) = read_csv(p)?;
+        let ic = col(&h, &comp.id_col)?;
+        let m = rows.into_iter().filter(|r| r.len() > ic).map(|r| (id_key(&r[ic]), r)).collect();
+        Ok((h, m))
+    };
+    let (lh, lr) = read(labels)?;
+    let (ah, ar) = read(cand)?;
+    let (bh, br) = read(champ)?;
+    let mut ids: Vec<String> = lr.keys().filter(|k| ar.contains_key(*k) && br.contains_key(*k)).cloned().collect();
+    ids.sort();
+    if ids.len() < 2 {
+        bail!("fewer than 2 shared holdout ids");
+    }
+    let single = comp.target_cols.len() == 1;
+    let (mut ys, mut pa, mut pb) = (vec![], vec![], vec![]);
+    for t in &comp.target_cols {
+        let tc = col(&lh, t)?;
+        ys.push(ids.iter().map(|i| lr[i].get(tc).cloned().unwrap_or_default()).collect::<Vec<String>>());
+        pa.push(pred_col(&ah, &ar, &comp.id_col, t, single, &ids)?);
+        pb.push(pred_col(&bh, &br, &comp.id_col, t, single, &ids)?);
+    }
+    Ok(novelty_of(&ys, &pa, &pb, matches!(comp.metric.as_str(), "accuracy" | "f1")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -968,5 +1169,83 @@ mod tests {
         assert_eq!(ranks(&[3.0, 1.0, 2.0, 2.0]), vec![1.0, 0.0, 0.5, 0.5]);
         assert!((pearson(&[1.0, 2.0, 3.0], &[2.0, 4.0, 6.0]) - 1.0).abs() < 1e-12);
         assert!((pearson(&[1.0, 2.0, 3.0], &[3.0, 2.0, 1.0]) + 1.0).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
+mod novelty_tests {
+    use super::*;
+
+    fn sv(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn resid_corr_detects_clone_on_numeric_labels() {
+        let y = sv(&["1.0", "2.0", "3.0", "4.0", "5.0", "6.0"]);
+        let a = PredCol::Single(sv(&["1.2", "1.7", "3.4", "3.9", "5.3", "5.6"]));
+        // The same errors, shifted slightly: a relabelled clone.
+        let clone = PredCol::Single(sv(&["1.21", "1.71", "3.41", "3.91", "5.31", "5.61"]));
+        let n = novelty_of(&[y.clone()], &[a.clone()], &[clone], false);
+        assert!(n.resid_corr.unwrap() > 0.999, "{n:?}");
+        assert_eq!(n.disagree, None, "regression has no labels to disagree on");
+        // Errors of the opposite sign: a genuinely different model.
+        let other = PredCol::Single(sv(&["0.8", "2.3", "2.6", "4.1", "4.7", "6.4"]));
+        let n = novelty_of(&[y.clone()], &[a.clone()], &[other], false);
+        assert!(n.resid_corr.unwrap() < 0.0, "{n:?}");
+        // A perfect champion has constant residuals: no correlation, never a silent 1.0.
+        let n = novelty_of(&[y.clone()], &[a], &[PredCol::Single(y.clone())], false);
+        assert_eq!(n.resid_corr, None);
+    }
+
+    #[test]
+    fn novelty_on_string_labels_and_binary_probabilities() {
+        let y = sv(&["cat", "dog", "bird", "cat", "dog", "bird", "cat", "dog"]);
+        let a = PredCol::Single(sv(&["cat", "cat", "bird", "cat", "dog", "dog", "cat", "dog"]));
+        let same = PredCol::Single(sv(&["Cat", "cat", "bird", "cat", "dog", "dog", "cat", "dog"]));
+        let n = novelty_of(&[y.clone()], &[a.clone()], &[same], true);
+        assert!((n.resid_corr.unwrap() - 1.0).abs() < 1e-9, "case-insensitive labels are one class: {n:?}");
+        assert_eq!(n.disagree, Some(0.0));
+        let diff = PredCol::Single(sv(&["dog", "dog", "cat", "cat", "dog", "bird", "bird", "dog"]));
+        let n = novelty_of(&[y.clone()], &[a], &[diff], true);
+        assert!(n.resid_corr.unwrap() < 0.5, "{n:?}");
+        assert!((n.disagree.unwrap() - 5.0 / 8.0).abs() < 1e-9, "{n:?}");
+        // Booleans and 0/1 are the same labels.
+        let yb = sv(&["True", "False", "True", "False", "True"]);
+        let pa = PredCol::Single(sv(&["1", "0", "0", "0", "1"]));
+        let pb = PredCol::Single(sv(&["True", "False", "False", "False", "True"]));
+        let n = novelty_of(&[yb], &[pa], &[pb], true);
+        assert!((n.resid_corr.unwrap() - 1.0).abs() < 1e-9 && n.disagree == Some(0.0), "{n:?}");
+        // Binary probabilities against 0/1 labels: numeric residuals, labels at 0.5.
+        let y01 = sv(&["1", "0", "1", "0", "1", "0"]);
+        let p1 = PredCol::Single(sv(&["0.9", "0.2", "0.4", "0.1", "0.7", "0.6"]));
+        let p2 = PredCol::Single(sv(&["0.8", "0.3", "0.6", "0.2", "0.9", "0.4"]));
+        let n = novelty_of(&[y01], &[p1], &[p2], false);
+        assert!(n.resid_corr.is_some());
+        assert!((n.disagree.unwrap() - 2.0 / 6.0).abs() < 1e-9, "{n:?}");
+    }
+
+    #[test]
+    fn novelty_reads_files_with_string_labels_and_class_probabilities() {
+        let d = tempfile::tempdir().unwrap();
+        let w = |name: &str, body: &str| {
+            let p = d.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+        let labels = w("labels.csv", "id,species\n1,cat\n2,dog\n3,bird\n4,cat\n5,dog\n9,cat\n");
+        let a = w("a.csv", "id,species\n1,cat\n2,cat\n3,bird\n4,cat\n5,dog\n");
+        let b = w("b.csv", "id,species\n5,dog\n4,cat\n3,bird\n2,cat\n1,cat\n");
+        let comp = Comp { id_col: "id".into(), target_cols: vec!["species".into()], metric: "accuracy".into(), ..Default::default() };
+        let n = novelty(&comp, &a, &b, &labels).unwrap();
+        assert_eq!(n.n, 5, "only ids all three files share");
+        assert!((n.resid_corr.unwrap() - 1.0).abs() < 1e-9 && n.disagree == Some(0.0), "{n:?}");
+        // Multiclass probabilities (one column per class).
+        let pa = w("pa.csv", "id,bird,cat,dog\n1,0.1,0.8,0.1\n2,0.2,0.3,0.5\n3,0.7,0.2,0.1\n4,0.1,0.6,0.3\n5,0.2,0.2,0.6\n");
+        let pb = w("pb.csv", "id,bird,cat,dog\n1,0.3,0.4,0.3\n2,0.1,0.7,0.2\n3,0.2,0.2,0.6\n4,0.5,0.2,0.3\n5,0.1,0.1,0.8\n");
+        let comp = Comp { metric: "logloss".into(), ..comp };
+        let n = novelty(&comp, &pa, &pb, &labels).unwrap();
+        assert!(n.resid_corr.unwrap() < 0.95, "{n:?}");
+        assert!((n.disagree.unwrap() - 3.0 / 5.0).abs() < 1e-9, "{n:?}");
     }
 }
