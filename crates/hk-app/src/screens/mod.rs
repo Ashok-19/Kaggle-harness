@@ -134,15 +134,6 @@ impl Default for CompUi {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ITab {
-    #[default]
-    Board,
-    Directions,
-    Research,
-    Tombstones,
-}
-
 /// The research tab's views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RTab {
@@ -161,7 +152,14 @@ pub struct IdeasUi {
     pub ask_q: String,
     pub ask_hook: String,
     pub ask_kill: String,
-    pub tab: ITab,
+    /// The list's status filter (remembered per competition in the layout).
+    pub filter: ideas_model::IdeaFilter,
+    /// The Research sub-view is open (in place of the list).
+    pub research: bool,
+    /// The directions section is unfolded.
+    pub directions_open: bool,
+    /// An idea to point at (a palette pick): its row is highlighted.
+    pub focus: Option<String>,
     pub source: Option<String>,
     pub new_text: String,
     pub new_pri: u8,
@@ -199,6 +197,31 @@ pub struct Sx {
     pub needs_filter: Option<String>,
     /// Overview cards opened by hand (healthy ones are one line otherwise).
     pub overview_open: BTreeSet<String>,
+}
+
+impl IdeasUi {
+    /// A name from `--tab` or the e2e hook's `tab`: a filter ("queued", "dead ends", the old
+    /// "board" and "tombstones"), "directions" or "research". False when it names none.
+    pub fn apply_name(&mut self, name: &str) -> bool {
+        let n = name.trim().to_lowercase();
+        if let Some(f) = ideas_model::IdeaFilter::parse(&n) {
+            self.filter = f;
+            self.research = false;
+            return true;
+        }
+        match n.as_str() {
+            "directions" => {
+                self.directions_open = true;
+                self.research = false;
+                true
+            }
+            "research" => {
+                self.research = true;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Sx {
@@ -308,7 +331,16 @@ pub enum GMsg {
 
 #[derive(Clone, Debug)]
 pub enum IMsg {
-    Tab(ITab),
+    /// The list's status filter.
+    Filter(ideas_model::IdeaFilter),
+    /// The Research sub-view open or closed.
+    Research(bool),
+    /// The directions section folded or unfolded.
+    Directions(bool),
+    /// A new priority for one of your ideas (the ↑ / ↓ buttons): (id, priority).
+    Priority(String, u8),
+    /// Run this queued idea now: the Run-one-experiment question, prefilled with it.
+    RunNow(String),
     Source(Option<String>),
     NewText(String),
     NewPri(u8),
@@ -444,7 +476,7 @@ pub fn wanted(app: &App) -> Vec<DKey> {
 fn ideas_keys(app: &App, s: &str) -> Vec<DKey> {
     let s = s.to_string();
     let mut v = vec![DKey::Ideas(s.clone()), DKey::Tombstones(s.clone()), DKey::Directions(s.clone())];
-    if app.sx.ideas.tab == ITab::Research {
+    if app.sx.ideas.research {
         v.extend([DKey::RQuestions(s.clone()), DKey::RPapers(s.clone()), DKey::RClaims(s.clone()), DKey::RReport(s)]);
     }
     v

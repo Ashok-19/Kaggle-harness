@@ -16,7 +16,7 @@
 use crate::app::{App, Msg, Pane, Route};
 use crate::data::RMsg;
 use crate::model::{Conn, ServiceState};
-use crate::screens::{CMsg, GMsg, IMsg, ITab, KMsg, SMsg};
+use crate::screens::{CMsg, GMsg, IMsg, KMsg, SMsg};
 use iced::Task;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -520,14 +520,10 @@ pub fn messages(app: &App, step: &Step) -> Result<Vec<Msg>, String> {
             if app.route == Route::Settings {
                 let page = crate::settings::PAGES.iter().find(|p| p.to_lowercase() == tl).ok_or_else(|| format!("no settings page '{t}'"))?;
                 vec![Msg::SettingsPage(page)]
-            } else if app.comp_tab() == Some(crate::app::CompTab::Ideas) && matches!(tl.as_str(), "board" | "directions" | "research" | "tombstones") {
-                let it = match tl.as_str() {
-                    "board" => ITab::Board,
-                    "directions" => ITab::Directions,
-                    "research" => ITab::Research,
-                    _ => ITab::Tombstones,
-                };
-                vec![s(SMsg::I(IMsg::Tab(it)))]
+            } else if app.comp_tab() == Some(crate::app::CompTab::Ideas) && crate::screens::ideas_model::IdeaFilter::parse(&tl).is_some() {
+                vec![s(SMsg::I(IMsg::Filter(crate::screens::ideas_model::IdeaFilter::parse(&tl).unwrap_or_default())))]
+            } else if app.comp_tab() == Some(crate::app::CompTab::Ideas) && matches!(tl.as_str(), "directions" | "research") {
+                vec![s(SMsg::I(if tl == "research" { IMsg::Research(true) } else { IMsg::Directions(true) }))]
             } else if let (Route::Comp(_), Some(ct)) = (&app.route, crate::app::CompTab::parse(&tl)) {
                 vec![Msg::Tab(ct)]
             } else {

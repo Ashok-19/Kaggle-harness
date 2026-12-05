@@ -39,6 +39,9 @@ pub struct CompView {
     pub rail: bool,
     /// The gap to the top 3 (or the target) when you last left it: the Overview's arrow.
     pub gap_seen: Option<f64>,
+    /// Ideas & Plan's list filter (`queued`, `running`, `done`, `rejected`, `dead_ends`),
+    /// leniently like `tab`.
+    pub ideas_filter: Option<String>,
     /// (item index, offset in px) when the transcript was not following the tail.
     pub scroll: Option<(usize, f32)>,
     pub ledger: serde_json::Value,
@@ -139,7 +142,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("hk-app-layout-tab-{}", std::process::id()));
         let f = d.join("layout.json");
         let text = r#"{"route": "comp:titanic", "right_pane": "ledger", "drafts": {"idea:titanic": "try knn"},
-            "comps": {"titanic": {"pane": "map", "tab": "nonsense", "progress": "sideways", "rail": true}}}"#;
+            "comps": {"titanic": {"pane": "map", "tab": "nonsense", "progress": "sideways", "rail": true, "ideas_filter": "upside-down"}}}"#;
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(&f, text).unwrap();
         let l = Layout::load(&f);
@@ -147,6 +150,7 @@ mod tests {
         let cv = &l.comps["titanic"];
         assert_eq!(crate::app::CompTab::parse(cv.tab.as_deref().unwrap()), None, "an unknown tab falls back");
         assert!(cv.rail);
+        assert_eq!(cv.ideas_filter.as_deref().and_then(crate::screens::ideas_model::IdeaFilter::parse), None, "an unknown filter falls back to Queued");
         // The old per-competition pane is read but never written back.
         assert_eq!(cv.pane.as_deref(), Some("map"));
         assert!(!l.to_json().contains("\"pane\"") && !l.to_json().contains("right_pane"));

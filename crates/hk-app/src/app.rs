@@ -668,10 +668,7 @@ impl App {
             app.show_in_tab(p);
         }
         match args.tab.as_deref() {
-            Some("board") => app.sx.ideas.tab = crate::screens::ITab::Board,
-            Some("directions") => app.sx.ideas.tab = crate::screens::ITab::Directions,
-            Some("research") => app.sx.ideas.tab = crate::screens::ITab::Research,
-            Some("tombstones") => app.sx.ideas.tab = crate::screens::ITab::Tombstones,
+            Some(t) if app.comp_tab() == Some(CompTab::Ideas) && app.sx.ideas.apply_name(t) => {}
             Some(t) if crate::settings::PAGES.iter().any(|p| p.eq_ignore_ascii_case(t)) => {
                 app.sui.page = crate::settings::PAGES.iter().find(|p| p.eq_ignore_ascii_case(t)).copied().unwrap_or("General");
             }
@@ -901,6 +898,10 @@ impl App {
             self.sx.comp.tab = v.tab.as_deref().and_then(CompTab::parse).unwrap_or_default();
             self.sx.comp.progress = v.progress.as_deref().and_then(ProgressMode::parse).unwrap_or_default();
             self.sx.comp.rail = v.rail;
+            // The ideas filter: lenient, an unknown value is Queued.
+            self.sx.ideas.filter = v.ideas_filter.as_deref().and_then(crate::screens::ideas_model::IdeaFilter::parse).unwrap_or_default();
+            self.sx.ideas.research = false;
+            self.sx.ideas.focus = None;
         }
         self.sync_watch();
         self.save_layout();
@@ -1015,6 +1016,17 @@ impl App {
         self.sync_watch();
         self.save_layout();
         self.r_show();
+        crate::screens::refresh(self);
+    }
+
+    /// The ideas list's filter, remembered per competition.
+    pub fn set_ideas_filter(&mut self, f: crate::screens::ideas_model::IdeaFilter) {
+        self.sx.ideas.filter = f;
+        self.sx.ideas.research = false;
+        if let Some(s) = self.current_slug() {
+            self.layout.comps.entry(s).or_default().ideas_filter = Some(f.key().to_string());
+            self.save_layout();
+        }
         crate::screens::refresh(self);
     }
 
@@ -1169,8 +1181,15 @@ impl App {
                 }
             }
             "idea" => {
-                if let Some((slug, _)) = rest.split_once(':') {
+                if let Some((slug, id)) = rest.split_once(':') {
                     self.go(Route::Comp(slug.into()), true);
+                    // Under the filter its status shows in, highlighted.
+                    let status = self.vm.ideas.get(slug).and_then(|l| l.iter().find(|i| i.id == id).map(|i| i.status.clone()));
+                    if let Some(st) = status {
+                        self.set_ideas_filter(crate::screens::ideas_model::IdeaFilter::of_status(&st));
+                    }
+                    self.sx.ideas.research = false;
+                    self.sx.ideas.focus = Some(id.to_string());
                     self.set_pane(Some(Pane::Ideas));
                 }
             }

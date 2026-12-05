@@ -546,7 +546,7 @@ fn worker_stop_research_and_order() {
     assert!(t.toast_has("stop sent"));
     // The research tab reads the lane's memory; Ask sends the user's question with its hook.
     t.app.set_tab(crate::app::CompTab::Ideas);
-    t.s(SMsg::I(IMsg::Tab(ITab::Research)));
+    t.s(SMsg::I(IMsg::Research(true)));
     let cs = t.calls();
     for mm in [m::RESEARCH_QUESTIONS, m::RESEARCH_PAPERS, m::RESEARCH_CLAIMS, m::RESEARCH_REPORT] {
         assert!(cs.iter().any(|c| c.1 == mm), "{mm}");
@@ -1207,4 +1207,74 @@ fn activity_sheet_polls_only_while_open() {
     let _ = crate::ui::compute_view::activity(&t.app);
     t.key("escape", false, false);
     assert!(!t.app.activity_open() && t.app.r_subscription().is_none());
+}
+
+/// Ideas & Plan's list: the filter (Queued by default) is remembered per competition and parsed
+/// leniently; every action still dispatches (add, priority, edit, run now, withdraw).
+#[test]
+fn ideas_list_filters_and_actions() {
+    use crate::screens::ideas_model::{self as im, IdeaFilter};
+    let mut t = T::new();
+    t.set_vm(|vm| vm.comps = vec![comp("titanic"), comp("s5")]);
+    t.app.go(Route::Comp("titanic".into()), true);
+    let _ = t.app.update(Msg::Act("nav.ideas".into()));
+    assert_eq!(t.app.sx.ideas.filter, IdeaFilter::Queued, "Queued by default");
+    let cs = t.calls();
+    let req = cs.iter().find(|c| c.1 == m::IDEAS_LIST).expect("the ideas are read").0;
+    let idea = |id: &str, status: &str, source: &str, pr: u8, text: &str| json!({"id": id, "ts": format!("2026-11-29T00:0{pr}:00Z"), "source": source, "status": status, "rev": format!("r-{id}"), "draft": {"text": text, "priority": pr, "mechanism": "because"}});
+    let long = "Fit a depth-2 tree only on third-class females that the WCG rule leaves at live, with family size, port and fare per person as the only features, and keep everything else as it is.";
+    t.answer(req, m::IDEAS_LIST, Ok(json!({"ideas": [idea("i1", "queued", "user", 2, long), idea("i2", "queued", "strategist", 1, "Residual GBM on adult males"), idea("i3", "running", "auditor", 2, "Rerun e0004 under a group split"), idea("i4", "done", "research", 3, "Target encoding of the ticket prefix"), idea("i5", "withdrawn", "user", 3, "Pseudo-label the test set")]})));
+    let ideas = t.app.sx.store.ideas("titanic").expect("stored").to_vec();
+    let ids = |f: IdeaFilter| im::list(&ideas, f, None).iter().map(|x| x.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(IdeaFilter::Queued), vec!["i2", "i1"], "P1 first");
+    assert_eq!(ids(IdeaFilter::Rejected), vec!["i5"]);
+    // The full text is in the model the row draws (no clipping anywhere on the way).
+    assert_eq!(im::list(&ideas, IdeaFilter::Queued, Some("user"))[0].draft.text, long);
+    let _ = crate::screens::ideas::pane(&t.app, "titanic");
+
+    // The filter: switching is remembered for this competition and comes back on return.
+    t.s(SMsg::I(IMsg::Filter(IdeaFilter::Running)));
+    assert_eq!(t.app.sx.ideas.filter, IdeaFilter::Running);
+    assert_eq!(t.app.layout.comps["titanic"].ideas_filter.as_deref(), Some("running"));
+    t.app.go(Route::Comp("s5".into()), true);
+    assert_eq!(t.app.sx.ideas.filter, IdeaFilter::Queued, "another competition has its own");
+    t.app.go(Route::Comp("titanic".into()), true);
+    assert_eq!(t.app.sx.ideas.filter, IdeaFilter::Running, "restored");
+    // An unknown stored value falls back to Queued.
+    t.app.layout.comps.get_mut("titanic").unwrap().ideas_filter = Some("upside-down".into());
+    t.app.go(Route::Overview, true);
+    t.app.go(Route::Comp("titanic".into()), true);
+    assert_eq!(t.app.sx.ideas.filter, IdeaFilter::Queued);
+    // Dead ends are the tombstones; the old board names still select.
+    assert!(t.app.sx.ideas.apply_name("tombstones") && t.app.sx.ideas.filter == IdeaFilter::DeadEnds);
+    assert!(t.app.sx.ideas.apply_name("research") && t.app.sx.ideas.research);
+    assert!(!t.app.sx.ideas.apply_name("kanban"));
+    t.s(SMsg::I(IMsg::Research(false)));
+    t.calls();
+
+    // Priority (your own queued idea): idea.edit with the revision.
+    t.s(SMsg::I(IMsg::Priority("i1".into(), 1)));
+    let (_, p) = t.only(m::IDEA_EDIT);
+    assert_eq!((p["id"].as_str(), p["priority"].as_u64(), p["expect_rev"].as_str()), (Some("i1"), Some(1), Some("r-i1")));
+    // Edit the text.
+    t.s(SMsg::I(IMsg::Edit(Some(("i1".into(), long.into(), 2)))));
+    t.s(SMsg::I(IMsg::EditText("A shorter version of the same idea".into())));
+    t.s(SMsg::I(IMsg::EditSave));
+    let (_, p) = t.only(m::IDEA_EDIT);
+    assert_eq!(p["text"], "A shorter version of the same idea");
+    // Withdraw (the veto): idea.withdraw.
+    t.s(SMsg::I(IMsg::Withdraw("titanic".into(), "i2".into())));
+    let (_, p) = t.only(m::IDEA_WITHDRAW);
+    assert_eq!(p["id"], "i2");
+    // Run now: the step question, prefilled with this idea; Enter sends act.step.
+    t.s(SMsg::I(IMsg::RunNow("Residual GBM on adult males".into())));
+    let a = t.app.sx.ask.as_ref().expect("asks first");
+    assert_eq!((a.action.as_str(), a.input.as_str()), ("step", "Residual GBM on adult males"));
+    t.key("enter", false, false);
+    let (_, p) = t.only(m::ACT_STEP);
+    assert_eq!(p["slug"], "titanic");
+    // Add, from the one bar.
+    t.s(SMsg::I(IMsg::NewText("Blend the WCG model with a small GBM".into())));
+    t.s(SMsg::I(IMsg::Add));
+    t.only(m::IDEA_ADD);
 }

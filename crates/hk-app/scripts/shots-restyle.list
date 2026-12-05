@@ -15,9 +15,9 @@
 64-competition-view-menu-dark|res|dark||--open comp:titanic/live --show view
 65-competition-slash-menu-dark|res|dark||--open comp:titanic/live --show slash
 66-competition-gate-dark|demo|dark||--open comp:titanic/live
-67-ideas-board-dark|demo|dark||--open ideas
-68-ideas-directions-dark|demo|dark||--open ideas --tab directions
-69-ideas-research-dark|res|dark||--open ideas --tab research
+67-ideas-board-dark|demo|dark||--open comp:titanic/ideas
+68-ideas-directions-dark|demo|dark||--open comp:titanic/ideas --tab directions
+69-ideas-research-dark|res|dark||--open comp:titanic/ideas --tab research
 70-plan-pane-dark|demo|dark||--open comp:titanic/ideas
 71-ledger-chart-dark|res|dark||--open comp:titanic/progress
 72-ledger-filter-menu-dark|res|dark||--open comp:titanic/progress --show ledger-menu:filter
@@ -50,9 +50,9 @@
 99-competition-view-menu-light|res|light||--open comp:titanic/live --show view
 100-competition-slash-menu-light|res|light||--open comp:titanic/live --show slash
 101-competition-gate-light|demo|light||--open comp:titanic/live
-102-ideas-board-light|demo|light||--open ideas
-103-ideas-directions-light|demo|light||--open ideas --tab directions
-104-ideas-research-light|res|light||--open ideas --tab research
+102-ideas-board-light|demo|light||--open comp:titanic/ideas
+103-ideas-directions-light|demo|light||--open comp:titanic/ideas --tab directions
+104-ideas-research-light|res|light||--open comp:titanic/ideas --tab research
 105-plan-pane-light|demo|light||--open comp:titanic/ideas
 106-ledger-chart-light|res|light||--open comp:titanic/progress
 107-ledger-filter-menu-light|res|light||--open comp:titanic/progress --show ledger-menu:filter
