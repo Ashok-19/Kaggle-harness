@@ -1,6 +1,6 @@
 # UI information architecture overhaul: plan
 
-Status: plan only. Nothing here is built yet. It covers review row **UI** and item **U0** in [review-2026-12.md](review-2026-12.md).
+Status: revised 5 Dec with the owner's answers and a design critique (§R, which wins over §0–§10 where they differ); being implemented step by step (§R.5). It covers review row **UI** and item **U0** in [review-2026-12.md](review-2026-12.md).
 
 **The problem.** The owner finds the app messy: too many things compete for attention. Today every screen carries:
 - a 20-target title bar: the mode switch, 8–9 pane icons, Pause all and the window controls;
@@ -14,6 +14,67 @@ Status: plan only. Nothing here is built yet. It covers review row **UI** and it
 3. Show me one competition in detail.
 
 **The rule for this plan.** Every current surface gets a named new home in §1. Nothing is dropped silently: where something goes away, §1 says why and where its function now lives.
+
+---
+
+## R. Revision 2 (5 Dec): owner answers and design critique
+
+This section **supersedes** anything in §0–§10 that it contradicts. §7 (migration) and §10 (questions) are rewritten below; §8 is extended.
+
+### R.1 Owner answers
+
+| Question | Answer | Effect on the plan |
+|---|---|---|
+| Q1 default tab | The first open of a competition lands on **Progress**; after that it reopens the last tab used | `CompView.tab` per competition, default Progress |
+| Q2 side-by-side transcript + ledger | Live keeps a slim, toggleable **Recent results** rail: the last few experiments with score and status; a click opens the detail drawer | `CompUi.rail` (persisted as `CompView.rail`), built from `comp_model::recent_results`, the data the view menu already lists |
+| Q3 research lane | A sub-view inside Ideas & Plan | The existing Research tab of `ideas::pane` stays where it is |
+
+### R.2 Critique points and what the plan does with them
+
+| # | Critique | Resolution |
+|---|---|---|
+| 1 | No one-click Apply in the Overview strip; Veto may be one click; show the pending "applies in N s · Undo" state | **Accepted.** Strip rows offer **Veto** (it reduces autonomy, so one click is fine) and **Review ›** (opens Needs you on that card with the bet, gain, why and evidence). A row whose decision is waiting out its undo window shows "Approved · applies in 12 s · Undo", the same state as `comp::gate_box` (comp.rs:625–630). |
+| 2 | The competition's strip collapses to one line and expands on click or on Live | **Accepted.** Off Live: one line, "7 decisions · next: Plan change, 3h ›", which expands on click (`CompUi.strip_open`). On Live: expanded to today's next-step box (the first gate + "+N more"). |
+| 3 | Panes work outside competitions today (ui/screens.rs:72–73 fall back to `tslug`); "Detail ›" must open for any experiment from Needs you and Overview | **Accepted.** The experiment drawer is a global overlay over any route. `open_exp` no longer navigates; it opens `Drawer::Exp` wherever you are. |
+| 4 | Key "since you last looked" to leaving Live, not leaving the competition | **Accepted.** `comp::remember` and `comp.seen` run when Live stops being shown (tab switch, competition switch or route change while on Live); a visit that never opens Live does not mark the transcript seen. |
+| 5 | Needs you also counts service failed / version mismatch, a competition idle > N hours, repeated kernel failures, GPU quota exhausted | **Accepted**, app-side from data the app already has, so there is no protocol change. Service: `ServiceState::{Failed, VersionMismatch}`. Idle: approved, not paused or closed, not running, last activity more than `IDLE_ALERT_H = 6` hours ago. Repeated failures: `errors_24h >= 3` or `broken`; the summary has no per-kernel failure count, so this is the honest proxy. Quota: Kaggle GPU used ≥ total. These are "alerts" with a one-line reason and one action each (Open logs, Open the competition, Activity); they count in the badge. |
+| 6 | Defer the kanban→list rewrite; drop `Place` `/sub` paths and new `--show` flags; stage Compute (Settings › Compute first, a minimal Activity sheet) | **Accepted.** Ideas & Plan hosts `ideas::pane` and `plan::pane` as they are; the list is a later step if time allows. Route keys gain only `comp:<slug>/<tab>`; no `/sub`. No new `--show` values: `--show exp:…` and `diff:…` already open the detail, which now lands in the drawer. Settings › Compute lands first; the sheet starts as meters, workers, occupancy and quota only. |
+| 7 | Overview card: one line when healthy; expand on click or when unhealthy; use the target when the public top 3 is degenerate | **Accepted.** One line: status, name, phase, days left, champion LB (else holdout), Δ to the top 3 with an arrow against the value at your last look, "running" or "idle Xh". Expands (today's card) on a chevron click or when unhealthy (broken, errors in 24 h, paused for a non-user reason, idle alert, an open gate). Degenerate top 3 (≥ 0.9999 on a higher-is-better metric, ≤ 1e-9 lower-is-better, overview.rs:193–196): "to target" against `GlanceRow.target`, else nothing. |
+| 8 | Strip ordering by deadline; no buttons on irreversible decisions; overdue in warning colour; "All clear · next deadline …"; the service-down state on every tab; archived as one line | **Accepted.** The strip uses `inbox_order` (held, then due, then newest); irreversible kinds get only "Review ›"; a due time passed or under 1 h is drawn in `tk.warn`. When nothing waits, Overview shows "All clear · next deadline titanic in 12 d". Every competition tab shows `service_empty` when not connected and there is no data. Archived is one muted line under the tabs. |
+| 9 | layout.json migration: layout.rs:82 wipes everything on one bad enum value; parse new fields leniently; resolve the `right_pane` contradiction; note app.rs:893 and app.rs:813–815 | **Accepted.** New per-competition fields are plain strings (`tab: Option<String>`, parsed with a fallback), so an unknown value can never fail the whole file; a test loads a layout with `"tab": "nonsense"` and checks the drafts survive. `right_pane` stays a read-only migration input during the transition: `set_pane` (app.rs:893) stops writing per-competition panes, and `go` (app.rs:813–815) stops restoring them; once `Pane` is gone, the fields stay readable but are never written. |
+| 10 | `App::visible()` must cover `list_len`/`list_open` (app.rs:827–861, which opens `Pane::Gates`), `compute_view::adaptive`, `r_subscription`; gate `wanted()` and `Watch` by tab | **Accepted.** `list_open` on Needs you opens the competition with its strip expanded; the adaptive line and the polling read `visible()`. `screens::wanted` asks for `Log`/`Runs` only on Live (and the rail); `Cmd::Watch(slug)` is sent when Live is shown and `Watch(None)` when it is left, so Progress never streams the transcript. |
+| 11 | Overview strip ticks at minute resolution; 1 s only on Needs you and in an undo window | **Accepted.** `screens::tick_every` gives 60 s for Overview/strips with a due time, 1 s only when Needs you is open or a decision is pending; 0 frames otherwise. |
+| 12 | Steps 2–7 must not double-host the ledger (shared `RState.detail`) | **Accepted.** From the step that adds the tabs, the title-bar pane icons whose content has a tab (Ledger, Trajectories, Objective, Ideas, Plan, Jobs, Records) are gone; only Gates and Compute stay until their steps. |
+| 13 | keymap.rs:307–360 refuses user bindings that conflict with new defaults | **Accepted.** New defaults (`g n`, `g l`, `g m`, `g t`, `g p`, Ctrl+Tab) are "soft": dropped when a user binding conflicts, before the refuse loop runs. Test: a user file binding `g t` keeps the user's binding with no problem reported. |
+| 14 | Verification list | Adopted as §R.4. |
+
+### R.3 Migration steps (replaces §7)
+
+Type-check only, on this machine: `CARGO_TARGET_DIR=… nice -n 19 cargo check -j 1 -p hk-app -p harnessd --tests`. Tests, builds, screenshots and benches run later on a remote box. One commit per step, each compiling.
+
+| # | Step |
+|---|---|
+| 0 | U0 (§0). |
+| 1 | Competition tabs (Progress · Ideas & Plan · Live · More) hosting the existing pane content; `CompTab` per competition (lenient layout field); `Visible` covering data reads, `wanted()`, `Watch`, list keys, polling; "since you last looked" on leaving Live; Live's Recent results rail; title-bar icons for tabbed panes removed. |
+| 2 | The experiment drawer: a global overlay from any route; `open_exp` stops navigating. |
+| 3 | Needs you (rename + alerts), the Overview strip and one-line cards, the competition's collapsed strip; the Gates pane and `gates_dock` go. |
+| 4 | Settings › Compute and a minimal Activity sheet from the sidebar meters; `Route::Compute` and the Compute pane go. |
+| 5 | Shell cleanup: `Pane`, the right-pane host, the mode switch and `Route::Ideas` go; sidebar order (Needs you, Overview, competitions, New, footer gear); keymap (soft defaults) and palette. |
+| 6 | (If time) the Ideas list rewrite. |
+
+### R.4 Verification still to run (remote box)
+
+- `cargo test -p hk-app -p harnessd` (new tests listed per step in the commit messages and in §R.5).
+- Screenshots, dark and light: Overview all clear / 3+ decisions / service down / a stalled competition; Needs you with the drawer open; each competition tab with the collapsed strip and with the drawer; the Activity sheet; Settings › Compute; 1100 px and 150 % zoom.
+- Click counts: approve a plan change ≤ 2 from Overview (Review › → Apply now); Δ to the top 3 for every competition: 0 clicks on Overview; open an experiment diff ≤ 3 (Progress → row → Diff).
+- Persistent chrome targets ≤ 14 (title bar + sidebar, without competition rows).
+- Idle bench: 0 frames on Overview, with and without a due plan diff on screen.
+- `wanted()` assertions per tab; legacy layout and keymap fixtures load.
+- e2e: `smoke.hks`, `errors.hks`, `live/*.hks` (`nav inbox` still parses as a legacy key).
+
+### R.5 Implementation status
+
+Filled in as the steps land: see the end of this file.
 
 ---
 

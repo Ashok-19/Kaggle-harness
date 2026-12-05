@@ -630,11 +630,8 @@ pub fn gate_box<'a>(app: &'a App, v: &super::gates_model::GateVm, more: usize) -
         r = r.push(spacer());
         r = r.push(secondary_btn(tk, "Undo", Some(Msg::Act("undo".into()))));
     } else {
-        if let Some(d) = v.due.as_deref() {
-            if let Some(cd) = fmt::countdown(d, app.now) {
-                let t = if cd == "due" { "Applies now".to_string() } else { format!("Applies in {cd}") };
-                r = r.push(tip(tk, row![icon_c(Icon::Clock, 14.0, tk.muted), num(tk, t).size(tk.small).color(tk.muted)].spacing(6).align_y(Alignment::Center), format!("Applies by itself at {} unless vetoed", fmt::utc(d)), iced::widget::tooltip::Position::Top));
-            }
+        if let Some((t, tip_s)) = super::gates_model::due_line(v, app.now, app.settings.general.clock == "12h") {
+            r = r.push(tip(tk, row![icon_c(Icon::Clock, 14.0, tk.muted), num(tk, t).size(tk.small).color(tk.muted)].spacing(6).align_y(Alignment::Center), tip_s, iced::widget::tooltip::Position::Top));
         }
         r = r.push(spacer());
         let why = if app.vm.service.mock { "Read-only: the mock server does not decide gates" } else { "Needs the service" };

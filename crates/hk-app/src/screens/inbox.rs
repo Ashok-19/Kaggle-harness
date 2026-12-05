@@ -89,13 +89,10 @@ pub fn gate_card(app: &App, v: &GateVm, cursor: bool, idx: Option<usize>, show_s
         head = head.push(meta(tk, "Never applies by itself"));
     }
     head = head.push(spacer());
-    // The veto / decision countdown: "Applies in 3h 11m".
-    if let Some(d) = v.due.as_deref() {
-        if let Some(cd) = fmt::countdown(d, app.now) {
-            let what = if v.kind == "plan_diff" { "Applies by itself" } else { "Applies if you don't decide" };
-            let text_s = if cd == "due" { if v.kind == "plan_diff" { "Applies now".to_string() } else { "Decides itself now".to_string() } } else if v.kind == "plan_diff" { format!("Applies in {cd}") } else { format!("Decides itself in {cd}") };
-            head = head.push(tip(tk, row![icon_c(Icon::Clock, 14.0, tk.muted), num(tk, text_s).size(tk.small).color(tk.muted)].spacing(6).align_y(Alignment::Center), format!("{what} at {}", fmt::clock(d, app.settings.general.clock == "12h")), iced::widget::tooltip::Position::Bottom));
-        }
+    // The veto countdown ("Applies in 3h 11m") or, for final picks, the deadline: they never
+    // decide themselves (gates_model::due_line).
+    if let Some((text_s, tip_s)) = super::gates_model::due_line(v, app.now, app.settings.general.clock == "12h") {
+        head = head.push(tip(tk, row![icon_c(Icon::Clock, 14.0, tk.muted), num(tk, text_s).size(tk.small).color(tk.muted)].spacing(6).align_y(Alignment::Center), tip_s, iced::widget::tooltip::Position::Bottom));
     }
     let mut col = column![head].spacing(10);
     for (i, line) in v.recap.iter().enumerate() {
