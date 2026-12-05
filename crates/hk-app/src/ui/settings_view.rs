@@ -180,6 +180,7 @@ fn extra(app: &App) -> Option<El<'_>> {
         return None;
     }
     match app.sui.page {
+        "Compute" => Some(super::compute_view::config(app)),
         "Keyboard" => {
             let km = &app.keymap;
             let mut col = column![row![section(tk, "Bindings"), spacer(), link(tk, "Open keymap.toml", Some(Msg::OpenPath(crate::paths::keymap_file()))), gap(12.0), secondary_btn(tk, "Reload", Some(Msg::ReloadKeymap))].spacing(8).align_y(Alignment::Center)].spacing(0);

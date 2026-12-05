@@ -564,7 +564,9 @@ pub fn gate_msg(c: &Ctx, g: &Gate) -> Msg {
             let picks: Vec<String> = g.data.get("picks").and_then(|p| p.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).map(|e| c.exp(e)).collect()).unwrap_or_default();
             let mut l = vec![format!("Picks: {}", picks.join(" + "))];
             if let Some(d) = gate_due(g) {
-                l.push(format!("Applied {} if you don't decide. Then tick both on the Kaggle website.", when(d)));
+                // Finals never apply by themselves (daemon::final_pick, finals_expired): `due` is
+                // only Kaggle's deadline.
+                l.push(format!("Deadline {}. Nothing is submitted unless you approve; then tick both on the Kaggle website.", when(d)));
             }
             ("choose your 2 final submissions".to_string(), l, "Submit finals", "Reject")
         }
@@ -738,6 +740,16 @@ mod tests {
         let pend = gate_pending_msg(&c, &g, Utc::now());
         assert!(render(&pend, "U1").1[0]["text"]["text"].as_str().unwrap().contains("unless you remove the reaction"));
         assert!(irreversible("submit") && irreversible("mission") && irreversible("final_pick") && !irreversible("plan_diff"));
+    }
+
+    #[test]
+    fn final_picks_never_say_they_apply_by_themselves() {
+        let c = ctx();
+        let g = Gate { id: "g009".into(), kind: "final_pick".into(), status: GateStatus::Open, ts: Utc::now(), summary: "Final picks".into(), data: json!({"picks": ["e0004", "e0006"], "due": "2026-12-08T23:59:00Z"}) };
+        let m = gate_msg(&c, &g);
+        let all = format!("{} {}", m.head, m.lines.join(" "));
+        assert!(all.contains("Deadline") && all.contains("Nothing is submitted unless you approve"), "{all}");
+        assert!(!all.contains("Applied") && !all.contains("if you don't decide"), "{all}");
     }
 
     #[test]

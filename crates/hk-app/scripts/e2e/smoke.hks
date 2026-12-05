@@ -12,7 +12,7 @@ select titanic
 assert route == comp:titanic
 press settings.open titanic
 wait data.CompSettings:titanic == ready
-assert pane == records
+assert comp_tab == more
 assert tab == Settings
 press toast.close
 sleep 500ms
@@ -72,5 +72,5 @@ press menu none
 press op.cancel all
 wait last_error ~= "Cancel"
 nav inbox
-assert route == inbox
+assert route == needs
 dump final

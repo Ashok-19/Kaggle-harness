@@ -140,9 +140,7 @@ pub fn gate_check(ws: &Ws, draft: &IdeaDraft, source: IdeaSource) -> Result<Opti
     if source == IdeaSource::Strategist {
         if let Ok(comp) = crate::ops::load_comp(ws) {
             let (stats, seen) = crate::famkey::stats(ws, &comp);
-            let task = crate::famkey::task_of(&draft.text);
-            let label = draft.family.clone().unwrap_or_else(|| draft.text.split_once(':').map(|x| x.1).unwrap_or(&draft.text).split_whitespace().take(2).collect::<Vec<_>>().join(" "));
-            let key = crate::famkey::key_for(&seen, &task, &label);
+            let key = crate::famkey::idea_key(&seen, &draft.text, draft.family.as_deref());
             if let Some(st) = stats.get(&key).filter(|s| s.dead()) {
                 let body = format!("{} {}", draft.text, draft.mechanism);
                 if !st.exps.iter().any(|e| body.contains(e.as_str())) {
@@ -267,7 +265,7 @@ pub fn gate_check(ws: &Ws, draft: &IdeaDraft, source: IdeaSource) -> Result<Opti
 pub fn add(ws: &Ws, draft: IdeaDraft, source: IdeaSource) -> Result<std::result::Result<Idea, Rejection>> {
     // The strategist, worker tools, Slack and the CLI add concurrently: the duplicate check and
     // the id are taken under the ideas lock (audit #10). Nothing below writes ideas again.
-    let _l = store::lock_exclusive(&ideas_path(ws))?;
+    let l = store::lock_exclusive(&ideas_path(ws))?;
     if let Some(r) = gate_check(ws, &draft, source)? {
         return Ok(Err(r));
     }
@@ -300,14 +298,14 @@ pub fn add(ws: &Ws, draft: IdeaDraft, source: IdeaSource) -> Result<std::result:
             }
         }
     }
-    store::append_jsonl(&ideas_path(ws), &idea)?;
+    store::append_jsonl_held(&l, &ideas_path(ws), &idea)?;
     Ok(Ok(idea))
 }
 
 /// Research lane: one retry of a research idea whose experiment ended `debug-failed` (no gate:
 /// the original already passed it; the duplicate check would refuse the copy).
 pub fn add_retry(ws: &Ws, from: &Idea) -> Result<Idea> {
-    let _l = store::lock_exclusive(&ideas_path(ws))?;
+    let l = store::lock_exclusive(&ideas_path(ws))?;
     let n = list(ws)?.len() + 1;
     let mut draft = from.draft.clone();
     draft.priority = Some(1);
@@ -324,7 +322,7 @@ pub fn add_retry(ws: &Ws, from: &Idea) -> Result<Idea> {
         exp: None,
         reason: Some(format!("retry of {} after debug-failed (one retry, then the tombstone \"infeasible in budget\")", from.id)),
     };
-    store::append_jsonl(&ideas_path(ws), &idea)?;
+    store::append_jsonl_held(&l, &ideas_path(ws), &idea)?;
     Ok(idea)
 }
 
@@ -334,7 +332,7 @@ pub fn set_status(ws: &Ws, id: &str, status: IdeaStatus, exp: Option<&str>, reas
 }
 
 /// `set_status` for a caller that already holds the ideas lock (taking it again would block).
-pub fn set_status_held(_held: &store::FileLock, ws: &Ws, id: &str, status: IdeaStatus, exp: Option<&str>, reason: Option<&str>) -> Result<()> {
+pub fn set_status_held(held: &store::FileLock, ws: &Ws, id: &str, status: IdeaStatus, exp: Option<&str>, reason: Option<&str>) -> Result<()> {
     let Some(mut i) = get(ws, id)? else { bail!("unknown idea '{id}'") };
     i.status = status;
     if let Some(e) = exp {
@@ -343,7 +341,7 @@ pub fn set_status_held(_held: &store::FileLock, ws: &Ws, id: &str, status: IdeaS
     if let Some(r) = reason {
         i.reason = Some(r.to_string());
     }
-    store::append_jsonl(&ideas_path(ws), &i)
+    store::append_jsonl_held(held, &ideas_path(ws), &i)
 }
 
 fn prio(i: &Idea) -> u8 {
@@ -396,7 +394,7 @@ fn prior_family_flags(ws: &Ws, ideas: &[Idea]) -> HashSet<String> {
     ideas
         .iter()
         .filter(|i| {
-            let k = crate::famkey::key_for(&seen, &crate::famkey::task_of(&i.draft.text), &i.draft.family.clone().unwrap_or_default());
+            let k = crate::famkey::idea_key(&seen, &i.draft.text, i.draft.family.as_deref());
             stats.get(&k).map(|s| s.prior_runs > 0).unwrap_or(false)
         })
         .map(|i| i.id.clone())
@@ -422,9 +420,7 @@ fn family_runs(ws: &Ws, ideas: &[Idea]) -> std::collections::HashMap<String, u32
     ideas
         .iter()
         .map(|i| {
-            let task = crate::famkey::task_of(&i.draft.text);
-            let label = i.draft.family.clone().unwrap_or_default();
-            let k = crate::famkey::key_for(&seen, &task, &label);
+            let k = crate::famkey::idea_key(&seen, &i.draft.text, i.draft.family.as_deref());
             (i.id.clone(), stats.get(&k).map(|s| s.informative + s.prior_runs).unwrap_or(0))
         })
         .collect()
@@ -548,6 +544,26 @@ mod tests {
         assert!(r.reason.contains("dead") && r.reason.contains("4 informative runs"), "{}", r.reason);
         assert!(gate_check(&ws, &draft("dqi: unlike e0002, keep the THC rank and reuse registers"), IdeaSource::Strategist).unwrap().is_none(), "a citation passes");
         assert!(gate_check(&ws, &draft("dqi: compiler variant"), IdeaSource::User).unwrap().is_none(), "user ideas are never blocked");
+    }
+
+    #[test]
+    fn family_key_is_the_same_in_the_gate_and_the_dispatch_order() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "fk".into(), root: d.path().to_path_buf() };
+        std::fs::create_dir_all(ws.jobs_dir()).unwrap();
+        crate::store::save_json(&ws.comp_json(), &crate::model::Comp { slug: "fk".into(), competition: "c".into(), ..Default::default() }).unwrap();
+        for (i, fail) in ["no gain", "refuted: no headroom", "no gain", "refuted: worse"].iter().enumerate() {
+            let meta = crate::model::ExpMeta { exp: format!("e{:04}", i + 1), idea: "dqi: compiler tweak".into(), ..Default::default() };
+            let mut row = crate::step::base_row_pub(&meta, crate::model::ExpStatus::WorkerFailed, Some(fail.to_string()));
+            row.family = None;
+            crate::store::append_jsonl(&ws.ledger(), &row).unwrap();
+        }
+        // No family label: the gate and the dispatch order both fall back to the text's head.
+        let draft = IdeaDraft { text: "dqi: compiler tweak, once more".into(), mechanism: "a mechanism long enough to pass the length check".into(), test: "a pre-registered test long enough to pass".into(), ..Default::default() };
+        let r = gate_check(&ws, &draft, IdeaSource::Strategist).unwrap().expect("dead family refused");
+        assert!(r.reason.contains("dqi: compiler tweak"), "{}", r.reason);
+        let idea = add(&ws, draft, IdeaSource::Worker).unwrap().unwrap();
+        assert_eq!(family_runs(&ws, std::slice::from_ref(&idea)).get(&idea.id).copied(), Some(4), "same key as the gate, not 'unlabelled'");
     }
 
     fn d(text: &str, mech: &str, test: &str) -> IdeaDraft {

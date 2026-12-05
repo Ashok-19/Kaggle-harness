@@ -16,7 +16,7 @@
 use crate::app::{App, Msg, Pane, Route};
 use crate::data::RMsg;
 use crate::model::{Conn, ServiceState};
-use crate::screens::{CMsg, GMsg, IMsg, ITab, KMsg, SMsg};
+use crate::screens::{CMsg, GMsg, IMsg, KMsg, SMsg};
 use iced::Task;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -375,7 +375,8 @@ pub fn state(app: &App) -> Value {
     json!({
         "route": app.route.key(),
         "selection": app.current_slug(),
-        "pane": app.right_pane().map(|p| p.key()),
+        "pane": app.shown_panes().first().map(|p| p.key()),
+        "comp_tab": app.comp_tab().map(|t| t.key()),
         "tab": app.r.tab.label(),
         "settings_page": app.sui.page,
         "connection": match vm.conn { Conn::Connected => "connected", Conn::Connecting => "connecting", Conn::Down => "down" },
@@ -508,7 +509,7 @@ pub fn messages(app: &App, step: &Step) -> Result<Vec<Msg>, String> {
         Step::Pane(p) if p == "close" => vec![Msg::PaneClose],
         Step::Pane(p) => {
             let p = Pane::parse(p).ok_or("unknown pane")?;
-            if app.right_pane() == Some(p) {
+            if app.shown_panes().contains(&p) {
                 vec![]
             } else {
                 vec![Msg::TogglePane(p)]
@@ -519,17 +520,16 @@ pub fn messages(app: &App, step: &Step) -> Result<Vec<Msg>, String> {
             if app.route == Route::Settings {
                 let page = crate::settings::PAGES.iter().find(|p| p.to_lowercase() == tl).ok_or_else(|| format!("no settings page '{t}'"))?;
                 vec![Msg::SettingsPage(page)]
-            } else if app.route == Route::Ideas && matches!(tl.as_str(), "board" | "directions" | "research" | "tombstones") {
-                let it = match tl.as_str() {
-                    "board" => ITab::Board,
-                    "directions" => ITab::Directions,
-                    "research" => ITab::Research,
-                    _ => ITab::Tombstones,
-                };
-                vec![s(SMsg::I(IMsg::Tab(it)))]
+            } else if app.comp_tab() == Some(crate::app::CompTab::Ideas) && crate::screens::ideas_model::IdeaFilter::parse(&tl).is_some() {
+                vec![s(SMsg::I(IMsg::Filter(crate::screens::ideas_model::IdeaFilter::parse(&tl).unwrap_or_default())))]
+            } else if app.comp_tab() == Some(crate::app::CompTab::Ideas) && matches!(tl.as_str(), "directions" | "research") {
+                vec![s(SMsg::I(if tl == "research" { IMsg::Research(true) } else { IMsg::Directions(true) }))]
+            } else if let (Route::Comp(_), Some(ct)) = (&app.route, crate::app::CompTab::parse(&tl)) {
+                vec![Msg::Tab(ct)]
             } else {
+                // A records section: shown in the competition's More tab.
                 let tab = crate::data::Tab::ALL.into_iter().find(|x| x.label().to_lowercase().starts_with(&tl)).ok_or_else(|| format!("no records tab '{t}'"))?;
-                vec![Msg::R(RMsg::Tab(tab))]
+                vec![s(SMsg::C(crate::screens::CMsg::More(Some(tab))))]
             }
         }
         Step::Action(a) => vec![Msg::Act(a.clone())],

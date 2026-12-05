@@ -95,9 +95,24 @@ impl Stats {
     }
 }
 
-/// The label of a ledger row: its family, else the first two words after the task.
+/// The family label of an idea or a ledger row: its family when set (non-blank), else the first
+/// two words of its text after the task. One rule for the ledger, the dead-family gate and the
+/// dispatch order, so an idea and the rows it produces land on the same key. Pure.
+pub fn label_of(family: Option<&str>, text: &str) -> String {
+    match family.map(str::trim).filter(|f| !f.is_empty()) {
+        Some(f) => f.to_string(),
+        None => text.split_once(':').map(|x| x.1).unwrap_or(text).split_whitespace().take(2).collect::<Vec<_>>().join(" "),
+    }
+}
+
+/// The canonical key an idea (text and optional family label) joins. Pure.
+pub fn idea_key(seen: &[(String, String, String)], text: &str, family: Option<&str>) -> String {
+    key_for(seen, &task_of(text), &label_of(family, text))
+}
+
+/// The label of a ledger row (`label_of`).
 fn row_label(r: &LedgerRow) -> String {
-    r.family.clone().filter(|f| !f.trim().is_empty()).unwrap_or_else(|| r.idea.split_once(':').map(|x| x.1).unwrap_or(&r.idea).split_whitespace().take(2).collect::<Vec<_>>().join(" "))
+    label_of(r.family.as_deref(), &r.idea)
 }
 
 /// Per canonical key: informative runs, promotions, near-misses (exact-objective: a banked own
@@ -212,5 +227,20 @@ mod tests {
         assert!(s.dead());
         assert!(!Stats { informative: 4, near_misses: 1, ..Default::default() }.dead());
         assert!(!Stats { informative: 3, ..Default::default() }.dead());
+    }
+
+    #[test]
+    fn ideas_without_a_family_join_the_key_of_their_ledger_rows() {
+        assert_eq!(label_of(None, "dqi: compiler tweak with a twist"), "compiler tweak");
+        assert_eq!(label_of(Some("  "), "dqi: compiler tweak with a twist"), "compiler tweak");
+        assert_eq!(label_of(Some("register reuse"), "dqi: compiler tweak"), "register reuse");
+        // Ledger rows of family-less ideas, then a new family-less idea of the same kind.
+        let items: Vec<(String, String)> = ["dqi: compiler tweak one", "dqi: compiler tweak two"].iter().map(|t| (task_of(t), label_of(None, t))).collect();
+        let keys = canonical_keys(&items);
+        let seen: Vec<(String, String, String)> = items.into_iter().zip(keys.clone()).map(|((t, l), k)| (t, l, k)).collect();
+        let k = idea_key(&seen, "dqi: compiler tweak three", None);
+        assert_eq!(k, keys[0]);
+        assert_ne!(k, "dqi: unlabelled");
+        assert_eq!(idea_key(&seen, "dqi: compiler tweak three", Some("")), k, "a blank family is no family");
     }
 }

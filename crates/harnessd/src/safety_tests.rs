@@ -31,7 +31,7 @@ fn g06_a_stale_writer_never_unpauses() {
     let mut stale = context::load_state(&ws).unwrap();
     ops::set_paused(&ws, true).unwrap();
     stale.stall = 7;
-    context::save_state(&ws, &stale).unwrap();
+    context::update_state(&ws, |s| *s = stale.clone()).unwrap();
     let st = context::load_state(&ws).unwrap();
     assert!(st.paused, "the pause survives a stale read-modify-write");
     assert_eq!(st.stall, 7, "the writer's own fields are saved");
@@ -306,7 +306,7 @@ fn g23_usage_limit_is_detected_and_requeues_without_a_row() {
 fn g37_a_newer_schema_is_refused() {
     let d = tempfile::tempdir().unwrap();
     let ws = ws_in(d.path(), "g37");
-    context::save_state(&ws, &context::load_state(&ws).unwrap()).unwrap();
+    context::update_state(&ws, |_| ()).unwrap();
     assert_eq!(context::load_state(&ws).unwrap().schema, STATE_SCHEMA, "saved with this build's schema");
     std::fs::write(ws.state_json(), json!({"phase": "explore", "next_exp_seq": 1, "split_sha": null, "champion": null, "schema": STATE_SCHEMA + 1}).to_string()).unwrap();
     assert!(context::load_state(&ws).unwrap_err().to_string().contains("newer hk"));

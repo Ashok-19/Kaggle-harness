@@ -523,6 +523,9 @@ const GATE_WAIT: Duration = Duration::from_secs(30);
 /// `claude` runs tools while the reply still streams and sends the next request only when every
 /// result is back, so holding results until then means an overage on that reply is seen first.
 const RATE_GRACE: Duration = Duration::from_millis(300);
+/// Longest a ready result waits for its message's `message_stop`: a stream that lost it would
+/// otherwise leave `claude` waiting for the result until the run's timeout.
+const HELD_MAX: Duration = Duration::from_secs(10);
 /// The goal line rides on every this-many tool results (Bash results always carry it).
 const GOAL_EVERY: u64 = 8;
 /// Like Claude Code: a tool result over RESULT_CAP characters is saved to a file in the tool
@@ -698,7 +701,7 @@ async fn session_in(spec: &WorkerSpec, ctx: Option<Arc<ServerCtx>>, be: &mut dyn
     }
 
     let tfile = Arc::new(Mutex::new(std::fs::File::create(spec.run_dir.join("transcript.jsonl"))?));
-    let mut run = Run { spec, ctx: ctx.clone(), sid: sid.clone(), reads: HashMap::new(), transcript: tfile.clone(), call_n: 0, code_mode };
+    let run = Run { spec, ctx: ctx.clone(), sid: sid.clone(), reads: HashMap::new(), transcript: tfile.clone(), call_n: 0, code_mode };
     let mut a = crate::engine::jail_args(spec, false);
     a.extend(claude_args(spec, &sid, &prompt));
     let (prog, args) = crate::limits::wrap(unit, lim, "bwrap", &a);
@@ -722,236 +725,10 @@ async fn session_in(spec: &WorkerSpec, ctx: Option<Arc<ServerCtx>>, be: &mut dyn
         }
         anyhow::bail!("limits for claude's jail could not be enforced, worker not started: {e:#}");
     }
-    let mut lines = tokio::io::BufReader::new(child.stdout.take().context("no stdout")?).lines();
-    let deadline = Instant::now() + spec.timeout;
+    let lines = tokio::io::BufReader::new(child.stdout.take().context("no stdout")?).lines();
     let mut out = WorkerOutcome { session_id: sid.clone(), transcript: spec.run_dir.join("transcript.jsonl"), ..Default::default() };
-    let trigger = (crate::checkpoint::ceiling(&spec.role) as f64 * CLEAR_TRIGGER) as u64;
-    // Tool-use ids the stream has shown, web searches seen, per-message usage (last event wins).
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut searches: HashSet<String> = HashSet::new();
-    let mut usage: Vec<(String, Value)> = Vec::new();
-    let mut last_ctx: u64 = 0;
-    let mut pending: Vec<(tokio::net::UnixStream, Value, Instant)> = Vec::new();
-    // Results ready to go back, held until their message has ended (see RATE_GRACE).
-    let mut held: Vec<(tokio::net::UnixStream, Value, String)> = Vec::new();
-    let mut tool_msg: HashMap<String, String> = HashMap::new();
-    let mut ended: HashMap<String, Instant> = HashMap::new();
-    let mut streaming = String::new();
-    // Notes for the model, added to the next tool result.
-    let mut notes: Vec<String> = Vec::new();
-    let mut web_note = false;
-    let mut tool_calls: u64 = 0;
-    let mut got_result = false;
-    let mut stop: Option<(&'static str, String)> = None;
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
-
-    loop {
-        tokio::select! {
-            l = lines.next_line() => {
-                let Ok(Some(line)) = l else { break };
-                let Ok(mut ev) = serde_json::from_str::<Value>(&line) else { continue };
-                // Partial-message events only mark where a message starts and ends (not logged).
-                if ev["type"] == "stream_event" {
-                    match ev["event"]["type"].as_str() {
-                        Some("message_start") => streaming = ev["event"]["message"]["id"].as_str().unwrap_or("").to_string(),
-                        Some("message_stop") => {
-                            ended.insert(std::mem::take(&mut streaming), Instant::now());
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-                plain_names(&mut ev);
-                log_line(&tfile, &ev);
-                match (ev["type"].as_str(), ev["subtype"].as_str()) {
-                    (Some("system"), Some("init")) => {
-                        if let Some(id) = ev["session_id"].as_str() {
-                            out.session_id = id.to_string();
-                        }
-                        if let Err(e) = init_check(&ev, spec, code_mode) {
-                            out.init_violation = Some(e.clone());
-                            stop = Some(("init_violation", format!("fail-closed init check: {e}")));
-                        }
-                    }
-                    (Some("assistant"), _) if ev["error"].is_string() || ev["message"]["model"] == "<synthetic>" => {
-                        // claude's own error message, not a model reply.
-                        let text = format!("{} {}", ev["error"].as_str().unwrap_or(""), ev["message"]["content"][0]["text"].as_str().unwrap_or(""));
-                        if auth_failure(&text) {
-                            crate::usage::auth_stop(&text);
-                            out.usage_limited = true;
-                            stop = Some(("auth_error", format!("claude login problem, dispatch paused: {}", text.trim())));
-                        }
-                    }
-                    (Some("assistant"), _) => {
-                        let m = &ev["message"];
-                        for b in m["content"].as_array().into_iter().flatten() {
-                            let id = b["id"].as_str().unwrap_or("").to_string();
-                            match b["type"].as_str() {
-                                Some("tool_use") => {
-                                    tool_msg.insert(id.clone(), m["id"].as_str().unwrap_or("").to_string());
-                                    seen.insert(id);
-                                }
-                                // Web searches run inside the request: they count against the budget.
-                                Some("server_tool_use") if searches.insert(id) => {
-                                    run.pretool("WebSearch", &json!({}), None);
-                                }
-                                _ => {}
-                            }
-                        }
-                        let used = searches.len() as u32;
-                        if web_max > 0 && used >= web_max && !web_note {
-                            web_note = true;
-                            notes.push("[harness] The web search budget for this run is used up: don't search again.".into());
-                        }
-                        if web_max > 0 && used > web_max + 2 {
-                            stop = Some(("web_budget", format!("stopped: {used} web searches, over the run's budget of {web_max}")));
-                        }
-                        let mid = m["id"].as_str().unwrap_or("").to_string();
-                        let ctx_tokens = context_tokens(&m["usage"]);
-                        let new_msg = usage.last().map(|(id, _)| id != &mid).unwrap_or(true);
-                        if new_msg {
-                            usage.push((mid, m["usage"].clone()));
-                            // Well under the last call: the server cleared old tool results. Files
-                            // read before may be read again, and the model is told once.
-                            if last_ctx > trigger * 4 / 5 && ctx_tokens > 0 && ctx_tokens < last_ctx * 3 / 4 {
-                                if let Some(c) = &ctx {
-                                    let _ = crate::server::dispatch(c, "hook_reset", &json!({"session_id": sid}));
-                                }
-                                run.reads.clear();
-                                notes.push("[harness] Older tool results were cleared to keep this long session going; your own messages are kept. Read or run again anything you still need.".into());
-                                log_line(&tfile, &json!({"type": "system", "subtype": "clear", "from": last_ctx, "to": ctx_tokens}));
-                            }
-                            if ctx_tokens > 0 {
-                                last_ctx = ctx_tokens;
-                                out.last_context_tokens = ctx_tokens;
-                            }
-                            if crate::checkpoint::over_ceiling(&spec.role, ctx_tokens) {
-                                stop = Some(("context_ceiling", format!("stopped at the context ceiling ({ctx_tokens} tokens); the harness restarts from a checkpoint")));
-                            }
-                        } else if let Some(last) = usage.last_mut() {
-                            last.1 = m["usage"].clone();
-                        }
-                    }
-                    (Some("rate_limit_event"), _) => {
-                        if let Some(rl) = crate::engine::parse_rate_limit(&ev) {
-                            // Every reading feeds the account-wide governor.
-                            let _ = crate::usage::save_reading(&rl, &spec.role);
-                            if crate::usage::limit_reached(&rl) {
-                                out.usage_limited = true;
-                            }
-                            out.rate_limit = Some(rl);
-                        }
-                        // Zero extra spend: a call billed as extra usage stops all dispatch.
-                        if crate::usage::overage_billing(&ev) {
-                            crate::usage::overage_stop(&spec.role, &ev);
-                            out.overage = true;
-                            out.usage_limited = true;
-                            stop = Some(("overage", "killed: a call ran on extra usage (overage); every dispatch is stopped".into()));
-                        }
-                    }
-                    (Some("result"), _) => {
-                        crate::engine::apply_result(&ev, &mut out);
-                        got_result = true;
-                    }
-                    _ => {}
-                }
-            }
-            c = listener.accept() => {
-                if let Ok((mut s, _)) = c {
-                    let mut buf = String::new();
-                    let req = {
-                        let mut rd = tokio::io::BufReader::new(&mut s);
-                        match tokio::time::timeout(Duration::from_secs(10), rd.read_line(&mut buf)).await {
-                            Ok(Ok(_)) => serde_json::from_str::<Value>(buf.trim()).unwrap_or(Value::Null),
-                            _ => Value::Null,
-                        }
-                    };
-                    match req["op"].as_str() {
-                        Some("list") => reply(&mut s, &json!({"tools": bridge_defs(spec, code_mode)})).await,
-                        Some("call") => pending.push((s, req, Instant::now())),
-                        _ => {}
-                    }
-                }
-            }
-            _ = tick.tick() => {}
-        }
-        if stop.is_none() {
-            if let Some(why) = preempted() {
-                out.preempted = Some(why.clone());
-                stop = Some(("preempted", format!("paused: {why}")));
-            } else if Instant::now() >= deadline {
-                stop = Some(("timeout", format!("worker stopped after {:?}", spec.timeout)));
-            }
-        }
-        // Tool calls run in arrival order, each only once the stream has shown the message that
-        // made it (so any rate event before it has been read). On a stop they stay unanswered:
-        // no result goes back to claude, so it makes no further request.
-        while stop.is_none() && !pending.is_empty() {
-            let id = pending[0].1["tool_use_id"].as_str().unwrap_or("").to_string();
-            if !seen.contains(&id) {
-                if pending[0].2.elapsed() < GATE_WAIT {
-                    break;
-                }
-                let (mut s, _, _) = pending.remove(0);
-                reply(&mut s, &json!({"ok": false, "text": "the harness could not match this call to a model message; it was not run"})).await;
-                continue;
-            }
-            if crate::usage::overage_stopped().is_some() {
-                out.usage_limited = true;
-                stop = Some(("usage_stop", "dispatch is stopped: extra usage (overage) was in use".into()));
-                break;
-            }
-            if let Some((secs, why)) = crate::usage::governor_wait(out.rate_limit.as_ref(), chrono::Utc::now()) {
-                out.usage_limited = true;
-                stop = Some(("usage_paused", format!("paused by the usage governor for ~{} min: {why}", secs / 60)));
-                break;
-            }
-            let (s, req, _) = pending.remove(0);
-            let name = full_name(req["name"].as_str().unwrap_or(""));
-            let (mut text, err) = run.tool(be, &name, &req["args"]).await;
-            tool_calls += 1;
-            let total = text.chars().count();
-            if name != "Read" && total > RESULT_CAP {
-                let path = format!("/tmp/hk-out/result-{tool_calls}.txt");
-                let (_, failed, _) = exec(be, json!({"id": 0, "op": "write", "path": path, "content": text}), Duration::from_secs(60)).await;
-                text = if failed {
-                    crate::exec::cap_text(&text, RESULT_CAP, None)
-                } else {
-                    let lines = text.lines().count();
-                    let head: String = text.chars().take(PREVIEW).collect();
-                    format!("[output too large ({total} characters, {lines} lines): saved to {path}. Read it in pages (offset/limit) or narrow the search. Preview:]\n{head}\n[...]")
-                };
-            }
-            if name == "Bash" || name.ends_with("experiment_submit") {
-                if let Some(p) = run.posttool(&name, &text) {
-                    notes.push(p);
-                }
-            } else if tool_calls % GOAL_EVERY == 0 {
-                if let Some(g) = &goal_line {
-                    notes.push(g.clone());
-                }
-            }
-            for n in notes.drain(..) {
-                text.push_str("\n\n");
-                text.push_str(&n);
-            }
-            if let Some(sig) = run.loop_detected() {
-                stop = Some(("loop_detected", format!("stopped: loop detected ({sig})")));
-                break;
-            }
-            let id = req["tool_use_id"].as_str().unwrap_or("");
-            held.push((s, json!({"ok": !err, "text": text}), tool_msg.get(id).cloned().unwrap_or_default()));
-        }
-        // Results go back in order once their message has ended and a rate event had time to
-        // arrive; on a stop they never do.
-        while stop.is_none() && !held.is_empty() && ended.get(&held[0].2).map(|t| t.elapsed() >= RATE_GRACE).unwrap_or(false) {
-            let (mut s, r, _) = held.remove(0);
-            reply(&mut s, &r).await;
-        }
-        if stop.is_some() || got_result {
-            break;
-        }
-    }
+    let cfg = LoopCfg { spec, ctx: ctx.clone(), sid: sid.clone(), code_mode, web_max, goal_line, tfile: tfile.clone(), deadline: Instant::now() + spec.timeout, held_max: HELD_MAX };
+    let LoopEnd { stop, got_result, usage, tool_calls } = drive(&cfg, run, be, preempted, lines, listener, &mut out).await;
     // Ends the jail (and the bridge in it). A stop kills claude before it can send again.
     if let Some(pid) = child.id() {
         if stop.is_some() || !got_result {
@@ -1006,6 +783,344 @@ async fn session_in(spec: &WorkerSpec, ctx: Option<Arc<ServerCtx>>, be: &mut dyn
     out.ended_at = Some(chrono::Utc::now());
     crate::engine::note(&spec.run_dir.join("limits.txt"), &format!("own engine: {} tool calls, outcome {}", tool_calls, out.subtype));
     Ok(out)
+}
+
+/// What the session loop needs besides the stream, the tool socket and the tools.
+struct LoopCfg<'s> {
+    spec: &'s WorkerSpec,
+    ctx: Option<Arc<ServerCtx>>,
+    sid: String,
+    code_mode: bool,
+    web_max: u32,
+    goal_line: Option<String>,
+    tfile: Arc<Mutex<std::fs::File>>,
+    deadline: Instant,
+    /// Longest a ready result waits for its message's `message_stop` (HELD_MAX; shorter in tests).
+    held_max: Duration,
+}
+
+/// How the session loop ended.
+struct LoopEnd {
+    stop: Option<(&'static str, String)>,
+    got_result: bool,
+    usage: Vec<(String, Value)>,
+    tool_calls: u64,
+}
+
+/// A finished tool call: the run and the backend handed back, the bridge's socket, the request,
+/// the tool's full name and its (text, is_error).
+type ToolDone<'a> = (Run<'a>, &'a mut dyn Backend, tokio::net::UnixStream, Value, String, String, bool);
+
+/// The in-flight tool call, if any (never resolves when there is none).
+async fn poll_tool<F: Future + Unpin>(f: &mut Option<F>) -> F::Output {
+    match f.as_mut() {
+        Some(f) => f.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Send a reply without holding up the loop (a bridge that stops reading can't stall it).
+fn reply_later(mut s: tokio::net::UnixStream, v: Value) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(30), reply(&mut s, &v)).await;
+    });
+}
+
+/// The session loop: `claude`'s stream, the tool socket, the running tool call and a tick, all
+/// in one `select!`. A tool call runs concurrently with the rest, so a rate event (overage), a
+/// preemption or the deadline stops the session while a long Bash still runs: the call is then
+/// dropped unanswered, and the caller kills the exec server's jail (its pid namespace and scope,
+/// so the command's process group goes with it). Requests are read off the socket by a small task
+/// per connection, so a slow bridge never blocks the loop.
+async fn drive<'a, R: tokio::io::AsyncRead + Unpin + Send>(
+    cfg: &LoopCfg<'a>,
+    run: Run<'a>,
+    be: &'a mut dyn Backend,
+    preempted: &(dyn Fn() -> Option<String> + Send + Sync),
+    mut lines: tokio::io::Lines<tokio::io::BufReader<R>>,
+    listener: tokio::net::UnixListener,
+    out: &mut WorkerOutcome,
+) -> LoopEnd {
+    let spec = cfg.spec;
+    let tfile = &cfg.tfile;
+    let trigger = (crate::checkpoint::ceiling(&spec.role) as f64 * CLEAR_TRIGGER) as u64;
+    // The run and the backend live here between calls and move into the running call.
+    let mut run_slot: Option<Run<'a>> = Some(run);
+    let mut be_slot: Option<&'a mut dyn Backend> = Some(be);
+    let mut inflight: Option<Fut<'a, ToolDone<'a>>> = None;
+    // A context clear seen while a call ran: forget file reads once the run is back.
+    let mut clear_reads = false;
+    let list_reply = Arc::new(json!({"tools": bridge_defs(spec, cfg.code_mode)}));
+    let (calls_tx, mut calls_rx) = tokio::sync::mpsc::unbounded_channel::<(tokio::net::UnixStream, Value)>();
+    // Tool-use ids the stream has shown, web searches seen, per-message usage (last event wins).
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut searches: HashSet<String> = HashSet::new();
+    let mut usage: Vec<(String, Value)> = Vec::new();
+    let mut last_ctx: u64 = 0;
+    let mut pending: Vec<(tokio::net::UnixStream, Value, Instant)> = Vec::new();
+    // Results ready to go back, held until their message has ended (see RATE_GRACE), with the
+    // time each was ready (see HELD_MAX).
+    let mut held: Vec<(tokio::net::UnixStream, Value, String, Instant)> = Vec::new();
+    let mut tool_msg: HashMap<String, String> = HashMap::new();
+    let mut ended: HashMap<String, Instant> = HashMap::new();
+    let mut streaming = String::new();
+    // Notes for the model, added to the next tool result.
+    let mut notes: Vec<String> = Vec::new();
+    let mut web_note = false;
+    let mut tool_calls: u64 = 0;
+    let mut got_result = false;
+    let mut stop: Option<(&'static str, String)> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+
+    loop {
+        tokio::select! {
+            l = lines.next_line() => {
+                let Ok(Some(line)) = l else { break };
+                let Ok(mut ev) = serde_json::from_str::<Value>(&line) else { continue };
+                // Partial-message events only mark where a message starts and ends (not logged).
+                if ev["type"] == "stream_event" {
+                    match ev["event"]["type"].as_str() {
+                        Some("message_start") => streaming = ev["event"]["message"]["id"].as_str().unwrap_or("").to_string(),
+                        Some("message_stop") => {
+                            ended.insert(std::mem::take(&mut streaming), Instant::now());
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                plain_names(&mut ev);
+                log_line(tfile, &ev);
+                match (ev["type"].as_str(), ev["subtype"].as_str()) {
+                    (Some("system"), Some("init")) => {
+                        if let Some(id) = ev["session_id"].as_str() {
+                            out.session_id = id.to_string();
+                        }
+                        if let Err(e) = init_check(&ev, spec, cfg.code_mode) {
+                            out.init_violation = Some(e.clone());
+                            stop = Some(("init_violation", format!("fail-closed init check: {e}")));
+                        }
+                    }
+                    (Some("assistant"), _) if ev["error"].is_string() || ev["message"]["model"] == "<synthetic>" => {
+                        // claude's own error message, not a model reply.
+                        let text = format!("{} {}", ev["error"].as_str().unwrap_or(""), ev["message"]["content"][0]["text"].as_str().unwrap_or(""));
+                        if auth_failure(&text) {
+                            crate::usage::auth_stop(&text);
+                            out.usage_limited = true;
+                            stop = Some(("auth_error", format!("claude login problem, dispatch paused: {}", text.trim())));
+                        }
+                    }
+                    (Some("assistant"), _) => {
+                        let m = &ev["message"];
+                        for b in m["content"].as_array().into_iter().flatten() {
+                            let id = b["id"].as_str().unwrap_or("").to_string();
+                            match b["type"].as_str() {
+                                Some("tool_use") => {
+                                    tool_msg.insert(id.clone(), m["id"].as_str().unwrap_or("").to_string());
+                                    seen.insert(id);
+                                }
+                                // Web searches run inside the request: they count against the budget.
+                                Some("server_tool_use") if searches.insert(id) => {
+                                    if let Some(c) = &cfg.ctx {
+                                        let _ = crate::server::hook_pretool(c, &json!({"session_id": cfg.sid, "tool_name": "WebSearch", "tool_input": {}, "sha": ""}));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let used = searches.len() as u32;
+                        if cfg.web_max > 0 && used >= cfg.web_max && !web_note {
+                            web_note = true;
+                            notes.push("[harness] The web search budget for this run is used up: don't search again.".into());
+                        }
+                        if cfg.web_max > 0 && used > cfg.web_max + 2 {
+                            stop = Some(("web_budget", format!("stopped: {used} web searches, over the run's budget of {}", cfg.web_max)));
+                        }
+                        let mid = m["id"].as_str().unwrap_or("").to_string();
+                        let ctx_tokens = context_tokens(&m["usage"]);
+                        let new_msg = usage.last().map(|(id, _)| id != &mid).unwrap_or(true);
+                        if new_msg {
+                            usage.push((mid, m["usage"].clone()));
+                            // Well under the last call: the server cleared old tool results. Files
+                            // read before may be read again, and the model is told once.
+                            if last_ctx > trigger * 4 / 5 && ctx_tokens > 0 && ctx_tokens < last_ctx * 3 / 4 {
+                                if let Some(c) = &cfg.ctx {
+                                    let _ = crate::server::dispatch(c, "hook_reset", &json!({"session_id": cfg.sid}));
+                                }
+                                match run_slot.as_mut() {
+                                    Some(r) => r.reads.clear(),
+                                    None => clear_reads = true,
+                                }
+                                notes.push("[harness] Older tool results were cleared to keep this long session going; your own messages are kept. Read or run again anything you still need.".into());
+                                log_line(tfile, &json!({"type": "system", "subtype": "clear", "from": last_ctx, "to": ctx_tokens}));
+                            }
+                            if ctx_tokens > 0 {
+                                last_ctx = ctx_tokens;
+                                out.last_context_tokens = ctx_tokens;
+                            }
+                            if crate::checkpoint::over_ceiling(&spec.role, ctx_tokens) {
+                                stop = Some(("context_ceiling", format!("stopped at the context ceiling ({ctx_tokens} tokens); the harness restarts from a checkpoint")));
+                            }
+                        } else if let Some(last) = usage.last_mut() {
+                            last.1 = m["usage"].clone();
+                        }
+                    }
+                    (Some("rate_limit_event"), _) => {
+                        if let Some(rl) = crate::engine::parse_rate_limit(&ev) {
+                            // Every reading feeds the account-wide governor.
+                            let _ = crate::usage::save_reading(&rl, &spec.role);
+                            if crate::usage::limit_reached(&rl) {
+                                out.usage_limited = true;
+                            }
+                            out.rate_limit = Some(rl);
+                        }
+                        // Zero extra spend: a call billed as extra usage stops all dispatch.
+                        if crate::usage::overage_billing(&ev) {
+                            crate::usage::overage_stop(&spec.role, &ev);
+                            out.overage = true;
+                            out.usage_limited = true;
+                            stop = Some(("overage", "killed: a call ran on extra usage (overage); every dispatch is stopped".into()));
+                        }
+                    }
+                    (Some("result"), _) => {
+                        crate::engine::apply_result(&ev, out);
+                        got_result = true;
+                    }
+                    _ => {}
+                }
+            }
+            Some((s, req)) = calls_rx.recv() => pending.push((s, req, Instant::now())),
+            c = listener.accept() => {
+                if let Ok((mut s, _)) = c {
+                    let (tx, list) = (calls_tx.clone(), list_reply.clone());
+                    tokio::spawn(async move {
+                        use tokio::io::AsyncBufReadExt;
+                        let mut buf = String::new();
+                        let req = {
+                            let mut rd = tokio::io::BufReader::new(&mut s);
+                            match tokio::time::timeout(Duration::from_secs(10), rd.read_line(&mut buf)).await {
+                                Ok(Ok(_)) => serde_json::from_str::<Value>(buf.trim()).unwrap_or(Value::Null),
+                                _ => Value::Null,
+                            }
+                        };
+                        match req["op"].as_str() {
+                            Some("list") => reply(&mut s, &list).await,
+                            Some("call") => {
+                                let _ = tx.send((s, req));
+                            }
+                            _ => {}
+                        }
+                    });
+                }
+            }
+            done = poll_tool(&mut inflight), if inflight.is_some() => {
+                inflight = None;
+                let (mut r, b, s, req, name, mut text, err) = done;
+                if std::mem::take(&mut clear_reads) {
+                    r.reads.clear();
+                }
+                tool_calls += 1;
+                if name == "Bash" || name.ends_with("experiment_submit") {
+                    if let Some(p) = r.posttool(&name, &text) {
+                        notes.push(p);
+                    }
+                } else if tool_calls % GOAL_EVERY == 0 {
+                    if let Some(g) = &cfg.goal_line {
+                        notes.push(g.clone());
+                    }
+                }
+                for n in notes.drain(..) {
+                    text.push_str("\n\n");
+                    text.push_str(&n);
+                }
+                let looped = r.loop_detected();
+                run_slot = Some(r);
+                be_slot = Some(b);
+                if let Some(sig) = looped {
+                    stop = Some(("loop_detected", format!("stopped: loop detected ({sig})")));
+                } else {
+                    let id = req["tool_use_id"].as_str().unwrap_or("");
+                    held.push((s, json!({"ok": !err, "text": text}), tool_msg.get(id).cloned().unwrap_or_default(), Instant::now()));
+                }
+            }
+            _ = tick.tick() => {}
+        }
+        if stop.is_none() {
+            if let Some(why) = preempted() {
+                out.preempted = Some(why.clone());
+                stop = Some(("preempted", format!("paused: {why}")));
+            } else if Instant::now() >= cfg.deadline {
+                stop = Some(("timeout", format!("worker stopped after {:?}", spec.timeout)));
+            }
+        }
+        // Tool calls run one at a time in arrival order, each only once the stream has shown the
+        // message that made it (so any rate event before it has been read). On a stop they stay
+        // unanswered: no result goes back to claude, so it makes no further request.
+        while stop.is_none() && inflight.is_none() && !pending.is_empty() {
+            let id = pending[0].1["tool_use_id"].as_str().unwrap_or("").to_string();
+            if !seen.contains(&id) {
+                if pending[0].2.elapsed() < GATE_WAIT {
+                    break;
+                }
+                let (s, _, _) = pending.remove(0);
+                reply_later(s, json!({"ok": false, "text": "the harness could not match this call to a model message; it was not run"}));
+                continue;
+            }
+            if crate::usage::overage_stopped().is_some() {
+                out.usage_limited = true;
+                stop = Some(("usage_stop", "dispatch is stopped: extra usage (overage) was in use".into()));
+                break;
+            }
+            if let Some((secs, why)) = crate::usage::governor_wait(out.rate_limit.as_ref(), chrono::Utc::now()) {
+                out.usage_limited = true;
+                stop = Some(("usage_paused", format!("paused by the usage governor for ~{} min: {why}", secs / 60)));
+                break;
+            }
+            let (s, req, _) = pending.remove(0);
+            let name = full_name(req["name"].as_str().unwrap_or(""));
+            let k = tool_calls + 1;
+            let (Some(mut r), Some(b)) = (run_slot.take(), be_slot.take()) else { unreachable!("the run is home when no call runs") };
+            inflight = Some(Box::pin(async move {
+                let (mut text, err) = r.tool(&mut *b, &name, &req["args"]).await;
+                let total = text.chars().count();
+                if name != "Read" && total > RESULT_CAP {
+                    let path = format!("/tmp/hk-out/result-{k}.txt");
+                    let (_, failed, _) = exec(&mut *b, json!({"id": 0, "op": "write", "path": path, "content": text}), Duration::from_secs(60)).await;
+                    text = if failed {
+                        crate::exec::cap_text(&text, RESULT_CAP, None)
+                    } else {
+                        let lines = text.lines().count();
+                        let head: String = text.chars().take(PREVIEW).collect();
+                        format!("[output too large ({total} characters, {lines} lines): saved to {path}. Read it in pages (offset/limit) or narrow the search. Preview:]\n{head}\n[...]")
+                    };
+                }
+                (r, b, s, req, name, text, err)
+            }));
+        }
+        // Results go back in order once their message has ended and a rate event had time to
+        // arrive; on a stop they never do. A message whose end never shows (a lost
+        // `message_stop`) would hang claude until the run's timeout: after held_max its results
+        // go back anyway, with a note in the transcript.
+        while stop.is_none() && !held.is_empty() {
+            let go = match ended.get(&held[0].2) {
+                Some(t) => t.elapsed() >= RATE_GRACE,
+                None => held[0].3.elapsed() >= cfg.held_max,
+            };
+            if !go {
+                break;
+            }
+            let (s, r, mid, ready) = held.remove(0);
+            if !ended.contains_key(&mid) {
+                log_line(tfile, &json!({"type": "system", "subtype": "held_release", "message_id": mid, "waited_ms": ready.elapsed().as_millis() as u64, "note": "no message_stop for this message: result sent without it"}));
+            }
+            reply_later(s, r);
+        }
+        if stop.is_some() || got_result {
+            break;
+        }
+    }
+    // A call still running on a stop is dropped unanswered (the caller kills its jail).
+    drop(inflight);
+    LoopEnd { stop, got_result, usage, tool_calls }
 }
 
 // ---------------------------------------------------------------- engine choice and the real run
@@ -1211,6 +1326,9 @@ pub async fn run(spec: &WorkerSpec) -> Result<WorkerOutcome> {
         }
         other => Err(anyhow::anyhow!("the worker's tool jail did not start: {other:?}")),
     };
+    // A session that stopped mid-call left the call running: killing bwrap (`--unshare-pid
+    // --die-with-parent`) ends the jail's pid namespace, the command's process group with it,
+    // and stopping the scope below kills anything left in its cgroup.
     kill(&child);
     let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
     watchdog.abort();
@@ -1284,6 +1402,121 @@ mod tests {
         std::fs::create_dir_all(&s.run_dir).unwrap();
         let t = Arc::new(Mutex::new(std::fs::File::create(s.run_dir.join("t.jsonl")).unwrap()));
         Run { spec: s, ctx: None, sid: "s".into(), reads: HashMap::new(), transcript: t, call_n: 0, code_mode }
+    }
+
+    /// A tool runner whose every call takes 10 s (a long Bash); it records when the call began.
+    struct Slow {
+        started: Arc<Mutex<Option<std::time::Instant>>>,
+    }
+
+    impl Backend for Slow {
+        fn exec<'a>(&'a mut self, _req: Value, _t: Duration) -> Fut<'a, Result<Value>> {
+            Box::pin(async move {
+                *self.started.lock().unwrap() = Some(std::time::Instant::now());
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(json!({"ok": true, "text": "done"}))
+            })
+        }
+    }
+
+    fn loop_cfg<'s>(s: &'s WorkerSpec, run: &Run<'s>, held_max: Duration) -> LoopCfg<'s> {
+        LoopCfg { spec: s, ctx: None, sid: "s".into(), code_mode: false, web_max: 0, goal_line: None, tfile: run.transcript.clone(), deadline: Instant::now() + Duration::from_secs(600), held_max }
+    }
+
+    /// The stream `claude` would print: a fake one the test writes lines into.
+    fn fake_stream() -> (tokio::io::DuplexStream, tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>) {
+        use tokio::io::AsyncBufReadExt;
+        let (w, r) = tokio::io::duplex(1 << 16);
+        (w, tokio::io::BufReader::new(r).lines())
+    }
+
+    async fn say(w: &mut tokio::io::DuplexStream, v: Value) {
+        use tokio::io::AsyncWriteExt;
+        w.write_all((v.to_string() + "\n").as_bytes()).await.unwrap();
+    }
+
+    fn tool_use(msg: &str, id: &str) -> Value {
+        json!({"type": "assistant", "message": {"id": msg, "content": [{"type": "tool_use", "id": id, "name": "mcp__hk__Bash", "input": {}}], "usage": {}}})
+    }
+
+    /// The bridge's side of one call: connect, send it, and the stream to read the reply from.
+    async fn call(sock: &Path, id: &str, command: &str) -> tokio::io::BufReader<tokio::net::UnixStream> {
+        use tokio::io::AsyncWriteExt;
+        let mut c = tokio::net::UnixStream::connect(sock).await.unwrap();
+        c.write_all((json!({"op": "call", "tool_use_id": id, "name": "Bash", "args": {"command": command}}).to_string() + "\n").as_bytes()).await.unwrap();
+        tokio::io::BufReader::new(c)
+    }
+
+    #[tokio::test]
+    async fn a_preemption_mid_tool_ends_the_session_without_waiting_for_the_tool() {
+        let d = tempfile::tempdir().unwrap();
+        let s = spec(d.path());
+        let run = new_run(&s, false);
+        let cfg = loop_cfg(&s, &run, HELD_MAX);
+        let sock = d.path().join("tools.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let started: Arc<Mutex<Option<std::time::Instant>>> = Default::default();
+        let mut be = Slow { started: started.clone() };
+        // Preempted 100 ms into the tool call.
+        let st = started.clone();
+        let pre = move || st.lock().unwrap().filter(|t| t.elapsed() >= Duration::from_millis(100)).map(|_| "test preemption".to_string());
+        let (mut w, lines) = fake_stream();
+        say(&mut w, tool_use("m1", "t1")).await;
+        let _client = call(&sock, "t1", "sleep 10").await;
+        let mut out = WorkerOutcome::default();
+        let t0 = std::time::Instant::now();
+        let end = tokio::time::timeout(Duration::from_secs(8), drive(&cfg, run, &mut be, &pre, lines, listener, &mut out)).await.expect("the session must not wait for the tool");
+        if started.lock().unwrap().is_none() {
+            // The machine-wide usage stop (another test's) refused the call before it ran.
+            assert!(matches!(end.stop.as_ref().map(|s| s.0), Some("usage_stop" | "usage_paused")), "{:?}", end.stop);
+            return;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(3), "took {:?}", t0.elapsed());
+        assert_eq!(end.stop.as_ref().map(|s| s.0), Some("preempted"), "{:?}", end.stop);
+        assert_eq!(out.preempted.as_deref(), Some("test preemption"));
+        assert_eq!(end.tool_calls, 0, "the cut call never finished");
+    }
+
+    #[tokio::test]
+    async fn held_results_wait_for_message_stop_but_not_forever() {
+        use tokio::io::AsyncBufReadExt;
+        let d = tempfile::tempdir().unwrap();
+        let s = spec(d.path());
+        let run = new_run(&s, false);
+        let held_max = Duration::from_secs(2);
+        let cfg = loop_cfg(&s, &run, held_max);
+        let sock = d.path().join("tools.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let mut be = Fake { cwd: s.cwd.clone() };
+        let (mut w, lines) = fake_stream();
+        let pre = || None::<String>;
+        let mut out = WorkerOutcome::default();
+        let session = drive(&cfg, run, &mut be, &pre, lines, listener, &mut out);
+        let script = async {
+            // m1's message_stop never comes: its result goes back after held_max.
+            say(&mut w, tool_use("m1", "t1")).await;
+            let mut c = call(&sock, "t1", "echo one").await;
+            let t0 = std::time::Instant::now();
+            let mut l = String::new();
+            tokio::time::timeout(Duration::from_secs(6), c.read_line(&mut l)).await.expect("released after the bound").unwrap();
+            assert!(l.contains("one") && t0.elapsed() >= held_max, "{l} after {:?}", t0.elapsed());
+            // m2 ends normally: its result waits for message_stop, then goes back after the grace.
+            say(&mut w, json!({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m2"}}})).await;
+            say(&mut w, tool_use("m2", "t2")).await;
+            let mut c = call(&sock, "t2", "echo two").await;
+            let mut l = String::new();
+            assert!(tokio::time::timeout(Duration::from_millis(700), c.read_line(&mut l)).await.is_err(), "held until message_stop: {l}");
+            say(&mut w, json!({"type": "stream_event", "event": {"type": "message_stop"}})).await;
+            let t1 = std::time::Instant::now();
+            tokio::time::timeout(Duration::from_secs(1), c.read_line(&mut l)).await.expect("released after the grace").unwrap();
+            assert!(l.contains("two") && t1.elapsed() >= RATE_GRACE, "{l}");
+            say(&mut w, json!({"type": "result", "subtype": "success", "is_error": false, "result": "ok"})).await;
+        };
+        let (end, ()) = tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(session, script) }).await.expect("session ends");
+        assert!(end.got_result && end.stop.is_none(), "{:?}", end.stop);
+        assert_eq!(end.tool_calls, 2);
+        let t = std::fs::read_to_string(s.run_dir.join("t.jsonl")).unwrap();
+        assert_eq!(t.matches("\"held_release\"").count(), 1, "{t}");
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 # Trajectory tree (TREE_FX=1: the 150-experiment "forest" competition).
-151-tree-forest-light|res|light|{"right_pane":"map","right_expanded":true}|--open comp:forest
-152-tree-forest-dark|res|dark|{"right_pane":"map","right_expanded":true}|--open comp:forest
-153-tree-table-light|res|light|{"right_pane":"map","right_expanded":true}|--open comp:forest --show tree-table
-154-tree-titanic-dark|res|dark|{"right_pane":"map","right_expanded":true}|--open comp:titanic
-155-funnel-forest-light|res|light|{"right_pane":"ledger","right_expanded":true}|--open comp:forest
-156-funnel-forest-dark|res|dark|{"right_pane":"ledger","right_expanded":true}|--open comp:forest
+151-tree-forest-light|res|light||--open comp:forest --pane map
+152-tree-forest-dark|res|dark||--open comp:forest --pane map
+153-tree-table-light|res|light||--open comp:forest --show tree-table --pane map
+154-tree-titanic-dark|res|dark||--open comp:titanic --pane map
+155-funnel-forest-light|res|light||--open comp:forest/progress
+156-funnel-forest-dark|res|dark||--open comp:forest/progress

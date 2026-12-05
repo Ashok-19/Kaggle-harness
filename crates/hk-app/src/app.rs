@@ -1,7 +1,7 @@
 //! The iced application: state, messages and `update`. Views live in [`crate::ui`].
 //!
-//! A new screen is a [`Route`] arm in `ui::screens::main_view`, a pane a [`Pane`] arm in
-//! `ui::screens::pane_body`; socket calls go through [`App::call`] (confirmation,
+//! A new screen is a [`Route`] arm in `ui::screens::main_view`, a competition view a
+//! [`CompTab`] arm in `screens::comp::view`; socket calls go through [`App::call`] (confirmation,
 //! stale-revision, undo toast and op tracking are handled for every call).
 
 use crate::backend::{self, Cmd, TUpdate, Update};
@@ -30,9 +30,8 @@ use tokio::sync::mpsc::UnboundedSender;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
     Overview,
-    Inbox,
-    Ideas,
-    Compute,
+    /// Everything waiting on you: decisions (gates), alerts, kickoffs (was the Inbox).
+    NeedsYou,
     Settings,
     Comp(String),
     Kickoff,
@@ -43,9 +42,7 @@ impl Route {
     pub fn key(&self) -> String {
         match self {
             Route::Overview => "overview".into(),
-            Route::Inbox => "inbox".into(),
-            Route::Ideas => "ideas".into(),
-            Route::Compute => "compute".into(),
+            Route::NeedsYou => "needs".into(),
             Route::Settings => "settings".into(),
             Route::Comp(s) => format!("comp:{s}"),
             Route::Kickoff => "kickoff".into(),
@@ -55,23 +52,29 @@ impl Route {
 
     pub fn parse(s: &str) -> Route {
         match s {
-            "inbox" => Route::Inbox,
-            "ideas" => Route::Ideas,
-            "compute" => Route::Compute,
+            // "inbox": the old name, kept for saved layouts and scripts.
+            "needs" | "inbox" => Route::NeedsYou,
+            // The cross-competition Ideas screen of older versions: ideas are a competition
+            // tab now.
+            // The Compute screen of older versions: its settings are Settings › Compute now.
+            "compute" => Route::Settings,
             "settings" => Route::Settings,
             "kickoff" => Route::Kickoff,
             "setup" => Route::Setup,
-            s if s.starts_with("comp:") => Route::Comp(s[5..].to_string()),
+            s if s.starts_with("comp:") => Route::Comp(s[5..].split('/').next().unwrap_or("").to_string()),
             _ => Route::Overview,
         }
+    }
+
+    /// The tab in a route key such as `comp:titanic/live` (--open, the e2e hook).
+    pub fn parse_tab(s: &str) -> Option<CompTab> {
+        s.strip_prefix("comp:").and_then(|r| r.split_once('/')).and_then(|(_, t)| CompTab::parse(t))
     }
 
     pub fn title(&self) -> &'static str {
         match self {
             Route::Overview => "Overview",
-            Route::Inbox => "Inbox",
-            Route::Ideas => "Ideas",
-            Route::Compute => "Compute",
+            Route::NeedsYou => "Needs you",
             Route::Settings => "Settings",
             Route::Comp(_) => "Competition",
             Route::Kickoff => "New competition",
@@ -80,6 +83,9 @@ impl Route {
     }
 }
 
+/// The side panes of older versions, kept as names only: `--pane`, the e2e hook's `pane`,
+/// saved layouts and the keymap's actions map each to the competition tab that hosts its
+/// content now ([`Pane::tab`], [`App::show_in_tab`]). Nothing draws a side pane any more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pane {
     Ledger,
@@ -88,8 +94,6 @@ pub enum Pane {
     Ideas,
     Plan,
     Jobs,
-    Gates,
-    Compute,
     /// Exact-objective competitions: the per-task bank (M10, `crate::ui::objective_view`).
     Objective,
     /// Git, facts, audits, digest, event log, sources (M10, `crate::ui::records`).
@@ -97,7 +101,7 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 9] = [Pane::Ledger, Pane::Map, Pane::Ideas, Pane::Plan, Pane::Jobs, Pane::Gates, Pane::Compute, Pane::Objective, Pane::Records];
+    pub const ALL: [Pane; 7] = [Pane::Ledger, Pane::Map, Pane::Ideas, Pane::Plan, Pane::Jobs, Pane::Objective, Pane::Records];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -106,8 +110,6 @@ impl Pane {
             Pane::Ideas => "ideas",
             Pane::Plan => "plan",
             Pane::Jobs => "jobs",
-            Pane::Gates => "gates",
-            Pane::Compute => "compute",
             Pane::Objective => "objective",
             Pane::Records => "records",
         }
@@ -124,10 +126,17 @@ impl Pane {
             Pane::Ideas => "Ideas & tombstones",
             Pane::Plan => "Plan",
             Pane::Jobs => "Jobs & quota",
-            Pane::Gates => "Gates",
-            Pane::Compute => "Compute",
             Pane::Objective => "Objective",
             Pane::Records => "Records & digest",
+        }
+    }
+
+    /// The competition tab that hosts this pane's content now (None: still a side pane).
+    pub fn tab(self) -> Option<CompTab> {
+        match self {
+            Pane::Ledger | Pane::Map | Pane::Objective => Some(CompTab::Progress),
+            Pane::Ideas | Pane::Plan => Some(CompTab::Ideas),
+            Pane::Jobs | Pane::Records => Some(CompTab::More),
         }
     }
 
@@ -140,11 +149,70 @@ impl Pane {
             Pane::Ideas => Icon::Lightbulb,
             Pane::Plan => Icon::Map,
             Pane::Jobs => Icon::CloudCog,
-            Pane::Gates => Icon::Inbox,
-            Pane::Compute => Icon::Cpu,
             Pane::Objective => Icon::Target,
             Pane::Records => Icon::ScrollText,
         }
+    }
+}
+
+/// A competition's tabs (docs/ui-ia-plan.md §R): results, ideas and plan, the live run, the rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompTab {
+    #[default]
+    Progress,
+    Ideas,
+    Live,
+    More,
+}
+
+impl CompTab {
+    pub const ALL: [CompTab; 4] = [CompTab::Progress, CompTab::Ideas, CompTab::Live, CompTab::More];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            CompTab::Progress => "progress",
+            CompTab::Ideas => "ideas",
+            CompTab::Live => "live",
+            CompTab::More => "more",
+        }
+    }
+
+    /// Lenient: an unknown value is None (a stored layout never fails to load over it).
+    pub fn parse(s: &str) -> Option<CompTab> {
+        CompTab::ALL.into_iter().find(|t| t.key() == s.trim().to_lowercase())
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CompTab::Progress => "Progress",
+            CompTab::Ideas => "Ideas & Plan",
+            CompTab::Live => "Live",
+            CompTab::More => "More",
+        }
+    }
+}
+
+/// What the Progress tab shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProgressMode {
+    #[default]
+    Ledger,
+    Tree,
+    /// Exact-objective competitions only.
+    Objective,
+}
+
+impl ProgressMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            ProgressMode::Ledger => "ledger",
+            ProgressMode::Tree => "tree",
+            ProgressMode::Objective => "objective",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ProgressMode> {
+        [ProgressMode::Ledger, ProgressMode::Tree, ProgressMode::Objective].into_iter().find(|m| m.key() == s)
     }
 }
 
@@ -265,7 +333,6 @@ pub struct SettingsUi {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Drag {
     Sidebar,
-    Right,
 }
 
 /// A pane-edge drag: which edge, and (cursor x, width) when it started.
@@ -305,6 +372,10 @@ pub enum Msg {
     Forward,
     Act(String),
     TogglePane(Pane),
+    /// Switch the competition on screen to a tab.
+    Tab(CompTab),
+    /// The Activity sheet open or closed.
+    Activity(bool),
     PaneExpand,
     PaneClose,
     DragStart(Drag),
@@ -466,6 +537,12 @@ pub struct App {
     pub transcript: hk_ui::Transcript,
     tapply: Applier,
     pub tslug: Option<String>,
+    /// The competition whose transcript the backend streams (only while Live is shown).
+    pub watching: Option<String>,
+    /// The experiment drawer fills the main area (Ctrl+Shift+E).
+    pub detail_wide: bool,
+    /// The Activity sheet is open (live workers, occupancy, usage, tokens).
+    pub activity: bool,
     pub focus_exp: Option<String>,
     pub wizard: Wizard,
     pub sui: SettingsUi,
@@ -550,6 +627,9 @@ impl App {
             transcript,
             tapply: Applier::default(),
             tslug: None,
+            watching: None,
+            detail_wide: false,
+            activity: false,
             focus_exp: None,
             wizard: Wizard::default(),
             sui: SettingsUi { page: "General", search: String::new(), highlight: None, edits: BTreeMap::new(), quiet: None },
@@ -577,14 +657,18 @@ impl App {
             app.toast(format!("keymap.toml: {p}"), Tone::Err);
         }
         app.go(route, false);
+        if let Some(t) = args.open.as_deref().and_then(Route::parse_tab) {
+            app.set_tab(t);
+        }
+        if args.open.as_deref() == Some("compute") {
+            app.sui.page = "Compute";
+        }
+        // `--pane` (older screenshot lists): the tab that hosts that content.
         if let Some(p) = args.pane.as_deref().and_then(Pane::parse) {
-            app.layout.right_pane = Some(p.key().into());
+            app.show_in_tab(p);
         }
         match args.tab.as_deref() {
-            Some("board") => app.sx.ideas.tab = crate::screens::ITab::Board,
-            Some("directions") => app.sx.ideas.tab = crate::screens::ITab::Directions,
-            Some("research") => app.sx.ideas.tab = crate::screens::ITab::Research,
-            Some("tombstones") => app.sx.ideas.tab = crate::screens::ITab::Tombstones,
+            Some(t) if app.comp_tab() == Some(CompTab::Ideas) && app.sx.ideas.apply_name(t) => {}
             Some(t) if crate::settings::PAGES.iter().any(|p| p.eq_ignore_ascii_case(t)) => {
                 app.sui.page = crate::settings::PAGES.iter().find(|p| p.eq_ignore_ascii_case(t)).copied().unwrap_or("General");
             }
@@ -601,9 +685,8 @@ impl App {
                 app.transcript.push(it);
             }
             app.tslug = app.current_slug();
-            // The transcript alone (a saved expanded pane would cover it).
-            app.layout.right_pane = None;
-            app.layout.right_expanded = false;
+            // The transcript is the Live tab.
+            app.sx.comp.tab = CompTab::Live;
         }
         let mut tasks = vec![window::oldest().map(Msg::WinId), iced::system::theme().map(|m| Msg::SystemDark(m != iced::theme::Mode::Light))];
         if app.route == Route::Setup {
@@ -628,8 +711,8 @@ impl App {
     /// the pane and the composer take text focus; main drops it (the transcript's keys work).
     fn next_region(&mut self) -> Task<Msg> {
         use iced::widget::operation;
-        let has_pane = self.right_pane().is_some();
-        let has_composer = matches!(self.route, Route::Comp(_));
+        let has_pane = self.r.detail.is_some() || self.activity;
+        let has_composer = self.live_shown();
         for _ in 0..4 {
             self.region = (self.region + 1) % 4;
             match self.region {
@@ -643,7 +726,7 @@ impl App {
                 }
                 2 if has_pane => {
                     self.cursor = None;
-                    return operation::focus(crate::ui::ledger_view::FILTER_ID);
+                    return operation::focus("__none__");
                 }
                 3 if has_composer => {
                     self.cursor = None;
@@ -786,11 +869,12 @@ impl App {
         if r == self.route {
             return;
         }
-        crate::screens::on_leave(self);
-        if let Route::Comp(old) = &self.route {
-            let seq = self.vm.seq;
-            if self.vm.can_write() || self.vm.service.mock {
-                self.call(m::COMP_SEEN, json!({"slug": old, "seq": seq}), "mark seen", OnOk::Silent);
+        // "Since you last looked" follows the live run: only leaving Live marks it seen.
+        self.leave_live();
+        // The Overview's gap arrow compares against the gap when you last left it.
+        if let Some(c) = self.current_slug().and_then(|s| self.vm.comp(&s).cloned()) {
+            if let Some((g, _)) = crate::ui::overview::gap(self, &c) {
+                self.layout.comps.entry(c.slug.clone()).or_default().gap_seen = Some(g);
             }
         }
         if record {
@@ -808,20 +892,23 @@ impl App {
             if self.tslug.as_deref() != Some(&s) {
                 // A new competition follows its live run.
                 self.sx.comp.pick = Default::default();
-                self.send(Cmd::Watch(Some(s.clone())));
             }
-            if let Some(p) = self.layout.comps.get(&s).and_then(|c| c.pane.clone()).and_then(|p| Pane::parse(&p)) {
-                self.layout.right_pane = Some(p.key().into());
-            }
+            // The first visit lands on Progress; after that, the tab you left it on.
+            let v = self.layout.comps.get(&s).cloned().unwrap_or_default();
+            self.sx.comp.tab = v.tab.as_deref().and_then(CompTab::parse).unwrap_or_default();
+            self.sx.comp.progress = v.progress.as_deref().and_then(ProgressMode::parse).unwrap_or_default();
+            self.sx.comp.rail = v.rail;
+            // The ideas filter: lenient, an unknown value is Queued.
+            self.sx.ideas.filter = v.ideas_filter.as_deref().and_then(crate::screens::ideas_model::IdeaFilter::parse).unwrap_or_default();
+            self.sx.ideas.research = false;
+            self.sx.ideas.focus = None;
         }
+        self.sync_watch();
         self.save_layout();
         self.r_show();
         crate::screens::refresh(self);
     }
 
-    pub fn right_pane(&self) -> Option<Pane> {
-        self.layout.right_pane.as_deref().and_then(Pane::parse)
-    }
 
     /// The comps in sidebar order (not archived), for Ctrl+1..9, J/K and Alt+↑/↓.
     pub fn sidebar_slugs(&self) -> Vec<String> {
@@ -830,7 +917,7 @@ impl App {
 
     fn list_len(&self) -> usize {
         match self.route {
-            Route::Inbox => self.vm.gates.iter().filter(|g| g.status == "open").count(),
+            Route::NeedsYou => crate::screens::needs::gates(self, self.sx.needs_filter.as_deref()).len(),
             Route::Settings => crate::ui::settings_view::visible_rows(self).len(),
             _ => self.sidebar_slugs().len(),
         }
@@ -838,11 +925,13 @@ impl App {
 
     fn list_open(&mut self, i: usize) -> Task<Msg> {
         match self.route {
-            Route::Inbox => {
-                let gates: Vec<_> = self.vm.gates.iter().filter(|g| g.status == "open").cloned().collect();
-                if let Some(g) = gates.get(i) {
-                    self.go(Route::Comp(g.slug.clone()), true);
-                    self.layout.right_pane = Some(Pane::Gates.key().into());
+            Route::NeedsYou => {
+                // The same order J/K walk (and the filter): open its competition with the
+                // decision strip expanded.
+                let slug = crate::screens::needs::gates(self, self.sx.needs_filter.as_deref()).get(i).map(|g| g.slug.clone());
+                if let Some(s) = slug {
+                    self.go(Route::Comp(s), true);
+                    self.sx.comp.strip_open = true;
                 }
                 Task::none()
             }
@@ -868,33 +957,136 @@ impl App {
         !self.transcript.reduce_motion()
     }
 
+    /// Open the tab that hosts `p` (the old side panes are tabs now).
     pub(crate) fn set_pane(&mut self, p: Option<Pane>) {
-        use crate::motion::Key;
-        let (old, on, now) = (self.right_pane(), self.motion_on(), Instant::now());
-        match (old, p) {
-            (None, Some(_)) => {
-                self.motion.closing_pane = None;
-                self.motion.start(Key::Pane, 0.0, 1.0, on, now);
-            }
-            (Some(o), None) => {
-                // Keep drawing it while it slides out (the expanded state goes with it).
-                if !self.layout.right_expanded {
-                    self.motion.closing_pane = Some(o);
-                    self.motion.start(Key::Pane, 1.0, 0.0, on, now);
-                }
-            }
+        if let Some(p) = p {
+            self.show_in_tab(p);
+        }
+    }
+
+    // ---------- competition tabs ----------
+
+    /// The tab on screen: a competition (not in kickoff) is open.
+    pub fn comp_tab(&self) -> Option<CompTab> {
+        let Route::Comp(s) = &self.route else { return None };
+        if crate::screens::kickoff::in_kickoff(self, s) {
+            return None;
+        }
+        Some(self.sx.comp.tab)
+    }
+
+    /// The Activity sheet is on screen.
+    pub fn activity_open(&self) -> bool {
+        self.activity
+    }
+
+    /// The live transcript is on screen.
+    pub fn live_shown(&self) -> bool {
+        self.comp_tab() == Some(CompTab::Live)
+    }
+
+    /// The content the current competition tab shows, by its old pane names. Every read keyed
+    /// on "what is shown" asks this (with `live_shown`, `activity_open` and the drawer).
+    pub fn shown_panes(&self) -> Vec<Pane> {
+        let mut v: Vec<Pane> = vec![];
+        match self.comp_tab() {
+            Some(CompTab::Progress) => v.push(match self.sx.comp.progress {
+                ProgressMode::Ledger => Pane::Ledger,
+                ProgressMode::Tree => Pane::Map,
+                ProgressMode::Objective => Pane::Objective,
+            }),
+            Some(CompTab::Ideas) => v.extend([Pane::Plan, Pane::Ideas]),
+            Some(CompTab::More) => v.push(if self.sx.comp.more_jobs { Pane::Jobs } else { Pane::Records }),
             _ => {}
         }
-        self.layout.right_pane = p.map(|p| p.key().to_string());
-        if p.is_none() {
-            self.layout.right_expanded = false;
+        v
+    }
+
+    /// Switch the competition on screen to `t` (remembered per competition).
+    pub fn set_tab(&mut self, t: CompTab) {
+        let Some(s) = self.current_slug() else { return };
+        if self.sx.comp.tab != t {
+            if t != CompTab::Live {
+                self.leave_live();
+            }
+            self.sx.comp.tab = t;
+            self.sx.comp.view_menu = false;
         }
-        if let Some(s) = self.current_slug() {
-            self.layout.comps.entry(s).or_default().pane = self.layout.right_pane.clone();
-        }
+        self.layout.comps.entry(s).or_default().tab = Some(t.key().to_string());
+        self.sync_watch();
         self.save_layout();
         self.r_show();
         crate::screens::refresh(self);
+    }
+
+    /// The ideas list's filter, remembered per competition.
+    pub fn set_ideas_filter(&mut self, f: crate::screens::ideas_model::IdeaFilter) {
+        self.sx.ideas.filter = f;
+        self.sx.ideas.research = false;
+        if let Some(s) = self.current_slug() {
+            self.layout.comps.entry(s).or_default().ideas_filter = Some(f.key().to_string());
+            self.save_layout();
+        }
+        crate::screens::refresh(self);
+    }
+
+    pub fn set_progress(&mut self, m: ProgressMode) {
+        self.sx.comp.progress = m;
+        if let Some(s) = self.current_slug() {
+            self.layout.comps.entry(s).or_default().progress = Some(m.key().to_string());
+        }
+        self.set_tab(CompTab::Progress);
+    }
+
+    /// Open the tab (and mode or section) that hosts `p`'s content, in the competition on
+    /// screen or the last one opened.
+    pub fn show_in_tab(&mut self, p: Pane) {
+        let Some(t) = p.tab() else { return };
+        let slug = self.current_slug().or_else(|| self.tslug.clone()).or_else(|| self.sidebar_slugs().first().cloned());
+        let Some(slug) = slug else {
+            self.toast("Open a competition first", Tone::Info);
+            return;
+        };
+        if self.current_slug().as_deref() != Some(&slug) {
+            self.go(Route::Comp(slug), true);
+        }
+        match p {
+            Pane::Ledger => self.set_progress(ProgressMode::Ledger),
+            Pane::Map => self.set_progress(ProgressMode::Tree),
+            Pane::Objective => self.set_progress(ProgressMode::Objective),
+            Pane::Jobs | Pane::Records => {
+                self.sx.comp.more_jobs = p == Pane::Jobs;
+                self.set_tab(t);
+            }
+            _ => self.set_tab(t),
+        }
+    }
+
+    /// Leaving the live transcript: remember its scroll and mark the competition seen.
+    fn leave_live(&mut self) {
+        if !self.live_shown() {
+            return;
+        }
+        let Some(old) = self.current_slug() else { return };
+        crate::screens::comp::remember(self, &old);
+        let seq = self.vm.seq;
+        if self.vm.can_write() || self.vm.service.mock {
+            self.call(m::COMP_SEEN, json!({"slug": old, "seq": seq}), "mark seen", OnOk::Silent);
+        }
+    }
+
+    /// Stream the transcript only while Live is on screen; Progress, Ideas and More never
+    /// read the log or the runs.
+    pub fn sync_watch(&mut self) {
+        let want = if self.live_shown() || crate::bench::mode() == "tscroll" { self.current_slug() } else { None };
+        if want != self.watching {
+            if want.is_some() {
+                // A fresh watch follows the live run.
+                self.sx.comp.pick = Default::default();
+            }
+            self.watching = want.clone();
+            self.send(Cmd::Watch(want));
+        }
     }
 
     // ---------- palette ----------
@@ -904,7 +1096,7 @@ impl App {
         let mut v = vec![];
         let km = &self.keymap;
         if mode == PaletteMode::All {
-            for (r, label, act) in [(Route::Overview, "Overview", "nav.overview"), (Route::Inbox, "Inbox", "nav.inbox"), (Route::Ideas, "Ideas", "nav.ideas"), (Route::Compute, "Compute", "nav.compute"), (Route::Settings, "Settings", "nav.settings"), (Route::Setup, "Setup wizard", ""), (Route::Kickoff, "New competition (kickoff)", "")] {
+            for (r, label, act) in [(Route::Overview, "Overview", "nav.overview"), (Route::NeedsYou, "Needs you", "nav.inbox"), (Route::Settings, "Settings", "nav.settings"), (Route::Setup, "Setup wizard", ""), (Route::Kickoff, "New competition (kickoff)", "")] {
                 v.push(Item::new(format!("screen:{}", r.key()), Kind::Screen, label, "screen").hint(km.hint(act)));
             }
             for (i, c) in self.vm.sorted(false).iter().enumerate() {
@@ -989,8 +1181,15 @@ impl App {
                 }
             }
             "idea" => {
-                if let Some((slug, _)) = rest.split_once(':') {
+                if let Some((slug, id)) = rest.split_once(':') {
                     self.go(Route::Comp(slug.into()), true);
+                    // Under the filter its status shows in, highlighted.
+                    let status = self.vm.ideas.get(slug).and_then(|l| l.iter().find(|i| i.id == id).map(|i| i.status.clone()));
+                    if let Some(st) = status {
+                        self.set_ideas_filter(crate::screens::ideas_model::IdeaFilter::of_status(&st));
+                    }
+                    self.sx.ideas.research = false;
+                    self.sx.ideas.focus = Some(id.to_string());
                     self.set_pane(Some(Pane::Ideas));
                 }
             }
@@ -1008,9 +1207,37 @@ impl App {
             "nav.back" => return self.update(Msg::Back),
             "nav.forward" => return self.update(Msg::Forward),
             "nav.overview" => self.go(Route::Overview, true),
-            "nav.inbox" => self.go(Route::Inbox, true),
-            "nav.ideas" => self.go(Route::Ideas, true),
-            "nav.compute" => self.go(Route::Compute, true),
+            "nav.inbox" => self.go(Route::NeedsYou, true),
+            "nav.ideas" => self.show_in_tab(Pane::Ideas),
+            "comp.tab.live" | "comp.tab.more" | "comp.tab.next" | "comp.tab.prev" | "progress.tree" => {
+                let slug = self.current_slug().or_else(|| self.tslug.clone()).or_else(|| self.sidebar_slugs().first().cloned());
+                let Some(slug) = slug else {
+                    self.toast("Open a competition first", Tone::Info);
+                    return Task::none();
+                };
+                if self.current_slug().as_deref() != Some(slug.as_str()) {
+                    self.go(Route::Comp(slug), true);
+                }
+                let i = CompTab::ALL.iter().position(|t| *t == self.sx.comp.tab).unwrap_or(0);
+                match a {
+                    "comp.tab.live" => self.set_tab(CompTab::Live),
+                    "comp.tab.more" => self.set_tab(CompTab::More),
+                    "comp.tab.next" => self.set_tab(CompTab::ALL[(i + 1) % 4]),
+                    "comp.tab.prev" => self.set_tab(CompTab::ALL[(i + 3) % 4]),
+                    _ => self.set_progress(ProgressMode::Tree),
+                }
+            }
+            "nav.compute" => {
+                self.activity = !self.activity;
+                self.r_show();
+            }
+            "settings.compute" => {
+                self.activity = false;
+                self.go(Route::Settings, true);
+                self.sui.search.clear();
+                self.sui.page = "Compute";
+                self.r_show();
+            }
             "nav.settings" => self.go(Route::Settings, true),
             "nav.ledger" => {
                 if self.current_slug().is_none() {
@@ -1246,9 +1473,8 @@ impl App {
                         // Retry what failed while away; a new service process re-reads all.
                         self.r_reconnected();
                         crate::screens::reconnected(self);
-                        if let Some(s) = self.current_slug() {
-                            self.send(Cmd::Watch(Some(s)));
-                        }
+                        self.watching = None;
+                        self.sync_watch();
                     }
                     self.r_on_vm();
                     crate::screens::on_vm(self);
@@ -1449,28 +1675,29 @@ impl App {
                 }
             }
             Msg::Act(a) => return self.action(&a),
-            Msg::TogglePane(p) => {
-                let next = if self.right_pane() == Some(p) { None } else { Some(p) };
-                self.set_pane(next);
+            Msg::Tab(t) => self.set_tab(t),
+            Msg::Activity(on) => {
+                self.activity = on;
+                self.r_show();
             }
-            Msg::PaneExpand => {
-                if self.right_pane().is_some() {
-                    self.layout.right_expanded = !self.layout.right_expanded;
-                    self.save_layout();
-                }
+            Msg::TogglePane(p) => self.show_in_tab(p),
+            // The experiment drawer, when open, is what these keys act on.
+            Msg::PaneExpand if self.r.detail.is_some() => self.detail_wide = !self.detail_wide,
+            Msg::PaneClose if self.r.detail.is_some() => {
+                self.r.detail = None;
+                self.focus_exp = None;
             }
-            Msg::PaneClose => self.set_pane(None),
+            Msg::PaneClose if self.activity => self.activity = false,
+            Msg::PaneExpand | Msg::PaneClose => {}
             Msg::DragStart(d) => self.drag = Some(Dragging { kind: d, start: None }),
             Msg::DragMove(p) => {
                 if let Some(dr) = &mut self.drag {
                     let w0 = match dr.kind {
                         Drag::Sidebar => self.layout.sidebar_width,
-                        Drag::Right => self.layout.right_width,
                     };
                     let (x0, w0) = *dr.start.get_or_insert((p.x, w0));
                     match dr.kind {
                         Drag::Sidebar => self.layout.sidebar_width = (w0 + p.x - x0).clamp(220.0, 520.0),
-                        Drag::Right => self.layout.right_width = (w0 + x0 - p.x).clamp(320.0, 1000.0),
                     }
                 }
             }
@@ -1906,12 +2133,16 @@ impl App {
         if self.r.drawer.take().is_some() || std::mem::take(&mut self.r.columns_menu) {
             return Task::none();
         }
+        if self.r.detail.take().is_some() {
+            self.focus_exp = None;
+            return Task::none();
+        }
+        if std::mem::take(&mut self.activity) {
+            return Task::none();
+        }
         if self.cheatsheet {
             self.cheatsheet = false;
         } else if self.menu.take().is_some() || self.rename.take().is_some() {
-        } else if self.layout.right_expanded {
-            self.layout.right_expanded = false;
-            self.save_layout();
         } else {
             self.cursor = None;
             self.chord = Chord::default();
@@ -2269,7 +2500,12 @@ mod tests {
 
     #[test]
     fn routes_round_trip() {
-        for r in [Route::Overview, Route::Inbox, Route::Ideas, Route::Compute, Route::Settings, Route::Comp("titanic".into()), Route::Kickoff, Route::Setup] {
+        assert_eq!(Route::parse("compute"), Route::Settings, "the old Compute screen");
+        assert_eq!(Route::parse("inbox"), Route::NeedsYou, "the old Inbox");
+        assert_eq!(Route::parse_tab("comp:titanic/live"), Some(CompTab::Live));
+        assert_eq!(Route::parse("comp:titanic/live"), Route::Comp("titanic".into()));
+        assert_eq!(Route::parse("ideas"), Route::Overview, "the old Ideas screen");
+        for r in [Route::Overview, Route::NeedsYou, Route::Settings, Route::Comp("titanic".into()), Route::Kickoff, Route::Setup] {
             assert_eq!(Route::parse(&r.key()), r);
         }
         assert_eq!(Route::parse("garbage"), Route::Overview);

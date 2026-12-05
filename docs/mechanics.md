@@ -57,6 +57,8 @@ The local RTX 3050 (capped at 3 GB) is used only for `run_local.py` with `HK_DEV
 **Training side.**
 - The full run also saves the model: the solution may define `save` and `load`, with joblib as the default. The output is `hk_model/` plus a manifest of hashes, `pip freeze` and the kit hash. A per-experiment slug keeps it attachable through `kernel_sources`.
 - In code competitions, `fit()` sees only the holdout's unlabeled features. Anything that uses test rows moves into `predict`.
+- Under time CV schemes (`time`, `group_time`), `fit()` also gets only the holdout's features, never test rows: test lies in the future, so using it would leak future statistics into the holdout score (review B6d, Dec 2026).
+- The holdout passed to `predict` has exactly the test set's feature columns, in test's order. Columns only in train stay in the fit frame. Excluded columns (`comp.exclude_features`) are dropped everywhere before solution code runs.
 
 **Package assembly.**
 - `kernel::assemble_package` is deterministic, with no Claude.

@@ -50,7 +50,7 @@ l = {"setup_done": True, "window": {"width": 1680, "height": 1000, "maximized": 
                 "kickoff.goals": "Aim for the top 10%.\nNo external data.\nTry TabPFN early.\nGPU: at most 6 hours a week.",
                 "compose:titanic": "Try a k-NN on the WCG residual set"}}
 if sel: l["drafts"]["kickoff.sel"] = sel
-if pane: l["right_pane"] = pane; l["right_width"] = 560
+# Side panes are competition tabs now: open them with --open comp:<slug>/<tab>.
 json.dump(l, open(path, "w"))
 EOF
 }
@@ -79,19 +79,19 @@ if want 10; then echo "10. kickoff: the composer (drafts kept)"; layout "" ""; s
 if want 11; then echo "11. kickoff: not entered (Open rules, Recheck)"; layout house-prices ""; start --open kickoff; sleep 1; shot 11-kickoff-not-entered; stop; fi
 if want 12; then echo "12. kickoff: an interview round"; layout spaceship-titanic ""; start --open kickoff; sleep 1; shot 12-kickoff-interview; stop; fi
 if want 13; then echo "13. kickoff: the approval form"; layout s5e3 ""; start --open kickoff; shot 13-kickoff-approval; stop; fi
-if want 14; then echo "14. competition view"; layout "" ""; start --open comp:titanic; sleep 1.5; shot 14-competition; stop; fi
+if want 14; then echo "14. competition view"; layout "" ""; start --open comp:titanic/live; sleep 1.5; shot 14-competition; stop; fi
 if want 15; then
-  echo "15. competition: find and the Actions menu"; layout "" ""; start --open comp:titanic; sleep 1
+  echo "15. competition: find and the Actions menu"; layout "" ""; start --open comp:titanic/live; sleep 1
   key ctrl+f; xdotool type --delay 40 "WCG"; sleep 0.6
   xdotool mousemove --window "$(win)" 1612 970 click 1; sleep 0.8   # the composer's "Actions ▾"
   shot 15-competition-find-actions; stop
 fi
-if want 16; then echo "16. inbox"; layout "" ""; start --open inbox; key j; key j; shot 16-inbox; stop; fi
-if want 17; then echo "17. ideas board"; layout "" ""; start --open ideas; shot 17-ideas-board; stop; fi
+if want 16; then echo "16. inbox"; layout "" ""; start --open needs; key j; key j; shot 16-inbox; stop; fi
+if want 17; then echo "17. ideas board"; layout "" ""; start --open comp:titanic/ideas; shot 17-ideas-board; stop; fi
 if want 18; then
-  echo "18. directions"; layout "" ""; start --open ideas
+  echo "18. directions"; layout "" ""; start --open comp:titanic/ideas
   xdotool mousemove --window "$(win)" "${DIR_X:-512}" "${DIR_Y:-206}" click 1; sleep 0.8
   shot 18-ideas-directions; stop
 fi
-if want 19; then echo "19. plan pane"; layout "" plan; start --open comp:titanic; sleep 1; shot 19-plan-pane; stop; fi
+if want 19; then echo "19. plan pane"; layout "" ""; start --open comp:titanic/ideas; sleep 1; shot 19-plan-pane; stop; fi
 echo "screens smoke: done"

@@ -1,6 +1,10 @@
-//! The Overview: every competition at a glance (docs/app-plan.md "UX notes"): a phase timeline
-//! bar, champion holdout and LB, the gap to the top 3, a best-so-far sparkline, experiments in
-//! the last 24 h, idle hours and the "since you last looked" strip.
+//! The Overview: every competition at a glance (docs/ui-ia-plan.md §R.2 #7, #8). On top, the
+//! decisions waiting ("Needs your decision", no one-click Apply) or "All clear · next
+//! deadline …". Then one line per healthy competition (status, phase, days left, champion
+//! LB, the gap to the top 3 with an arrow against your last look, running or idle); an
+//! unhealthy one, or one opened by hand, shows the full card: champion holdout and LB, the
+//! gap, a best-so-far sparkline, experiments in the last 24 h, the phase timeline bar and
+//! the "since you last looked" strip.
 
 use super::*;
 use crate::app::Route;
@@ -168,48 +172,107 @@ fn glance_row<'a>(app: &'a App, g: &'a hk_proto::GlanceRow) -> El<'a> {
     row![left, right].spacing(24).align_y(Alignment::Start).into()
 }
 
-fn card<'a>(app: &'a App, c: &'a hk_proto::CompSummary) -> El<'a> {
+/// The gap to beat, in the metric's direction: to the public top 3, or (when the top 3 is
+/// degenerate, e.g. a leaked 1.0000) to your target; None when neither is known.
+pub fn gap(app: &App, c: &hk_proto::CompSummary) -> Option<(f64, &'static str)> {
+    let ch = c.champion.as_ref()?;
+    let mine = ch.lb.unwrap_or(ch.holdout);
+    let max = c.direction != "min";
+    let degenerate = |t: f64| if max { t >= 0.9999 } else { t <= 1e-9 };
+    let d = |t: f64| if max { t - mine } else { mine - t };
+    match c.top3_lb.filter(|t| !degenerate(*t)) {
+        Some(t3) => Some((d(t3), "to top 3")),
+        None => app.r.glance(&c.slug).and_then(|g| g.target).map(|t| (d(t), "to target")),
+    }
+}
+
+/// Something about it wants a look: the full card shows by itself.
+pub fn unhealthy(app: &App, c: &hk_proto::CompSummary) -> bool {
+    c.broken.is_some() || c.errors_24h > 0 || (c.activity == "paused" && c.pause_reason.as_deref().is_some_and(|r| r != "user")) || crate::screens::needs::idle_alert(app, c).is_some() || app.vm.open_gates(&c.slug) > 0
+}
+
+/// The one line: status, name, phase, days left, champion LB, gap with its arrow, running or
+/// idle, and the chevron that opens the card.
+fn line<'a>(app: &'a App, c: &'a hk_proto::CompSummary, open: bool) -> El<'a> {
     let tk = &app.tk;
     let prec = app.settings.data.score_precision.as_str();
     let dot = app.vm.dot(c);
+    let mut r = row![tip(tk, super::shell::status_icon(app, dot), dot.label().to_string(), iced::widget::tooltip::Position::Bottom), section(tk, c.name.clone()), small(tk, format!("· {}", fmt::cap(&c.phase)))].spacing(8).align_y(Alignment::Center);
+    if let Some((lbl, tone)) = c.deadline.as_deref().and_then(|d| fmt::deadline_chip(d, app.now)) {
+        let fg = match tone {
+            fmt::ChipTone::Red => tk.red,
+            fmt::ChipTone::Amber => tk.warn,
+            _ => tk.muted,
+        };
+        r = r.push(num(tk, if lbl == "ended" { "· ended".to_string() } else { format!("· {lbl} left") }).size(tk.small).color(fg));
+    }
+    r = r.push(spacer());
+    if let Some(ch) = &c.champion {
+        let (k, v) = match ch.lb {
+            Some(lb) => ("LB", lb),
+            None => ("holdout", ch.holdout),
+        };
+        r = r.push(tip(tk, row![small(tk, k), num(tk, fmt::score(v, prec)).size(tk.small)].spacing(4).align_y(Alignment::Center), format!("Champion {} · holdout {}", ch.exp, ch.holdout), iced::widget::tooltip::Position::Bottom));
+    }
+    if let Some((g, what)) = gap(app, c) {
+        let seen = app.layout.comps.get(&c.slug).and_then(|v| v.gap_seen);
+        let mut gr = row![small(tk, what), num(tk, fmt::score(g, prec)).size(tk.small)].spacing(4).align_y(Alignment::Center);
+        let mut why = format!("Gap {what}: {} (positive: still behind)", fmt::score(g, prec));
+        if let Some(s0) = seen {
+            let d = g - s0;
+            if d.abs() > 1e-9 {
+                // A smaller gap is progress.
+                let (arrow, col) = if d < 0.0 { ("▼", tk.good) } else { ("▲", tk.red) };
+                gr = gr.push(text(arrow).font(tk.ui).size(tk.label).color(col));
+                why.push_str(&format!(" · {}{} since your last look", if d < 0.0 { "−" } else { "+" }, fmt::score(d.abs(), prec)));
+            }
+        }
+        r = r.push(tip(tk, gr, why, iced::widget::tooltip::Position::Bottom));
+    }
+    let running = c.running || app.vm.activity.get(&c.slug).is_some_and(|a| a.live);
+    let state = if running {
+        "running".to_string()
+    } else {
+        crate::screens::needs::idle_secs(app, &c.slug).map(|s| format!("idle {}", fmt::span(s))).unwrap_or_default()
+    };
+    if !state.is_empty() {
+        r = r.push(small(tk, state).color(if crate::screens::needs::idle_alert(app, c).is_some() { tk.warn } else { tk.muted }));
+    }
+    let chev = button(container(chevron(app, if open { 90.0 } else { 0.0 }, 12.0, tk.muted)).center(Length::Fill)).width(24).height(24).padding(0).style(theme::ghost(tk, false)).on_press(crate::screens::g(crate::screens::GMsg::Card(c.slug.clone())));
+    r.push(tip(tk, chev, if open { "Fold to one line".into() } else { "Show the whole card".into() }, iced::widget::tooltip::Position::Bottom)).into()
+}
+
+fn card<'a>(app: &'a App, c: &'a hk_proto::CompSummary) -> El<'a> {
+    let tk = &app.tk;
+    let prec = app.settings.data.score_precision.as_str();
+    let open = unhealthy(app, c) || app.sx.overview_open.contains(&c.slug);
+    let head = line(app, c, open);
+    if !open {
+        return button(container(head).padding([10, 12])).width(Length::Fill).padding(0).style(theme::row_style(tk, false, false)).on_press(Msg::Nav(Route::Comp(c.slug.clone()))).into();
+    }
     let series = app.r.series(&c.slug);
     let now = app.now.timestamp_millis() as f64 / 1000.0;
-    let running = c.running || app.vm.activity.get(&c.slug).map(|a| a.live).unwrap_or(false);
-    let idle = if running { "running".to_string() } else { series.and_then(|d| d.last_t()).map(|t| format!("idle {}", fmt::span((now - t).max(0.0) as i64))).unwrap_or_default() };
-    let mut meta_s = format!("{} · {}", c.metric, if c.direction == "min" { "lower is better" } else { "higher is better" });
-    if !idle.is_empty() {
-        meta_s.push_str(&format!(" · {idle}"));
-    }
-    let head = row![
-        tip(tk, super::shell::status_icon(app, dot), dot.label().to_string(), iced::widget::tooltip::Position::Bottom),
-        section(tk, c.name.clone()),
-        small(tk, format!("· {}", fmt::cap(&c.phase))),
-        spacer(),
-        meta(tk, meta_s),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
     let champ = c.champion.as_ref();
-    let gap_top3 = match (champ.and_then(|ch| ch.lb), c.top3_lb) {
-        (Some(lb), Some(t3)) => Some(if c.direction == "min" { lb - t3 } else { t3 - lb }),
-        _ => None,
-    };
     let per_day = series.map(|d| d.count_since(now, 86400.0));
-    let gates = app.vm.open_gates(&c.slug);
+    let g = gap(app, c);
     let stats = row![
         stat(tk, "Champion", champ.map(|ch| fmt::score(ch.holdout, prec)).unwrap_or_else(|| "—".into()), champ.map(|ch| format!("{} · holdout {}", ch.exp, ch.holdout))),
         stat(tk, "LB", champ.and_then(|ch| ch.lb).map(|v| fmt::score(v, prec)).unwrap_or_else(|| "—".into()), None),
-        stat(tk, "Gap to top 3", gap_top3.map(|g| fmt::score(g, prec)).unwrap_or_else(|| "—".into()), Some("Top-3 public LB minus the champion's LB (in the metric's direction)".into())),
+        stat(tk, if g.is_some_and(|x| x.1 == "to target") { "Gap to target" } else { "Gap to top 3" }, g.map(|x| fmt::score(x.0, prec)).unwrap_or_else(|| "—".into()), Some("In the metric's direction; when the public top 3 is degenerate (e.g. 1.0000), the gap to your target".into())),
         stat(tk, "Experiments", c.experiments.to_string(), None),
         stat(tk, "Last 24 h", per_day.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), Some("Experiments started in the last 24 hours".into())),
-        stat(tk, "Gates", gates.to_string(), None),
     ]
     .spacing(24)
     .align_y(Alignment::End);
     let start = series.and_then(|d| d.points.first()).map(|p| p.t as i64);
-    let mut col = column![head, stats].spacing(14);
-    if let Some(g) = app.r.glance(&c.slug) {
-        col = col.push(glance_row(app, g));
+    let mut col = column![head, small(tk, format!("{} · {}", c.metric, if c.direction == "min" { "lower is better" } else { "higher is better" })), stats].spacing(12);
+    if let Some(b) = &c.broken {
+        col = col.push(row![icon_c(Icon::CircleX, 14.0, tk.red), small(tk, format!("Broken: {b}")).color(tk.text)].spacing(6).align_y(Alignment::Center));
+    } else if c.errors_24h > 0 {
+        col = col.push(small(tk, format!("{} in 24 h", plural(c.errors_24h as usize, "error", "errors"))).color(tk.warn));
+    }
+    if let Some(gl) = app.r.glance(&c.slug) {
+        col = col.push(glance_row(app, gl));
     }
     col = col.push(timeline(app, c, start));
     if !c.since.line.is_empty() {
@@ -218,7 +281,7 @@ fn card<'a>(app: &'a App, c: &'a hk_proto::CompSummary) -> El<'a> {
     if let Some(a) = super::screens::activity_line(app, &c.slug) {
         col = col.push(a);
     }
-    button(container(col).padding([16, 12])).width(Length::Fill).padding(0).style(theme::row_style(tk, false, false)).on_press(Msg::Nav(Route::Comp(c.slug.clone()))).into()
+    button(container(col).padding([14, 12])).width(Length::Fill).padding(0).style(theme::row_style(tk, false, false)).on_press(Msg::Nav(Route::Comp(c.slug.clone()))).into()
 }
 
 pub fn view(app: &App) -> El<'_> {
@@ -230,12 +293,21 @@ pub fn view(app: &App) -> El<'_> {
         column![heading(tk, "Overview"), empty_state(tk, Icon::Flag, "No competitions yet. Start one from a Kaggle URL and your goals.", Some(("New competition", Msg::Nav(Route::Kickoff))))].spacing(24).into()
     } else {
         let running = app.vm.comps.iter().filter(|c| c.running).count();
-        let sub = format!("{} · {} running · {} waiting", plural(comps.len(), "competition", "competitions"), running, plural(app.vm.total_open_gates(), "gate", "gates"));
+        let sub = format!("{} · {} running", plural(comps.len(), "competition", "competitions"), running);
         let mut col = column![column![heading(tk, "Overview"), small(tk, sub)].spacing(4), vgap(12.0)].spacing(0);
+        if app.vm.conn != Conn::Connected {
+            col = col.push(callout(tk, tk.warn, txt(tk, "Not connected to the service: these are the last values read.")));
+            col = col.push(vgap(12.0));
+        }
         if let Some(c) = overage_callout(app) {
             col = col.push(c);
             col = col.push(vgap(12.0));
         }
+        match crate::screens::strip::overview(app) {
+            Some(st) => col = col.push(st),
+            None => col = col.push(crate::screens::strip::all_clear(app)),
+        }
+        col = col.push(vgap(16.0));
         col = col.push(hairline(tk));
         for c in comps {
             col = col.push(card(app, c));

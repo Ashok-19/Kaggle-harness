@@ -41,6 +41,53 @@ pub fn required_p_better(attempts: u32) -> f64 {
 /// Default minimum relative gain for deterministic scorers.
 pub const MIN_REL_EFFECT: f64 = 1e-4;
 
+/// Fewer independent resampling units than this (blocks, groups or rows): the bootstrap is
+/// optimistic, so every paired bootstrap here raises the bar to `FEW_UNITS_P`.
+pub const MIN_UNITS: usize = 30;
+pub const FEW_UNITS_P: f64 = 0.95;
+/// Every bootstrap here reports the same two-sided 90% interval (5th..95th percentile), which
+/// the app, the checks and the daemon's trap label as "90% CI".
+const CI_LO: f64 = 0.05;
+const CI_HI: f64 = 0.95;
+
+/// The decision every paired resampling here shares (`paired_bootstrap_blocks`, `_units`,
+/// `_vecs` and `paired_resamples`): P(better) counts a tie as half a win, the CI is the 90%
+/// percentile interval of the resampled gains, and fewer than `MIN_UNITS` units raise the bar.
+struct Decision {
+    accept: bool,
+    p_better: f64,
+    ci_low: f64,
+    ci_high: f64,
+    need: f64,
+    few: bool,
+    m: usize,
+}
+
+/// `gains`: per-resample gains, positive = candidate better; non-finite ones (degenerate
+/// resamples) are dropped. Pure.
+fn decide(gain: f64, mut gains: Vec<f64>, units: usize, min_effect: f64, min_p: f64) -> Result<Decision> {
+    gains.retain(|g| g.is_finite());
+    if gains.is_empty() {
+        bail!("all bootstrap resamples were degenerate");
+    }
+    let m = gains.len();
+    let wins: f64 = gains.iter().map(|&g| if g > 0.0 { 1.0 } else if g == 0.0 { 0.5 } else { 0.0 }).sum();
+    gains.sort_by(|a, b| a.total_cmp(b));
+    let q = |f: f64| gains[((f * (m - 1) as f64).round() as usize).min(m - 1)];
+    let few = units < MIN_UNITS;
+    let need = if few { min_p.max(FEW_UNITS_P) } else { min_p };
+    let p_better = wins / m as f64;
+    Ok(Decision { accept: gain > min_effect && p_better >= need, p_better, ci_low: q(CI_LO), ci_high: q(CI_HI), need, few, m })
+}
+
+fn raised(d: &Decision, what: &str) -> String {
+    if d.few {
+        format!(", raised: fewer than {MIN_UNITS} {what}")
+    } else {
+        String::new()
+    }
+}
+
 /// Tiny splitmix64 PRNG (no rand crate).
 struct Rng(u64);
 impl Rng {
@@ -128,7 +175,10 @@ fn aligned(path: &Path, id_col: &str, targets: &[String], label_ids: &[String], 
             bail!("{what}: duplicate id {}", id_key(&r[idc]));
         }
     }
-    if by_id.len() != label_ids.len() {
+    // Prediction rows the labels don't hold are skipped: the sealed vault's rows (vault.rs) are
+    // predicted with the rest of the holdout but never scored here. Every label id must be
+    // predicted.
+    if by_id.len() < label_ids.len() {
         bail!("{what}: {} rows for {} holdout rows (id sets differ)", by_id.len(), label_ids.len());
     }
     let mut out = vec![Vec::with_capacity(label_ids.len()); targets.len()];
@@ -216,8 +266,8 @@ pub fn reuse_adjusted(base: f64, comparisons: usize) -> f64 {
 
 /// Acceptance on per-unit scores (adapter competitions): the mean unit score over the units
 /// both runs scored, paired, bootstrapped by group (`groups`: uid -> group; units without one are
-/// their own group). With fewer than 30 groups the bar rises to P(better) >= 0.95, since a
-/// bootstrap over few groups is optimistic. Pure.
+/// their own group). Same decision as every bootstrap here (`decide`): with fewer than 30 groups
+/// the bar rises to P(better) >= 0.95, ties count half, 90% CI. Pure.
 #[allow(clippy::too_many_arguments)]
 pub fn paired_bootstrap_units(
     cand: &std::collections::BTreeMap<String, f64>,
@@ -240,8 +290,6 @@ pub fn paired_bootstrap_units(
     let (sums, counts): (Vec<f64>, Vec<f64>) = blocks.iter().map(|bl| (bl.iter().map(|&i| d[i]).sum::<f64>(), bl.len() as f64)).unzip();
     let total_n: f64 = counts.iter().sum();
     let gain = d.iter().sum::<f64>() / total_n;
-    let few = blocks.len() < 30;
-    let need = if few { min_p.max(0.95) } else { min_p };
     let mut rng = Rng(seed ^ 0xA11CE);
     let mut draws = Vec::with_capacity(b);
     for _ in 0..b {
@@ -253,22 +301,54 @@ pub fn paired_bootstrap_units(
         }
         draws.push(if n > 0.0 { s / n } else { 0.0 });
     }
-    draws.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let p_better = draws.iter().filter(|x| **x > 0.0).count() as f64 / b as f64;
-    let ci = |q: f64| draws[((q * (b - 1) as f64).round() as usize).min(b - 1)];
-    let accept = gain > min_effect && p_better >= need;
+    let dc = decide(gain, draws, blocks.len(), min_effect, min_p)?;
     Ok(Acceptance {
-        accept,
+        accept: dc.accept,
         gain,
-        p_better,
-        ci_low: ci(0.025),
-        ci_high: ci(0.975),
+        p_better: dc.p_better,
+        ci_low: dc.ci_low,
+        ci_high: dc.ci_high,
         detail: format!(
-            "unit scores: gain {gain:+.6} over {} units in {} groups, P(better) {p_better:.3} (need >= {need:.2}{}){}",
+            "unit scores: gain {gain:+.6} (90% CI {:+.6}..{:+.6}) over {} units in {} groups, P(better) {:.3} (need >= {:.2}{}){}",
+            dc.ci_low,
+            dc.ci_high,
             ids.len(),
             blocks.len(),
-            if few { ", raised: fewer than 30 groups" } else { "" },
-            if accept { ": accept" } else { ": reject" }
+            dc.p_better,
+            dc.need,
+            raised(&dc, "groups"),
+            if dc.accept { ": accept" } else { ": reject" }
+        ),
+    })
+}
+
+/// Acceptance for a non-decomposable metric (docs/adaptive-validation.md, "B fixed
+/// resamples"): both runs were scored on the same B fixed resamples of the holdout units (seeded
+/// per split epoch, so resample i is the same unit set for both); the gain on resample i is the
+/// paired difference. `units`: the independent units resampled (groups, else units). Pure.
+#[allow(clippy::too_many_arguments)]
+pub fn paired_resamples(cand_full: f64, champ_full: f64, cand: &[f64], champ: &[f64], units: usize, direction: Direction, min_effect: f64, min_p: f64) -> Result<Acceptance> {
+    if cand.len() != champ.len() || cand.is_empty() {
+        bail!("resample scores differ in count ({} vs {})", cand.len(), champ.len());
+    }
+    let gain = direction.gain(cand_full, champ_full);
+    let gains: Vec<f64> = cand.iter().zip(champ).map(|(c, h)| direction.gain(*c, *h)).collect();
+    let dc = decide(gain, gains, units, min_effect, min_p)?;
+    Ok(Acceptance {
+        accept: dc.accept,
+        gain,
+        p_better: dc.p_better,
+        ci_low: dc.ci_low,
+        ci_high: dc.ci_high,
+        detail: format!(
+            "fixed resamples: gain {gain:+.6} (90% CI {:+.6}..{:+.6}), P(better) {:.3} over {} paired resamples of {units} units (need >= {:.2}{}){}",
+            dc.ci_low,
+            dc.ci_high,
+            dc.p_better,
+            dc.m,
+            dc.need,
+            raised(&dc, "units"),
+            if dc.accept { ": accept" } else { ": reject" }
         ),
     })
 }
@@ -329,45 +409,79 @@ pub fn paired_bootstrap_blocks(
         ccols.push(build_col(metric, &ylab[k], &cand[k])?);
         hcols.push(build_col(metric, &ylab[k], &champ[k])?);
     }
-    let n = ids.len();
-    let full: Vec<usize> = (0..n).collect();
-    let gain = direction.gain(mean_score(metric, &ccols, &full)?, mean_score(metric, &hcols, &full)?);
-
-    let mut rng = Rng(seed);
     let bl = blocks.map(|m| block_index(&ids, m)).filter(|b| b.len() >= 2);
+    bootstrap_cols(metric, direction, &ccols, &hcols, ids.len(), bl, min_effect, min_p, b, seed)
+}
+
+/// The same paired bootstrap on in-memory numeric predictions (one target): `y` labels, `cand`
+/// and `champ` predictions in the same row order; `blocks` as row-index groups (from
+/// `block_index`). Used by the bank's blend check. Pure.
+#[allow(clippy::too_many_arguments)]
+pub fn paired_bootstrap_vecs(
+    metric: &str,
+    direction: Direction,
+    y: &[f64],
+    cand: &[f64],
+    champ: &[f64],
+    blocks: Option<&[Vec<usize>]>,
+    min_effect: f64,
+    min_p: f64,
+    b: usize,
+    seed: u64,
+) -> Result<Acceptance> {
+    if y.is_empty() || cand.len() != y.len() || champ.len() != y.len() {
+        bail!("bad lengths: {} labels, {} vs {} predictions", y.len(), cand.len(), champ.len());
+    }
+    if metric == "accuracy" {
+        bail!("accuracy needs label strings; use paired_bootstrap");
+    }
+    let c = [Col { y: y.to_vec(), p: cand.to_vec() }];
+    let h = [Col { y: y.to_vec(), p: champ.to_vec() }];
+    let bl = blocks.map(|b| b.to_vec()).filter(|b| b.len() >= 2);
+    bootstrap_cols(metric, direction, &c, &h, y.len(), bl, min_effect, min_p, b, seed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bootstrap_cols(
+    metric: &str,
+    direction: Direction,
+    ccols: &[Col],
+    hcols: &[Col],
+    n: usize,
+    bl: Option<Vec<Vec<usize>>>,
+    min_effect: f64,
+    min_p: f64,
+    b: usize,
+    seed: u64,
+) -> Result<Acceptance> {
+    let full: Vec<usize> = (0..n).collect();
+    let gain = direction.gain(mean_score(metric, ccols, &full)?, mean_score(metric, hcols, &full)?);
+    let mut rng = Rng(seed);
     let mut idx = Vec::with_capacity(n);
     let mut gains = Vec::with_capacity(b);
-    let mut wins = 0.0;
     for _ in 0..b {
         resample(&mut rng, n, bl.as_deref(), &mut idx);
         // A degenerate resample (e.g. a single class for AUC) is skipped.
-        let (Ok(sc), Ok(sh)) = (mean_score(metric, &ccols, &idx), mean_score(metric, &hcols, &idx)) else { continue };
-        let g = direction.gain(sc, sh);
-        if g > 0.0 {
-            wins += 1.0;
-        } else if g == 0.0 {
-            wins += 0.5;
-        }
-        gains.push(g);
+        let (Ok(sc), Ok(sh)) = (mean_score(metric, ccols, &idx), mean_score(metric, hcols, &idx)) else { continue };
+        gains.push(direction.gain(sc, sh));
     }
-    if gains.is_empty() {
-        bail!("all bootstrap resamples were degenerate");
-    }
-    gains.sort_by(|a, b| a.total_cmp(b));
-    let m = gains.len();
-    let p_better = wins / m as f64;
-    let q = |f: f64| gains[((f * (m - 1) as f64).round() as usize).min(m - 1)];
-    let (ci_low, ci_high) = (q(0.05), q(0.95));
-    let accept = p_better >= min_p && gain > min_effect;
+    let units = bl.as_ref().map(|b| b.len()).unwrap_or(n);
+    let dc = decide(gain, gains, units, min_effect, min_p)?;
     let unit = match &bl {
         Some(b) => format!("{} blocks ({n} rows)", b.len()),
         None => format!("{n} rows"),
     };
     let detail = format!(
-        "{metric}: gain {gain:+.6} (90% CI {ci_low:+.6}..{ci_high:+.6}), P(better) {p_better:.3} over {m} resamples of {unit}; need P>={min_p} and gain>{min_effect}: {}",
-        if accept { "accept" } else { "reject" }
+        "{metric}: gain {gain:+.6} (90% CI {:+.6}..{:+.6}), P(better) {:.3} over {} resamples of {unit}; need P>={:.2}{} and gain>{min_effect}: {}",
+        dc.ci_low,
+        dc.ci_high,
+        dc.p_better,
+        dc.m,
+        dc.need,
+        raised(&dc, if bl.is_some() { "blocks" } else { "rows" }),
+        if dc.accept { "accept" } else { "reject" }
     );
-    Ok(Acceptance { accept, gain, p_better, ci_low, ci_high, detail })
+    Ok(Acceptance { accept: dc.accept, gain, p_better: dc.p_better, ci_low: dc.ci_low, ci_high: dc.ci_high, detail })
 }
 
 /// Deterministic scorers (exact_objective): accept if the relative gain exceeds `min_rel_effect`.
@@ -578,6 +692,84 @@ mod tests {
         assert!(blk.detail.contains("40 blocks"));
         let ix = block_index(&["a".to_string(), "b".into(), "c".into()], &[("a".to_string(), "x".to_string()), ("c".to_string(), "x".to_string())].into_iter().collect());
         assert_eq!(ix, vec![vec![0, 2], vec![1]]);
+    }
+
+    /// B6b: the row/block bootstrap and the unit bootstrap share one rule: fewer than 30 blocks
+    /// raise the bar to 0.95, ties count half, and both report the 5..95 percentile interval.
+    #[test]
+    fn block_and_unit_bootstraps_share_the_guard_ties_and_ci() {
+        // 20 blocks of 10 rows: the candidate gets one more row right in 12 blocks and one
+        // fewer in 8 (P(better) about 0.8 by block, below the raised 0.95 bar).
+        let d = tempfile::tempdir().unwrap();
+        let (mut lab, mut cand, mut champ) = (String::from("id,t\n"), String::from("id,t\n"), String::from("id,t\n"));
+        let mut blocks = HashMap::new();
+        let mut cu = std::collections::BTreeMap::new();
+        let mut hu = std::collections::BTreeMap::new();
+        for g in 0..20 {
+            for r in 0..10 {
+                let i = g * 10 + r;
+                let y = (r % 2) as u8;
+                let c_right = g < 12 || r != 0;
+                let h_right = g >= 12 || r != 1;
+                lab.push_str(&format!("{i},{y}\n"));
+                cand.push_str(&format!("{i},{}\n", if c_right { y } else { 1 - y }));
+                champ.push_str(&format!("{i},{}\n", if h_right { y } else { 1 - y }));
+                blocks.insert(format!("{i}"), format!("g{g}"));
+                cu.insert(format!("{i}"), c_right as u8 as f64);
+                hu.insert(format!("{i}"), h_right as u8 as f64);
+            }
+        }
+        let (l, c, h) = (d.path().join("l.csv"), d.path().join("c.csv"), d.path().join("h.csv"));
+        std::fs::write(&l, lab).unwrap();
+        std::fs::write(&c, cand).unwrap();
+        std::fs::write(&h, champ).unwrap();
+        let blk = paired_bootstrap_blocks("accuracy", "id", &t(), &c, &h, &l, Direction::Max, 0.0, 0.8, 2000, 3, Some(&blocks)).unwrap();
+        let uni = paired_bootstrap_units(&cu, &hu, Some(&blocks), Direction::Max, 0.0, 0.8, 2000, 3).unwrap();
+        assert!((blk.gain - uni.gain).abs() < 1e-12 && blk.gain > 0.0);
+        for a in [&blk, &uni] {
+            assert!(a.detail.contains("raised: fewer than 30"), "{}", a.detail);
+            assert!(a.detail.contains("90% CI"), "{}", a.detail);
+            assert!(!a.accept && a.p_better < FEW_UNITS_P, "{}", a.detail);
+        }
+        // Accuracy is a mean of unit hits: both bootstraps estimate the same P(better).
+        assert!((blk.p_better - uni.p_better).abs() < 0.05, "{} vs {}", blk.detail, uni.detail);
+        // Identical runs: every resample ties, so P(better) is 0.5 for both (ties count half).
+        let same = paired_bootstrap_units(&cu, &cu, Some(&blocks), Direction::Max, 0.0, 0.8, 200, 1).unwrap();
+        assert_eq!(same.p_better, 0.5);
+        let same = paired_bootstrap_blocks("accuracy", "id", &t(), &c, &c, &l, Direction::Max, 0.0, 0.8, 200, 1, Some(&blocks)).unwrap();
+        assert_eq!(same.p_better, 0.5);
+        // Rows alone (200 >= 30) are not raised.
+        let rows = paired_bootstrap("accuracy", "id", &t(), &c, &h, &l, Direction::Max, 0.0, 0.8, 500, 3).unwrap();
+        assert!(!rows.detail.contains("raised"), "{}", rows.detail);
+    }
+
+    #[test]
+    fn in_memory_bootstrap_matches_the_file_one() {
+        let (fx, y) = fixture(400);
+        let a = write_binary(&fx, "a.csv", &y, 1.2, 1, false);
+        let b = write_binary(&fx, "b.csv", &y, 0.6, 2, false);
+        let read = |p: &std::path::Path| -> Vec<f64> { std::fs::read_to_string(p).unwrap().lines().skip(1).map(|l| l.split(',').nth(1).unwrap().parse().unwrap()).collect() };
+        let yf: Vec<f64> = y.iter().map(|v| *v as f64).collect();
+        let f = paired_bootstrap("auc", "id", &t(), &a, &b, &fx.labels, Direction::Max, 0.0, 0.8, 500, 4).unwrap();
+        let m = paired_bootstrap_vecs("auc", Direction::Max, &yf, &read(&a), &read(&b), None, 0.0, 0.8, 500, 4).unwrap();
+        assert!((f.gain - m.gain).abs() < 1e-12 && f.p_better == m.p_better && f.ci_low == m.ci_low, "{} | {}", f.detail, m.detail);
+    }
+
+    #[test]
+    fn fixed_resamples_are_paired() {
+        // Candidate better on 90 of 100 resamples, 60 groups: P(better) 0.9.
+        let champ: Vec<f64> = (0..100).map(|i| 0.5 + (i as f64) * 1e-3).collect();
+        let cand: Vec<f64> = champ.iter().enumerate().map(|(i, v)| if i < 90 { v + 0.01 } else { v - 0.01 }).collect();
+        let a = paired_resamples(0.56, 0.55, &cand, &champ, 60, Direction::Max, 0.0, 0.8).unwrap();
+        assert!(a.accept && (a.p_better - 0.9).abs() < 1e-12, "{}", a.detail);
+        // Same numbers over 12 groups: the bar rises to 0.95.
+        let a = paired_resamples(0.56, 0.55, &cand, &champ, 12, Direction::Max, 0.0, 0.8).unwrap();
+        assert!(!a.accept && a.detail.contains("raised"), "{}", a.detail);
+        // Min direction flips the sign; identical runs are a coin flip.
+        let a = paired_resamples(0.56, 0.55, &cand, &champ, 60, Direction::Min, 0.0, 0.8).unwrap();
+        assert!(!a.accept && a.gain < 0.0 && (a.p_better - 0.1).abs() < 1e-12);
+        assert_eq!(paired_resamples(0.5, 0.5, &champ, &champ, 60, Direction::Max, 0.0, 0.8).unwrap().p_better, 0.5);
+        assert!(paired_resamples(0.5, 0.5, &champ, &champ[..10], 60, Direction::Max, 0.0, 0.8).is_err());
     }
 
     #[test]

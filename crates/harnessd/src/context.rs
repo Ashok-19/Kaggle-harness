@@ -25,14 +25,10 @@ pub fn load_state(ws: &Ws) -> Result<State> {
     }
 }
 
-/// Save state.json under its file lock (G06). The pause fields are never taken from `st`: they
-/// keep their on-disk value, so a writer that loaded the state before a `comp.pause` can't undo
-/// it. Only `set_pause` changes them.
-pub fn save_state(ws: &Ws, st: &State) -> Result<()> {
-    let _l = store::lock_exclusive(&ws.state_json())?;
-    save_state_locked(ws, st)
-}
-
+/// Write state.json; the caller holds its file lock (G06). The pause fields are never taken
+/// from `st`: they keep their on-disk value, so only `set_pause` changes them. There is no
+/// public whole-state save: a writer that loaded the state, did slow work and saved its copy
+/// undid every field others changed meanwhile (a champion promotion, a counter).
 fn save_state_locked(ws: &Ws, st: &State) -> Result<()> {
     let mut st = st.clone();
     if let Ok(disk) = store::load_json::<State>(&ws.state_json()) {
@@ -43,8 +39,9 @@ fn save_state_locked(ws: &Ws, st: &State) -> Result<()> {
     store::save_json(&ws.state_json(), &st)
 }
 
-/// Read-modify-write of state.json under its file lock (the pause fields are kept, as in
-/// `save_state`).
+/// Read-modify-write of state.json under its file lock: the only way to change the state (the
+/// pause fields are kept; see `set_pause`). `f` runs under the lock: keep it to field changes,
+/// with no IO, and never hold a loaded `State` across an `.await` to save it later.
 pub fn update_state<T>(ws: &Ws, f: impl FnOnce(&mut State) -> T) -> Result<T> {
     let _l = store::lock_exclusive(&ws.state_json())?;
     let mut st = load_state(ws)?;
@@ -1301,5 +1298,56 @@ mod tests {
             }
             std::fs::remove_file(ws.state_json()).unwrap();
         }
+    }
+
+    /// B4: champion promotions and other field updates race on state.json; with every writer
+    /// going through `update_state`, none undoes another (no stale whole-state save).
+    #[test]
+    fn update_state_keeps_promotions_and_concurrent_field_updates() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "b4".into(), root: d.path().join("b4") };
+        std::fs::create_dir_all(&ws.root).unwrap();
+        update_state(&ws, |s| s.phase = "explore".into()).unwrap();
+        const N: u32 = 40;
+        let promoter = {
+            let ws = ws.clone();
+            std::thread::spawn(move || {
+                for i in 1..=N {
+                    update_state(&ws, |s| {
+                        s.prev_champion = s.champion.take();
+                        s.champion = Some(crate::model::Champion { exp: format!("e{i:04}"), holdout: 0.5 + f64::from(i) / 1000.0, lb: None });
+                        s.champion_changed = true;
+                        s.stall = 0;
+                    })
+                    .unwrap();
+                }
+            })
+        };
+        let others: Vec<_> = (0..4)
+            .map(|_| {
+                let ws = ws.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..N {
+                        update_state(&ws, |s| {
+                            s.exps_since_strategist += 1;
+                            s.frontier.updated = Some(chrono::Utc::now());
+                        })
+                        .unwrap();
+                        // A reader in between never sees a torn file.
+                        load_state(&ws).unwrap();
+                    }
+                })
+            })
+            .collect();
+        promoter.join().unwrap();
+        for h in others {
+            h.join().unwrap();
+        }
+        let st = load_state(&ws).unwrap();
+        assert_eq!(st.champion.as_ref().map(|c| c.exp.as_str()), Some("e0040"), "the last promotion survives");
+        assert_eq!(st.prev_champion.as_ref().map(|c| c.exp.as_str()), Some("e0039"));
+        assert_eq!(st.exps_since_strategist, 4 * N, "no counter update lost to a promotion");
+        assert!(st.frontier.updated.is_some());
+        assert_eq!(st.phase, "explore");
     }
 }
