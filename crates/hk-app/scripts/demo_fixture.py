@@ -49,7 +49,10 @@ def main(out):
     gates = [
         {"id": "g101", "kind": "final_pick", "status": "open", "ts": ts(hours=-20), "summary": "Final picks e0004 + e0006 (by holdout; applies 12-01 18:00 UTC if you don't decide)",
          "data": {"picks": ["e0004", "e0006"], "info": [{"exp": "e0004", "holdout": 0.8435754, "lb_sanity": 0.80143}, {"exp": "e0006", "holdout": 0.8379888, "lb_sanity": None}],
-                  "due": ts(days=2, hours=20), "rule": "best holdout + least-correlated strong candidate; public LB is only a sanity check"}},
+                  "due": ts(days=2, hours=20), "rule": "best holdout + least-correlated strong candidate; public LB is only a sanity check",
+                  "refits": {"e0004": {"status": "done", "asis_vault": 0.8212, "refit_vault": 0.8268, "recommend": "refit", "why": "refit wins on the vault in 71% of resamples", "p_refit_loses": 0.29},
+                             "e0006": {"status": "running", "why": "refit kernel on Kaggle"}},
+                  "choices": {"e0004": "refit"}}},
         {"id": "g102", "kind": "plan_diff", "status": "open", "ts": ts(hours=-3), "summary": "Plan change: stack WCG with a residual-male GBM",
          "data": {"due": ts(hours=3, minutes=12), "diff": {"proposed": {"bet": "Keep WCG as the base and fit a small GBM only on adult males and solo females, where the rules say nothing; blend by holdout-fitted weights.", "champion_family": "rules + gbdt residual", "kill_criterion": "Drop the residual model if accuracy on the holdout is < 0.845 by 2026-12-05", "review_at": "2026-12-05"},
                   "rationale": "WCG fixed women and boys; 81% of the remaining holdout errors are adult males, where a GBM on fare, deck and title still separates survivors.", "expected_gain": "+0.004 to +0.011 holdout (1–2 rows)", "evidence": ["e0004 holdout 0.8436 (champion)", "e0006 residual analysis: 29 of 36 errors are adult males", "kaggle notebook mviola/titanic-wcg-knns-ensemble-0-82775-top-1"]}}},

@@ -169,7 +169,9 @@ fn refit_block(app: &App, v: &GateVm, p: &gm::Pick, prec: &str) -> El<'static> {
                     Some(_) => "recommends the original",
                     None => "no recommendation",
                 };
-                c = c.push(row![small(tk, "Vault".to_string()).width(96), num(tk, format!("as-is {} · refit {}", sc(r.asis_vault), sc(r.refit_vault))).size(tk.small), small(tk, format!("· {rec}")).color(tk.text2)].spacing(6).align_y(Alignment::Center));
+                c = c.push(row![small(tk, "Vault".to_string()).width(96), num(tk, format!("as-is {} · refit {}", sc(r.asis_vault), sc(r.refit_vault))).size(tk.small)].spacing(6).align_y(Alignment::Center));
+                // The recommendation on its own line: beside the scores it wrapped into a sliver.
+                c = c.push(row![gap(102.0), small(tk, fmt::cap(rec)).color(tk.text2)]);
                 let mut why = r.why.clone();
                 if let Some(pl) = r.p_refit_loses {
                     why = format!("{why}{}P(refit loses) {pl:.2}", if why.is_empty() { "" } else { " · " });

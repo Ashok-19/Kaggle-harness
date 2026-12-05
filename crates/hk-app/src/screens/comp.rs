@@ -609,7 +609,7 @@ fn header<'a>(app: &'a App, cs: &'a hk_proto::CompSummary) -> El<'a> {
     // A narrow column (a side pane, a high zoom): the line gets its own row under the tools
     // instead of being clipped away.
     let narrow = crate::ui::shell::main_width(app) < 1000.0;
-    let (mut r, below) = if narrow { (row![spacer()].spacing(2).align_y(Alignment::Center), Some(line)) } else { (row![container(line).width(Length::Fill).clip(true)].spacing(2).align_y(Alignment::Center), None) };
+    let (mut r, below) = if narrow { (row![spacer()].spacing(2).align_y(Alignment::Center), Some(line)) } else { (row![container(line).width(Length::Fill).clip(true), Space::new().width(12)].spacing(2).align_y(Alignment::Center), None) };
     // The run picker (live or a past run, read-only), find, the view menu, copy, F8.
     let opts = run_picker_options(app, &cs.slug);
     let cur = cm::run_label(&opts, &app.sx.comp.pick);

@@ -37,7 +37,7 @@ pub fn service_empty(app: &App) -> El<'_> {
         ServiceState::Stopped => ("The service is stopped", "Start the service", Some(Msg::Service(crate::service::Action::Start))),
         ServiceState::Failed => ("The service failed", "Show logs", Some(Msg::ShowLogs)),
         ServiceState::VersionMismatch => ("The service runs another version", "Upgrade", Some(Msg::Service(crate::service::Action::Upgrade))),
-        ServiceState::Unreachable => ("Nothing answers on the socket", "Try again", Some(Msg::Reconnect)),
+        ServiceState::Unreachable => ("The service is not reachable", "Try again", Some(Msg::Reconnect)),
         _ => ("Connecting to the service…", "Try again", Some(Msg::Reconnect)),
     };
     empty(tk, title, if s.detail.is_empty() { "The app is a client of `hk serve`.".into() } else { s.detail.clone() }, action, msg)

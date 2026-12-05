@@ -660,9 +660,34 @@ pub fn legend(tk: &Tokens, lb: bool) -> Legend {
     Legend { tk: *tk, lb }
 }
 
+impl Legend {
+    /// One item's width: the mark, a gap and its label at the small size (it grows with the
+    /// UI font size, so the items never run into each other at 150 %).
+    fn advance(tk: &Tokens, s: &str) -> f32 {
+        22.0 + s.chars().count() as f32 * tk.small * 0.62
+    }
+
+    fn labels(&self) -> Vec<&'static str> {
+        let mut v = vec!["best CV", "promoted", "scored", "failed"];
+        if self.lb {
+            v.push("LB probe");
+        }
+        v.push("paused");
+        v
+    }
+
+    fn width(&self) -> f32 {
+        8.0 + self.labels().iter().map(|s| Legend::advance(&self.tk, s)).sum::<f32>()
+    }
+
+    fn height(&self) -> f32 {
+        (self.tk.small + 6.0).max(18.0)
+    }
+}
+
 impl Widget<Msg, iced::Theme, iced::Renderer> for Legend {
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fixed(470.0), Length::Fixed(18.0))
+        Size::new(Length::Fixed(self.width()), Length::Fixed(self.height()))
     }
 
     fn layout(
@@ -671,7 +696,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Legend {
         _r: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        layout::Node::new(limits.resolve(Length::Fixed(470.0), Length::Fixed(18.0), Size::ZERO))
+        layout::Node::new(limits.resolve(Length::Fixed(self.width()), Length::Fixed(self.height()), Size::ZERO))
     }
 
     fn draw(
@@ -703,7 +728,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Legend {
                     alignment::Vertical::Center,
                     b,
                 );
-                x += 22.0 + s.chars().count() as f32 * (tk.small - 1.0) * 0.6;
+                x += Legend::advance(tk, s);
             };
         let bc = rgb(pal.best);
         item(

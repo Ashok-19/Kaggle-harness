@@ -458,6 +458,9 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for LedgerTable<'_> {
             .map(|(i, k)| {
                 let w = match st.resize {
                     Some((ci, _, _, w)) if ci == i => w,
+                    // The built-in widths fit the default small size (13 px); they grow with a
+                    // larger UI font so ids and dates are not cut. A width the user dragged stays.
+                    _ if self.view.default_width(k) => self.view.width(k) * (tk.small / 13.0).max(1.0),
                     _ => self.view.width(k),
                 };
                 if kinds[i] != Kind::Num {

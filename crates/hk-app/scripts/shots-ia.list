@@ -1,0 +1,27 @@
+# The UI layout (docs/ui-ia-plan.md) in dark and light: crates/hk-app/scripts/shots-noinput.sh docs/app-screenshots/ia <this list>.
+# The drawer, the Live rail and the final-pick refit card (tall screen: SCREEN=1920x3000) are in shots-ia-2.list.
+ia-overview-dark|res|dark||--open overview
+ia-overview-decisions-dark|demo|dark||--open overview
+ia-overview-service-down-dark|down|dark||--open overview
+ia-needs-you-dark|demo|dark||--open needs
+ia-comp-progress-dark|res|dark||--open comp:titanic/progress
+ia-comp-ideas-dark|demo|dark||--open comp:titanic/ideas
+ia-comp-ideas-research-dark|res|dark||--open comp:titanic/ideas --tab research
+ia-comp-live-dark|res|dark||--open comp:titanic/live
+ia-comp-more-dark|res|dark||--open comp:titanic/more
+ia-settings-compute-dark|res|dark||--open settings --tab compute
+ia-overview-light|res|light||--open overview
+ia-overview-decisions-light|demo|light||--open overview
+ia-overview-service-down-light|down|light||--open overview
+ia-needs-you-light|demo|light||--open needs
+ia-comp-progress-light|res|light||--open comp:titanic/progress
+ia-comp-ideas-light|demo|light||--open comp:titanic/ideas
+ia-comp-ideas-research-light|res|light||--open comp:titanic/ideas --tab research
+ia-comp-live-light|res|light||--open comp:titanic/live
+ia-comp-more-light|res|light||--open comp:titanic/more
+ia-settings-compute-light|res|light||--open settings --tab compute
+ia-1100px-progress-dark|res|dark|{"window":{"width":1100,"height":800,"maximized":false}}|--open comp:titanic/progress
+ia-1100px-live-dark|res|dark|{"window":{"width":1100,"height":800,"maximized":false}}|--open comp:titanic/live
+ia-150pct-overview-dark|res|dark,ui_size=24||--open overview
+ia-150pct-progress-dark|res|dark,ui_size=24||--open comp:titanic/progress
+ia-150pct-needs-dark|demo|dark,ui_size=24||--open needs --show cursor:0

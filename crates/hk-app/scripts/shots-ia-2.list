@@ -1,0 +1,9 @@
+ia-needs-drawer-dark|demo|dark||--open needs --show exp:e0004
+ia-progress-drawer-dark|res|dark||--open comp:titanic/progress --show exp:e0004
+ia-live-rail-dark|res|dark|{"comps":{"titanic":{"tab":"live","rail":true}}}|--open comp:titanic/live
+ia-live-rail-light|res|light|{"comps":{"titanic":{"tab":"live","rail":true}}}|--open comp:titanic/live
+ia-comp-live-dark|res|dark||--open comp:titanic/live
+ia-150pct-progress-dark|res|dark,ui_size=24||--open comp:titanic/progress
+ia-overview-service-down-dark|down|dark||--open overview
+ia-final-pick-refit-tall-dark|demo|dark|{"window":{"width":1680,"height":2900,"maximized":false}}|--open needs
+ia-final-pick-refit-tall-light|demo|light|{"window":{"width":1680,"height":2900,"maximized":false}}|--open needs

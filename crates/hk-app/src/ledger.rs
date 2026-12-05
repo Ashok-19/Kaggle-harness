@@ -184,6 +184,11 @@ impl View {
             .unwrap_or_else(|| col(key).map(|c| c.width).unwrap_or(80.0))
     }
 
+    /// True when the user never resized this column (its width is the built-in default).
+    pub fn default_width(&self, key: &str) -> bool {
+        !self.widths.contains_key(key)
+    }
+
     pub fn shown(&self, key: &str) -> bool {
         self.columns.iter().any(|c| c == key)
     }
