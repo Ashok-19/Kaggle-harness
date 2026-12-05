@@ -206,7 +206,10 @@ pub fn ranked_section(mut fs: Vec<Fact>, max: usize) -> String {
         if total > max { format!(", {max} of {total}") } else { String::new() }
     );
     for f in &fs {
-        let ev: Vec<String> = f.evidence.iter().map(|e| format!("{}:{}", e.exp, e.key)).collect();
+        let mut ev: Vec<String> = f.evidence.iter().map(|e| format!("{}:{}", e.exp, e.key)).collect();
+        if let Some(b) = &f.binding {
+            ev.push(format!("{} {} {:+}", b.exp, b.metric, b.delta));
+        }
         out.push_str(&format!(
             "- {} [{}] {} = {} ({})\n",
             f.id,

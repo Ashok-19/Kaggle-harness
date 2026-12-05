@@ -1185,6 +1185,7 @@ mod tests {
             supersedes: None,
             source: "harness".into(),
             verified: String::new(),
+            binding: None,
         };
         let fs = vec![mk(1, FactKind::Method), mk(2, FactKind::Method), mk(3, FactKind::Data), mk(4, FactKind::Transfer), mk(5, FactKind::Method), mk(6, FactKind::Cv)];
         let s = crate::facts::ranked_section(fs, 4);
