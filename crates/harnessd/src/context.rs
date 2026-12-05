@@ -306,6 +306,9 @@ pub fn data_card(ws: &Ws, comp: &Comp) -> String {
                 }
                 out.push('\n');
             }
+            if let Some(more) = p.get("columns_more").filter(|m| m.get("n").and_then(|n| n.as_u64()).unwrap_or(0) > 0) {
+                out.push_str(&columns_more_line(more));
+            }
             if let Some(m) = p.get("test_cols_missing_vs_train").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
                 out.push_str(&format!("- Train-only columns (absent from test): {}\n", m.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")));
             }
@@ -326,6 +329,25 @@ pub fn data_card(ws: &Ws, comp: &Comp) -> String {
     out.trim_end().to_string()
 }
 
+/// The data card's line for the columns past the first 80 (`split_job.py` summarises them:
+/// dtype counts, the 20 highest-nunique names, a name-prefix histogram). Pure.
+pub fn columns_more_line(m: &serde_json::Value) -> String {
+    let n = m.get("n").and_then(|v| v.as_u64()).unwrap_or(0);
+    let pairs = |k: &str, max: usize| -> String {
+        let Some(o) = m.get(k).and_then(|v| v.as_object()) else { return String::new() };
+        let mut v: Vec<(&String, u64)> = o.iter().map(|(a, b)| (a, b.as_u64().unwrap_or(0))).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        v.iter().take(max).map(|(a, b)| format!("{a} {b}")).collect::<Vec<_>>().join(", ")
+    };
+    let top: Vec<String> = m.get("top_nunique").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    format!(
+        "- Columns past the first 80 ({n} more, summarised): dtypes {}; highest nunique: {}; name prefixes: {}\n",
+        pairs("dtype_counts", 8),
+        if top.is_empty() { "?".to_string() } else { top.join(", ") },
+        pairs("prefixes", 12)
+    )
+}
+
 /// Cap on the data dictionary in the data card (characters, about 800 tokens).
 pub const DICTIONARY_CAP: usize = 3200;
 
@@ -337,6 +359,14 @@ pub fn schema_lines(ws: &Ws, comp: &Comp) -> String {
         let parts: Vec<String> = comp.exclude_features.iter().map(|e| format!("`{}` ({})", e.column, e.reason)).collect();
         out.push_str(&format!("- Excluded columns (removed before your code runs, everywhere): {}\n", parts.join("; ")));
     }
+    out.push_str(&dictionary_lines(ws));
+    out
+}
+
+/// The column meanings quoted from the competition pages (kickoff facts), capped. Kept for the
+/// strategist and the restart brief (wave2-C; the owner's decision on T1).
+pub fn dictionary_lines(ws: &Ws) -> String {
+    let mut out = String::new();
     let dict: Vec<serde_json::Value> = crate::onboard::load_facts(ws).ok().flatten().and_then(|f| f.get("data_dictionary").and_then(|x| x.value.as_array().cloned())).unwrap_or_default();
     if !dict.is_empty() {
         let mut s = String::from("- Column meanings (quoted from the competition pages):");
@@ -776,7 +806,7 @@ pub fn strategist_brief_mode(ws: &Ws, comp: &Comp, reason: &str, mode: &str) -> 
          work you have not read (record what you take from each read with read_note). Then add the ideas the evidence\n\
          supports with `idea_propose` (aim for 3-6 strong ones, each with mechanism, pre-registered test, family and refs),\n\
          and propose a plan diff only if the evidence says the plan is wrong or missing. Then stop with a short summary.\n\n\
-         {rollup}\n\n{ledger}\n\n{cards}\n\n{queued}\n\n{tombs}\n\n{prereg}{facts}\n\n{reads}\n\n{research}\n\n\
+         {rollup}\n\n{ledger}\n\n{cards}\n\n{queued}\n\n{tombs}\n\n{untapped}{drift}{prereg}{facts}\n\n{reads}\n\n{research}\n\n\
          Your task now: decide what is worth testing next, and why.",
         plan = plan_text(ws)?,
         goal = goal_block(ws, comp)?,
@@ -785,10 +815,53 @@ pub fn strategist_brief_mode(ws: &Ws, comp: &Comp, reason: &str, mode: &str) -> 
         cards = if cards_txt.is_empty() { "CARDS: none yet.".to_string() } else { cards_txt.join("\n\n") },
         queued = queued_ideas(ws, 15)?,
         tombs = tombstones_text(ws, 10)?,
+        untapped = blank_or(crate::signal::untapped(ws, comp)),
+        drift = blank_or(crate::drift::brief_block(ws)),
         prereg = if prereg.is_empty() { String::new() } else { format!("{prereg}\n\n") },
         facts = crate::facts::brief_section(ws, &[], 15),
         reads = format!("{}{}{}", crate::reads::brief_section(ws, 12), crate::discussions::brief_section(ws, 12), crate::prior_work::brief_section(ws, "strategist", 12)),
         research = research_section(ws, &st),
+    ))
+}
+
+/// A brief section followed by a blank line, or nothing.
+fn blank_or(s: String) -> String {
+    if s.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{}\n\n", s.trim_end())
+    }
+}
+
+/// The first message of a no-parent restart (wave2-C N1): no plan, parent slice, code map or
+/// component library; the data dictionary, the untapped signal and the tombstones instead.
+pub fn restart_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str) -> Result<String> {
+    use crate::facts::FactKind;
+    Ok(format!(
+        "{goal}\n\n\
+         RESTART BRIEF ({exp})\n\
+         Idea to test: {idea}\n\n\
+         This is a restart. Design a complete pipeline (representation, model, objective, validation-aware choices,\n\
+         post-processing) from the data, the metric and the falsified claims below. There is no parent: do not read,\n\
+         copy or import earlier experiments' code (`e*/` folders, `hklib`); the lint refuses hklib imports here.\n\n\
+         Deliverable: write `{exp}/solution.py` (relative to your cwd) defining\n\
+         `fit(train, unlabeled)` → model and `predict(model, features)` → predictions, using `import hk` for\n\
+         columns, folds, metric and seeding (see the kit API in your instructions).\n\
+         Check it locally with `python3 _sample/run_local.py {exp}/solution.py` (small labelled sample, no holdout).\n\
+         When it runs cleanly, call the `experiment_submit` tool with notes: what you built, internal CV if\n\
+         you measured it, and any observations or surprises. If experiment_submit returns lint problems, fix them\n\
+         and call it again. Stop right after an accepted submit.\n\n\
+         {limits}\n\n{dict}{untapped}{tombs}\n\n{facts}\n\n\
+         Your task now: implement and submit `{exp}` from scratch.",
+        goal = goal_block(ws, comp)?,
+        limits = {
+            let (n, l) = crate::limits::active_now(&crate::limits::load()?);
+            crate::limits::brief_line(&n, &l)
+        },
+        dict = blank_or(dictionary_lines(ws)),
+        untapped = blank_or(crate::signal::untapped(ws, comp)),
+        tombs = tombstones_text(ws, 20)?,
+        facts = crate::facts::brief_section(ws, &[FactKind::Data, FactKind::Cv, FactKind::Metric, FactKind::Env], 10),
     ))
 }
 
@@ -1086,6 +1159,31 @@ mod tests {
         assert!(a.contains("PRE-REGISTERED TEST (closed by the harness)") && a.contains("i0006 Confirmed"), "{a}");
         let fe = fresh_eyes_brief(&ws, &comp, "t").unwrap();
         assert!(!fe.contains("solution.py") && !fe.contains("i0004") && fe.contains("2 complete-pipeline bets"));
+    }
+
+    #[test]
+    fn restart_brief_has_no_parent_code() {
+        let (_d, ws) = crate::facts::tests::tmp_ws();
+        let c = comp();
+        // A champion with code and a frozen hklib module, a tombstone, a dictionary, a profile.
+        std::fs::create_dir_all(ws.exp_dir("e0004")).unwrap();
+        std::fs::write(ws.exp_dir("e0004").join("solution.py"), "import pandas as pd\ndef fit(train, unlabeled):\n    train['Title'] = 1\n    return None\ndef predict(m, X):\n    return 0\n").unwrap();
+        store::save_json(&ws.state_json(), &crate::model::State { champion: Some(crate::model::Champion { exp: "e0004".into(), holdout: 0.84, lb: None }), ..Default::default() }).unwrap();
+        crate::ideas::add_tombstone(&ws, "cabin deck one-hot adds nothing", "no holdout gain at 3 seeds", vec!["e0003".into()], "auditor").unwrap();
+        let mut f = crate::onboard::Facts { competition: "titanic".into(), ..Default::default() };
+        f.set("data_dictionary", crate::onboard::Field::new(serde_json::json!([{"name": "Pclass", "meaning": "ticket class", "page": "data"}]), crate::onboard::Tag::Fact, "pages"));
+        crate::onboard::save_facts(&ws, &f).unwrap();
+        store::save_json(&ws.split_dir().join("profile.json"), &serde_json::json!({"columns": [{"name": "Pclass"}, {"name": "Fare"}], "files": [{"name": "extra.csv", "bytes": 10}]})).unwrap();
+        let b = restart_brief(&ws, &c, "e0009", "Restart from scratch").unwrap();
+        for want in ["RESTART BRIEF (e0009)", "GOAL BLOCK", "TOMBSTONES", "cabin deck one-hot", "`Pclass`: ticket class", "UNTAPPED SIGNAL", "extra.csv", "the lint refuses hklib imports"] {
+            assert!(b.contains(want), "missing {want}:\n{b}");
+        }
+        for bad in ["PARENT", "Code map", "Result card of", "COMPONENT LIBRARY", "e0004/solution.py"] {
+            assert!(!b.contains(bad), "restart brief carries {bad}:\n{b}");
+        }
+        // The strategist brief carries the untapped-signal block too.
+        let s = strategist_brief_mode(&ws, &c, "test", "normal").unwrap();
+        assert!(s.contains("UNTAPPED SIGNAL") && s.contains("Columns no champion-lineage code names"), "{s}");
     }
 
     #[test]

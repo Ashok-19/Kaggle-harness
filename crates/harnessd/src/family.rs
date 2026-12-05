@@ -31,6 +31,10 @@ use std::path::{Path, PathBuf};
 pub const REP_JACCARD: f64 = 0.5;
 pub const MISLABEL_CORR: f64 = 0.97;
 pub const MISLABEL_LIMIT: u32 = 2;
+/// N1: an off-family run counts toward the exploration quota only when its holdout residuals
+/// correlate below this with the champion's (a relabelled pipeline that errs the same way is
+/// not diversity; `MISLABEL_CORR` already treats >= 0.97 on raw predictions as one family).
+pub const QUOTA_RESID_CORR: f64 = 0.95;
 
 pub const BUCKETS: &[&str] = &["gbdt", "nn-sequence", "nn-tabular", "linear", "knn", "other", "rule"];
 
@@ -139,7 +143,49 @@ for n in ast.walk(tree):
             if kk in LOSS_KW:
                 c = const_str(v)
                 if c: trans.add("%s=%s" % (kk, c))
-print(json.dumps({"counts": counts, "models": sorted(set(models))[:20], "columns": sorted(cols)[:200], "transforms": sorted(trans)[:20]}))
+# Estimator keyword literals (drift check: did a run change the model, or only refactor?).
+def lit(x):
+    if isinstance(x, ast.Constant) and isinstance(x.value, (int, float, str, bool)) or (isinstance(x, ast.Constant) and x.value is None):
+        return repr(x.value)
+    if isinstance(x, ast.UnaryOp) and isinstance(x.op, ast.USub) and isinstance(x.operand, ast.Constant):
+        return "-" + repr(x.operand.value)
+    return None
+dicts = {}
+for n in ast.walk(tree):
+    if isinstance(n, ast.Assign) and isinstance(n.value, ast.Dict):
+        for t in n.targets:
+            if isinstance(t, ast.Name):
+                dicts[t.id] = n.value
+def dict_kw(est, d, out):
+    for k, v in zip(d.keys, d.values):
+        kk = const_str(k) if k is not None else None
+        lv = lit(v)
+        if kk and lv is not None: out.add("%s.%s=%s" % (est, kk, lv))
+kwargs = set()
+for n in ast.walk(tree):
+    if not isinstance(n, ast.Call): continue
+    d = dotted(n.func)
+    if not d: continue
+    last = d[-1]
+    root = imp.get(d[0], d[0]).split(".")[0]
+    est_call = (last.endswith("Classifier") or last.endswith("Regressor") or last.startswith("CatBoost") or last.startswith("MLP")
+                or (last == "train" and root in ("lightgbm", "xgboost")) or any(last.startswith(x) for x in TREE_SK + LIN_SK + KNN_SK + OTHER_SK))
+    if not est_call: continue
+    est = last if last != "train" else root + ".train"
+    for kw in n.keywords:
+        if kw.arg is None:
+            if isinstance(kw.value, ast.Dict): dict_kw(est, kw.value, kwargs)
+            elif isinstance(kw.value, ast.Name) and kw.value.id in dicts: dict_kw(est, dicts[kw.value.id], kwargs)
+            continue
+        lv = lit(kw.value)
+        if lv is not None: kwargs.add("%s.%s=%s" % (est, kw.arg, lv))
+        elif kw.arg == "params" and isinstance(kw.value, ast.Dict): dict_kw(est, kw.value, kwargs)
+        elif kw.arg == "params" and isinstance(kw.value, ast.Name) and kw.value.id in dicts: dict_kw(est, dicts[kw.value.id], kwargs)
+    if last == "train" and n.args:
+        a0 = n.args[0]
+        if isinstance(a0, ast.Dict): dict_kw(est, a0, kwargs)
+        elif isinstance(a0, ast.Name) and a0.id in dicts: dict_kw(est, dicts[a0.id], kwargs)
+print(json.dumps({"counts": counts, "models": sorted(set(models))[:20], "columns": sorted(cols)[:200], "transforms": sorted(trans)[:20], "model_kwargs": sorted(kwargs)[:80]}))
 "#;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -169,6 +215,8 @@ struct Raw {
     #[serde(default)]
     transforms: Vec<String>,
     #[serde(default)]
+    model_kwargs: Vec<String>,
+    #[serde(default)]
     error: Option<String>,
 }
 
@@ -197,7 +245,13 @@ pub fn rep_hash(columns: &[String], transforms: &[String]) -> String {
 }
 
 /// Compute the family of a solution file.
+#[allow(dead_code)]
 pub fn compute(solution: &Path) -> Result<FamilyInfo> {
+    compute_full(solution).map(|x| x.0)
+}
+
+/// The family of a solution file and its estimator keyword literals (`Est.kw=value`, sorted).
+pub fn compute_full(solution: &Path) -> Result<(FamilyInfo, Vec<String>)> {
     let t0 = std::time::Instant::now();
     let out = crate::limits::job_command(crate::limits::JobClass::Ast, "python3", &["-I".into(), "-c".into(), FAMILY_PY.into(), solution.to_string_lossy().into()])?.output().context("run python3 for family analysis")?;
     crate::limits::check_job(crate::limits::JobClass::Ast, "family analysis", &out.status, t0.elapsed())?;
@@ -209,7 +263,7 @@ pub fn compute(solution: &Path) -> Result<FamilyInfo> {
         bail!("family analysis: {e}");
     }
     let bucket = primary_bucket(&r.counts);
-    Ok(FamilyInfo { rep_hash: rep_hash(&r.columns, &r.transforms), bucket, columns: r.columns, transforms: r.transforms, models: r.models })
+    Ok((FamilyInfo { rep_hash: rep_hash(&r.columns, &r.transforms), bucket, columns: r.columns, transforms: r.transforms, models: r.models }, r.model_kwargs))
 }
 
 /// Family equality for quotas, the trap and acceptance tightening. Pure.
@@ -241,6 +295,15 @@ pub fn info_of(a: &ExpAnalysis) -> Option<FamilyInfo> {
         transforms: a.transforms.clone(),
         models: vec![],
     })
+}
+
+/// Does a full run count toward the exploration quota? Its computed family must differ from
+/// the champion its residuals were compared with (`recorded`, from `resid_vs`; `current` when
+/// none was recorded or it has no analysis), and its residual correlation with that champion must
+/// be below `QUOTA_RESID_CORR` (runs analysed before residuals were recorded: family only). Pure.
+pub fn quota_diverse(a: &ExpAnalysis, recorded: Option<&FamilyInfo>, current: &FamilyInfo) -> bool {
+    let Some(f) = info_of(a).filter(|_| a.full_run) else { return false };
+    !same_family(&f, recorded.unwrap_or(current)) && a.resid_corr.map(|c| c < QUOTA_RESID_CORR).unwrap_or(true)
 }
 
 /// Bucket named by a free-text label or idea text (keyword match). Pure.
@@ -392,6 +455,28 @@ mod tests {
         assert_eq!(primary_bucket(&c), "gbdt");
         c.insert("linear".to_string(), 3);
         assert_eq!(primary_bucket(&c), "gbdt", "ties go to the earlier bucket");
+    }
+
+    #[test]
+    fn model_kwargs_are_extracted() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("solution.py");
+        std::fs::write(&p, "import lightgbm as lgb\nfrom sklearn.linear_model import LogisticRegression\nP = {'num_leaves': 63, 'objective': 'binary'}\ndef fit(train, u):\n    m = lgb.LGBMClassifier(n_estimators=500, reg_alpha=-1.0, **{'max_depth': 6})\n    b = lgb.train(P, None, num_boost_round=100)\n    c = LogisticRegression(C=0.3, penalty=None)\n    return m\ndef predict(m, X):\n    return m.predict(X)\n").unwrap();
+        let (f, kw) = compute_full(&p).unwrap();
+        assert_eq!(f.bucket, "gbdt");
+        for want in ["LGBMClassifier.n_estimators=500", "LGBMClassifier.reg_alpha=-1.0", "LGBMClassifier.max_depth=6", "lightgbm.train.num_leaves=63", "lightgbm.train.num_boost_round=100", "LogisticRegression.C=0.3", "LogisticRegression.penalty=None"] {
+            assert!(kw.iter().any(|k| k == want), "missing {want}: {kw:?}");
+        }
+    }
+
+    #[test]
+    fn quota_diverse_needs_low_residual_correlation() {
+        let champ = FamilyInfo { bucket: "gbdt".into(), columns: vec!["a".into()], ..Default::default() };
+        let a = |r: Option<f64>| ExpAnalysis { bucket: Some("linear".into()), full_run: true, resid_corr: r, ..Default::default() };
+        assert!(quota_diverse(&a(Some(0.5)), None, &champ));
+        assert!(!quota_diverse(&a(Some(0.95)), None, &champ));
+        assert!(quota_diverse(&a(None), None, &champ), "analysed before residuals: family only");
+        assert!(!quota_diverse(&ExpAnalysis { full_run: false, ..a(Some(0.1)) }, None, &champ));
     }
 
     #[test]

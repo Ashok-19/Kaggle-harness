@@ -37,6 +37,8 @@ mod vault;
 mod reseed;
 mod lbtrust;
 mod famkey;
+mod drift;
+mod signal;
 mod polish;
 mod adapter;
 mod discussions;

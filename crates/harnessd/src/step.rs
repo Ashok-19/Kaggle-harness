@@ -996,7 +996,9 @@ impl WorkerCtx {
         if let Some(p) = meta.parent.clone() {
             context::prepare_parent_copy(ws, &meta.exp, &p)?;
         }
-        let mut prompt = context::experimenter_brief(ws, comp, &meta.exp, &meta.idea, meta.parent.as_deref())?;
+        let restart = meta.idea_id.as_deref().and_then(|id| crate::ideas::get(ws, id).ok().flatten()).map(|i| crate::lanes::is_restart(&i.draft)).unwrap_or(false);
+        // A no-parent restart (wave2-C N1): no parent slice, code map or component library.
+        let mut prompt = if restart { context::restart_brief(ws, comp, &meta.exp, &meta.idea)? } else { context::experimenter_brief(ws, comp, &meta.exp, &meta.idea, meta.parent.as_deref())? };
         if let Some(i) = meta.idea_id.as_deref().and_then(|id| crate::ideas::get(ws, id).ok().flatten()) {
             if let Some(line) = crate::lanes::gpu_brief_line(comp, &crate::gpu::need_of(&i.draft)) {
                 prompt.push_str(&format!("\n\n{line}"));
@@ -1219,6 +1221,8 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, wc: &mut WorkerCt
         let mut problems = if lr.ok { vec![] } else { lr.problems.clone() };
         // Imported component-library modules must be unchanged (sha-pinned).
         problems.extend(crate::hklib::verify_used(ws, &sol_path));
+        // A no-parent restart ships no champion components (wave2-C N1).
+        problems.extend(restart_lib_problem(ws, meta, &sol_path));
         meta.provenance_note = None;
         if problems.is_empty() {
             // Every shipped file against the public corpus (docs/m1-s3.md "Code provenance").
@@ -1254,6 +1258,17 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, wc: &mut WorkerCt
         save_meta(ws, meta)?;
         return Ok(WorkerEnd::Submitted(solution));
     }
+}
+
+/// A restart experiment (its idea carries the `restart` ref) may not import `hklib` modules:
+/// they are frozen components of earlier, champion-lineage runs. None otherwise.
+fn restart_lib_problem(ws: &Ws, meta: &ExpMeta, sol: &Path) -> Option<String> {
+    let idea = meta.idea_id.as_deref().and_then(|id| crate::ideas::get(ws, id).ok().flatten())?;
+    if !crate::lanes::is_restart(&idea.draft) {
+        return None;
+    }
+    let used = crate::hklib::used_by(&std::fs::read_to_string(sol).ok()?);
+    (!used.is_empty()).then(|| format!("a restart is built from scratch: remove the hklib imports ({}); write the pipeline yourself", used.join(", ")))
 }
 
 /// What the apply queue knows when it applies a scored run (docs/mechanics.md §4).
@@ -1478,7 +1493,9 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
         "family_detail": {"bucket": pa.analysis.bucket, "columns": pa.analysis.columns, "transforms": pa.analysis.transforms,
                           "claimed": pa.analysis.claimed_family, "claimed_different": pa.analysis.claimed_different,
                           "relabelled": pa.analysis.relabelled, "in_champion_family": pa.analysis.in_champion_family,
-                          "champion_corr": pa.analysis.champ_corr},
+                          "champion_corr": pa.analysis.champ_corr,
+                          "resid_corr": pa.analysis.resid_corr, "disagree": pa.analysis.disagree, "novelty": pa.analysis.novelty,
+                          "novelty_vs": pa.analysis.resid_vs},
         "public_twin": pa.analysis.twin.as_ref().map(|t| json!({"class": t.class, "similarity": t.sim, "ref": t.kref, "measure": t.measure,
             "rule": match t.class.as_str() {
                 "twin" => "public twin: banked but never promoted, never a parent, never LB-probed or blended",
@@ -1572,8 +1589,11 @@ fn public_analysis(ws: &Ws, comp: &Comp, meta: &ExpMeta, st: &State, out_dir: &P
     let mut a = ExpAnalysis { exp: exp.into(), ts: now(), full_run: scored, ..Default::default() };
     let sol = ws.exp_dir(exp).join("solution.py");
     let fam = if scored && sol.exists() {
-        match family::compute(&sol) {
-            Ok(f) => Some(f),
+        match family::compute_full(&sol) {
+            Ok((f, kw)) => {
+                a.model_kwargs = kw;
+                Some(f)
+            }
             Err(e) => {
                 println!("  {exp}: family analysis failed: {e:#}");
                 None
@@ -1599,6 +1619,18 @@ fn public_analysis(ws: &Ws, comp: &Comp, meta: &ExpMeta, st: &State, out_dir: &P
     if let (true, Some(cp)) = (scored, &champ_preds) {
         if preds.exists() && cp.exists() {
             a.champ_corr = twins::similarity(&preds, cp, &comp.id_col, &comp.target_cols, twins::measure_for(comp)).ok();
+        }
+        // Prediction-space novelty (wave2-C N1), with the champion it was measured against.
+        if preds.exists() && cp.exists() && labels.exists() {
+            match crate::bank::novelty(comp, &preds, cp, &labels) {
+                Ok(n) => {
+                    a.resid_corr = n.resid_corr;
+                    a.disagree = n.disagree;
+                    a.novelty = n.resid_corr.map(|r| 1.0 - r);
+                    a.resid_vs = champ.map(|c| c.exp.clone());
+                }
+                Err(e) => println!("  {exp}: novelty unavailable: {e:#}"),
+            }
         }
     }
     if let Some(f) = &fam {

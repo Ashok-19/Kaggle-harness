@@ -1402,6 +1402,11 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
             }
         }
     }
+    // Drift metrics in code (wave2-C D1): every 25 scored runs and at a phase change.
+    let phase_changed = prev_phase.is_some() && prev_phase.as_deref() != Some(phase.as_str());
+    if let Err(e) = drift_step(ws, &phase, phase_changed) {
+        println!("drift check failed: {e:#}");
+    }
     // Ensemble: at most one blend attempt a day from T-5d.
     if matches!(phase.as_str(), "ensemble" | "endgame") && st.last_blend.map(|t| now() - t > CDuration::hours(24)).unwrap_or(true) {
         context::update_state(ws, |s| s.last_blend = Some(now()))?;
@@ -1458,6 +1463,16 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         run_strategist(ws, &format!("minor-gain trap: {why}; same-family ideas are blocked until other families show blend value"), true).await?;
         return Ok(0);
     }
+    // Two or more drift flags: fresh eyes now (kept while Claude slots are busy).
+    if let Some(why) = context::load_state(ws)?.drift_fresh.filter(|_| can_plan) {
+        let r = run_fresh_eyes(ws, &why).await;
+        if matches!(&r, Err(e) if is_busy(e)) {
+            return r.map(|_| 0);
+        }
+        context::update_state(ws, |s| s.drift_fresh = None)?;
+        r?;
+        return Ok(0);
+    }
     if fresh_due(ws, &phase)? {
         let st = context::load_state(ws)?;
         let why = if st.trap_fires_since_fresh >= 2 { "the minor-gain trap fired twice" } else { "3 days since the last fresh look" };
@@ -1470,6 +1485,10 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     }
     if research_step(ws, &comp, &phase).await {
         return Ok(0);
+    }
+    // A long stall in explore queues a no-parent restart (wave2-C N1); it is dispatched as usual.
+    if let Err(e) = restart_step(ws, &phase) {
+        println!("restart check failed: {e:#}");
     }
     let st = context::load_state(ws)?;
     if let Some((reason, diverge)) = strategist_trigger(ws, &st)? {
@@ -1648,7 +1667,9 @@ fn harness_made(r: &LedgerRow) -> bool {
 }
 
 /// (off-family, dispatched) over the last `window` dispatched experiments. Only completed full
-/// runs whose computed family differs from the champion's count as off-family. Pure.
+/// runs count as off-family, judged against the champion their residuals were compared with
+/// (wave2-C N1, `family::quota_diverse`): a different family and residual correlation below
+/// `QUOTA_RESID_CORR`. Pure.
 pub fn quota_counts(rows: &[LedgerRow], an: &std::collections::HashMap<String, ExpAnalysis>, champ: &crate::family::FamilyInfo, window: usize) -> (u32, u32) {
     let disp: Vec<&LedgerRow> = rows.iter().filter(|r| !harness_made(r)).collect();
     let recent = &disp[disp.len().saturating_sub(window)..];
@@ -1656,7 +1677,10 @@ pub fn quota_counts(rows: &[LedgerRow], an: &std::collections::HashMap<String, E
         .iter()
         .filter(|r| r.status == ExpStatus::Scored)
         .filter_map(|r| an.get(&r.exp))
-        .filter(|a| a.full_run && crate::family::info_of(a).map(|f| !crate::family::same_family(&f, champ)).unwrap_or(false))
+        .filter(|a| {
+            let recorded = a.resid_vs.as_deref().and_then(|e| an.get(e)).and_then(crate::family::info_of);
+            crate::family::quota_diverse(a, recorded.as_ref(), champ)
+        })
         .count();
     (off as u32, recent.len() as u32)
 }
@@ -1668,6 +1692,10 @@ pub fn quota_behind(off: u32, total: u32, share: f64) -> bool {
 /// Is a queued idea outside the champion family? A parent fixes the family; otherwise the
 /// strategist label (unless labels are ignored after mislabels), else keywords in the text. Pure.
 pub fn idea_off_family(d: &IdeaDraft, champ: &crate::family::FamilyInfo, champ_label: Option<&str>, ignore_labels: bool, parent: Option<&crate::family::FamilyInfo>) -> bool {
+    // A no-parent restart (wave2-C N1) is a fresh pipeline by construction.
+    if crate::lanes::is_restart(d) {
+        return true;
+    }
     if let Some(p) = parent {
         return !crate::family::same_family(p, champ);
     }
@@ -1859,6 +1887,74 @@ fn update_trap_block(ws: &Ws) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The drift check (wave2-C D1, drift.rs) when due: a `drift_report` event, and with 2 or more
+/// flags the fresh-eyes strategist is queued (`State.drift_fresh`, bypassing its 3-day clock) and
+/// the user is notified. No model call here.
+pub(crate) fn drift_step(ws: &Ws, phase: &str, phase_changed: bool) -> Result<Option<crate::drift::DriftReport>> {
+    let Some(r) = crate::drift::check(ws, phase, phase_changed)? else { return Ok(None) };
+    ops::event(ws, "drift_report", serde_json::to_value(&r)?)?;
+    if r.wakes_fresh_eyes() {
+        let why = format!("drift check: {}", r.flags.join("; "));
+        // Fresh eyes proposes whole new pipelines: only while exploring or exploiting.
+        let fresh = matches!(phase, "explore" | "exploit");
+        if fresh {
+            context::update_state(ws, |s| s.drift_fresh = Some(why.clone()))?;
+        }
+        ops::notify(&format!("hk {}: the search is drifting", ws.slug), &format!("{why}.{}", if fresh { " The fresh-eyes strategist runs next." } else { "" }));
+    }
+    Ok(Some(r))
+}
+
+/// Restart trigger (wave2-C N1): this many scored dispatched runs since the last promotion
+/// (4 × `STALL_TRIGGER`, about two failed diverge cycles).
+pub const RESTART_STALL: u32 = 12;
+/// No restart within this many scored dispatched runs of the last one.
+pub const RESTART_COOLDOWN: u32 = 15;
+
+/// Scored dispatched runs since the last promotion (the ledger's own count: the strategist's
+/// stall counter resets when it runs). Pure.
+pub fn scored_since_promotion(rows: &[LedgerRow]) -> u32 {
+    let mut n = 0;
+    for r in rows.iter().rev().filter(|r| !harness_made(r)) {
+        if r.champion {
+            break;
+        }
+        if r.status == ExpStatus::Scored {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Is a no-parent restart due? Explore only, a long stall, the cooldown passed, none in
+/// flight (queued or running). Pure.
+pub fn restart_due(phase: &str, stalled: u32, scored: u32, last_at: Option<u32>, in_flight: bool) -> bool {
+    phase == "explore" && stalled >= RESTART_STALL && !in_flight && last_at.map(|a| scored >= a + RESTART_COOLDOWN).unwrap_or(true)
+}
+
+/// Queue the restart idea when due. Returns its id.
+pub(crate) fn restart_step(ws: &Ws, phase: &str) -> Result<Option<String>> {
+    let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
+    let (stalled, scored) = (scored_since_promotion(&rows), crate::drift::scored_count(&rows));
+    let in_flight = ideas::list(ws)?.iter().any(|i| crate::lanes::is_restart(&i.draft) && matches!(i.status, IdeaStatus::Queued | IdeaStatus::Running));
+    let st = context::load_state(ws)?;
+    if st.champion.is_none() || !restart_due(phase, stalled, scored, st.restart_at_scored, in_flight) {
+        return Ok(None);
+    }
+    context::update_state(ws, |s| s.restart_at_scored = Some(scored))?;
+    match ideas::add(ws, crate::lanes::restart_idea(stalled), IdeaSource::Harness)? {
+        Ok(i) => {
+            ops::event(ws, "restart_queued", json!({"idea": i.id, "stalled": stalled, "scored": scored}))?;
+            println!("restart: {} queued after {stalled} scored runs without a promotion", i.id);
+            Ok(Some(i.id))
+        }
+        Err(r) => {
+            ops::event(ws, "restart_refused", json!({"why": r.reason}))?;
+            Ok(None)
+        }
+    }
 }
 
 /// Fresh eyes every 3 days, or when the trap fired twice since the last one.
@@ -2308,6 +2404,67 @@ mod tests {
         m.insert("e7".into(), r);
         let rows2 = vec![lrow("e7", ExpStatus::Scored, "i")];
         assert_eq!(quota_counts(&rows2, &m, &champ, 10), (0, 1));
+    }
+
+    #[test]
+    fn quota_ignores_lookalike() {
+        let champ = champ_info();
+        // e2: a different bucket, but its residuals track the champion's (0.97): not diversity.
+        let mut look = an("e2", "nn-tabular", &["a"], false, None);
+        look.resid_corr = Some(0.97);
+        let mut real = an("e3", "nn-tabular", &["a"], false, None);
+        real.resid_corr = Some(0.60);
+        let m: std::collections::HashMap<String, ExpAnalysis> = [look, real].into_iter().map(|a| (a.exp.clone(), a)).collect();
+        let rows = vec![lrow("e2", ExpStatus::Scored, "i"), lrow("e3", ExpStatus::Scored, "i")];
+        assert_eq!(quota_counts(&rows, &m, &champ, 10), (1, 2));
+    }
+
+    #[test]
+    fn quota_uses_the_recorded_champion() {
+        // e1 was the champion (linear) when e2 (gbdt) ran: e2 was diverse against it. Now e2's own
+        // family is champion; the quota still judges e2 against e1, as recorded.
+        let mut m = std::collections::HashMap::new();
+        m.insert("e1".to_string(), an("e1", "linear", &["p", "q"], false, None));
+        let mut e2 = an("e2", "gbdt", &["a", "b"], false, None);
+        e2.resid_corr = Some(0.5);
+        e2.resid_vs = Some("e1".into());
+        m.insert("e2".into(), e2.clone());
+        let rows = vec![lrow("e2", ExpStatus::Scored, "i")];
+        let current = champ_info(); // gbdt with columns a, b: e2's own family
+        assert_eq!(quota_counts(&rows, &m, &current, 10), (1, 1), "judged against the recorded e1");
+        // Against e1 but with residuals at 0.96: not counted, whatever the current champion.
+        e2.resid_corr = Some(0.96);
+        m.insert("e2".into(), e2.clone());
+        assert_eq!(quota_counts(&rows, &m, &current, 10), (0, 1));
+        // The recorded champion has no analysis: the current one decides (same family: not off).
+        e2.resid_corr = Some(0.5);
+        e2.resid_vs = Some("e0".into());
+        m.insert("e2".into(), e2);
+        assert_eq!(quota_counts(&rows, &m, &current, 10), (0, 1));
+    }
+
+    #[test]
+    fn restart_cooldown() {
+        let mut rows = vec![];
+        let mut r = lrow("e1", ExpStatus::Scored, "i");
+        r.champion = true;
+        rows.push(r);
+        for i in 2..=13 {
+            rows.push(lrow(&format!("e{i}"), ExpStatus::Scored, "i"));
+        }
+        rows.push(lrow("e14", ExpStatus::RunFailed, "i"));
+        rows.push(lrow("e15", ExpStatus::Scored, "rerun of e3: kit fix"));
+        assert_eq!(scored_since_promotion(&rows), 12, "failed and harness rows don't count");
+        assert!(restart_due("explore", 12, 13, None, false));
+        assert!(!restart_due("explore", 11, 13, None, false), "stall too short");
+        assert!(!restart_due("exploit", 12, 13, None, false), "explore only");
+        assert!(!restart_due("explore", 12, 13, None, true), "one in flight");
+        assert!(!restart_due("explore", 30, 20, Some(10), false), "cooldown: 10 of 15 scored since the last");
+        assert!(restart_due("explore", 30, 25, Some(10), false));
+        // The restart idea: no parent, the restart ref, off-family for dispatch.
+        let d = crate::lanes::restart_idea(12);
+        assert!(d.parent.is_none() && crate::lanes::is_restart(&d) && d.priority == Some(1));
+        assert!(idea_off_family(&d, &champ_info(), None, true, None));
     }
 
     #[test]

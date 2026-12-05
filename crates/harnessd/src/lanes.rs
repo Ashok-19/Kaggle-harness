@@ -421,6 +421,32 @@ fn in_flight_same_family(ws: &Ws, flying: &[Lane], except: &str) -> u32 {
         .count() as u32
 }
 
+/// The ref that marks a no-parent restart (wave2-C N1).
+pub const RESTART_REF: &str = "restart";
+
+/// Is this idea a no-parent restart? Pure.
+pub fn is_restart(d: &IdeaDraft) -> bool {
+    d.refs.iter().any(|r| r == RESTART_REF)
+}
+
+/// The harness's no-parent restart idea, queued when the search has stalled for long
+/// (`daemon::restart_due`). Its brief (`context::restart_brief`) carries no parent, code map or
+/// component library: the data card, the tombstones and the untapped signal instead.
+pub fn restart_idea(stalled: u32) -> IdeaDraft {
+    IdeaDraft {
+        text: format!("Restart from scratch with a complete new pipeline (no parent), after {stalled} scored runs without a promotion"),
+        mechanism: "the search has stalled around the champion's lineage; a pipeline designed from the data, the metric and the \
+                    falsified claims alone can reach a basin that small edits of the champion cannot"
+            .into(),
+        test: "a full run whose holdout beats the champion, or whose residuals correlate below 0.95 with the champion's (blend value)".into(),
+        family: Some("restart".into()),
+        parent: None,
+        priority: Some(1),
+        refs: vec![RESTART_REF.into()],
+        research: None,
+    }
+}
+
 /// Dispatch an idea into a free lane: the experiment starts and its worker phase runs as a task
 /// (harness reruns skip the worker and go straight to smoke on CPU).
 pub async fn dispatch(ws: &Ws, comp: &Comp, idea: &Idea) -> Result<String> {
@@ -428,7 +454,8 @@ pub async fn dispatch(ws: &Ws, comp: &Comp, idea: &Idea) -> Result<String> {
         bail!("a CV change waits for the lanes to drain");
     }
     let text = crate::daemon::idea_prompt_text(idea);
-    let parent = idea.draft.parent.as_deref();
+    // A restart never gets a parent copy, whatever its draft says.
+    let parent = if is_restart(&idea.draft) { None } else { idea.draft.parent.as_deref() };
     let rerun = idea.draft.refs.iter().find_map(|r| r.strip_prefix("rerun:")).map(String::from);
     step::check_parent(ws, comp, parent)?;
     let meta = step::new_exp(ws, &text, parent, Some(&idea.id))?;

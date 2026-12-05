@@ -24,6 +24,11 @@ pub const USER_SHARE_EVERY: u32 = 4;
 pub const USER_URGENT_H: i64 = 12;
 /// Jaccard similarity at or above which a proposal matches a tombstone.
 pub const TOMBSTONE_SIM: f64 = 0.6;
+/// wave2-C D2: bigram Jaccard (stemmed tokens, stop words out) at or above which a proposal
+/// matches a tombstone: a paraphrase keeps phrases ("target encoding", "pseudo label").
+pub const TOMB_BIGRAM: f64 = 0.35;
+/// wave2-C D2: word Jaccard that suffices when the proposal has the tombstone's family key.
+pub const TOMB_UNI_SAME_KEY: f64 = 0.40;
 /// Jaccard similarity at or above which a proposal duplicates a queued/running/done idea.
 pub const DUPLICATE_SIM: f64 = 0.75;
 pub const MIN_TEXT_CHARS: usize = 10;
@@ -76,8 +81,88 @@ fn stem(w: &str) -> String {
 
 /// Normalized token set: lowercase, punctuation stripped, stopwords dropped, light stemming.
 pub fn tokens(s: &str) -> HashSet<String> {
+    token_seq(s).into_iter().collect()
+}
+
+/// `tokens` in text order (for bigrams).
+pub fn token_seq(s: &str) -> Vec<String> {
     let cleaned: String = s.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     cleaned.split_whitespace().filter(|w| !STOP.contains(w)).map(stem).collect()
+}
+
+/// Adjacent token pairs of `token_seq`. Pure.
+pub fn bigrams(s: &str) -> HashSet<String> {
+    token_seq(s).windows(2).map(|w| format!("{} {}", w[0], w[1])).collect()
+}
+
+/// References in a text: experiment ids (`e0042`), arXiv ids (`2310.01234`, `arxiv:...`) and
+/// Kaggle refs (`owner/kernel-slug`, `kaggle:123`). Lower case. Pure.
+pub fn ref_ids(s: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for raw in s.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '<' | '>')) {
+        let t = raw.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?')).to_lowercase();
+        let t = t.strip_prefix("arxiv:").or_else(|| t.strip_prefix("arxiv.org/abs/")).map(String::from).unwrap_or(t);
+        let digits = |x: &str| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit());
+        let is_exp = t.len() >= 5 && t.starts_with('e') && digits(&t[1..]);
+        let arxiv = {
+            let core = t.split('v').next().unwrap_or("");
+            match core.split_once('.') {
+                Some((a, b)) => a.len() == 4 && digits(a) && (4..=5).contains(&b.len()) && digits(b),
+                None => false,
+            }
+        };
+        let kaggle = t.strip_prefix("kaggle:").map(digits).unwrap_or(false);
+        let kernel = match t.split_once('/') {
+            Some((a, b)) => {
+                let ok = |x: &str| !x.is_empty() && x.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                ok(a) && ok(b) && b.contains('-') && !t.contains("//")
+            }
+            None => false,
+        };
+        if is_exp || kaggle || kernel {
+            out.insert(t);
+        } else if arxiv {
+            out.insert(t.split('v').next().unwrap_or("").to_string());
+        }
+    }
+    out
+}
+
+/// Which tombstone rule a draft meets (wave2-C D2), with the similarity shown to the proposer:
+/// (d) word Jaccard >= `TOMBSTONE_SIM`; (a) bigram Jaccard >= `TOMB_BIGRAM`; (b) the same family
+/// key and word Jaccard >= `TOMB_UNI_SAME_KEY`; (c) a shared reference and the same family key.
+/// Keys that say nothing (`unlabelled`) never match by key. Pure.
+pub fn tomb_rule(d_text: &str, d_key: &str, d_refs: &HashSet<String>, t_text: &str, t_key: &str, t_refs: &HashSet<String>) -> Option<(f64, String)> {
+    let uni = jaccard(&tokens(d_text), &tokens(t_text));
+    if uni >= TOMBSTONE_SIM {
+        return Some((uni, format!("word overlap {uni:.2}")));
+    }
+    let bi = jaccard(&bigrams(d_text), &bigrams(t_text));
+    if bi >= TOMB_BIGRAM {
+        return Some((bi, format!("phrase (bigram) overlap {bi:.2}")));
+    }
+    let same_key = !d_key.is_empty() && d_key == t_key && !d_key.ends_with("unlabelled");
+    if same_key && uni >= TOMB_UNI_SAME_KEY {
+        return Some((uni, format!("same family `{d_key}`, word overlap {uni:.2}")));
+    }
+    if same_key {
+        if let Some(r) = d_refs.intersection(t_refs).min() {
+            return Some((1.0, format!("same family `{d_key}` and the same reference {r}")));
+        }
+    }
+    None
+}
+
+/// A tombstone's family key and references, derived when it predates them (wave2-C D2).
+fn tomb_key_refs(t: &Tombstone, seen: &[(String, String, String)]) -> (String, HashSet<String>) {
+    let key = t.family_key.clone().unwrap_or_else(|| crate::famkey::idea_key(seen, &t.claim, None));
+    let refs = if t.refs.is_empty() { ref_ids(&format!("{} {} {}", t.claim, t.reason, t.evidence.join(" "))) } else { t.refs.iter().map(|r| r.to_lowercase()).collect() };
+    (key, refs)
+}
+
+/// Family keys seen in the ledger (empty without a comp.json).
+fn seen_keys(ws: &Ws) -> Vec<(String, String, String)> {
+    crate::ops::load_comp(ws).map(|c| crate::famkey::stats(ws, &c).1).unwrap_or_default()
 }
 
 pub fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
@@ -101,14 +186,17 @@ fn short(s: &str, n: usize) -> String {
     }
 }
 
-/// Tombstones matching a draft: (tombstone, similarity).
-fn tombstone_matches(ws: &Ws, draft: &IdeaDraft) -> Result<Vec<(Tombstone, f64)>> {
-    let dt = draft_tokens(draft);
+/// Tombstones matching a draft (`tomb_rule`): (tombstone, similarity, rule).
+fn tombstone_matches(ws: &Ws, draft: &IdeaDraft) -> Result<Vec<(Tombstone, f64, String)>> {
+    let seen = seen_keys(ws);
+    let text = format!("{} {}", draft.text, draft.mechanism);
+    let key = crate::famkey::idea_key(&seen, &draft.text, draft.family.as_deref());
+    let refs = ref_ids(&format!("{} {}", draft.refs.join(" "), text));
     let mut out = vec![];
     for t in tombstones(ws)? {
-        let sim = jaccard(&dt, &tokens(&format!("{} {}", t.claim, t.reason)));
-        if sim >= TOMBSTONE_SIM {
-            out.push((t, sim));
+        let (tk, tr) = tomb_key_refs(&t, &seen);
+        if let Some((sim, rule)) = tomb_rule(&text, &key, &refs, &format!("{} {}", t.claim, t.reason), &tk, &tr) {
+            out.push((t, sim, rule));
         }
     }
     Ok(out)
@@ -219,11 +307,11 @@ pub fn gate_check(ws: &Ws, draft: &IdeaDraft, source: IdeaSource) -> Result<Opti
     }
     if source != IdeaSource::User {
         let same_paper = |t: &Tombstone| paper.is_some() && changed.is_some() && t.scope.as_ref().and_then(|s| s.paper.as_ref()) == paper.as_ref();
-        if let Some((t, sim)) = tombstone_matches(ws, draft)?.into_iter().filter(|(t, _)| !same_paper(t)).max_by(|a, b| a.1.total_cmp(&b.1)) {
+        if let Some((t, _, rule)) = tombstone_matches(ws, draft)?.into_iter().filter(|(t, _, _)| !same_paper(t)).max_by(|a, b| a.1.total_cmp(&b.1)) {
             let mut evidence = vec![format!("{}: claim: {} | reason: {}", t.id, t.claim, t.reason)];
             evidence.extend(t.evidence.iter().cloned());
             return Ok(Some(Rejection {
-                reason: format!("matches tombstone {} (similarity {sim:.2}): this path was already falsified", t.id),
+                reason: format!("matches tombstone {} ({rule}): this path was already falsified", t.id),
                 evidence,
             }));
         }
@@ -275,7 +363,7 @@ pub fn add(ws: &Ws, draft: IdeaDraft, source: IdeaSource) -> Result<std::result:
     let mut deadline = None;
     if source == IdeaSource::User {
         deadline = Some(ts + Duration::hours(USER_IDEA_DEADLINE_H));
-        let mut m = tombstone_matches(ws, &draft)?;
+        let mut m: Vec<(Tombstone, f64)> = tombstone_matches(ws, &draft)?.into_iter().map(|(t, s, _)| (t, s)).collect();
         if let Some((t, _)) = user_avoid_match(ws, &draft)? {
             if !m.iter().any(|(x, _)| x.id == t.id) {
                 m.push((t, 1.0));
@@ -375,8 +463,14 @@ pub fn pick_next(ws: &Ws, since_user: u32, now: DateTime<Utc>) -> Result<Option<
             others.retain(|i| !prior.contains(&i.id));
         }
     }
+    // Then, on equal runs and priority, the cheaper idea (wave2-C E3b, `est_cost`).
     let runs = family_runs(ws, &others);
-    others.sort_by_key(|i| (runs.get(&i.id).copied().unwrap_or(0), prio(i)));
+    let cost = est_costs(ws, &others);
+    others.sort_by(|a, b| {
+        let k = |i: &Idea| (runs.get(&i.id).copied().unwrap_or(0), prio(i));
+        let c = |i: &Idea| cost.get(&i.id).copied().unwrap_or_default();
+        k(a).cmp(&k(b)).then_with(|| cost_cmp(c(a), c(b)))
+    });
     if !research.is_empty() && crate::research::gate::research_due(r, n, share) {
         return Ok(research.into_iter().next());
     }
@@ -422,6 +516,52 @@ fn family_runs(ws: &Ws, ideas: &[Idea]) -> std::collections::HashMap<String, u32
         .map(|i| {
             let k = crate::famkey::idea_key(&seen, &i.draft.text, i.draft.family.as_deref());
             (i.id.clone(), stats.get(&k).map(|s| s.informative + s.prior_runs).unwrap_or(0))
+        })
+        .collect()
+}
+
+/// Estimated cost of an idea for the tie-break (wave2-C E3b): (GPU hours, the family's mean
+/// weighted Claude tokens per experiment). GPU hours come from the research fields or the
+/// `gpu:<h>` tag (0 for CPU); the token mean from `charge.rs`'s per-experiment rollup, once the
+/// family has 2 or more charged experiments (else 0). Compared GPU first: the weekly GPU quota is
+/// the scarcer resource.
+pub type EstCost = (f64, f64);
+
+/// Order two `EstCost`s (lexicographic, NaN as 0). Pure.
+pub fn cost_cmp(a: EstCost, b: EstCost) -> std::cmp::Ordering {
+    let z = |x: f64| if x.is_finite() { x } else { 0.0 };
+    z(a.0).total_cmp(&z(b.0)).then(z(a.1).total_cmp(&z(b.1)))
+}
+
+/// GPU hours an idea asks for: research `gpu_hours`, else the `gpu:<h>` tag, else 0. Pure.
+pub fn gpu_hours_est(d: &IdeaDraft) -> f64 {
+    if let Some(h) = d.research.as_ref().map(|m| m.gpu_hours).filter(|h| h.is_finite()) {
+        return h.max(0.0);
+    }
+    let n = crate::gpu::need_of(d);
+    if n.gpu { n.hours } else { 0.0 }
+}
+
+/// Mean weighted tokens per charged experiment of each family key, for keys with >= 2. Pure.
+pub fn family_token_means(stats: &BTreeMap<String, crate::famkey::Stats>, by_exp: &BTreeMap<String, crate::charge::Tot>) -> BTreeMap<String, f64> {
+    stats
+        .iter()
+        .filter_map(|(k, s)| {
+            let w: Vec<f64> = s.exps.iter().filter_map(|e| by_exp.get(e)).map(|t| t.weighted).collect();
+            (w.len() >= 2).then(|| (k.clone(), w.iter().sum::<f64>() / w.len() as f64))
+        })
+        .collect()
+}
+
+fn est_costs(ws: &Ws, ideas: &[Idea]) -> std::collections::HashMap<String, EstCost> {
+    let Ok(comp) = crate::ops::load_comp(ws) else { return Default::default() };
+    let (stats, seen) = crate::famkey::stats(ws, &comp);
+    let means = family_token_means(&stats, &crate::charge::load_rollup(&ws.root).by_exp);
+    ideas
+        .iter()
+        .map(|i| {
+            let k = crate::famkey::idea_key(&seen, &i.draft.text, i.draft.family.as_deref());
+            (i.id.clone(), (gpu_hours_est(&i.draft), means.get(&k).copied().unwrap_or(0.0)))
         })
         .collect()
 }
@@ -489,6 +629,10 @@ pub fn add_tombstone_scoped(ws: &Ws, claim: &str, reason: &str, evidence: Vec<St
     let lockf = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(ws.root.join("tombstones.lock"))?;
     lockf.lock()?;
     let n = tombstones_all(ws)?.len() + 1;
+    // wave2-C D2: the family key and references, for the matching rules.
+    let family_key = Some(crate::famkey::idea_key(&seen_keys(ws), claim, None));
+    let mut refs: Vec<String> = ref_ids(&format!("{claim} {reason} {}", evidence.join(" "))).into_iter().collect();
+    refs.sort();
     let t = Tombstone {
         id: format!("t{n:04}"),
         ts: Utc::now(),
@@ -498,6 +642,8 @@ pub fn add_tombstone_scoped(ws: &Ws, claim: &str, reason: &str, evidence: Vec<St
         source: source.to_string(),
         retired: false,
         scope,
+        family_key,
+        refs,
     };
     store::append_jsonl(&tombstones_path(ws), &t)?;
     Ok(t)
@@ -692,4 +838,120 @@ mod tests {
         assert_eq!(picks, vec!["i0003".to_string(), u2.id.clone(), "i0002".to_string()]);
         assert!(pick_next(&ws, 0, now).unwrap().is_none());
     }
+
+    #[test]
+    fn paraphrase_caught_by_bigrams() {
+        let tomb = "pseudo labeling the test set improves holdout leaked test rows inflate the score";
+        let d = "Pseudo labeling the test set improves holdout once confidence is calibrated. Leaked test rows inflate the score only without calibration; isotonic calibration on folds fixes it";
+        assert!(jaccard(&tokens(d), &tokens(tomb)) < TOMBSTONE_SIM, "the old word rule misses it");
+        let none = HashSet::new();
+        let (_, rule) = tomb_rule(d, ": pseudo labeling", &none, tomb, ": other key", &none).expect("caught by phrases");
+        assert!(rule.starts_with("phrase (bigram) overlap"), "{rule}");
+    }
+
+    #[test]
+    fn same_key_lower_bar() {
+        let claim = "target encoding of city does not beat one-hot";
+        let tomb = format!("{claim} no holdout gain at 3 seeds");
+        let d = "target encoding city with smoothing beats one-hot on holdout rare cities shrink";
+        let none = HashSet::new();
+        // Same canonical key (famkey::idea_key: the label's head, here the first two words).
+        let tk = crate::famkey::idea_key(&[], claim, None);
+        let dk = crate::famkey::idea_key(&[], d, None);
+        assert_eq!(tk, dk);
+        let (sim, rule) = tomb_rule(d, &dk, &none, &tomb, &tk, &none).expect("same key, lower word bar");
+        assert!((TOMB_UNI_SAME_KEY..TOMBSTONE_SIM).contains(&sim) && rule.starts_with("same family"), "{sim} {rule}");
+        // Another key: the same words are not enough.
+        let other = crate::famkey::idea_key(&[], d, Some("smoothing"));
+        assert!(tomb_rule(d, &other, &none, &tomb, &tk, &none).is_none());
+        // "unlabelled" keys never match by key.
+        assert!(tomb_rule(d, ": unlabelled", &none, &tomb, ": unlabelled", &none).is_none());
+    }
+
+    #[test]
+    fn ref_overlap() {
+        let tomb = "lag features of sales do not help no gain on the holdout";
+        let d = "lag features over 7 and 28 days weekly cycles in demand";
+        let k = crate::famkey::idea_key(&[], tomb, None);
+        assert_eq!(k, crate::famkey::idea_key(&[], d, None));
+        let tr = ref_ids("see e0007 and 2310.01234v2, kaggle:4567, owner/lag-features-nb");
+        assert_eq!(tr, ["e0007", "2310.01234", "kaggle:4567", "owner/lag-features-nb"].iter().map(|s| s.to_string()).collect::<HashSet<_>>());
+        assert!(ref_ids("solution.py:12 and e2e tests, 0.85 AUC, 1/2 rows").is_empty());
+        let (_, rule) = tomb_rule(d, &k, &ref_ids("builds on e0007"), tomb, &k, &tr).expect("shared ref, same key");
+        assert!(rule.contains("e0007"), "{rule}");
+        assert!(tomb_rule(d, &k, &ref_ids("builds on e0009"), tomb, &k, &tr).is_none(), "no shared ref");
+        assert!(tomb_rule(d, ": other", &ref_ids("e0007"), tomb, &k, &tr).is_none(), "a shared ref needs the same key");
+    }
+
+    #[test]
+    fn unrelated_not_matched() {
+        let tomb = "pseudo labeling the test set improves holdout leaked test rows inflate the score";
+        let d = "Ridge stacking of fold predictions with a monotone constraint. stacking weights are stable across folds";
+        let r = ref_ids("e0003");
+        assert!(tomb_rule(d, ": ridge stacking", &r, tomb, ": pseudo labeling", &r).is_none());
+    }
+
+    #[test]
+    fn rephrased_dead_idea_is_refused_at_the_gate() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "tb".into(), root: d.path().to_path_buf() };
+        std::fs::create_dir_all(ws.jobs_dir()).unwrap();
+        crate::store::save_json(&ws.comp_json(), &crate::model::Comp { slug: "tb".into(), competition: "c".into(), ..Default::default() }).unwrap();
+        let t = add_tombstone(&ws, "pseudo labeling the test set improves holdout", "leaked test rows inflate the score", vec!["e0007".into()], "auditor").unwrap();
+        assert_eq!(t.family_key.as_deref(), Some(": pseudo labeling"));
+        assert_eq!(t.refs, vec!["e0007".to_string()]);
+        let draft = IdeaDraft {
+            text: "Pseudo labeling the test set improves holdout once confidence is calibrated".into(),
+            mechanism: "Leaked test rows inflate the score only without calibration; isotonic calibration on folds fixes it".into(),
+            test: "holdout gain above noise at 3 seeds".into(),
+            ..Default::default()
+        };
+        let r = gate_check(&ws, &draft, IdeaSource::Strategist).unwrap().expect("refused");
+        assert!(r.reason.contains(&t.id) && r.reason.contains("bigram"), "{}", r.reason);
+        // An old tombstone (no key, no refs stored) is matched the same way: derived lazily.
+        let old = Tombstone { family_key: None, refs: vec![], ..t.clone() };
+        let (k, refs) = tomb_key_refs(&old, &[]);
+        assert_eq!((k.as_str(), refs.contains("e0007")), (": pseudo labeling", true));
+        // An unrelated idea passes.
+        let ok = IdeaDraft { text: "ridge stacking of fold predictions".into(), mechanism: "errors of the families are weakly correlated".into(), test: "stack beats the best single".into(), ..Default::default() };
+        assert!(gate_check(&ws, &ok, IdeaSource::Strategist).unwrap().is_none());
+    }
+
+    #[test]
+    fn cheaper_idea_wins_tie() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "ct".into(), root: d.path().to_path_buf() };
+        std::fs::create_dir_all(ws.jobs_dir()).unwrap();
+        crate::store::save_json(&ws.comp_json(), &crate::model::Comp { slug: "ct".into(), competition: "c".into(), ..Default::default() }).unwrap();
+        let draft = |text: &str, fam: &str, refs: &[&str], prio: u8| IdeaDraft {
+            text: text.into(),
+            mechanism: "a mechanism long enough to pass the length check".into(),
+            test: "a pre-registered test long enough to pass".into(),
+            family: Some(fam.into()),
+            priority: Some(prio),
+            refs: refs.iter().map(|r| r.to_string()).collect(),
+            ..Default::default()
+        };
+        // Older, same runs (0) and priority, but a 3 h GPU run: the CPU idea goes first.
+        let gpu = add(&ws, draft("fine-tune a sequence transformer on the event logs", "transformer", &["gpu:3"], 2), IdeaSource::Strategist).unwrap().unwrap();
+        let cpu = add(&ws, draft("gradient boosting on aggregated event counts", "count gbdt", &[], 2), IdeaSource::Strategist).unwrap().unwrap();
+        assert_eq!(pick_next(&ws, 0, Utc::now()).unwrap().unwrap().id, cpu.id, "gpu idea {} is costlier", gpu.id);
+        // Priority still beats cost: the tie-break only breaks ties.
+        let urgent = add(&ws, draft("a GPU tabular net with embeddings for every category", "embedding mlp", &["gpu:2"], 1), IdeaSource::Strategist).unwrap().unwrap();
+        assert_eq!(pick_next(&ws, 0, Utc::now()).unwrap().unwrap().id, urgent.id);
+        // Token means: a family with 2 charged experiments has a mean; one with 1 has none.
+        let mut stats = BTreeMap::new();
+        stats.insert("a".to_string(), crate::famkey::Stats { exps: vec!["e1".into(), "e2".into()], ..Default::default() });
+        stats.insert("b".to_string(), crate::famkey::Stats { exps: vec!["e3".into()], ..Default::default() });
+        let mut by_exp = BTreeMap::new();
+        for (e, w) in [("e1", 1000.0), ("e2", 3000.0), ("e3", 50.0)] {
+            by_exp.insert(e.to_string(), crate::charge::Tot { runs: 1, cost_usd: 0.0, weighted: w });
+        }
+        let m = family_token_means(&stats, &by_exp);
+        assert_eq!(m.get("a"), Some(&2000.0));
+        assert!(!m.contains_key("b"));
+        assert_eq!(cost_cmp((0.0, 2000.0), (0.0, 50.0)), std::cmp::Ordering::Greater);
+        assert_eq!(cost_cmp((0.0, 9e9), (1.0, 0.0)), std::cmp::Ordering::Less, "GPU hours first");
+    }
+
 }
