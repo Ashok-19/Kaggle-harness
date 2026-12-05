@@ -286,6 +286,19 @@ def _smoke_rows(df, n, seed, side):
         t = _time_key(df)
         if t is not None:
             t = np.where(np.isnan(t), -np.inf if side == "tail" else np.inf, t)
+            folds = _SPLIT.get("folds") or {}
+            if side == "tail" and folds and _CFG.get("id_col") in df.columns:
+                # Fit side: the latest rows of every fold block, so the expanding-window CV
+                # (hk.cv_splits) still has each block (a plain tail keeps only the last one).
+                f = np.array([int(folds.get(str(i), -1)) for i in df[_CFG["id_col"]].astype(str)])
+                ks = sorted(set(int(k) for k in f if k >= 0))
+                if len(ks) >= 2:
+                    per = max(1, n // len(ks))
+                    keep = []
+                    for k in ks:
+                        ix = np.where(f == k)[0]
+                        keep.extend(ix[np.argsort(t[ix], kind="stable")][-per:])
+                    return df.iloc[np.sort(np.array(keep))].reset_index(drop=True)
             order = np.argsort(t, kind="stable")
             ix = order[-n:] if side == "tail" else order[:n]
             return df.iloc[np.sort(ix)].reset_index(drop=True)
