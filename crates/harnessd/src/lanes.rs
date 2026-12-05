@@ -115,6 +115,9 @@ pub struct Lane {
     /// Colab had no high-RAM T4 last time: overflow asks for a standard T4.
     #[serde(default)]
     pub colab_plain_t4: bool,
+    /// V1 reseeds (`kind` "reseed:<src>:<k>"): added to the competition seed of the full run.
+    #[serde(default)]
+    pub seed_offset: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -147,6 +150,15 @@ impl Lane {
     }
     pub fn rerun_of(&self) -> Option<&str> {
         self.kind.strip_prefix("rerun:")
+    }
+    /// A reseed of a champion (reseed.rs): (champion, k).
+    pub fn reseed_of(&self) -> Option<(&str, u64)> {
+        let (src, k) = self.kind.strip_prefix("reseed:")?.rsplit_once(':')?;
+        Some((src, k.parse().ok()?))
+    }
+    /// Harness runs of unchanged code (reruns and reseeds): no worker, no audit, no debug round.
+    pub fn harness_run(&self) -> bool {
+        self.rerun_of().is_some() || self.reseed_of().is_some()
     }
 }
 
@@ -400,7 +412,7 @@ fn in_flight_same_family(ws: &Ws, flying: &[Lane], except: &str) -> u32 {
     let Some(champ) = crate::context::load_state(ws).ok().and_then(|s| s.champion) else { return 0 };
     flying
         .iter()
-        .filter(|l| l.exp != except && l.in_flight())
+        .filter(|l| l.exp != except && l.in_flight() && l.reseed_of().is_none())
         .filter(|l| match l.parent.as_deref() {
             Some(p) if p == champ.exp => true,
             Some(p) => crate::family::analysis_of(ws, p).ok().flatten().map(|a| a.in_champion_family).unwrap_or(false),
@@ -460,6 +472,62 @@ pub async fn dispatch(ws: &Ws, comp: &Comp, idea: &Idea) -> Result<String> {
     Ok(exp)
 }
 
+/// V1: start the next queued reseed (reseed.rs) in a free lane, if the phase allows it
+/// (`reseed::lane_allowed`: in converge and ensemble only when no idea is waiting). The
+/// champion's solution runs unchanged as one full kernel (no smoke: the code already ran)
+/// with `seed_offset` k, on the champion's accelerator. No idea, no worker, no audit.
+/// Call only with a free lane (`room`). Returns the experiment started.
+pub fn dispatch_reseed(ws: &Ws, comp: &Comp, st: &State, phase: &str) -> Result<Option<String>> {
+    if st.reseed_queue.is_empty() || crate::cv::draining(ws) || !matches!(comp.scorer, ScorerType::Holdout | ScorerType::Adapter) {
+        return Ok(None);
+    }
+    if !crate::reseed::lane_allowed(phase, false) {
+        return Ok(None);
+    }
+    if !crate::reseed::lane_allowed(phase, true) && crate::ideas::pick_next(ws, st.since_user, now())?.is_some() {
+        return Ok(None);
+    }
+    let Some((src, k)) = crate::reseed::take_next(ws)? else { return Ok(None) };
+    let sol = ws.exp_dir(&src).join("solution.py");
+    let meta = step::new_exp(ws, &format!("rerun of {src} with seed offset {k} (reseed: banked, never promoted)"), Some(&src), None)?;
+    let exp = meta.exp.clone();
+    let r: Result<()> = (|| {
+        std::fs::copy(&sol, ws.exp_dir(&exp).join("solution.py"))?;
+        let s = std::fs::read_to_string(&sol)?;
+        paths::ensure_dir(&ws.jobs_dir().join(&exp))?;
+        std::fs::write(kernel_solution_path(ws, &exp), format!("{}{s}", crate::hklib::kernel_preamble(ws, &s)?))?;
+        let mut m = meta.clone();
+        m.notes = format!("harness reseed of {src}: code unchanged, seed = competition seed + {k}");
+        step::save_meta_pub(ws, &m)?;
+        crate::reseed::record_dispatch(ws, &exp, &src, k)?;
+        // The champion's accelerator (a GPU solution would time out on CPU); Colab is never
+        // requested for a reseed.
+        let gpu_need = load(ws, &src).map(|l| l.gpu_need).unwrap_or_default();
+        save(
+            ws,
+            &Lane {
+                exp: exp.clone(),
+                stage: Stage::Full,
+                kind: format!("reseed:{src}:{k}"),
+                parent: Some(src.clone()),
+                gpu_need,
+                champion_at_dispatch: st.champion.as_ref().map(|c| c.exp.clone()),
+                dispatched: Some(now()),
+                owner_pid: std::process::id(),
+                owner_start: Some(paths::my_start()),
+                seed_offset: k,
+                ..Default::default()
+            },
+        )
+    })();
+    if let Err(e) = r {
+        // Dropped, not requeued: a reseed that can't start would retry every tick.
+        return Err(e.context(format!("reseed {k} of {src} dropped")));
+    }
+    ops::event(ws, "reseed_start", json!({"exp": exp, "of": src, "seed_offset": k}))?;
+    Ok(Some(exp))
+}
+
 // ---------------------------------------------------------------- advancing lanes
 
 /// The training data size for the GPU code scan (split profile).
@@ -482,7 +550,7 @@ fn kernel_failed(ws: &Ws, comp: &Comp, lane: &mut Lane, mode: Mode, kr: KernelRu
     let meta = step::load_meta(ws, &lane.exp)?;
     // Out of memory on Kaggle: one retry on a Colab high-RAM machine (docs/colab.md).
     let was_kaggle = lane.full.as_ref().map(|p| !p.accel.starts_with("colab:")).unwrap_or(false);
-    if mode == Mode::Full && was_kaggle && !lane.colab_oom_retried && crate::colab::load_cfg().enabled && kjobs::is_oom(&format!("{}\n{}", kr.error, kr.log_tail)) {
+    if mode == Mode::Full && was_kaggle && !lane.colab_oom_retried && lane.reseed_of().is_none() && crate::colab::load_cfg().enabled && kjobs::is_oom(&format!("{}\n{}", kr.error, kr.log_tail)) {
         let gpu = lane.full.as_ref().map(|p| p.accel != "Cpu").unwrap_or(false);
         lane.colab_oom_retried = true;
         lane.colab_want = Some(if gpu { crate::colab::Machine { accel: "T4".into(), high_mem: true } } else { crate::colab::Machine::cpu_hm() });
@@ -491,7 +559,7 @@ fn kernel_failed(ws: &Ws, comp: &Comp, lane: &mut Lane, mode: Mode, kr: KernelRu
         save(ws, lane)?;
         return Ok(());
     }
-    if lane.rerun_of().is_none() && lane.wc.debug_after_kernel(&lane.exp, mode, &kr) {
+    if !lane.harness_run() && lane.wc.debug_after_kernel(&lane.exp, mode, &kr) {
         lane.stage = Stage::Worker;
         lane.smoke = None;
         lane.full = None;
@@ -563,6 +631,7 @@ pub(crate) async fn try_colab(ws: &Ws, comp: &Comp, split: &kernel::Split, lane:
     }
     let timeout_s = (hours * 3600.0 * 1.3).min(12.0 * 3600.0) as u64;
     let mut opts = kernel::RunOpts::for_timeout(comp, Mode::Full, timeout_s);
+    opts.seed_offset = lane.seed_offset;
     if m.is_gpu() {
         opts.device = "cuda".into();
     }
@@ -890,6 +959,7 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                 }
                             };
                             let mut opts = kernel::RunOpts::for_timeout(comp, Mode::Full, timeout_s);
+                            opts.seed_offset = lane.seed_offset;
                             if accel.is_gpu() {
                                 opts.device = "cuda".into();
                             }
@@ -1070,8 +1140,8 @@ pub async fn apply(ws: &Ws, comp: &Comp, auditor: Auditor) -> Result<Vec<Committ
         if lane.stage == Stage::Scored {
             // Harness reruns carry no new agent code: nothing to audit.
             let mut audit_busy = false;
-            let verdict = match (auditor, lane.rerun_of()) {
-                (_, Some(_)) => Some((true, "harness rerun: code unchanged".to_string())),
+            let verdict = match (auditor, lane.rerun_of().or(lane.reseed_of().map(|r| r.0))) {
+                (_, Some(_)) => Some((true, if lane.reseed_of().is_some() { "harness reseed: code unchanged" } else { "harness rerun: code unchanged" }.to_string())),
                 (Auditor::Fixed(ok), None) => Some((ok, "fixed".to_string())),
                 (Auditor::Real, None) => {
                     let mut row = step::base_row_pub(&meta, ExpStatus::Scored, None);
@@ -1138,6 +1208,9 @@ pub async fn apply(ws: &Ws, comp: &Comp, auditor: Auditor) -> Result<Vec<Committ
         }
         if let Some(src) = lane.rerun_of() {
             note_rerun(ws, &exp, src, s.holdout, lane.full.as_ref().map(|p| p.accel != "Cpu").unwrap_or(false))?;
+        }
+        if lane.reseed_of().is_some() && row.status == ExpStatus::Scored {
+            crate::reseed::record_score(ws, &exp, s.holdout)?;
         }
         let c = step::commit_row(ws, row, lane.idea_id.as_deref())?;
         lane.committed = true;
@@ -1303,6 +1376,68 @@ esac
         // Each output collected once per kernel.
         let outs = std::fs::read_to_string(d.path().join("fx/outputs")).unwrap();
         assert_eq!(outs.lines().filter(|l| l.ends_with("e0002-f")).count(), 1);
+    }
+
+    /// V1 (critique §2): a reseed is one full kernel with the seed offset in its config; it is
+    /// banked but never promoted (even when it scores above the champion), and it counts in no
+    /// comparison, stall step, family attempt or diversity-quota slot.
+    #[tokio::test]
+    async fn reseeds_never_promote_and_count_in_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, comp) = setup(&d.path().join("ws"));
+        let bin = fake(d.path());
+        let gov: &'static kjobs::Governor = Box::leak(Box::new(kjobs::Governor::new_in(d.path().join("sessions"), 2, 4)));
+        let kg = Kaggle::with_bin("u", bin.to_str().unwrap()).with_governor(gov);
+        // e0001 (6/8) becomes champion through a normal lane.
+        lane_at_smoke(&ws, "e0001", None);
+        let mut l = load(&ws, "e0001").unwrap();
+        l.kind = "worker".into();
+        save(&ws, &l).unwrap();
+        for _ in 0..4 {
+            advance(&ws, &comp, &kg).await.unwrap();
+        }
+        let c = apply(&ws, &comp, Auditor::Fixed(true)).await.unwrap();
+        assert!(c[0].row.champion);
+        // Its reseed (the e0002 fixture, 7/8: above the champion).
+        let st = crate::context::update_state(&ws, |s| {
+            s.next_exp_seq = 1;
+            s.reseed_queue = vec!["e0001:1".into()];
+            s.clone()
+        })
+        .unwrap();
+        assert_eq!(dispatch_reseed(&ws, &comp, &st, "converge").unwrap(), Some("e0002".into()), "no idea waiting: a converge lane is free for it");
+        let lane = load(&ws, "e0002").unwrap();
+        assert_eq!((lane.stage, lane.reseed_of(), lane.seed_offset), (Stage::Full, Some(("e0001", 1)), 1), "one full kernel, no smoke");
+        assert!(crate::context::load_state(&ws).unwrap().reseed_queue.is_empty());
+        for _ in 0..3 {
+            advance(&ws, &comp, &kg).await.unwrap();
+        }
+        assert!(load(&ws, "e0002").unwrap().smoke.is_none());
+        let build = ws.jobs_dir().join("e0002").join("full").join("build");
+        let code: String = std::fs::read_dir(&build).unwrap().flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok()).collect();
+        assert!(code.contains(&format!("\\\"seed\\\":{}", comp.seed + 1)), "the seed offset reaches hk.SEED");
+        let c = apply(&ws, &comp, Auditor::Fixed(true)).await.unwrap();
+        assert_eq!(c.len(), 1);
+        let row = &c[0].row;
+        assert!(!row.champion && row.banked && row.holdout == Some(0.875), "{row:?}");
+        let st = crate::context::load_state(&ws).unwrap();
+        assert_eq!(st.champion.as_ref().map(|c| c.exp.as_str()), Some("e0001"));
+        assert_eq!(st.stall, 0, "a reseed is no stall step");
+        let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger()).unwrap();
+        assert_eq!(step::comparisons_in(&rows, None, &crate::reseed::exps(&ws)), 1, "a reseed is no comparison");
+        assert!(crate::family::analysis_of(&ws, "e0002").unwrap().is_none(), "no family attempt recorded");
+        let champ = crate::family::FamilyInfo { bucket: "gbdt".into(), rep_hash: "x".into(), columns: vec![], transforms: vec![], models: vec![] };
+        assert_eq!(crate::daemon::quota_counts(&rows, &Default::default(), &champ, 10).1, 1, "a reseed is no quota slot");
+        assert_eq!(crate::reseed::all(&ws)[0].holdout, Some(0.875));
+        let card: serde_json::Value = store::load_json(&ws.cards_dir().join("e0002.json")).unwrap();
+        assert_eq!(card["reseed"]["of"], "e0001");
+        assert!(card["acceptance"].is_null());
+        // From endgame on, and in converge with an idea waiting, no reseed takes a lane.
+        crate::context::update_state(&ws, |s| s.reseed_queue = vec!["e0001:2".into()]).unwrap();
+        let st = crate::context::load_state(&ws).unwrap();
+        assert_eq!(dispatch_reseed(&ws, &comp, &st, "endgame").unwrap(), None);
+        crate::ideas::add(&ws, IdeaDraft { text: "a gradient boosted baseline".into(), ..Default::default() }, IdeaSource::User).unwrap().unwrap();
+        assert_eq!(dispatch_reseed(&ws, &comp, &st, "converge").unwrap(), None, "never displaces a queued idea late");
     }
 
     #[tokio::test]

@@ -160,9 +160,17 @@ pub struct RunOpts {
     /// Label isolation: the kernel reads the harness data kernel's output (no holdout labels)
     /// and leaves the holdout score to the harness (`isolate.rs`).
     pub isolated: bool,
+    /// V1 reseeds (reseed.rs): added to `comp.seed` for `hk.SEED`, so the same solution trains
+    /// with another seed. Only experiment kernels take it; the split and data kernels keep
+    /// `comp.seed` (the holdout and folds never move). 0 = the competition seed.
+    pub seed_offset: u64,
 }
 
 impl RunOpts {
+    /// The seed an experiment kernel runs with.
+    pub fn seed(&self, comp: &Comp) -> u64 {
+        comp.seed.wrapping_add(self.seed_offset)
+    }
     /// Defaults for a kernel of `timeout_s` on CPU.
     pub fn for_timeout(comp: &Comp, mode: Mode, timeout_s: u64) -> RunOpts {
         let code = comp.code.is_some();
@@ -173,6 +181,7 @@ impl RunOpts {
             code_competition: code,
             batch_rows: comp.cv.as_ref().and_then(|c| c.batch_rows).filter(|_| comp.code.as_ref().map(|c| c.mode == crate::package::CodeMode::Gateway).unwrap_or(false)),
             isolated: false,
+            seed_offset: 0,
         }
     }
 }
@@ -216,7 +225,7 @@ fn config_value(comp: &Comp, split: &Split, exp: &str, mode: &str, opts: &RunOpt
         "exclude_features": comp.exclude_features.iter().map(|e| e.column.clone()).collect::<Vec<_>>(),
         "exp": exp,
         "mode": mode,
-        "seed": comp.seed,
+        "seed": opts.seed(comp),
         "smoke_rows": comp.smoke_rows,
         "kit_sha": kit_sha(),
         "time_budget_s": opts.budget_s,
@@ -237,7 +246,7 @@ pub fn local_config_json(comp: &Comp, split: &Split) -> String {
         keys.retain(|k, _| split.folds.contains_key(k));
     }
     let s = Split { holdout_ids: vec![], folds: split.folds.clone(), seed: split.seed, extra };
-    let opts = RunOpts { budget_s: 3600, device: "cpu".into(), save_model: false, code_competition: comp.code.is_some(), batch_rows: None, isolated: false };
+    let opts = RunOpts { budget_s: 3600, device: "cpu".into(), save_model: false, code_competition: comp.code.is_some(), batch_rows: None, isolated: false, seed_offset: 0 };
     config_value(comp, &s, "local", "local", &opts).map(|v| v.to_string()).unwrap_or_default()
 }
 
@@ -806,6 +815,14 @@ def fit(train, unlabeled):
         assert!(log.contains("\"label_leak\": false"), "the red-team search must find no holdout label: {log}");
         // The harness scores it locally; the same solution with the competition mounted agrees.
         let iso = crate::rescore::score_holdout(&c.metric, &c.id_col, &c.target_cols, &iwork.join("hk_holdout_preds.csv"), &work.join("hk_holdout_labels.csv"), false).unwrap();
+        // V3: the vault and canary rows are holdout rows: the red-team search above covered
+        // their labels (HOLD is the whole holdout), and every one of them is predicted, so the
+        // canary and the vault can be scored from the same predictions later.
+        let (ph, prows) = crate::rescore::read_csv(&iwork.join("hk_holdout_preds.csv")).unwrap();
+        let pid = ph.iter().position(|h| h == &c.id_col).unwrap();
+        let predicted: std::collections::BTreeSet<String> = prows.iter().map(|r| crate::rescore::id_key(&r[pid])).collect();
+        let hold_keys: std::collections::BTreeSet<String> = split.holdout_ids.iter().map(|i| crate::rescore::id_key(i)).collect();
+        assert_eq!(predicted, hold_keys, "every holdout row (open, vault and canary) is predicted");
         let script2 = t.join("plain_kernel.py");
         std::fs::write(&script2, assemble_experiment(&c, &split, "exp-plain", Mode::Full, SOLUTION).unwrap()).unwrap();
         let pwork = t.join("plainwork");
@@ -1109,6 +1126,21 @@ def predict(model, features):
 
     fn hs_of(split: &Split, store: &dyn Fn(&str) -> String) -> std::collections::BTreeSet<String> {
         split.holdout_ids.iter().map(|i| store(i)).collect()
+    }
+
+    /// V1: a reseed's offset reaches `hk.SEED` of the experiment kernel only; the split kernel
+    /// (and with it the holdout and folds) keeps the competition seed.
+    #[test]
+    fn seed_offset_reaches_the_experiment_config_only() {
+        let c = comp();
+        let split = Split { holdout_ids: vec!["1".into()], folds: Default::default(), seed: 7, extra: Default::default() };
+        let mut opts = RunOpts::for_timeout(&c, Mode::Full, FULL_TIMEOUT_S);
+        assert_eq!(config_value(&c, &split, "e1", "full", &opts).unwrap()["seed"], json!(c.seed));
+        opts.seed_offset = 2;
+        let v = config_value(&c, &split, "e1", "full", &opts).unwrap();
+        assert_eq!(v["seed"], json!(c.seed + 2));
+        assert!(assemble_experiment_with(&c, &split, "e1", Mode::Full, "x = 1\n", &opts).unwrap().contains(&format!("\\\"seed\\\":{}", c.seed + 2)));
+        assert!(assemble_split(&c).unwrap().contains(&format!("\\\"seed\\\":{}", c.seed)), "the split keeps the competition seed");
     }
 
     /// Code competition: the full run saves `hk_model/`, fit() sees no test rows, the package

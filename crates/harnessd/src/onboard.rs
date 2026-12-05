@@ -291,6 +291,8 @@ pub fn regex_facts(pages: &[(String, String)]) -> Vec<(String, Field)> {
         ("code_competition", regex::Regex::new(r"(?i)(this is a code competition|submissions to this competition must be made through notebooks)").unwrap()),
         ("internet", regex::Regex::new(r"(?i)internet access\s+(?:is\s+)?(disabled|enabled|not allowed|allowed)").unwrap()),
         ("runtime_limit", regex::Regex::new(r"(?i)(CPU|GPU) Notebook\s*<=\s*(\d+)\s*hours run-?time").unwrap()),
+        // V2 (lbtrust.rs): Kaggle's leaderboard note, "calculated with approximately 20% of the test data".
+        ("public_share", regex::Regex::new(r"(?i)approximately\s+(\d{1,2}(?:\.\d+)?)\s*%\s+of\s+the\s+test\s+data").unwrap()),
     ];
     let date_re = regex::Regex::new(r"(?i)(entry deadline|team merger deadline|final submission deadline)\s*[:\-–]?\s*([A-Z][a-z]+\.? \d{1,2}, \d{4}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})").unwrap();
     for (name, text) in pages {
@@ -305,6 +307,7 @@ pub fn regex_facts(pages: &[(String, String)]) -> Vec<(String, Field)> {
                     "code_competition" => json!(true),
                     "internet" => json!(matches!(c[1].to_lowercase().as_str(), "enabled" | "allowed")),
                     "runtime_limit" => json!(format!("{} {} h", &c[1], &c[2])),
+                    "public_share" => c[1].parse::<f64>().ok().filter(|p| *p > 0.0 && *p < 100.0).map(|p| json!(p / 100.0)).unwrap_or(Value::Null),
                     _ => Value::Null,
                 };
                 out.push((key.to_string(), Field::new(value, Tag::Fact, format!("{name}: \"{quote}\""))));
@@ -1146,6 +1149,17 @@ mod tests {
         for v in f.values() {
             assert_eq!(v.tag, Tag::Fact);
         }
+    }
+
+    /// V2: the public LB share, from Kaggle's leaderboard note, with its quote.
+    #[test]
+    fn regex_facts_read_the_public_share() {
+        let p = vec![("leaderboard".to_string(), "This leaderboard is calculated with approximately 20% of the test data. The final results will be based on the other 80%.".to_string())];
+        let f: BTreeMap<String, Field> = regex_facts(&p).into_iter().collect();
+        assert_eq!(f["public_share"].value, json!(0.2));
+        assert!(f["public_share"].evidence.contains("approximately 20% of the test data"));
+        let none = vec![("overview".to_string(), "Predict survival.".to_string())];
+        assert!(!regex_facts(&none).iter().any(|(k, _)| k == "public_share"), "unquoted: None");
     }
 
     #[test]

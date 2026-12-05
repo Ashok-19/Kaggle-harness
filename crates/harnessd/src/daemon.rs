@@ -776,6 +776,18 @@ async fn deadlines(ws: &Ws, comp: &Comp) -> Result<String> {
             ops::notify(&format!("hk {}: {name} deadline {}", ws.slug, d.format("%m-%d %H:%M UTC")), &format!("The {name} deadline is in {} h.", (d - t).num_hours()));
         }
     }
+    // V3: the canary is read once per split, from exploit entry on (a split started later reads
+    // it at its first tick in exploit; `check_canary` does nothing until a second champion).
+    if phase == "exploit" && context::load_state(ws)?.canary_read != context::load_state(ws)?.split_sha {
+        if let Err(e) = canary_at_exploit(ws, comp) {
+            println!("canary check: {e:#}");
+            ops::event(ws, "canary_error", json!({"error": format!("{e:#}")}))?;
+        }
+    }
+    // V2: a confirmed transfer break wakes the auditor once.
+    if let Some(exp) = crate::lbtrust::take_wake(ws)? {
+        wake_auditor(ws, &exp, "transfer break");
+    }
     if phase == "endgame" {
         if let Some(fd) = fd {
             final_pick(ws, comp, fd).await?;
@@ -876,6 +888,10 @@ async fn after_row(ws: &Ws, comp: &Comp, idea: Option<&Idea>, c: &step::Committe
         return Ok(());
     }
     let row = &c.row;
+    // V1: a reseed is no experiment of the loop (no strategist count, audit or probe).
+    if crate::reseed::is_reseed(ws, &row.exp) {
+        return Ok(());
+    }
     context::update_state(ws, |st| {
         st.exps_since_strategist += 1;
         if let Some(i) = idea {
@@ -902,6 +918,10 @@ async fn after_row(ws: &Ws, comp: &Comp, idea: Option<&Idea>, c: &step::Committe
         if let Err(e) = new_family_champion(ws, &row.exp) {
             println!("ablation-first: {e:#}");
         }
+        // V1: two reseeds of the new champion measure its family's seed noise.
+        if let Err(e) = crate::reseed::queue_after_promotion(ws, comp, &row.exp) {
+            println!("reseeds: {e:#}");
+        }
     }
     // Code competitions: an LB probe is a package submission (rehearsed first).
     if row.champion && still_champion && audited_ok && comp.code.is_some() && !crate::twins::is_twin(ws, &row.exp) {
@@ -922,9 +942,58 @@ async fn after_row(ws: &Ws, comp: &Comp, idea: Option<&Idea>, c: &step::Committe
                 &format!("hk {}: LB probe of {} waits for you ({gate})", ws.slug, row.exp),
                 &why,
             ),
+            Ok(ops::Probe::Skipped { why }) => println!("auto LB probe of {} skipped: {why}", row.exp),
             Err(e) => println!("no LB probe for {}: {e:#}", row.exp),
         }
     }
+    Ok(())
+}
+
+/// V2/V3: the auditor hears about a confirmed transfer break or a canary flag (the numbers are
+/// on the exp's result card), off the tick. It may propose a `cv_change`, which is your gate.
+fn wake_auditor(ws: &Ws, exp: &str, why: &str) {
+    let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger()).unwrap_or_default();
+    let Some(row) = rows.into_iter().rev().find(|r| r.exp == exp) else { return };
+    let _ = ops::event(ws, "auditor_woken", json!({"exp": exp, "why": why}));
+    let ws = ws.clone();
+    tokio::spawn(async move {
+        if let Err(e) = run_auditor(&ws, &row).await {
+            let _ = ops::event(&ws, "audit_error", json!({"exp": row.exp, "error": format!("{e:#}")}));
+        }
+    });
+}
+
+/// V3: at exploit entry, read the canary once (vault.rs). A flag floors the acceptance bar,
+/// tells you, gives the strategist a Cv fact and asks the auditor about a `cv_change`.
+fn canary_at_exploit(ws: &Ws, comp: &Comp) -> Result<()> {
+    let r = crate::vault::check_canary(ws, comp)?;
+    if r["flag"].is_null() {
+        // Not read (no canary, no second champion yet, already read): nothing happened.
+        return Ok(());
+    }
+    ops::event(ws, "canary_check", r.clone())?;
+    if r["flag"] != json!(true) {
+        return Ok(());
+    }
+    let exp = r["champion"].as_str().unwrap_or_default().to_string();
+    let (og, cg, z) = (r["open"]["gain"].as_f64().unwrap_or(f64::NAN), r["canary"]["gain"].as_f64().unwrap_or(f64::NAN), r["z"].as_f64().unwrap_or(f64::NAN));
+    let p = ws.cards_dir().join(format!("{exp}.json"));
+    let mut card: serde_json::Value = store::load_json(&p).unwrap_or(json!({}));
+    card["canary_gain"] = json!(cg);
+    card["canary"] = json!({"open_gain_vs_first_champion": og, "canary_gain_vs_first_champion": cg, "z": z, "first_champion": r["first_champion"],
+                            "finding": "HOLDOUT OPTIMISM: the open holdout overstates this split epoch's gains; the acceptance bar is floored at 0.95. If a CV scheme would fix it, propose a cv_change with this evidence."});
+    store::save_json(&p, &card)?;
+    ops::event(ws, "holdout_optimism", json!({"exp": exp, "open_gain": og, "canary_gain": cg, "z": z}))?;
+    ops::notify(
+        &format!("hk {}: the holdout looks optimistic", ws.slug),
+        &format!("At exploit entry the canary slice gives champion {exp} a gain of {cg:+.5} over the epoch's first champion, against {og:+.5} on the open holdout (z {z:.2}). Promotions now need P(better) >= 0.95 for the rest of this split epoch; the auditor is asked whether the CV scheme should change (your gate)."),
+    );
+    let claim = format!("Holdout optimism: on the canary slice, champion {exp} gains {cg:+.5} over the epoch's first champion vs {og:+.5} on the open holdout (z {z:.2}); the acceptance bar is floored at 0.95 for this split epoch.");
+    let draft = crate::facts::FactDraft { kind: crate::facts::FactKind::Cv, key: Some("holdout_optimism".into()), claim, value: json!(cg), evidence: vec![crate::facts::Evidence { exp: exp.clone(), key: "canary_gain".into() }], binding: None };
+    if let Ok(crate::facts::Proposal::Rejected(why)) = crate::facts::propose(ws, draft, "harness") {
+        println!("canary fact refused: {why}");
+    }
+    wake_auditor(ws, &exp, "canary: holdout optimism");
     Ok(())
 }
 
@@ -978,6 +1047,7 @@ async fn after_row_objective(ws: &Ws, row: &LedgerRow, audit: bool) -> Result<()
                 &format!("hk {}: LB probe of task champion {exp} waits for you ({gate})", ws2.slug),
                 &why,
             ),
+            Ok(ops::Probe::Skipped { why }) => println!("one-task-delta probe of {exp} skipped: {why}"),
             Err(e) => println!("no LB probe for {exp}: {e:#}"),
         }
     });
@@ -1365,6 +1435,19 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     if let Err((secs, why)) = crate::lanes::room(ws, &comp)? {
         println!("{why}");
         return Ok(secs);
+    }
+    // V1: a queued reseed of a champion takes the free lane (from converge on, only one no
+    // idea wants).
+    match crate::lanes::dispatch_reseed(ws, &comp, &st, &phase) {
+        Ok(Some(exp)) => {
+            println!("{exp}: reseed dispatched to a lane");
+            return Ok(0);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            println!("reseed dispatch: {e:#}");
+            ops::event(ws, "reseed_error", json!({"error": format!("{e:#}")}))?;
+        }
     }
     let idea = match crate::lanes::select(ws, &comp, &st, &phase)? {
         Selection::Run(i) => Some(i),
