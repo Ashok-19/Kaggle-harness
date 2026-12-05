@@ -90,7 +90,7 @@ Every failure uses a daily submission. The governor counts them, deduplicates pa
 
 **How it fits the rest.**
 - An LB probe is a package submission.
-- Final picks must be submissions that scored. At T-72h, any unscored default finals are packaged and submitted, and 2 slots stay free on the last two days.
+- Final picks must be submissions that scored. At T-72h, any unscored default finals are packaged and submitted, and 2 slots stay free on the last three days (§6).
 - The bank's blend becomes a spec (members plus holdout-fitted weights). The package runs every member, and rehearsal sums their runtimes.
 - If the visible test has fewer than 1,000 rows, the probe's test-derived statistics are ignored and the CV scheme must be confirmed from the data page.
 
@@ -189,6 +189,25 @@ Full details in [adaptive-compute.md](adaptive-compute.md); architecture in [arc
 - **Eviction** is freeze (milliseconds) → checkpoint from the transcript → kill → requeue: `WorkerEnd::Interrupted`, no debug round, no loop count. Claude workers are never frozen longer.
 - **Flap guards:** each recent eviction raises the admission threshold by 1 GB; more than 3 in an hour holds new local work for 10 min (one notification). After an eviction, at most one new worker per 60 s.
 - **Notifications:** Slack only for an eviction, a hold over 30 min, or the hold-only guard; at most one per hour, never in quiet hours. A yield or quota change is never notified.
+
+## 6. Endgame: final picks and the refit (wave-2 E2)
+
+At T-72h the final-pick gate opens with 2 picks by holdout (`bank::default_finals`) and each pick's sealed-vault score (`vault::check_picks`). **Finals are never submitted without the user's approval**; an unanswered gate closes at the deadline with nothing submitted.
+
+**Refits are compute only.** While the gate is open, `refit::advance` runs on every loop tick (`daemon::final_pick`):
+- Each pick (each member of a pick that is a harness blend; at most `REFIT_MAX_KERNELS = 6` kernels in all) gets a CPU refit kernel: the full run's exact `kernel_solution.py`, trained on fit + open holdout (the canary, when a split has one, is part of the open holdout here), predicting the vault rows and test. Its timeout is 1.25 × a full run's.
+- A refit data kernel (`kit/isolate_job.py`, `mode="refit"`) cuts `hk_data_refit.parquet` (labelled fit + added rows) and `hk_data_vault_x.parquet` (vault features, no labels). The refit kernel attaches only that output, never the competition: no vault label is ever on its machine.
+- **Fold ids:** `hk.cv_splits` drops rows without a fold, so the refit kernel's split gives the added rows folds (`refit::refit_split`): a stable hash of the row's group or id onto the existing folds; under a time scheme one new, last block. The vault rows are the refit's "holdout".
+- **Time schemes:** vault blocks sit between open holdout blocks, so a refit trained on later open blocks would see the vault's future. Under `time` / `group_time` the refit adds only open rows earlier than the first vault row minus the purge (`refit::refit_rows`); if none qualify the picks are "as-is only". The gate shows how many rows were left out.
+- **Frozen iteration counts:** `hk.freeze(name, value)` records the value in a full run (`res["frozen"]`, in the run's result) and returns it; in a refit (`hk.MODE == "refit"`) it returns the recorded value × `REFIT_ITER_SCALE = 1.0` and fails on an unknown name.
+- **Eligibility in code** (`lint::refit_eligible`, AST): any early-stopping construct (`early_stopping_rounds`, `n_iter_no_change`, `early_stopping=` other than False, `early_stopping(...)` callbacks, `EarlyStopping`, CatBoost `od_*` / `use_best_model`, sklearn `HistGradientBoosting*` without an explicit `early_stopping=`) must sit in a top-level function that calls `hk.freeze`. Embedded hklib modules are checked too. A solution that calls `hk.freeze` needs a full run that recorded its values. Otherwise, and for code, adapter and exact-objective competitions, and splits without a vault: "as-is only".
+- **The check** (`vault::check_refit`): refit vs as-is on the vault by paired (block) bootstrap. The refit is recommended unless it loses with P ≥ 0.8 or its test predictions agree below 0.95 with the as-is pick (Pearson; label agreement for accuracy/F1), which means a broken refit. A blend's refit uses the blend's weights on the refitted members.
+
+**The gate is updated as refits finish** (`ops::update_open_gate`, `refit::report`): `refits.<exp>` holds `running` / `as-is only` / `failed` / `done` with the vault numbers, the recommendation and the refit file's sha256; `choices.<exp>` starts at `asis`; `refit_plan` holds the row counts and the submissions needed. Each update changes the gate's rev, so an app approval of an older view is refused as stale. A Slack/desktop post says when each refit is ready.
+
+**The user chooses per pick.** `hk gate choose <slug> <gate> <exp> asis|refit` or the app's `gate.choose`; only a finished refit can be chosen, and the harness never changes a choice. Approving the gate submits the chosen file per pick (`ops::final_files`): the refit only if it was chosen and its file still has the sha256 the gate showed; otherwise the as-is file, and the user is told why (refit not finished, still running at approval, or file changed). Submission messages say `final-pick holdout` or `final-pick refit`, so the two are told apart when ticking finals on Kaggle.
+
+**Submission budget.** A refit file is a new upload, so it needs a daily slot before it can be ticked as a final. From T-72h automatic LB probes always leave 2 slots free (`ops::auto_reserve`), so the approval has room on any of the last three days; approving early leaves a day to fix a problem.
 
 ## Order
 

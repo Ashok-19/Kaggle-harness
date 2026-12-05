@@ -42,6 +42,9 @@ pub enum Mode {
     Build,
     /// exact_objective verify kernel (harness code only).
     Verify,
+    /// Endgame refit of a final pick (docs/mechanics.md §6, `refit.rs`): the full run's
+    /// solution trained on fit + open holdout, predicting the vault rows and test.
+    Refit,
 }
 
 impl Mode {
@@ -51,6 +54,7 @@ impl Mode {
             Mode::Full => "full",
             Mode::Build => "build",
             Mode::Verify => "verify",
+            Mode::Refit => "refit",
         }
     }
 }
@@ -121,6 +125,9 @@ pub struct HkResult {
     /// `hk.anytime` stats per candidate (child-reported, informational).
     #[serde(default)]
     pub anytime: Option<Value>,
+    /// `hk.freeze` values: recorded by a full run, replayed by its endgame refit.
+    #[serde(default)]
+    pub frozen: Option<Value>,
 }
 
 /// The split as stored in `split/split.json` (ids as strings).
@@ -160,6 +167,8 @@ pub struct RunOpts {
     /// Label isolation: the kernel reads the harness data kernel's output (no holdout labels)
     /// and leaves the holdout score to the harness (`isolate.rs`).
     pub isolated: bool,
+    /// Endgame refits: the full run's `hk.freeze` values (`hk.freeze` returns them in refit mode).
+    pub frozen: Option<Value>,
 }
 
 impl RunOpts {
@@ -173,6 +182,7 @@ impl RunOpts {
             code_competition: code,
             batch_rows: comp.cv.as_ref().and_then(|c| c.batch_rows).filter(|_| comp.code.as_ref().map(|c| c.mode == crate::package::CodeMode::Gateway).unwrap_or(false)),
             isolated: false,
+            frozen: None,
         }
     }
 }
@@ -226,6 +236,7 @@ fn config_value(comp: &Comp, split: &Split, exp: &str, mode: &str, opts: &RunOpt
         "batch_rows": opts.batch_rows,
         "split_b64": split_b64(split)?,
         "isolated": opts.isolated,
+        "frozen": opts.frozen,
     }))
 }
 
@@ -237,7 +248,7 @@ pub fn local_config_json(comp: &Comp, split: &Split) -> String {
         keys.retain(|k, _| split.folds.contains_key(k));
     }
     let s = Split { holdout_ids: vec![], folds: split.folds.clone(), seed: split.seed, extra };
-    let opts = RunOpts { budget_s: 3600, device: "cpu".into(), save_model: false, code_competition: comp.code.is_some(), batch_rows: None, isolated: false };
+    let opts = RunOpts { budget_s: 3600, device: "cpu".into(), save_model: false, code_competition: comp.code.is_some(), batch_rows: None, isolated: false, frozen: None };
     config_value(comp, &s, "local", "local", &opts).map(|v| v.to_string()).unwrap_or_default()
 }
 
@@ -291,6 +302,21 @@ _hk_main(_hk_sol, _hk_load_err)
         score = py_str(SCORE_CELL),
         sol = py_str(solution),
     ))
+}
+
+/// Endgame refit kernels: 1.25 × a full run's timeout (more rows, the same solution).
+pub const REFIT_TIMEOUT_S: u64 = FULL_TIMEOUT_S * 5 / 4;
+
+/// An endgame refit kernel (docs/mechanics.md §6, `refit.rs`): the full run's exact kernel
+/// solution in refit mode, on the refit split (the vault rows are its holdout; the added open
+/// holdout rows carry fold ids), isolated (it attaches only the refit data kernel, never the
+/// competition), with the full run's `hk.freeze` values. CPU.
+pub fn assemble_refit(comp: &Comp, refit_split: &Split, exp: &str, solution: &str, frozen: Option<Value>) -> Result<String> {
+    let mut opts = RunOpts::for_timeout(comp, Mode::Refit, REFIT_TIMEOUT_S);
+    opts.isolated = true;
+    opts.save_model = false;
+    opts.frozen = frozen;
+    assemble_experiment_with(comp, refit_split, exp, Mode::Refit, solution, &opts)
 }
 
 // ---------------------------------------------------------------- exact_objective

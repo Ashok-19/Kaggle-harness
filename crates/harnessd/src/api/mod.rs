@@ -393,6 +393,7 @@ impl Api {
                 to_v(gates::decide(api, pp, method == m::GATE_APPROVE).await?)
             }
             m::GATE_UNDO => with!(p::UndoParams, gates::undo),
+            m::GATE_CHOOSE => sync!(p::GateChooseParams, gates::choose),
             m::PLAN_GET => sync!(p::Slug, views::plan_get),
             m::PLAN_HISTORY => sync!(p::Slug, more::plan_history),
             m::PLAN_VETO | m::PLAN_APPLY => {

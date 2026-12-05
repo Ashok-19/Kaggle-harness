@@ -821,6 +821,19 @@ pub(crate) async fn final_pick(ws: &Ws, comp: &Comp, fd: chrono::DateTime<chrono
         }
     };
     let Some(g) = ops::gates(ws)?.get(&gate_id).cloned() else { return Ok(()) };
+    // E2: endgame refits run on Kaggle while the gate is open and write their vault checks into
+    // it. Compute only: they never submit; a refit problem never blocks the gate or its pings.
+    if g.status == GateStatus::Open {
+        if let Err(e) = crate::refit::advance(ws, comp, &gate_id).await {
+            // Once per distinct error per competition (the loop retries every tick).
+            static LAST: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
+            let msg = format!("{e:#}");
+            let new = LAST.lock().unwrap().get_or_insert_with(Default::default).insert(ws.slug.clone(), msg.clone()).as_deref() != Some(msg.as_str());
+            if new {
+                ops::event(ws, "refit_error", json!({"gate": gate_id, "error": msg}))?;
+            }
+        }
+    }
     if g.status == GateStatus::Open && final_ping_due(fd, &st.final_pings, now()) {
         let left = fd - now();
         let picks: Vec<String> = g.data.get("picks").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or_default();

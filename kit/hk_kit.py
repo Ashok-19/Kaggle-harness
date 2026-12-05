@@ -435,6 +435,50 @@ def time_left():
     return _BUDGET_S - (_time.time() - _T0)
 
 
+# ---------------------------------------------------------------- endgame refit (docs/mechanics.md §6)
+
+# A refit reuses the full run's recorded values unchanged: any scaling would itself be unvalidated.
+REFIT_ITER_SCALE = 1.0
+_FROZEN = {}  # name -> value recorded (full) or used (refit) by this run; the score cell reports it
+_FROZEN_IN = {str(k): v for k, v in (_CFG.get("frozen") or {}).items()}
+
+
+def _plain_number(name, v):
+    if hasattr(v, "item") and not isinstance(v, (int, float)):
+        v = v.item()  # numpy scalars
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+        raise TypeError("hk.freeze(%r, value): value must be a finite int or float, got %r" % (name, v))
+    return v
+
+
+def freeze(name, value=None):
+    """Fix a data-dependent setting (an early-stopping iteration count, a tuned threshold) so the
+    endgame refit can reuse it without a validation set:
+
+        n = hk.freeze("n_rounds", model.best_iteration)   # full run: records and returns it
+        model = lgb.train(params, all_rows, num_boost_round=hk.freeze("n_rounds"))  # hk.MODE == "refit"
+
+    Full, smoke and local runs record `value` (reported in the run's result) and return it
+    unchanged. In a refit (hk.MODE == "refit", trained on fit + open holdout) it returns the
+    full run's recorded value x REFIT_ITER_SCALE (1.0) and ignores `value`; a name the full run
+    never recorded is an error (the refit fails and the final pick stays as-is). A solution with
+    early stopping is refit-eligible only when every function that early-stops calls hk.freeze."""
+    name = str(name)
+    if MODE == "refit":
+        if name not in _FROZEN_IN:
+            raise KeyError("hk.freeze(%r): the full run recorded no such value (recorded: %s)" % (name, sorted(_FROZEN_IN) or "none"))
+        v = _plain_number(name, _FROZEN_IN[name])
+        out = v * REFIT_ITER_SCALE
+        if isinstance(v, int):
+            out = int(round(out))
+        _FROZEN[name] = out
+        return out
+    if value is None:
+        raise ValueError("hk.freeze(%r, value): the value is required outside a refit (mode %s)" % (name, MODE))
+    _FROZEN[name] = _plain_number(name, value)
+    return value
+
+
 # ---------------------------------------------------------------- metrics
 
 def _same(a, b):

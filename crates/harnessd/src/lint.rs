@@ -163,14 +163,21 @@ fn run_lint(path: &Path, mode: &str) -> LintReport {
         Ok((_, b)) => b,
         Err(e) => return fail(format!("{e:#}")),
     };
+    run_py_lint(LINT_PY, &src, mode)
+}
+
+/// Run an AST lint script on `src` (stdin) as a budgeted helper job; it prints a JSON list of
+/// problems.
+fn run_py_lint(script: &str, src: &[u8], mode: &str) -> LintReport {
+    let fail = |m: String| LintReport { ok: false, problems: vec![m] };
     // A budgeted helper job (local is light: 1 core, 30 s, 512 MB).
     let t0 = std::time::Instant::now();
-    let out = crate::limits::job_command(crate::limits::JobClass::Ast, "python3", &["-I".into(), "-B".into(), "-c".into(), LINT_PY.into(), "-".into(), mode.into()]).and_then(|mut c| {
+    let out = crate::limits::job_command(crate::limits::JobClass::Ast, "python3", &["-I".into(), "-B".into(), "-c".into(), script.into(), "-".into(), mode.into()]).and_then(|mut c| {
         use std::io::Write;
         c.env("PYTHONDONTWRITEBYTECODE", "1").env("PYTHONIOENCODING", "utf-8").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
         let mut child = c.spawn()?;
         if let Some(mut si) = child.stdin.take() {
-            let _ = si.write_all(&src);
+            let _ = si.write_all(src);
         }
         Ok(child.wait_with_output()?)
     });
@@ -187,9 +194,103 @@ fn run_lint(path: &Path, mode: &str) -> LintReport {
     }
 }
 
+/// Endgame refit eligibility (docs/mechanics.md §6). A refit trains on fit + open holdout with
+/// no validation set, so any early stopping must replay the full run's count through
+/// `hk.freeze`. Flagged: `early_stopping_rounds` / `n_iter_no_change` / `od_wait` / `od_type` /
+/// `use_best_model` (as keywords or param-dict keys), `early_stopping=` other than False,
+/// `early_stopping(...)` callbacks, `EarlyStopping`, and sklearn `HistGradientBoosting*` without
+/// an explicit `early_stopping=` (its default "auto" stops early on large data). A construct is
+/// covered when the top-level function (or class, or the module body) holding it calls
+/// `hk.freeze`. hklib modules embedded in the kernel solution (`_HK_LIB_SRC`) are checked too.
+const REFIT_PY: &str = r#"
+import ast, json, sys
+src = sys.stdin.read()
+KW = {"early_stopping_rounds", "early_stopping_round", "n_iter_no_change", "od_wait", "od_type", "use_best_model"}
+def callee(f):
+    if isinstance(f, ast.Name): return f.id
+    if isinstance(f, ast.Attribute): return f.attr
+    return ""
+def freezes(node):
+    for n in ast.walk(node):
+        if isinstance(n, ast.Call):
+            f = n.func
+            if isinstance(f, ast.Attribute) and f.attr == "freeze" and isinstance(f.value, ast.Name) and f.value.id == "hk": return True
+            if isinstance(f, ast.Name) and f.id == "freeze": return True
+    return False
+def stops(node):
+    hits = {}
+    for n in ast.walk(node):
+        ln = getattr(n, "lineno", 0)
+        if isinstance(n, ast.keyword) and n.arg:
+            if n.arg in KW:
+                hits.setdefault(ln, "%s=" % n.arg)
+            elif n.arg == "early_stopping" and not (isinstance(n.value, ast.Constant) and n.value.value is False):
+                hits.setdefault(ln, "early_stopping=")
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value in KW:
+            hits.setdefault(ln, "the %r parameter" % n.value)
+        elif isinstance(n, ast.Call):
+            c = callee(n.func)
+            if "early_stopping" in c.lower() or c == "EarlyStopping":
+                hits.setdefault(ln, "%s(...)" % c)
+            elif c.startswith("HistGradientBoosting") and not any(k.arg == "early_stopping" for k in n.keywords):
+                hits.setdefault(ln, "%s() without early_stopping=False (its default 'auto' stops early on large data)" % c)
+    return hits
+def check(text, where, out):
+    try:
+        tree = ast.parse(text, where)
+    except SyntaxError as e:
+        out.append("%s line %s: syntax error: %s" % (where, e.lineno, e.msg))
+        return
+    module = [n for n in tree.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    scopes = [(n.name, [n]) for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    scopes.append(("<module>", module))
+    for name, nodes in scopes:
+        hits = {}
+        for n in nodes:
+            hits.update(stops(n))
+        if hits and not any(freezes(n) for n in nodes):
+            for ln in sorted(hits):
+                out.append("%s line %d: %s in %s() without hk.freeze: a refit could not reproduce the iteration count" % (where, ln, hits[ln], name))
+    for n in tree.body:
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "_HK_LIB_SRC" for t in n.targets) and isinstance(n.value, ast.Dict):
+            for k, v in zip(n.value.keys, n.value.values):
+                if isinstance(k, ast.Constant) and isinstance(v, ast.Constant) and isinstance(v.value, str):
+                    check(v.value, str(k.value), out)
+out = []
+check(src, "solution.py", out)
+print(json.dumps(out))
+"#;
+
+/// Is this kernel solution (`jobs/<exp>/kernel_solution.py`, hklib preamble included) eligible for
+/// an endgame refit? `ok` = eligible; `problems` = why not (each early-stopping construct that
+/// doesn't go through `hk.freeze`). Fails closed: a lint that can't run means "as-is only".
+pub fn refit_eligible(src: &str) -> LintReport {
+    run_py_lint(REFIT_PY, src.as_bytes(), "refit")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ineligible_without_freeze() {
+        let es = "import hk, lightgbm as lgb\ndef fit(train, unlabeled):\n    m = lgb.train({}, None, 1000, callbacks=[lgb.early_stopping(50)])\n    return m\ndef predict(m, f):\n    return m.predict(f)\n";
+        let r = refit_eligible(es);
+        assert!(!r.ok && r.problems.iter().any(|p| p.contains("early_stopping(...)") && p.contains("fit()")), "{:?}", r.problems);
+        // The same function calls hk.freeze: eligible.
+        let frozen = es.replace("    return m\n", "    hk.freeze('n', m.best_iteration)\n    return m\n");
+        assert!(refit_eligible(&frozen).ok, "{:?}", refit_eligible(&frozen).problems);
+        // Param-dict keys, sklearn defaults, and keywords are caught; False is fine.
+        assert!(!refit_eligible("P = {'early_stopping_rounds': 20}\ndef fit(t, u):\n    pass\n").ok);
+        assert!(!refit_eligible("from sklearn.ensemble import HistGradientBoostingClassifier as H\ndef fit(t, u):\n    return HistGradientBoostingClassifier()\n").ok);
+        assert!(refit_eligible("def fit(t, u):\n    return HistGradientBoostingClassifier(early_stopping=False, max_iter=200)\n").ok);
+        assert!(!refit_eligible("def fit(t, u):\n    return MLPClassifier(early_stopping=True)\n").ok);
+        assert!(refit_eligible("import hk\ndef fit(t, u):\n    return 1\ndef predict(m, f):\n    return 0\n").ok);
+        // Early stopping inside an embedded hklib module is checked in that module.
+        let lib = format!("_HK_LIB_SRC = {{\n    \"hklib.e0001_gbm\": {},\n}}\ndef fit(t, u):\n    return 1\n", serde_json::to_string("def train(x):\n    return xgb.train({}, x, 100, early_stopping_rounds=10)\n").unwrap());
+        let r = refit_eligible(&lib);
+        assert!(!r.ok && r.problems.iter().any(|p| p.starts_with("hklib.e0001_gbm line 2")), "{:?}", r.problems);
+    }
 
     fn lint(src: &str) -> LintReport {
         let dir = tempfile::tempdir().unwrap();

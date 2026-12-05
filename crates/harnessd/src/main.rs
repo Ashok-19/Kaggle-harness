@@ -59,6 +59,7 @@ mod public_track;
 mod corpus;
 mod family;
 mod twins;
+mod refit;
 mod rescore;
 mod server;
 mod stages;
@@ -856,6 +857,15 @@ enum GateCmd {
     },
     Approve { slug: String, id: String },
     Reject { slug: String, id: String },
+    /// Final-pick gate: submit EXP as-is or as its finished refit when you approve the gate
+    /// (docs/mechanics.md §6). Submits nothing by itself.
+    Choose {
+        slug: String,
+        id: String,
+        exp: String,
+        /// asis | refit
+        choice: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1239,6 +1249,10 @@ async fn run(cli: Cli) -> Result<()> {
                 let ws = Ws::open(&slug)?;
                 ops::gate_decide(&ws, &id, false).await?;
                 api::gates::record_via(&ws, &id, "via cli", "rejected");
+            }
+            GateCmd::Choose { slug, id, exp, choice } => {
+                ops::set_final_choice(&Ws::open(&slug)?, &id, &exp, &choice)?;
+                println!("{id}: {exp} will be submitted {} when you approve the gate (`hk gate approve {slug} {id}`)", if choice == "refit" { "as its refit" } else { "as-is" });
             }
         },
         Cmd::Submit { slug, exp } => {

@@ -132,6 +132,22 @@ async fn apply(api: &Api, ws: &Ws, id: &str, approve: bool, via: &str) -> anyhow
     crate::ops::gates(ws)?.get(id).cloned().ok_or_else(|| anyhow::anyhow!("gate {id} vanished"))
 }
 
+/// `gate.choose` (E2): the user's per-pick choice on an open final-pick gate, as-is or the
+/// finished refit. Submits nothing; approving the gate submits the chosen files. Returns the
+/// updated gate (its rev changes, so approve against the new view).
+pub fn choose(api: &Arc<Api>, pp: p::GateChooseParams) -> R<p::GateView> {
+    let ws = api.ws_mut(&pp.slug)?;
+    let g = open_gate(&ws, &pp.id)?;
+    check_rev(&pp.m, &gate_rev(&g))?;
+    if api.undo.held(&ws.slug, &g.id) {
+        return Err(busy(format!("{} {} has a decision waiting out its undo window", ws.slug, g.id)));
+    }
+    crate::ops::set_final_choice(&ws, &g.id, &pp.exp, &pp.choice).map_err(|e| bad(format!("{e:#}")))?;
+    let g = open_gate(&ws, &pp.id)?;
+    api.publish(topics::GATE, kinds::GATE_UPDATED, Some(&ws.slug), json!({"id": g.id, "kind": g.kind, "what": "choice"}));
+    Ok(view(api, &ws, &g, &attributions(&ws)))
+}
+
 /// `gate.approve` / `gate.reject`.
 pub async fn decide(api: &Arc<Api>, pp: p::GateDecideParams, approve: bool) -> R<p::GateDecided> {
     let ws = api.ws_mut(&pp.slug)?;
