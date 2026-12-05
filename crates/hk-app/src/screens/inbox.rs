@@ -1,11 +1,13 @@
-//! The inbox: every open gate across competitions, with its recap and evidence, Approve /
-//! Reject (irreversible kinds are held 60 s by the service: the card shows the countdown and
-//! Undo, Ctrl+Z works anywhere), plan diffs with their countdown ring and Veto / Apply now,
-//! and final picks side by side. J/K move, A/R or Enter decide; badges follow the events.
+//! Needs you (was the inbox): alerts (service, idle or failing competitions, GPU quota, the
+//! overage stop), kickoffs waiting on you, and every open gate across competitions with its
+//! recap and evidence, Approve / Reject (irreversible kinds are held 60 s by the service: the
+//! card shows the countdown and Undo, Ctrl+Z works anywhere), plan diffs with their countdown
+//! and Veto / Apply now, and final picks side by side. A competition filter; J/K move, A/R or
+//! Enter decide; badges follow the events.
 
 use super::gates_model::{self as gm, GateVm};
 use super::{g, GMsg, Got};
-use crate::app::{App, Msg, OnOk, Pane, Route};
+use crate::app::{App, CompTab, Msg, OnOk, Route};
 use crate::fmt;
 use crate::theme;
 use crate::ui::*;
@@ -18,6 +20,26 @@ pub fn update(app: &mut App, msg: GMsg) -> Task<Msg> {
     match msg {
         GMsg::Decide(slug, id, approve) => super::decide(app, &slug, &id, approve),
         GMsg::Cursor(i) => app.cursor = Some(i),
+        GMsg::Review(slug, id) => {
+            app.sx.needs_filter = None;
+            app.go(Route::NeedsYou, true);
+            app.cursor = super::needs::gates(app, None).iter().position(|g| g.slug == slug && g.id == id);
+        }
+        GMsg::Open(slug, tab) => {
+            if app.current_slug().as_deref() != Some(slug.as_str()) {
+                app.go(Route::Comp(slug), true);
+            }
+            app.set_tab(tab);
+        }
+        GMsg::Filter(f) => {
+            app.sx.needs_filter = f;
+            app.cursor = None;
+        }
+        GMsg::Card(slug) => {
+            if !app.sx.overview_open.remove(&slug) {
+                app.sx.overview_open.insert(slug);
+            }
+        }
         GMsg::Plan(slug, gate, apply) => {
             let key = (slug.clone(), gate.clone());
             if app.sx.deciding.contains(&key) {
@@ -33,42 +55,65 @@ pub fn update(app: &mut App, msg: GMsg) -> Task<Msg> {
 
 pub fn view(app: &App) -> El<'_> {
     let tk = &app.tk;
-    let gates = gm::inbox_order(&app.vm.gates);
-    let sub = if gates.is_empty() { "Gates from every competition land here.".to_string() } else { format!("{} waiting", plural(gates.len(), "gate", "gates")) };
-    let mut head = column![heading(tk, "Inbox"), small(tk, sub)].spacing(4);
+    let filter = app.sx.needs_filter.clone();
+    let gates = super::needs::gates(app, filter.as_deref());
+    let alerts: Vec<_> = super::needs::alerts(app).into_iter().filter(|a| filter.is_none() || a.slug.is_none() || a.slug == filter).collect();
+    let kicks: Vec<_> = super::needs::kickoffs_waiting(app).into_iter().filter(|k| filter.as_deref().is_none_or(|f| k.slug == f)).collect();
+    let n = gates.len() + alerts.len() + kicks.len();
+    let sub = if n == 0 { "Decisions, alerts and kickoffs from every competition land here.".to_string() } else { format!("{} waiting", n) };
+    // The competition filter.
+    let mut opts: Vec<(String, Option<String>)> = vec![("All competitions".into(), None)];
+    for c in app.vm.sorted(false) {
+        opts.push((c.name.clone(), Some(c.slug.clone())));
+    }
+    let cur = opts.iter().find(|o| o.1 == filter).map(|o| o.0.clone());
+    let labels: Vec<String> = opts.iter().map(|o| o.0.clone()).collect();
+    let pick = dropdown(tk, labels, cur, "All competitions", 220, move |l| g(GMsg::Filter(opts.iter().find(|o| o.0 == l).and_then(|o| o.1.clone()))));
+    let mut head = column![row![column![heading(tk, "Needs you"), small(tk, sub)].spacing(4), spacer(), pick].align_y(Alignment::Center)].spacing(4);
     if !app.vm.can_write() {
         head = head.push(vgap(8.0));
         head = head.push(callout(tk, tk.muted, txt(tk, if app.vm.service.mock { "Read-only: this is the mock server, so decisions are disabled." } else { "Not connected: decisions are disabled until the service is back." })));
     }
-    let body: El<'_> = if gates.is_empty() {
-        if app.vm.conn != crate::model::Conn::Connected {
-            crate::ui::screens::service_empty(app)
-        } else {
-            container(column![section(tk, "Nothing is waiting for you"), small(tk, "Gates from every competition land here."), vgap(6.0), primary_btn(tk, "Open the overview", Some(Msg::Nav(Route::Overview)))].spacing(6).align_x(Alignment::Center)).padding(40).center_x(Length::Fill).into()
+    let mut col = column![head].spacing(20);
+    if let Some(c) = overage_callout(app) {
+        col = col.push(c);
+    }
+    if !alerts.is_empty() {
+        let mut a = column![label(tk, "Alerts")].spacing(6);
+        for al in alerts {
+            let mut r = row![icon_c(if al.severe { Icon::CircleX } else { Icon::CircleAlert }, 16.0, if al.severe { tk.red } else { tk.warn }), column![txt(tk, al.text.clone()), small(tk, al.detail.clone())].spacing(2).width(Length::Fill)].spacing(10).align_y(Alignment::Center);
+            if let Some((w, m)) = al.action.clone() {
+                r = r.push(secondary_btn(tk, w, Some(m)));
+            }
+            a = a.push(container(r).padding([10, 14]).width(Length::Fill).style(theme::panel(Color::TRANSPARENT, tk.hairline, theme::radius::CARD)));
+        }
+        col = col.push(a);
+    }
+    if !kicks.is_empty() {
+        let mut a = column![label(tk, "Kickoffs waiting on you")].spacing(6);
+        for k in kicks {
+            let r = row![txt(tk, k.slug.clone()).width(Length::Fill), small(tk, fmt::cap(&k.stage)), secondary_btn(tk, "Open", Some(Msg::Nav(Route::Comp(k.slug.clone()))))].spacing(10).align_y(Alignment::Center);
+            a = a.push(container(r).padding([10, 14]).width(Length::Fill).style(theme::panel(Color::TRANSPARENT, tk.hairline, theme::radius::CARD)));
+        }
+        col = col.push(a);
+    }
+    if gates.is_empty() {
+        if n == 0 {
+            if app.vm.conn != crate::model::Conn::Connected {
+                col = col.push(crate::ui::screens::service_empty(app));
+            } else {
+                col = col.push(container(column![section(tk, "Nothing is waiting for you"), vgap(6.0), primary_btn(tk, "Open the overview", Some(Msg::Nav(Route::Overview)))].spacing(6).align_x(Alignment::Center)).padding(40).center_x(Length::Fill));
+            }
         }
     } else {
-        let mut col = column![].spacing(12);
+        let mut d = column![label(tk, "Decisions")].spacing(12);
         let cur = app.cursor.map(|c| c.min(gates.len() - 1));
         for (i, gv) in gates.iter().enumerate() {
-            col = col.push(gate_card(app, &gm::gate_vm(gv), cur == Some(i), Some(i), true));
+            d = d.push(gate_card(app, &gm::gate_vm(gv), cur == Some(i), Some(i), filter.is_none()));
         }
-        col.into()
-    };
-    column_page(tk, column![head, body].spacing(24))
-}
-
-/// The gates pane: this competition's open gates.
-pub fn pane(app: &App, slug: &str) -> El<'static> {
-    let tk = &app.tk;
-    let gates: Vec<_> = gm::inbox_order(&app.vm.gates).into_iter().filter(|x| x.slug == slug).collect();
-    if gates.is_empty() {
-        return small(tk, "No open gates for this competition.").into();
+        col = col.push(d);
     }
-    let mut col = column![].spacing(10);
-    for gv in gates {
-        col = col.push(gate_card(app, &gm::gate_vm(gv), false, None, false));
-    }
-    col.into()
+    column_page(tk, col)
 }
 
 pub fn gate_card(app: &App, v: &GateVm, cursor: bool, idx: Option<usize>, show_slug: bool) -> El<'static> {
@@ -152,7 +197,7 @@ pub fn gate_card(app: &App, v: &GateVm, cursor: bool, idx: Option<usize>, show_s
         .spacing(8)
         .align_y(Alignment::Center);
         if v.kind == "plan_diff" {
-            actions = actions.push(text_btn(tk, "Open the plan ›", Some(Msg::TogglePane(Pane::Plan))));
+            actions = actions.push(text_btn(tk, "Open the plan ›", Some(g(GMsg::Open(v.slug.clone(), CompTab::Ideas)))));
         }
         if let Some(via) = &v.decided_via {
             actions = actions.push(small(tk, via.clone()));

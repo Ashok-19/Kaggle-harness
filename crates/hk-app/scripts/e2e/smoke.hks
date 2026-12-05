@@ -72,5 +72,5 @@ press menu none
 press op.cancel all
 wait last_error ~= "Cancel"
 nav inbox
-assert route == inbox
+assert route == needs
 dump final

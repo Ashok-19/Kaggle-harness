@@ -30,7 +30,8 @@ use tokio::sync::mpsc::UnboundedSender;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
     Overview,
-    Inbox,
+    /// Everything waiting on you: decisions (gates), alerts, kickoffs (was the Inbox).
+    NeedsYou,
     Ideas,
     Compute,
     Settings,
@@ -43,7 +44,7 @@ impl Route {
     pub fn key(&self) -> String {
         match self {
             Route::Overview => "overview".into(),
-            Route::Inbox => "inbox".into(),
+            Route::NeedsYou => "needs".into(),
             Route::Ideas => "ideas".into(),
             Route::Compute => "compute".into(),
             Route::Settings => "settings".into(),
@@ -55,7 +56,8 @@ impl Route {
 
     pub fn parse(s: &str) -> Route {
         match s {
-            "inbox" => Route::Inbox,
+            // "inbox": the old name, kept for saved layouts and scripts.
+            "needs" | "inbox" => Route::NeedsYou,
             "ideas" => Route::Ideas,
             "compute" => Route::Compute,
             "settings" => Route::Settings,
@@ -74,7 +76,7 @@ impl Route {
     pub fn title(&self) -> &'static str {
         match self {
             Route::Overview => "Overview",
-            Route::Inbox => "Inbox",
+            Route::NeedsYou => "Needs you",
             Route::Ideas => "Ideas",
             Route::Compute => "Compute",
             Route::Settings => "Settings",
@@ -93,7 +95,6 @@ pub enum Pane {
     Ideas,
     Plan,
     Jobs,
-    Gates,
     Compute,
     /// Exact-objective competitions: the per-task bank (M10, `crate::ui::objective_view`).
     Objective,
@@ -102,7 +103,7 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 9] = [Pane::Ledger, Pane::Map, Pane::Ideas, Pane::Plan, Pane::Jobs, Pane::Gates, Pane::Compute, Pane::Objective, Pane::Records];
+    pub const ALL: [Pane; 8] = [Pane::Ledger, Pane::Map, Pane::Ideas, Pane::Plan, Pane::Jobs, Pane::Compute, Pane::Objective, Pane::Records];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -111,7 +112,6 @@ impl Pane {
             Pane::Ideas => "ideas",
             Pane::Plan => "plan",
             Pane::Jobs => "jobs",
-            Pane::Gates => "gates",
             Pane::Compute => "compute",
             Pane::Objective => "objective",
             Pane::Records => "records",
@@ -129,7 +129,6 @@ impl Pane {
             Pane::Ideas => "Ideas & tombstones",
             Pane::Plan => "Plan",
             Pane::Jobs => "Jobs & quota",
-            Pane::Gates => "Gates",
             Pane::Compute => "Compute",
             Pane::Objective => "Objective",
             Pane::Records => "Records & digest",
@@ -142,7 +141,7 @@ impl Pane {
             Pane::Ledger | Pane::Map | Pane::Objective => Some(CompTab::Progress),
             Pane::Ideas | Pane::Plan => Some(CompTab::Ideas),
             Pane::Jobs | Pane::Records => Some(CompTab::More),
-            Pane::Gates | Pane::Compute => None,
+            Pane::Compute => None,
         }
     }
 
@@ -155,7 +154,6 @@ impl Pane {
             Pane::Ideas => Icon::Lightbulb,
             Pane::Plan => Icon::Map,
             Pane::Jobs => Icon::CloudCog,
-            Pane::Gates => Icon::Inbox,
             Pane::Compute => Icon::Cpu,
             Pane::Objective => Icon::Target,
             Pane::Records => Icon::ScrollText,
@@ -885,6 +883,12 @@ impl App {
         }
         // "Since you last looked" follows the live run: only leaving Live marks it seen.
         self.leave_live();
+        // The Overview's gap arrow compares against the gap when you last left it.
+        if let Some(c) = self.current_slug().and_then(|s| self.vm.comp(&s).cloned()) {
+            if let Some((g, _)) = crate::ui::overview::gap(self, &c) {
+                self.layout.comps.entry(c.slug.clone()).or_default().gap_seen = Some(g);
+            }
+        }
         if record {
             self.back.push(self.route.clone());
             if self.back.len() > 100 {
@@ -924,7 +928,7 @@ impl App {
 
     fn list_len(&self) -> usize {
         match self.route {
-            Route::Inbox => self.vm.gates.iter().filter(|g| g.status == "open").count(),
+            Route::NeedsYou => crate::screens::needs::gates(self, self.sx.needs_filter.as_deref()).len(),
             Route::Settings => crate::ui::settings_view::visible_rows(self).len(),
             _ => self.sidebar_slugs().len(),
         }
@@ -932,11 +936,13 @@ impl App {
 
     fn list_open(&mut self, i: usize) -> Task<Msg> {
         match self.route {
-            Route::Inbox => {
-                let gates: Vec<_> = self.vm.gates.iter().filter(|g| g.status == "open").cloned().collect();
-                if let Some(g) = gates.get(i) {
-                    self.go(Route::Comp(g.slug.clone()), true);
-                    self.layout.right_pane = Some(Pane::Gates.key().into());
+            Route::NeedsYou => {
+                // The same order J/K walk (and the filter): open its competition with the
+                // decision strip expanded.
+                let slug = crate::screens::needs::gates(self, self.sx.needs_filter.as_deref()).get(i).map(|g| g.slug.clone());
+                if let Some(s) = slug {
+                    self.go(Route::Comp(s), true);
+                    self.sx.comp.strip_open = true;
                 }
                 Task::none()
             }
@@ -1009,7 +1015,7 @@ impl App {
         self.comp_tab() == Some(CompTab::Live)
     }
 
-    /// The panes whose content is on screen: the side pane (Gates, Compute) and the ones the
+    /// The panes whose content is on screen: the side pane (Compute) and the ones the
     /// current competition tab hosts. Every read and poll keyed on "what is shown" asks this.
     pub fn shown_panes(&self) -> Vec<Pane> {
         let mut v: Vec<Pane> = self.right_pane().into_iter().collect();
@@ -1109,7 +1115,7 @@ impl App {
         let mut v = vec![];
         let km = &self.keymap;
         if mode == PaletteMode::All {
-            for (r, label, act) in [(Route::Overview, "Overview", "nav.overview"), (Route::Inbox, "Inbox", "nav.inbox"), (Route::Ideas, "Ideas", "nav.ideas"), (Route::Compute, "Compute", "nav.compute"), (Route::Settings, "Settings", "nav.settings"), (Route::Setup, "Setup wizard", ""), (Route::Kickoff, "New competition (kickoff)", "")] {
+            for (r, label, act) in [(Route::Overview, "Overview", "nav.overview"), (Route::NeedsYou, "Needs you", "nav.inbox"), (Route::Ideas, "Ideas", "nav.ideas"), (Route::Compute, "Compute", "nav.compute"), (Route::Settings, "Settings", "nav.settings"), (Route::Setup, "Setup wizard", ""), (Route::Kickoff, "New competition (kickoff)", "")] {
                 v.push(Item::new(format!("screen:{}", r.key()), Kind::Screen, label, "screen").hint(km.hint(act)));
             }
             for (i, c) in self.vm.sorted(false).iter().enumerate() {
@@ -1213,7 +1219,7 @@ impl App {
             "nav.back" => return self.update(Msg::Back),
             "nav.forward" => return self.update(Msg::Forward),
             "nav.overview" => self.go(Route::Overview, true),
-            "nav.inbox" => self.go(Route::Inbox, true),
+            "nav.inbox" => self.go(Route::NeedsYou, true),
             "nav.ideas" => self.go(Route::Ideas, true),
             "nav.compute" => self.go(Route::Compute, true),
             "nav.settings" => self.go(Route::Settings, true),
@@ -2484,7 +2490,7 @@ mod tests {
 
     #[test]
     fn routes_round_trip() {
-        for r in [Route::Overview, Route::Inbox, Route::Ideas, Route::Compute, Route::Settings, Route::Comp("titanic".into()), Route::Kickoff, Route::Setup] {
+        for r in [Route::Overview, Route::NeedsYou, Route::Ideas, Route::Compute, Route::Settings, Route::Comp("titanic".into()), Route::Kickoff, Route::Setup] {
             assert_eq!(Route::parse(&r.key()), r);
         }
         assert_eq!(Route::parse("garbage"), Route::Overview);

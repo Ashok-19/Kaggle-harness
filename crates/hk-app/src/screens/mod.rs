@@ -23,7 +23,9 @@ pub mod ideas_model;
 pub mod inbox;
 pub mod kickoff;
 pub mod kickoff_model;
+pub mod needs;
 pub mod plan;
+pub mod strip;
 pub mod widgets;
 
 #[cfg(test)]
@@ -102,6 +104,8 @@ pub struct CompUi {
     pub more_jobs: bool,
     /// Live's "Recent results" rail is open.
     pub rail: bool,
+    /// The decision strip is expanded off Live.
+    pub strip_open: bool,
 }
 
 impl Default for CompUi {
@@ -125,6 +129,7 @@ impl Default for CompUi {
             progress: Default::default(),
             more_jobs: false,
             rail: false,
+            strip_open: false,
         }
     }
 }
@@ -191,6 +196,10 @@ pub struct Sx {
     resyncs: u32,
     /// Gate decisions sent and not answered yet: (slug, id).
     pub deciding: BTreeSet<(String, String)>,
+    /// Needs you shows one competition (None: all).
+    pub needs_filter: Option<String>,
+    /// Overview cards opened by hand (healthy ones are one line otherwise).
+    pub overview_open: BTreeSet<String>,
 }
 
 impl Sx {
@@ -275,6 +284,8 @@ pub enum CMsg {
     Rail,
     /// Show an experiment's run in Live (from the experiment drawer): (slug, exp).
     ShowRun(String, String),
+    /// The decision strip expanded or collapsed (off Live).
+    Strip,
     /// The Progress tab's mode.
     Progress(crate::app::ProgressMode),
     /// The More tab: Jobs & quota (None) or a records section.
@@ -286,6 +297,14 @@ pub enum GMsg {
     Decide(String, String, bool),
     Cursor(usize),
     Plan(String, String, bool),
+    /// Open Needs you on this gate (slug, id): the whole case before deciding.
+    Review(String, String),
+    /// Open a competition on a tab (the plan behind a plan change, …).
+    Open(String, crate::app::CompTab),
+    /// Needs you: one competition or all.
+    Filter(Option<String>),
+    /// An Overview card opened or closed by hand.
+    Card(String),
 }
 
 #[derive(Clone, Debug)]
@@ -397,7 +416,7 @@ pub fn wanted(app: &App) -> Vec<DKey> {
                 }
             }
         }
-        Route::Inbox => {
+        Route::NeedsYou => {
             for gt in app.vm.gates.iter().filter(|g| g.status == "open") {
                 if gt.kind == "final_pick" {
                     for e in gates_model::gate_vm(gt).picks {
@@ -762,8 +781,8 @@ pub fn key(app: &mut App, cands: &[Combo], named: Option<&'static str>, typing: 
         }
     }
     match &app.route {
-        Route::Inbox if !typing => {
-            let order: Vec<(String, String)> = gates_model::inbox_order(&app.vm.gates).iter().map(|g| (g.slug.clone(), g.id.clone())).collect();
+        Route::NeedsYou if !typing => {
+            let order: Vec<(String, String)> = needs::gates(app, app.sx.needs_filter.as_deref()).iter().map(|g| (g.slug.clone(), g.id.clone())).collect();
             let cur = app.cursor.and_then(|c| order.get(c.min(order.len().saturating_sub(1)))).cloned();
             if let Some((s, id)) = cur {
                 if plain("a") || plain("enter") {
@@ -805,9 +824,19 @@ pub fn action(app: &mut App, a: &str) -> Option<Task<Msg>> {
 pub fn tick_every(app: &App) -> Option<Duration> {
     let now = chrono::Utc::now();
     let soon = |d: &str| crate::fmt::secs_until(d, now).is_some_and(|s| s > 0 && s < 3 * 3600);
-    let gates_shown = matches!(app.route, Route::Inbox) || app.shown_panes().iter().any(|p| matches!(p, crate::app::Pane::Gates | crate::app::Pane::Plan)) || app.live_shown();
-    if gates_shown && app.vm.gates.iter().any(|g| g.pending.is_some() || g.due.as_deref().is_some_and(soon)) {
+    // Seconds only where a countdown in seconds is on screen: Needs you, and any decision
+    // waiting out its undo window (strips show it everywhere). Elsewhere due times tick per
+    // minute (the app's clock already does for a veto under an hour), so idle draws nothing.
+    let pending = app.vm.gates.iter().any(|g| g.pending.is_some());
+    let gates_shown = matches!(app.route, Route::NeedsYou | Route::Overview | Route::Comp(_));
+    if gates_shown && pending {
         return Some(Duration::from_secs(1));
+    }
+    if matches!(app.route, Route::NeedsYou) && app.vm.gates.iter().any(|g| g.due.as_deref().is_some_and(|d| crate::fmt::secs_until(d, now).is_some_and(|s| s > 0 && s < 3600))) {
+        return Some(Duration::from_secs(1));
+    }
+    if gates_shown && app.vm.gates.iter().any(|g| g.due.as_deref().is_some_and(soon)) {
+        return Some(Duration::from_secs(60));
     }
     if let (Route::Comp(s), true) = (&app.route, app.live_shown()) {
         if let Some(st) = comp::stage_vm(app, s) {

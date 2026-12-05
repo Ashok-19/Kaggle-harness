@@ -274,10 +274,11 @@ fn sidebar(app: &App) -> El<'_> {
         let b = button(container(content).center_y(Length::Fill)).width(Length::Fill).height(nav_h).padding([0, 10]).style(theme::row_style(tk, sel, false)).on_press(Msg::Nav(r));
         tip(tk, b, km.tip(label_s, act), iced::widget::tooltip::Position::Right)
     };
-    let gates = app.vm.total_open_gates();
+    // Decisions, alerts and kickoffs waiting (screens::needs::count).
+    let needs = crate::screens::needs::count(app);
     let mut nav = column![
+        nav_row(Icon::Inbox, "Needs you", Route::NeedsYou, Some(needs), "nav.inbox"),
         nav_row(Icon::Dashboard, "Overview", Route::Overview, None, "nav.overview"),
-        nav_row(Icon::Inbox, "Inbox", Route::Inbox, Some(gates), "nav.inbox"),
         nav_row(Icon::Lightbulb, "Ideas", Route::Ideas, None, "nav.ideas"),
         nav_row(Icon::Cpu, "Compute", Route::Compute, None, "nav.compute"),
     ]

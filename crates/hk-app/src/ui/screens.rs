@@ -12,7 +12,7 @@ pub fn main_view(app: &App) -> El<'_> {
     match &app.route {
         Route::Overview => super::overview::view(app),
         Route::Comp(s) => crate::screens::comp::view(app, s),
-        Route::Inbox => crate::screens::inbox::view(app),
+        Route::NeedsYou => crate::screens::inbox::view(app),
         Route::Ideas => crate::screens::ideas::view(app),
         Route::Compute => super::compute_view::view(app),
         Route::Settings => super::settings_view::view(app),
@@ -81,10 +81,6 @@ pub fn pane_body(app: &App, p: Pane) -> El<'_> {
         Pane::Ideas => {
             let Some(s) = slug else { return need_comp() };
             crate::screens::ideas::pane(app, &s)
-        }
-        Pane::Gates => {
-            let Some(s) = slug else { return need_comp() };
-            crate::screens::inbox::pane(app, &s)
         }
         Pane::Plan => {
             let Some(s) = slug else { return need_comp() };

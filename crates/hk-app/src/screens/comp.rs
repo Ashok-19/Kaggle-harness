@@ -259,6 +259,7 @@ pub fn update(app: &mut App, msg: CMsg) -> Task<Msg> {
             super::refresh(app);
         }
         CMsg::Progress(m) => app.set_progress(m),
+        CMsg::Strip => app.sx.comp.strip_open = !app.sx.comp.strip_open,
         CMsg::ShowRun(s, e) => {
             app.r.detail = None;
             if app.current_slug().as_deref() != Some(s.as_str()) {
@@ -378,7 +379,15 @@ pub fn view<'a>(app: &'a App, slug: &'a str) -> El<'a> {
         CompTab::Ideas => ideas_plan(app, slug),
         CompTab::More => more(app, slug),
     };
-    let main: El<'a> = column![tab_bar(app, cp), hairline(tk), container(body).width(Length::Fill).height(Length::Fill)].into();
+    let mut col = column![tab_bar(app, cp), hairline(tk)];
+    // Off Live, the decisions of this competition in one line (Live keeps the next-step box
+    // above the composer).
+    if app.sx.comp.tab != CompTab::Live {
+        if let Some(l) = super::strip::comp_line(app, slug) {
+            col = col.push(container(l).padding(pad(8.0, theme::space::GUTTER, 0.0, theme::space::GUTTER)));
+        }
+    }
+    let main: El<'a> = col.push(container(body).width(Length::Fill).height(Length::Fill)).into();
     match &app.sx.ask {
         Some(a) if a.slug == slug => stack![main, ask_dialog(app, a)].into(),
         _ => main,
@@ -420,6 +429,10 @@ fn tab_bar<'a>(app: &'a App, cs: &'a hk_proto::CompSummary) -> El<'a> {
         r = r.push(container(meta(tk, parts.join(" · "))).clip(true));
     }
     let mut col = column![r].spacing(2);
+    if app.vm.conn != crate::model::Conn::Connected {
+        let s = &app.vm.service;
+        col = col.push(row![icon_c(Icon::CircleAlert, 14.0, tk.warn), small(tk, format!("{}: showing what was last read.", if s.state == crate::model::ServiceState::Running { "Not connected" } else { s.state.label() })).color(tk.text2), link(tk, "Service ›", Some(Msg::Menu(Some(crate::app::Menu::Service))))].spacing(6).align_y(Alignment::Center));
+    }
     if cs.meta.archived {
         col = col.push(meta(tk, "Archived: read-only. Unarchive it from the ⋯ menu to make changes."));
     }
@@ -815,7 +828,7 @@ pub fn gate_box<'a>(app: &'a App, v: &super::gates_model::GateVm, more: usize) -
     col = col.push(r);
     let mut outer = column![container(col).padding([14, 16]).width(Length::Fill).style(theme::card(tk))].spacing(4);
     if more > 0 {
-        outer = outer.push(container(text_btn(tk, format!("+{more} more in Inbox ›"), Some(Msg::Nav(Route::Inbox)))).padding(pad(0.0, 0.0, 0.0, 4.0)));
+        outer = outer.push(container(text_btn(tk, format!("+{more} more in Needs you ›"), Some(Msg::Nav(Route::NeedsYou)))).padding(pad(0.0, 0.0, 0.0, 4.0)));
     }
     outer.into()
 }

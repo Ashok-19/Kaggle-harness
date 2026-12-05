@@ -37,6 +37,8 @@ pub struct CompView {
     pub progress: Option<String>,
     /// Live's "Recent results" rail is open.
     pub rail: bool,
+    /// The gap to the top 3 (or the target) when you last left it: the Overview's arrow.
+    pub gap_seen: Option<f64>,
     /// (item index, offset in px) when the transcript was not following the tail.
     pub scroll: Option<(usize, f32)>,
     pub ledger: serde_json::Value,
