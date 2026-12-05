@@ -1661,8 +1661,14 @@ impl App {
                 self.activity = on;
                 self.r_show();
             }
-            Msg::PaneClose if self.activity => self.activity = false,
             Msg::TogglePane(p) => self.show_in_tab(p),
+            // The experiment drawer, when open, is what these keys act on.
+            Msg::PaneExpand if self.r.detail.is_some() => self.detail_wide = !self.detail_wide,
+            Msg::PaneClose if self.r.detail.is_some() => {
+                self.r.detail = None;
+                self.focus_exp = None;
+            }
+            Msg::PaneClose if self.activity => self.activity = false,
             Msg::PaneExpand | Msg::PaneClose => {}
             Msg::DragStart(d) => self.drag = Some(Dragging { kind: d, start: None }),
             Msg::DragMove(p) => {
