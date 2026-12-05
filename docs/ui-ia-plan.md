@@ -72,9 +72,25 @@ Type-check only, on this machine: `CARGO_TARGET_DIR=… nice -n 19 cargo check -
 - `wanted()` assertions per tab; legacy layout and keymap fixtures load.
 - e2e: `smoke.hks`, `errors.hks`, `live/*.hks` (`nav inbox` still parses as a legacy key).
 
-### R.5 Implementation status
+### R.5 Implementation status (5 Dec, branch worktree-agent-a7258248c461e373c)
 
-Filled in as the steps land: see the end of this file.
+Type-checked after every step (`cargo check -p hk-app -p harnessd --tests`); **not built, not tested, no screenshots taken** (that runs on the remote box, §R.4).
+
+| Step | Commit | What landed | Tests added or changed |
+|---|---|---|---|
+| 0 U0 | 1134623 | `gates_model::{auto_applies, due_line}`; inbox card, competition gate box and Slack say "Deadline in … · nothing is submitted unless you approve" for final picks; doc comments on `GateView.due` | `gates_model::final_picks_never_decide_themselves`, `slackfmt::final_picks_never_say_they_apply_by_themselves` |
+| 1 tabs | b2a9f21 | `CompTab`, `ProgressMode`; tab bar with the one-line status; Progress (Ledger & chart / Trajectories / Objective), Ideas & Plan (plan + the existing ideas pane), Live (as before + Recent results rail), More (Jobs & quota, the records sections, Inspect prompt); first visit Progress then last tab (lenient `CompView.tab`); `App::shown_panes`/`live_shown` drive `r_show`, `wanted`, `tick_every`; Watch only on Live; "since you last looked" on leaving Live; the title-bar icons of tabbed panes go | `competition_tabs_and_the_watch`, `layout::unknown_tab_values_keep_the_rest_of_the_file`; `reads_follow_topic_stamps` (Progress reads no log), seen/run-picker/worker tests switch to Live, objective test |
+| 2 drawer | 09ab1b2 | `ledger_view::detail_drawer`, a global overlay; `open_exp` never navigates; Esc / Ctrl+W close, Ctrl+Shift+E widens; "Transcript ›" opens the run in Live | `experiment_drawer_opens_anywhere` |
+| 3 decisions | c26d56d | `Route::NeedsYou` (legacy key `inbox`); `screens::needs` (alerts: service failed or other version, idle > 6 h, ≥ 3 errors in 24 h or broken, GPU quota used up; kickoffs; badge count); `screens::strip` (Overview rows: Veto + Review, Review only for irreversible kinds, held state with Undo, warning colour under 1 h, "See all"; "All clear · next deadline …"; competition one-line strip off Live); Overview one-line cards (expand on chevron or when unhealthy; gap to top 3, or to the target when the top 3 is degenerate; arrow against `CompView.gap_seen`); "Not connected" line on every tab; minute ticks except Needs you and undo windows; the Gates pane goes | `needs_you_counts_alerts`, `strip_review_and_clock`, `overview_gap_falls_back_to_the_target` |
+| 4 compute | 3a5314e | Settings › Compute (`compute_view::config`), the Activity sheet (`compute_view::activity`) from the sidebar meters and the throttled line, polling only while open; `Route::Compute` and the Compute pane go; the duplicate Research payoff section goes | `activity_sheet_polls_only_while_open`; Colab test uses Settings › Compute |
+| 5 shell | 69f4dbb, 0fe69c6 | No mode switch, no pane icons, no right-pane host (`right_pane` read-only in layout.json); `Route::Ideas` goes (`nav.ideas` opens the tab); sidebar order Needs you, Overview, competitions, New competition, footer with the gear; new actions `comp.tab.{live,more,next,prev}`, `progress.tree` with soft defaults (g l, g m, g t, g p, g n, Ctrl+Tab, Ctrl+Shift+Tab) | `keymap::new_defaults_yield_to_user_bindings`; route round-trip with legacy keys |
+| scripts | f0d55e9 | Screenshot lists open the tab for old side-pane rows, Live for transcript rows; `screens_smoke.sh` and the bench layouts follow; `smoke.hks` asserts `comp_tab == more` and `route == needs` | — |
+
+**Deferred, with reasons:**
+- **The Ideas list rewrite (step 6).** Deferred as the critique asked: Ideas & Plan hosts the existing stacked board, directions, research and dead ends. The single list with status chips is the next UI step.
+- **Click coordinates in `shots-results.sh`** (sections 2, 3, POLISH) predate the tabs and must be read again with `DISCOVER=1` on the remote box.
+- **Palette entries per mode.** Objective mode is reachable from the Progress segmented control and the view menu, but has no palette action of its own; the four tabs, Trajectories, Ideas & Plan, More, Activity and Settings › Compute all do.
+- **The drawer's Transcript tab** became a "Transcript ›" link that opens the run in Live (a pinned past run), rather than a fourth tab inside the drawer: a second transcript view would mean a second stream.
 
 ---
 
@@ -613,6 +629,4 @@ The brief mentioned "e2e/bench". No such directory exists: the benches are `benc
 
 ## 10. Open questions for the owner
 
-1. **Q1. The default tab when a competition opens for the first time.** The plan proposes **Progress** (results first, for check-ins); after that, the last tab you used. Or should it be Live?
-2. **Q2. Is losing the side-by-side transcript and ledger acceptable?** The plan offers the drawer over Live instead. The alternative is to keep one optional right rail on Live only (recent results).
-3. **Q3. Where the research lane goes.** The plan proposes a sub-view inside Ideas & Plan (the research lane produces ideas). The alternative is a More section.
+Answered on 5 Dec (§R.1): Progress first then the last tab; a slim toggleable Recent results rail on Live; research as a sub-view of Ideas & Plan.
