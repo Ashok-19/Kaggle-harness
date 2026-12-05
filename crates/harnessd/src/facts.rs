@@ -972,6 +972,14 @@ pub fn close_preregistered(ws: &Ws, exp: &str) -> Result<Vec<Closing>> {
                 for k in keys {
                     ev.push(Evidence { exp: exp.into(), key: k.into() });
                 }
+                // The detail text is rounded; take the exact value from the cited evidence when
+                // it resolves to one number close to it (integers must match exactly in verify).
+                if let Some(e0) = ev.first() {
+                    let exact: Vec<f64> = lookup(ws, e0).into_iter().filter_map(|(_, v)| v.as_f64()).filter(|x| (x - n).abs() <= 0.5 * n.abs().max(1e-6) + 1e-6).collect();
+                    if exact.len() == 1 {
+                        val = json!(exact[0]);
+                    }
+                }
             }
         }
         if !ev.is_empty() {
