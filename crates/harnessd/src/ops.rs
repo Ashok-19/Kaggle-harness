@@ -244,7 +244,7 @@ pub fn hand_to_user(ws: &Ws, id: &str, why: &str) -> Result<()> {
 /// so an app approval of the older view is refused as stale. Returns false (nothing written)
 /// when the gate is gone or no longer open, or `f` changed nothing.
 pub fn update_open_gate(ws: &Ws, id: &str, f: impl FnOnce(&mut Value)) -> Result<bool> {
-    let _l = store::lock_exclusive(&ws.gates())?;
+    let l = store::lock_exclusive(&ws.gates())?;
     let Some(g) = gates(ws)?.get(id).cloned() else { return Ok(false) };
     if g.status != GateStatus::Open {
         return Ok(false);
@@ -254,7 +254,8 @@ pub fn update_open_gate(ws: &Ws, id: &str, f: impl FnOnce(&mut Value)) -> Result
     if data == g.data {
         return Ok(false);
     }
-    store::append_jsonl(&ws.gates(), &Gate { data, ts: now(), ..g })?;
+    // The lock is held: the plain append would take it again and wait forever.
+    store::append_jsonl_held(&l, &ws.gates(), &Gate { data, ts: now(), ..g })?;
     Ok(true)
 }
 
