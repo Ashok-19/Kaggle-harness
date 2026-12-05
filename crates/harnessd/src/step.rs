@@ -129,7 +129,7 @@ pub async fn split(ws: &Ws) -> Result<()> {
     install_sample(ws, &comp, &split, &out)?;
     let sha = store::sha256_hex(&split_bytes);
     // The sealed vault (vault.rs): a fifth of the holdout that only final picks are scored on.
-    match crate::vault::carve(ws, &sha, &out.join("hk_holdout_labels.csv"), holdout_blocks(ws).as_ref()) {
+    match crate::vault::carve(ws, &sha, &out.join("hk_holdout_labels.csv"), &comp.id_col, holdout_blocks(ws).as_ref()) {
         Ok(v) => println!("vault: {v}"),
         Err(e) => println!("vault not carved: {e:#}"),
     }
@@ -181,6 +181,13 @@ async fn split_adapter(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<()> {
     std::fs::write(sd.join("split.json"), &split_bytes)?;
     std::fs::copy(out.join("hk_holdout_labels.json"), sd.join("holdout_labels.json"))?;
     let sha = store::sha256_hex(&split_bytes);
+    // The sealed vault (vault.rs): a fifth of the holdout units, by whole group, as a uid list
+    // the metric step leaves out of every score but the final-pick check.
+    let groups: Option<std::collections::HashMap<String, String>> = split.extra.get("holdout_groups").and_then(|g| serde_json::from_value(g.clone()).ok()).filter(|g: &std::collections::HashMap<String, String>| !g.is_empty());
+    match crate::vault::carve_units(ws, &sha, &split.holdout_ids, groups.as_ref()) {
+        Ok(v) => println!("vault: {v}"),
+        Err(e) => println!("vault not carved: {e:#}"),
+    }
     let mut ep = crate::cv::load_epoch(ws)?;
     ep.split_sha = Some(sha.clone());
     ep.started.get_or_insert_with(now);
@@ -1361,8 +1368,18 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
                 let groups: Option<std::collections::HashMap<String, String>> = load_split(ws).ok().and_then(|s| s.extra.get("holdout_groups").and_then(|g| serde_json::from_value(g.clone()).ok()));
                 match (load(&meta.exp), load(&c.exp)) {
                     (Some(cu), Some(hu)) => accept::paired_bootstrap_units(&cu, &hu, groups.as_ref(), comp.direction, context::MIN_EFFECT, min_p, accept::BOOTSTRAP_B, comp.seed).unwrap_or_else(|e| accept::Acceptance { accept: false, gain: comp.direction.gain(holdout, c.holdout), p_better: f64::NAN, ci_low: f64::NAN, ci_high: f64::NAN, detail: format!("unit bootstrap unavailable ({e}); not promoted") }),
-                    // A non-decomposable adapter metric: a relative gain, never a coin flip.
-                    _ => accept::deterministic(holdout, c.holdout, comp.direction, MIN_REL_EFFECT),
+                    // A non-decomposable adapter metric (docs/adaptive-validation.md): both runs
+                    // scored on the same B fixed half-samples of the holdout groups, seeded per
+                    // epoch; P(better) over the paired resamples against the same reuse-adjusted
+                    // bar (min_p) and 30-group guard as every bootstrap.
+                    _ => {
+                        let opts = crate::vault::resample_opts(ws, comp, "open");
+                        let champ_preds = ws.jobs_dir().join(&c.exp).join("full").join("out").join("hk_holdout_preds.csv");
+                        let r = crate::vault::adapter_metric(ws, comp, &preds, &opts)
+                            .and_then(|cv| Ok((cv, crate::vault::adapter_metric(ws, comp, &champ_preds, &opts)?)))
+                            .and_then(|(cv, hv)| crate::vault::paired_from_resamples(&cv, &hv, comp.direction, context::MIN_EFFECT, min_p));
+                        r.unwrap_or_else(|e| accept::Acceptance { accept: false, gain: comp.direction.gain(holdout, c.holdout), p_better: f64::NAN, ci_low: f64::NAN, ci_high: f64::NAN, detail: format!("fixed-resample comparison unavailable ({e:#}); not promoted") })
+                    }
                 }
             }
             _ => accept::deterministic(holdout, c.holdout, comp.direction, MIN_REL_EFFECT),

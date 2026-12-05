@@ -5,8 +5,9 @@ references are captured first) and calls `main(solution, load_error)` afterwards
 It reloads the data from disk, implements its own metrics, and prints one HK_RESULT line.
 
 docs/mechanics.md: it times fit and predict separately, records peak RAM and VRAM, drops the
-split's gap rows (fold -2) from training, and in code competitions `fit()` sees only the
-holdout's unlabeled features (no test rows) and the full run saves the model (`hk_model/`:
+split's gap rows (fold -2) from training, smoke-subsamples by the split's structure (time runs,
+whole groups), and in code competitions and under time schemes `fit()` sees only the holdout's
+unlabeled features (no test rows). In code competitions the full run saves the model (`hk_model/`:
 the solution's `save(model, dir)` or joblib, plus a manifest of hashes, pip freeze and the kit
 hash) so the package kernel can attach it.
 """
@@ -248,6 +249,62 @@ def _read(p):
     return pd.read_csv(p)
 
 
+def _is_time():
+    return str(_SPLIT.get("scheme") or "") in ("time", "group_time")
+
+
+def _time_key(df):
+    """Numeric time per row: the split's per-id keys, else the time column (datetimes in
+    seconds since the epoch). None when neither is there."""
+    idc = _CFG["id_col"]
+    keys = _SPLIT.get("keys")
+    if keys and idc in df.columns:
+        k = df[idc].astype(str).map(keys)
+        if k.notna().all():
+            return k.astype(float).to_numpy()
+    tcol = _SPLIT.get("time_col")
+    if tcol and tcol in df.columns:
+        s = df[tcol]
+        if s.dtype.kind in "iuf":
+            return s.astype(float).to_numpy()
+        t = pd.to_datetime(s, errors="coerce")
+        if getattr(t.dt, "tz", None) is not None:
+            t = t.dt.tz_convert(None)
+        return (t - pd.Timestamp("1970-01-01")).dt.total_seconds().to_numpy(dtype=float)
+    return None
+
+
+def _smoke_rows(df, n, seed, side):
+    """A smoke subsample that keeps the split's structure. Time schemes: a contiguous run in
+    time, the latest rows ("tail", the fit side next to the holdout) or the earliest ("head",
+    holdout and test). Group schemes: whole groups, shuffled, until n rows. Otherwise n random
+    rows."""
+    if len(df) <= n:
+        return df.reset_index(drop=True)
+    scheme = str(_SPLIT.get("scheme") or "")
+    if _is_time():
+        t = _time_key(df)
+        if t is not None:
+            t = np.where(np.isnan(t), -np.inf if side == "tail" else np.inf, t)
+            order = np.argsort(t, kind="stable")
+            ix = order[-n:] if side == "tail" else order[:n]
+            return df.iloc[np.sort(ix)].reset_index(drop=True)
+    gcol = _SPLIT.get("group_col")
+    if scheme in ("group", "stratified_group", "group_time") and gcol and gcol in df.columns:
+        g = df[gcol].astype(str)
+        sizes = g.value_counts()
+        groups = list(sizes.index)
+        order = np.random.RandomState(seed).permutation(len(groups))
+        take, tot = set(), 0
+        for j in order:
+            if tot >= n:
+                break
+            take.add(groups[j])
+            tot += int(sizes[groups[j]])
+        return df[g.isin(take).to_numpy()].reset_index(drop=True)
+    return df.sample(n=n, random_state=seed).reset_index(drop=True)
+
+
 def _predict_batched(sol, model, x, batch, order_key):
     """Gateway competitions: predict in time order, in batches the size of the gateway's."""
     if not batch or batch <= 0:
@@ -302,9 +359,12 @@ def _run(sol, res):
     if len(hold) == 0:
         raise ValueError("no holdout rows found in train; split does not match data")
     if smoke:
-        fit_df = fit_df.sample(n=min(int(cfg["smoke_rows"]), len(fit_df)), random_state=seed).reset_index(drop=True)
-        hold = hold.sample(n=min(300, len(hold)), random_state=seed).reset_index(drop=True)
-        test = test.sample(n=min(200, len(test)), random_state=seed).reset_index(drop=True)
+        # Same structure as the split: under a time scheme the fit side keeps its latest rows
+        # and the holdout and test their earliest (contiguous runs, so lags still line up);
+        # under a group scheme whole groups; otherwise random rows.
+        fit_df = _smoke_rows(fit_df, int(cfg["smoke_rows"]), seed, "tail")
+        hold = _smoke_rows(hold, 300, seed, "head")
+        test = _smoke_rows(test, 200, seed, "head")
 
     # The feature view (docs/ontology.md): excluded columns are dropped everywhere before the
     # solution runs, and the holdout stands in for test with exactly test's feature columns.
@@ -318,8 +378,10 @@ def _run(sol, res):
     x_hold = hold[hcols]
     res["holdout_cols_dropped"] = sorted(c for c in hold.columns if c not in hcols and c not in targets)
     # Code competitions: the hidden test isn't there at fit time, so fit() sees only the
-    # holdout's unlabeled features; anything that uses test rows belongs in predict().
-    unlabeled = x_hold if code else pd.concat([x_hold, x_test], ignore_index=True)
+    # holdout's unlabeled features; anything that uses test rows belongs in predict(). Time
+    # schemes likewise: test lies after the holdout, so its rows in fit() would hand the model
+    # the holdout's future and make the holdout easier than test.
+    unlabeled = x_hold if (code or _is_time()) else pd.concat([x_hold, x_test], ignore_index=True)
 
     t0 = time.time()
     model = sol.fit(fit_df.copy(), unlabeled.copy())

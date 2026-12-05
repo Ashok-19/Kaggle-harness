@@ -1,6 +1,6 @@
 # Adaptive validation: any competition type, one set of rules
 
-Status: reviewed (Opus critique, 30 Nov 2026). The revisions below supersede the first draft where they differ. Step 0 is built (0.1.16). Steps 1-3 are built in 0.1.19: `adapter.rs`, `kit/adapter_*.py`, `hk adapter enable|draft|selftest|gate|show`. Steps 4-6 are partly built: unit-score acceptance with grouped bootstrap and the 30-group guard is in `accept::paired_bootstrap_units`; the comparison-count bar, the finals vault and the LB interval check are not built yet.
+Status: reviewed (Opus critique, 30 Nov 2026). The revisions below supersede the first draft where they differ. Step 0 is built (0.1.16). Steps 1-3 are built in 0.1.19: `adapter.rs`, `kit/adapter_*.py`, `hk adapter enable|draft|selftest|gate|show`. Step 4 is built: unit-score acceptance with a grouped bootstrap (`accept::paired_bootstrap_units`), fixed resamples for non-decomposable metrics (`accept::paired_resamples`), the comparison-count bar (`accept::reuse_adjusted`) and the 30-unit guard, shared by every bootstrap (`accept::decide`). Step 5 is built: the finals vault for tabular and adapter splits, a paired check against the runner-up (`vault.rs`). Step 6, the per-probe LB interval check, is not built yet.
 
 ## Problem
 
@@ -58,10 +58,9 @@ The adapter supplies keys and code. These checks run in the split kernel and the
 4. **The metric is checked against Kaggle.** At the first LB probe, the adapter metric's holdout score is compared with the LB. Over later probes, the rank agreement between holdout and LB is tracked: Spearman over probes, at least 3. A break opens a `cv_change` gate. Part of this exists already: `record_lb` and the auditor's transfer-break proposal.
 5. **Acceptance without per-row metrics.** The bootstrap resamples groups (or units) and recomputes the adapter metric on candidate and champion holdout predictions. It runs in a Kaggle kernel, or locally under the light limits when the predictions are small. The P(better) rule and its rising bar stay the same. Built-in tabular metrics keep the fast Rust path.
 6. **Holdout reuse budget and a sealed vault.**
-   - The split job sets aside a vault, 20% of the holdout units by group, that no experiment is scored on.
-   - Every comparison on the working holdout is counted per epoch.
-   - Final picks, and any champion promoted after more than N comparisons (default 200), are confirmed on the vault before they count.
-   - A confirmed vault gap larger than the bootstrap spread demotes the candidate and raises the acceptance bar.
+   - The harness sets aside a vault when it installs a split, 20% of the holdout units by group, that no experiment is scored on (built, `vault.rs`).
+   - Every comparison on the working holdout is counted per epoch, and the acceptance bar rises with the count (built).
+   - Final picks are checked on the vault against the runner-up (built). Not built: confirming a champion promoted after more than N comparisons (default 200) on the vault, and demoting on a confirmed vault gap.
 7. **Hidden-test competitions** (a code competition, or a visible test far smaller than train): the score kernel also scores stress slices: each held-out group on its own, and the units most unlike train by `features`. The worst-slice score goes on the result card and into the auditor's brief.
 
 ### 4. Kickoff flow
@@ -101,16 +100,17 @@ Exact-objective competitions keep their evaluator and audit salts. That is the s
 - **Test-side keys.** The adapter adds `test_units()`. The split matches test's novelty mix, as the unseen-group share does today, instead of grouping everything. In CASMI, test mixes known-with-spectra, known-without-spectra and novel structures.
 - **Dummy or tiny visible tests** (a visible test that is a dummy replaced on rerun, or tiny): shift and nearest-neighbour numbers are reported only when test is large enough, as `cv.rs` already does.
 - **Opaque predictions.** The adapter supplies `save_preds`/`load_preds`. Blending stays off unless the adapter supplies `combine()`. Bank and finals work on stored prediction files.
-- **The metric is `unit_scores()` plus `aggregate()`.** Acceptance bootstraps unit or group scores in Rust as a plain mean. A non-decomposable metric scores B fixed resamples, seeded per epoch, in one pass. No bootstrap kernel.
+- **The metric is `unit_scores()` plus `aggregate()`.** Acceptance bootstraps unit or group scores in Rust as a plain mean. A non-decomposable metric (`DECOMPOSABLE = False`) is scored by the metric step (`kit/adapter_metric.py`) on B = 500 fixed half-samples of the holdout groups, without replacement so no unit repeats; a half-sample's spread matches the bootstrap's. The draws depend only on a seed set per split epoch and the unit set, so candidate and champion are scored on the same sets, and P(better) is the share of paired resamples the candidate wins (ties count half), against the same reuse-adjusted bar and 30-group guard. No bootstrap kernel.
 - **The metric runs in the harness, never next to worker code.** It runs locally under the light limits when predictions are small, otherwise in a harness kernel. Workers never import the adapter's `labels()`.
 - **Gating a model-written metric:**
   1. Pull and pin Kaggle's official metric notebook when one exists.
   2. Run an invariants battery: perfect predictions hit the optimum, constant and shuffled predictions land at baseline, scores don't change with unit order, and cutoffs truncate.
   3. Show the source next to the evaluation-page quote at the gate.
 - **Statistics:**
-  - Require 30 or more groups for group bootstrap (or raise the bar).
+  - Every paired bootstrap (rows, blocks, unit groups, fixed resamples) uses one rule: fewer than 30 resampled units raise the bar to P(better) >= 0.95, ties count half a win, and the reported interval is the 90% percentile interval.
   - The required P(better) grows with the number of comparisons in the epoch (best-of-K optimism), replacing the reuse counter.
-  - The vault is a paired pass/fail check for finals only.
+  - The vault is a paired check for finals only. At a new split 20% of the holdout is sealed by whole block or group: tabular rows move to `vault_labels.csv`; adapter splits list the sealed uids in `vault_uids.json`, which the metric step leaves out of every score. At the final-pick gate each pick is compared on the vault with the runner-up (the best banked candidate that isn't a pick), by the same paired bootstrap: a pick ahead on the open holdout that loses on the vault with P >= 0.8 is flagged as holdout overfitting; a gain that only changes sign is flagged as a sign flip.
+  - The bank's blend is judged out of fold: weights hill-climbed on 4 of 5 folds score the 5th (whole groups, or contiguous time blocks, when the split has blocks; label-stratified rows otherwise; repeated 5 times under 200 rows). The out-of-fold blend must beat the best single by paired bootstrap, and only its out-of-fold predictions go to acceptance. Test weights are refitted on the full holdout afterwards.
   - LB fidelity is a per-probe interval check sized by the public split, not a rank correlation.
   - Adversarial AUC and nearest-neighbour distances are reports, not gates. The `dedup` key is the hard check.
 - **Notebook-only competitions with no labels** declare it, and run as `LbOnly` under the probe budget.
@@ -125,8 +125,8 @@ Exact-objective competitions keep their evaluator and audit salts. That is the s
 | 1 | Adapter contract, `ScorerType::Adapter`, official-metric pull, invariants, self-test kernel, adapter gate | M | Adapters for two real non-tabular competitions pass; metric matches the official one on fixtures |
 | 2 | Split on keys: `test_units`, novelty-mix matching, `dedup` hard check, shift reports gated on test size | M | Dummy test detected; 0 duplicate keys across the holdout line |
 | 3 | Score kernel on the adapter: prediction codec, predictions stay on Kaggle, blend only with `combine()` | M | Step 0's red-team test passes for adapters too |
-| 4 | Acceptance from unit/group scores; comparison count raises P(better); 30-group guard | S | Same decisions as today on tabular fixtures |
-| 5 | Vault for finals, paired pass/fail | S | Power reported at the gate |
+| 4 | Acceptance from unit/group scores; comparison count raises P(better); 30-group guard | S | Built: same decisions as today on tabular fixtures |
+| 5 | Vault for finals, paired pass/fail | S | Built: the paired comparison's CI is shown at the gate |
 | 6 | Per-probe LB interval check | S | Public split size known or asked at kickoff |
 
 ## First-draft build order
