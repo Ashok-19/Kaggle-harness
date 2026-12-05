@@ -754,7 +754,7 @@ fn e2e_failed_wait_stops_the_run() {
     let mut t = T::new();
     let (res, _) = t.run_script("nav inbox\nwait route == overview timeout=1\nnav compute\n");
     let e = res.unwrap_err();
-    assert!(e.starts_with("line 2:") && e.contains("timed out") && e.contains("it is inbox"), "{e}");
+    assert!(e.starts_with("line 2:") && e.contains("timed out") && e.contains("it is needs"), "{e}");
     assert_eq!(t.app.route, Route::NeedsYou, "nothing after the failed step ran");
     // An action that cannot run (no such competition) fails too.
     let (res, _) = t.run_script("select nowhere\n");
