@@ -174,6 +174,54 @@ pub fn brief_section(ws: &Ws, kinds: &[FactKind], max: usize) -> String {
     out.trim_end().to_string()
 }
 
+/// Priority of a fact kind in the strategist brief (T3): data, CV and transfer facts are what a
+/// plan rests on; method facts ("X helped once") come last. Lower = kept first.
+pub fn kind_rank(k: FactKind) -> u8 {
+    match k {
+        FactKind::Data => 0,
+        FactKind::Cv => 1,
+        FactKind::Transfer => 2,
+        FactKind::Metric => 3,
+        FactKind::Env => 4,
+        FactKind::Method => 5,
+    }
+}
+
+/// Strategist brief section (T3): at most `max` active facts, chosen by kind priority
+/// (data, cv, transfer, metric, env, method) and then newest first; listed in that order.
+pub fn brief_section_ranked(ws: &Ws, max: usize) -> String {
+    ranked_section(active(ws, &[]).unwrap_or_default(), max)
+}
+
+/// [`brief_section_ranked`] over given facts. Pure.
+pub fn ranked_section(mut fs: Vec<Fact>, max: usize) -> String {
+    if fs.is_empty() {
+        return "FACTS (harness-verified): none yet.".into();
+    }
+    let total = fs.len();
+    fs.sort_by(|a, b| kind_rank(a.kind).cmp(&kind_rank(b.kind)).then(b.ts.cmp(&a.ts)).then(b.id.cmp(&a.id)));
+    fs.truncate(max);
+    let mut out = format!(
+        "FACTS (harness-verified against the cited evidence; newer facts supersede older ones; do not re-derive these; data/cv/transfer first){}:\n",
+        if total > max { format!(", {max} of {total}") } else { String::new() }
+    );
+    for f in &fs {
+        let mut ev: Vec<String> = f.evidence.iter().map(|e| format!("{}:{}", e.exp, e.key)).collect();
+        if let Some(b) = &f.binding {
+            ev.push(format!("{} {} {:+}", b.exp, b.metric, b.delta));
+        }
+        out.push_str(&format!(
+            "- {} [{}] {} = {} ({})\n",
+            f.id,
+            f.kind.as_str(),
+            crate::cards::cut_head(&f.claim.split_whitespace().collect::<Vec<_>>().join(" "), 200),
+            crate::cards::num(&f.value),
+            ev.join(", ")
+        ));
+    }
+    out.trim_end().to_string()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Evidence lookup
 // ---------------------------------------------------------------------------------------------

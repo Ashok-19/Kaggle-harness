@@ -137,6 +137,47 @@ pub fn role(name: &str) -> Option<&'static RoleDef> {
     ROLES.iter().find(|x| x.name == name)
 }
 
+/// A task tier for model routing (wave 2, T6a). Routing is built switched off: the service uses
+/// a tier's model only when `<hk_home>/tiers.json` is enabled and the tier has a passing
+/// benchmark record (`hk tiers`). A tier only ever routes *down* from the role's model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TierDef {
+    pub name: &'static str,
+    /// The role whose runs the tier covers.
+    pub role: &'static str,
+    /// Which runs fall in the tier.
+    pub runs: &'static str,
+    /// Candidate model; None = the role's own (the tier exists for accounting only).
+    pub model: Option<&'static str>,
+    /// Candidate effort; None = the role's own.
+    pub effort: Option<&'static str>,
+}
+
+const fn t(name: &'static str, role: &'static str, runs: &'static str, model: Option<&'static str>, effort: Option<&'static str>) -> TierDef {
+    TierDef { name, role, runs, model, effort }
+}
+
+pub const TIERS: &[TierDef] = &[
+    // Fresh sessions only: a resumed session keeps its model (another model misses the prompt
+    // cache for the whole transcript), so this applies to checkpoint restarts of a debug round.
+    t("debug_fix", "experimenter", "a debug round after a kernel failure, in a fresh session (never a resumed one)", Some("haiku"), None),
+    t("tune_child", "experimenter", "parent in the champion family, idea tagged tune/seed/params", Some("sonnet"), Some("low")),
+    t("first_draft", "experimenter", "every other experimenter run", None, None),
+    t("strategist_routine", "strategist", "a queue-low wake", Some("sonnet"), None),
+    t("audit_routine", "auditor", "a non-champion row that carries no flag", Some("haiku"), None),
+];
+
+/// Benchmark rule for a tier (T6a, with the critique's fixed margin): at least this many
+/// paired runs (tier arm vs base arm) ...
+pub const TIER_MIN_PAIRS: usize = 10;
+/// ... and the lower 90% bound of mean(tier − base), direction-adjusted (positive = the tier
+/// is better), at or above −this. Fixed: it does not grow with the base arm's noise.
+pub const TIER_PASS_MARGIN: f64 = 0.005;
+
+pub fn task_tier(name: &str) -> Option<&'static TierDef> {
+    TIERS.iter().find(|x| x.name == name)
+}
+
 /// One role as `roles.get` and `comp.settings.get` show it: the values in force and where each
 /// came from (comp | global | inherited:<role> | builtin | fixed).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -224,5 +265,18 @@ mod tests {
         }
         assert!(role("interviewer").unwrap().global_only);
         assert_eq!(role("digester").unwrap().max_turns, Some(3));
+    }
+
+    #[test]
+    fn tiers_are_consistent() {
+        for x in TIERS {
+            let r = role(x.role).unwrap_or_else(|| panic!("{}: unknown role {}", x.name, x.role));
+            if let Some(m) = x.model {
+                assert!(lookup(m).is_some(), "{}", x.name);
+                assert!(tier(m) <= tier(r.model), "{}: a tier only routes down", x.name);
+            }
+        }
+        assert!(task_tier("debug_fix").is_some() && task_tier("nope").is_none());
+        assert!(TIER_MIN_PAIRS >= 10);
     }
 }

@@ -236,9 +236,15 @@ pub fn script_command() -> (String, Vec<String>) {
     ("bwrap".into(), a)
 }
 
+/// Roles with code mode (`hk_script`) on by default (wave 2, T5): the strategist and the
+/// researcher, whose runs make many read-only calls (code mode won 2 of 2 on the long A/B with
+/// the strategist). Never the auditor: it makes 1-2 calls, and the tool definition alone costs
+/// more than it saves. `engine.json` `code_mode` always wins.
+pub const CODE_MODE_DEFAULT: &[&str] = &["strategist", "researcher"];
+
 pub fn code_mode_in(home: &Path, role: &str) -> bool {
     let v: Value = crate::store::load_json(&home.join("engine.json")).unwrap_or(Value::Null);
-    v["code_mode"][role].as_bool().unwrap_or(false)
+    v["code_mode"][role].as_bool().unwrap_or(CODE_MODE_DEFAULT.contains(&role))
 }
 
 pub fn code_mode_for(role: &str) -> bool {
@@ -1119,13 +1125,15 @@ async fn drive<'a, R: tokio::io::AsyncRead + Unpin + Send>(
 
 // ---------------------------------------------------------------- engine choice and the real run
 
-/// `<hk_home>/engine.json`: `{"roles": {"auditor": "own", ...}}`. Unlisted roles use Claude
-/// Code's loop ("claude") until their A/B says otherwise (docs/own-loop.md, rollout).
+/// `<hk_home>/engine.json`: `{"roles": {"auditor": "claude", ...}}`. Since wave 2 (T5) every
+/// role defaults to the own engine (equal quality at 35-58% fewer tokens, docs/own-loop.md);
+/// an explicit `"claude"` keeps Claude Code's loop for that role. The init check still falls
+/// back to `claude` when the CLI's tool set does not match.
 pub fn engine_in(home: &Path, role: &str) -> &'static str {
     let v: Value = crate::store::load_json(&home.join("engine.json")).unwrap_or(Value::Null);
     match v["roles"][role].as_str() {
-        Some("own") => "own",
-        _ => "claude",
+        Some("claude") => "claude",
+        _ => "own",
     }
 }
 
@@ -1568,12 +1576,19 @@ mod tests {
         assert!(out.contains("nonet") && out.contains("False"), "{out}");
     }
 
+    /// T5: the own engine for every role; code mode for the strategist and the researcher
+    /// only; an explicit setting in engine.json always wins.
     #[test]
-    fn the_engine_defaults_to_claude_per_role() {
+    fn default_engine_and_code_mode_per_role() {
         let d = tempfile::tempdir().unwrap();
-        assert_eq!(engine_in(d.path(), "auditor"), "claude");
-        std::fs::write(d.path().join("engine.json"), r#"{"roles": {"auditor": "own", "strategist": "nope"}}"#).unwrap();
-        assert_eq!((engine_in(d.path(), "auditor"), engine_in(d.path(), "strategist")), ("own", "claude"));
+        for r in hk_proto::models::ROLES {
+            assert_eq!(engine_in(d.path(), r.name), "own", "{}", r.name);
+            assert_eq!(code_mode_in(d.path(), r.name), matches!(r.name, "strategist" | "researcher"), "{}", r.name);
+        }
+        assert!(!code_mode_in(d.path(), "auditor") && !code_mode_in(d.path(), "experimenter") && !code_mode_in(d.path(), "strategist_fresh"));
+        std::fs::write(d.path().join("engine.json"), r#"{"roles": {"auditor": "claude", "strategist": "nope"}, "code_mode": {"strategist": false, "auditor": true}}"#).unwrap();
+        assert_eq!((engine_in(d.path(), "auditor"), engine_in(d.path(), "strategist"), engine_in(d.path(), "experimenter")), ("claude", "own", "own"));
+        assert!(!code_mode_in(d.path(), "strategist") && code_mode_in(d.path(), "auditor") && code_mode_in(d.path(), "researcher"));
         assert!(clearing_in(d.path(), "auditor"), "clearing defaults on");
         std::fs::write(d.path().join("engine.json"), r#"{"clear": {"auditor": false}}"#).unwrap();
         assert!(!clearing_in(d.path(), "auditor"));
@@ -2349,6 +2364,11 @@ mod tests {
         s.writable = vec![ws.work_dir()];
         s.hook_exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hk");
         s.system_prompt = crate::context::system_prompt(&ws, &comp, "experimenter");
+        // Wave 2 (T1) took the dictionary out of the experimenter's prompt; arms B and D still
+        // measure it there, so the bench adds it back.
+        if show_dict {
+            s.system_prompt.push_str(&format!("\n\n{}", crate::context::dictionary_lines(&ws).trim_end()));
+        }
         s.prompt = "BRIEF (e001)\nIdea to test: the strongest model you can build for this competition in one experiment (features and model of your choice).\n\nDeliverable: write `e001/solution.py` (relative to your cwd) defining `fit(train, unlabeled)` → model and `predict(model, features)` → predictions, using `import hk` for columns, folds, metric and seeding.\nCheck it locally with `python3 _sample/run_local.py e001/solution.py` (small labelled sample, no holdout); compare ideas with cross-validation on `_sample/train.csv` if useful. Keep every local run under 2 minutes.\nThere is no experiment_submit in this run: when the solution runs cleanly, reply DONE with your CV estimate, the features you used and why, and any column you chose not to use and why.".into();
         let (o, b) = bench_sessions(&mut s, "A previous session stopped at its context limit. Your files are on disk: continue from them.").await;
         phases.push(("agent", tp.elapsed().as_secs_f64()));

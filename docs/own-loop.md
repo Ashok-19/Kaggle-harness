@@ -4,7 +4,11 @@ Status: built in 0.1.26 (1 Dec 2026), off by default. Revision 2: `claude` keeps
 
 ## Using it
 
-- **Switch a role:** `hk engine <role> own` moves it to the own engine from its next run; `hk engine <role> claude` moves it back. The setting lives in `<hk_home>/engine.json`. Every role starts on `claude`.
+- **Defaults (wave 2, T5).** Every role runs on the own engine. Code mode is on for the strategist and the researcher only. The auditor gets a minimal tool set: `result_card`, `verdict_submit` and `cv_change_propose`, plus Read and Grep, with no code mode. Goal and plan are already in its brief.
+  - Evidence: the own engine matched quality with 35–58% fewer tokens (Benchmarks below), and code mode won 2 of 2 on the long A/B with the strategist role.
+  - An explicit setting in `<hk_home>/engine.json` always wins over a default.
+  - After the flip, run `live_own_loop_smoke` and `live_bench_kaggle` (`HK_AB_ENGINE=own`) once.
+- **Switch a role:** `hk engine <role> claude` moves it back to Claude Code's loop from its next run; `hk engine <role> own` returns it to the own engine.
 - **Code mode:** `hk engine <role> code-on` (or `code-off`). It only takes effect on the own engine.
 - **Automatic fallback:** a run that fails the init check moves its role back to `claude`, with a note in the run's `limits.txt`.
 - **A/B:** every charge in `tokens.jsonl` records its `engine`.

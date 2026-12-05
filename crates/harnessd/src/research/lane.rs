@@ -241,7 +241,7 @@ pub async fn run_researcher(ws: &Ws, comp: &Comp, q: &Question) -> Result<RunRec
     let (model, effort) = (rc.model.as_str(), rc.effort.as_str());
     let brief = context::researcher_brief(ws, comp, q)?;
     // The slot first (a tick may be refused at once; nothing is left behind then).
-    let slot = crate::daemon::acquire_slot(&ws.slug).await?;
+    let slot = crate::daemon::acquire_slot(&ws.slug, "researcher").await?;
     let tag = format!("researcher-{}", now().format("%Y%m%d-%H%M%S"));
     let run_dir = ws.runs_dir().join(&tag);
     paths::ensure_dir(&run_dir)?;

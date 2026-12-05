@@ -80,8 +80,8 @@ Anything else is `research_empty`. Two empties close the question for good.
 - The first call returns the table of contents and the abstract. After that, one named section per call, at most 6k characters.
 - Sources, in order:
   1. arXiv HTML (structured);
-  2. GROBID CRF in Docker on CPU (P1);
-  3. `pdftotext`.
+  2. `pdftotext`.
+  (GROBID was removed in wave 2: it started a 4 GB container on the owner's desktop. Cached docs with `source: "grobid"` still load.)
 - Results tables are kept as text.
 - The cache is global, shared across competitions: `global/papers/<id>v<N>/`.
 
@@ -210,7 +210,7 @@ Proposing the method again requires naming the condition that has changed. A run
 - WebFetch moved off the strategist.
 
 **P1**
-- GROBID.
+- GROBID (removed in wave 2).
 - `code_search` with the licence allowlist and repo pinning.
 - Snippet search and recommendations.
 - `pwc-archive` lookup.
@@ -225,7 +225,7 @@ Proposing the method again requires naming the condition that has changed. A run
 Built: P0 and P1, in `crates/harnessd/src/research/` (guards, net, search, read, code, store, memory, gate, lane, priors, analysis), wired into `server.rs` (tools, budgets, `research_ask`, the researcher's tool set and WebFetch allowlist), `ideas.rs` (gate, scoped tombstones, the Research share in `pick_next`), `context.rs` (RESEARCH section, researcher brief, paper cards for the experimenter and the auditor) and the daemon (one call per trigger). `hk research <slug>` prints the report; `hk research questions|on|off|domain|key|run`.
 
 - **Semantic Scholar.** Without a key the shared pool answered 429 on almost every call while this was built, so searches and existence checks fall back to arXiv and Hugging Face, and snippet search and recommendations usually fail. A free key fixes this: `hk research key set` (stdin) or the app's `secrets.set semantic_scholar`.
-- **GROBID** is used only when a `*grobid*` image is already present locally (`--pull never`) or `HK_GROBID_URL` is set. None is present, so PDFs go to `pdftotext`. arXiv HTML covers most recent papers.
+- **GROBID** was removed in wave 2 (it started a 4 GB container on the owner's desktop). PDFs go to `pdftotext`; arXiv HTML covers most recent papers.
 - **pwc-archive** is read through the Hugging Face datasets server, one filtered query per paper; nothing is downloaded.
 - **Not built: Meta Kaggle title index.** `ForumTopics.csv` is 73 MB and `Competitions.csv` 191 MB, which is not small. `kaggle_read kind=writeups` (`forums topics list --category competition_write_ups`) covers write-up titles instead.
 - **Debug-failed retry.** The retry is an ordinary queued research idea at priority 1. `step.rs` already escalates to Opus after a loop. A second debug-failed run writes the "infeasible in budget" tombstone.

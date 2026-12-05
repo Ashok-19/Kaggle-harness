@@ -5,7 +5,7 @@ Status: built in 0.1.27 (1 Dec 2026), the minimal version you chose after the ev
 ## As built
 
 1. **Holdout and test columns match.** The score, local, isolate and package cells give the solution's holdout exactly the test set's feature columns, in test's order. Train-only columns stay in the fit frame. This fixes a real bug: holdout inputs used to carry train-only columns that test doesn't have.
-2. **Data dictionary.** The kickoff extractor, the same single call as before, also returns column meanings. Each must quote a page line that names the column; anything unquoted is dropped. After the probe, names are matched to the data's columns, ignoring case, and renamed to the data's spelling. The data card shows them, capped at about 800 tokens.
+2. **Data dictionary.** The kickoff extractor, the same single call as before, also returns column meanings. Each must quote a page line that names the column; anything unquoted is dropped. After the probe, names are matched to the data's columns, ignoring case, and renamed to the data's spelling. The strategist's system prompt and the no-parent restart brief show them, capped at about 800 tokens; since wave 2 (T1) other roles' data cards keep only the exclusions.
 3. **Exclusions (`Comp.exclude_features`)** come from two sources:
    - a quote-verified rule from the pages ("recorded after the outcome", "not available when predicting", "do not use");
    - your answer to a code-made question. A question is asked only when one column alone separates train from test (train-vs-test AUC ≥ 0.8, ≥ 25% of the signal), no quote settles it, and it isn't an id, target, time or group column. At most 2 are asked, "keep" is recommended, and an unanswered question keeps the column.

@@ -51,7 +51,7 @@ Costs were measured where possible. The gq `events.jsonl` has three `verify_desk
 | 11 | Worker Bash: `_sample/run_local.py` for objective (`objstep.rs:89`, `kit/run_local_objective.py`) | the solution plus the evaluator on one task, `--mode smoke --workers 1` | smoke: tens of seconds. **`--mode full`: "many minutes" (the script's own docstring); `--workers N` is allowed** | light at smoke; **HEAVY at full or with workers > 1** |
 | 12 | Worker Bash, GPU lanes (`lanes.rs:320`) `HK_DEVICE=cuda run_local.py` | a device check on a tiny sample | seconds | light |
 | 13 | Worker Bash, anything the model writes (`nohup python … &`, `run_in_background`) | unbounded inside the worker scope (4 cores, 4 GB, 2 GB `work/`) | unbounded | **not budgeted today** |
-| 14 | `research/read.rs:207` GROBID | a local docker container, only if the image already exists | 1–2 GB of JVM RAM while running | moderate. Count it as a helper; it is off unless the image is present. |
+| 14 | ~~`research/read.rs` GROBID~~ | removed in wave 2 | none | none. |
 | 15 | `limits::canary` (`hk limits test`) | a 6 s CPU burn plus an over-cap allocation | about 10 s, user-initiated | exempt (explicit user command) |
 | 16 | `py.rs` setup | `uv` installs cpython 3.13 into `py313/` | one-time, tens of MB | exempt (setup) |
 

@@ -99,7 +99,10 @@ pub fn listed_tools(role: &str) -> &'static [&'static str] {
         ],
         // Research lane (docs/research-lane.md): ids only, no Bash and no Write.
         "researcher" => &["kaggle_read", "read_note", "paper_search", "paper_read", "code_search", "analysis_run", "research_record", "idea_propose"],
-        "auditor" => &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "verdict_submit", "cv_change_propose"],
+        // Wave 2 (T5): the minimal set. Goal and plan are in its brief, and its built-ins are
+        // Read and Grep (no code mode). cv_change_propose stays: the auditor is the one woken
+        // on a transfer break (cv.rs, wave-2 V2/V3).
+        "auditor" => &["result_card", "verdict_submit", "cv_change_propose"],
         // Fresh eyes (docs/m1-s3.md): mission, data profile, CV scheme, tombstone claims and the
         // champion's score only; never the champion's code, the plan, the idea list or public notebooks.
         "strategist_fresh" => &["goal_show", "profile_show", "tombstones_list", "idea_propose"],
@@ -652,7 +655,7 @@ pub const BUDGETS: &[(&str, &str, &[&str], u32, u32)] = &[
     ("experimenter", "ledger/card reads", &["ledger_query", "result_card"], 1, 4),
     ("experimenter", "orientation calls", &["goal_show", "plan_show"], 1, 3),
     ("experimenter", "Kaggle analyses", &["kaggle_analyze"], 4, 6),
-    ("auditor", "reads", &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list"], 2, 6),
+    ("auditor", "reads", &["result_card"], 2, 6),
     ("strategist_fresh", "orientation calls", &["goal_show", "profile_show", "tombstones_list"], 1, 3),
     // Research lane (docs/research-lane.md "Budgets per run").
     ("researcher", "paper searches", &["paper_search"], 4, 6),
@@ -2346,10 +2349,13 @@ mod tests {
             names("strategist"),
             ["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show", "idea_propose", "plan_diff_propose", "cv_change_propose", "kaggle_read", "read_note", "research_ask"]
         );
-        assert_eq!(
-            names("auditor"),
-            ["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "cv_change_propose", "verdict_submit"]
-        );
+        // Wave 2 (T5): the auditor's minimal set (its built-ins are Read and Grep).
+        assert_eq!(names("auditor"), ["result_card", "cv_change_propose", "verdict_submit"]);
+        let (_h, au) = ctx_for("auditor", "e0001");
+        for t in ["goal_show", "plan_show", "ledger_query", "ideas_list", "tombstones_list", "idea_propose"] {
+            let (ok, m) = dispatch(&au, t, &json!({}));
+            assert!(!ok && m.contains("not available to role"), "{t}: {m}");
+        }
         // Fresh eyes: never the champion's code/cards, the plan, the ideas or public notebooks.
         assert_eq!(names("strategist_fresh"), ["goal_show", "tombstones_list", "profile_show", "idea_propose"]);
         let (_h, fresh) = ctx_for("strategist_fresh", "");
@@ -2631,16 +2637,19 @@ mod tests {
     #[test]
     fn budgets_soft_notice_and_hard_refusal() {
         let (_h, au) = ctx_for("auditor", "e0001");
+        for i in 1..=7 {
+            store::save_json(&au.ws.cards_dir().join(format!("e000{i}.json")), &json!({"exp": format!("e000{i}")})).unwrap();
+        }
         let mut notes = 0;
         for i in 1..=6 {
-            let (ok, m) = dispatch(&au, "ledger_query", &json!({"limit": i}));
+            let (ok, m) = dispatch(&au, "result_card", &json!({"exp": format!("e000{i}")}));
             assert!(ok, "{m}");
             if m.contains("[budget: ") {
                 notes += 1;
             }
         }
         assert_eq!(notes, 5, "soft notice from the 2nd read (the median) on");
-        let (ok, m) = dispatch(&au, "tombstones_list", &json!({}));
+        let (ok, m) = dispatch(&au, "result_card", &json!({"exp": "e0007"}));
         assert!(!ok && m.contains("budget exhausted: 6 reads"), "{m}");
         // Write tools are never budgeted or deduplicated.
         let (ok, _) = dispatch(&au, "verdict_submit", &json!({"verdict": "pass", "leakage": "none", "claims_ok": true, "notes": "n"}));

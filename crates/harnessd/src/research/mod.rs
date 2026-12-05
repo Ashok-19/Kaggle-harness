@@ -5,7 +5,7 @@
 //! - `guards`: canonical ids, injection stripping, licences, quote/number checks;
 //! - `net`: polite HTTP (per-backend token buckets), fixtures for tests;
 //! - `search`: `paper_search` (Semantic Scholar, arXiv, Hugging Face Papers, pwc-archive) and
-//!   existence checks; `read`: `paper_read` (arXiv HTML → GROBID → pdftotext);
+//!   existence checks; `read`: `paper_read` (arXiv HTML → pdftotext);
 //!   `code`: `code_search` (GitHub + paper links, SPDX licence, pinned file reads);
 //! - `store`: the global cache; `memory`: per-competition research memory, briefs, cards;
 //! - `gate`: the Research idea gate and dispatch share; `lane`: triggers, budgets, the contract;

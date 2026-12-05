@@ -217,7 +217,7 @@ fn enforce(ws: &Ws, id: &str, text: &str, class: DirClass, compiled: Value, sour
                 Err(r) => format!("user idea not queued: {}", r.reason),
             }
         }
-        DirClass::Preference => "advisory: strategist, fresh-eyes strategist and auditor see it verbatim".to_string(),
+        DirClass::Preference => "advisory: every role (experimenter, strategists, auditor) sees it verbatim".to_string(),
     };
     let d = UserDirection { id: id.to_string(), ts: now(), text, class, status: "active".into(), enforcement, compiled, link, source: source.to_string(), escalated: false };
     store::append_jsonl(&path(ws), &d)?;

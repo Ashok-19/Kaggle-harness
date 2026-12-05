@@ -277,7 +277,7 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: Strin
         spec.readonly.extend(objective_readonly(ws));
         println!("  {exp}: experimenter round {round} ({} / {})", spec.model, spec.effort);
         let wo = {
-            let _slot = crate::daemon::acquire_slot(&ws.slug).await?;
+            let _slot = crate::daemon::acquire_slot(&ws.slug, "experimenter").await?;
             engine::run_worker(&spec).await?
         };
         meta.usage.add(&wo.usage);
