@@ -276,21 +276,12 @@ fn sidebar(app: &App) -> El<'_> {
     };
     // Decisions, alerts and kickoffs waiting (screens::needs::count).
     let needs = crate::screens::needs::count(app);
-    let mut nav = column![
+    let nav = column![
         nav_row(Icon::Inbox, "Needs you", Route::NeedsYou, Some(needs), "nav.inbox"),
         nav_row(Icon::Dashboard, "Overview", Route::Overview, None, "nav.overview"),
         nav_row(Icon::Lightbulb, "Ideas", Route::Ideas, None, "nav.ideas"),
-        nav_row(Icon::Cpu, "Compute", Route::Compute, None, "nav.compute"),
     ]
     .spacing(2);
-    // The adaptive controller's state under Compute ("Throttled: you're busy"), static text
-    // updated by `limits.adaptive` events: no timer, no frames while idle.
-    if let Some(a) = super::compute_view::adaptive(app) {
-        if let Some(short) = crate::compute::adaptive_short(&a.line) {
-            let l = button(container(row![text(short).font(tk.ui).size(tk.small).color(tk.warn)].align_y(Alignment::Center)).center_y(Length::Fill)).width(Length::Fill).height(nav_h - 8.0).padding(pad(0.0, 10.0, 0.0, 36.0)).style(theme::row_style(tk, false, false)).on_press(Msg::Nav(Route::Compute));
-            nav = nav.push(tip(tk, l, a.line.clone(), iced::widget::tooltip::Position::Right));
-        }
-    }
     let nav = nav.push(nav_row(Icon::Settings, "Settings", Route::Settings, None, "nav.settings"));
 
     let mut list = column![].spacing(2);
@@ -327,7 +318,7 @@ fn sidebar(app: &App) -> El<'_> {
 fn comp_row<'a>(app: &'a App, c: &'a hk_proto::CompSummary, idx: Option<usize>) -> El<'a> {
     let tk = &app.tk;
     let sel = app.current_slug().as_deref() == Some(c.slug.as_str());
-    let cursor = matches!(app.route, Route::Overview | Route::Comp(_) | Route::Ideas | Route::Compute | Route::Kickoff | Route::Setup) && idx.is_some() && app.cursor == idx;
+    let cursor = matches!(app.route, Route::Overview | Route::Comp(_) | Route::Ideas | Route::Kickoff | Route::Setup) && idx.is_some() && app.cursor == idx;
     let dot = app.vm.dot(c);
     let now = app.now.max(chrono::Utc::now() - chrono::Duration::seconds(2));
     let menu_open = app.menu == Some(Menu::Comp(c.slug.clone()));
@@ -456,7 +447,18 @@ fn account_row(app: &App) -> El<'_> {
     let quota_tip = if app.vm.quota.is_some() { format!("Kaggle GPU quota this week{}", if app.vm.service.mock { " (the mock's fixture)" } else { "" }) } else { "Kaggle GPU quota: not read yet".into() };
     let quota = tip(tk, row![small(tk, "Kaggle GPU").width(76), num(tk, quota_text).size(tk.small).color(tk.muted)].spacing(8).align_y(Alignment::Center), quota_tip, iced::widget::tooltip::Position::Top);
     let claude = tip(tk, row![small(tk, "Claude").width(76), meters].spacing(8).align_y(Alignment::Center), usage.map(|r| format!("Claude 5-hour and 7-day usage · {}", r.status)).unwrap_or_else(|| "Claude usage".into()), iced::widget::tooltip::Position::Top);
-    let mut col = column![pill, claude, quota].spacing(8);
+    // The meters open the Activity sheet (live workers, occupancy, usage, tokens).
+    let usage_btn = button(column![claude, quota].spacing(8)).width(Length::Fill).padding([2, 0]).style(theme::ghost(tk, app.activity_open())).on_press(Msg::Activity(!app.activity_open()));
+    let usage_btn = tip(tk, usage_btn, app.keymap.tip("Activity: what runs now and what it costs", "nav.compute"), iced::widget::tooltip::Position::Top);
+    let mut col = column![pill, usage_btn].spacing(8);
+    // The adaptive controller's state ("Throttled: you're busy"), static text updated by
+    // `limits.adaptive` events: no timer, no frames while idle.
+    if let Some(a) = super::compute_view::adaptive(app) {
+        if let Some(short) = crate::compute::adaptive_short(&a.line) {
+            let l = button(text(short).font(tk.ui).size(tk.small).color(tk.warn)).padding([2, 0]).style(theme::ghost(tk, false)).on_press(Msg::Activity(true));
+            col = col.push(tip(tk, l, a.line.clone(), iced::widget::tooltip::Position::Top));
+        }
+    }
     // Long ops (G27), also those already running when the app connected: the service menu
     // lists them with Cancel.
     let running = app.vm.running_ops().count();

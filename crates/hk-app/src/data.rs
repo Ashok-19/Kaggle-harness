@@ -770,12 +770,15 @@ impl App {
         if self.route == Route::Settings {
             self.want_once(Key::Notify);
             self.want_once(Key::Roles);
+            if self.sui.page == "Compute" {
+                self.want_once(Key::Colab);
+                self.want_once(Key::Concurrency);
+            }
         }
-        if self.route == Route::Compute {
+        if self.activity_open() {
             self.want_once(Key::LimitsStatus);
-            self.want_once(Key::Colab);
-            self.want_once(Key::Concurrency);
             self.want_once(Key::Occupancy);
+            self.want_once(Key::Quota);
             if let Some(s) = tokens_slug(self) {
                 self.want_once(Key::Tokens(s));
             }
@@ -810,7 +813,6 @@ impl App {
                 self.want_once(Key::Quota);
                 self.want_once(Key::Gpu);
             }
-            Some(Pane::Compute) => self.want_once(Key::LimitsStatus),
             Some(Pane::Objective) => {
                 self.want_once(Key::ObjStatus(slug.clone()));
                 self.want_once(Key::ObjBank(slug.clone()));
@@ -1838,7 +1840,7 @@ impl App {
 
     /// The poll for live meters: every 2 s while a compute view is on screen and focused.
     pub fn r_subscription(&self) -> Option<iced::Subscription<Msg>> {
-        let on = self.route == Route::Compute || self.right_pane() == Some(Pane::Compute);
+        let on = self.activity_open();
         (on && self.focused && !self.minimized && self.vm.conn == crate::model::Conn::Connected)
             .then(|| {
                 iced::time::every(std::time::Duration::from_secs(2)).map(|_| Msg::R(RMsg::Poll))

@@ -601,22 +601,10 @@ fn frames_subscription_only_while_animating() {
     t.app.motion.frame(std::time::Instant::now() + std::time::Duration::from_millis(200));
     assert!(!subscribed(&t), "done: the subscription ends");
 
-    // The right pane slides in and out the same way; closing keeps it drawn until it is out.
-    let _ = t.app.update(Msg::TogglePane(crate::app::Pane::Compute));
-    assert!(subscribed(&t));
-    t.app.motion.frame(std::time::Instant::now() + std::time::Duration::from_millis(200));
-    assert!(!subscribed(&t));
-    let _ = t.app.update(Msg::PaneClose);
-    assert_eq!(t.app.motion.closing_pane, Some(crate::app::Pane::Compute));
-    assert!(subscribed(&t));
-    t.app.motion.frame(std::time::Instant::now() + std::time::Duration::from_millis(200));
-    assert!(!subscribed(&t) && t.app.motion.closing_pane.is_none());
-
     // Reduce-motion: the same changes are instant, with no frames at all.
     let _ = t.app.update(Msg::Set("appearance.reduce_motion", "on".into()));
     assert!(!t.app.motion_on());
     let _ = t.app.update(Msg::ToggleGroup("Competitions".into()));
-    let _ = t.app.update(Msg::TogglePane(crate::app::Pane::Compute));
     let _ = t.app.update(Msg::Act("sidebar.toggle".into()));
     assert!(!t.app.motion.active() && !subscribed(&t));
 
@@ -1045,12 +1033,13 @@ fn objective_view_from_the_view_menu() {
 fn colab_card_reads_status_and_toggles() {
     use crate::data::{Got, Key, RMsg};
     let mut t = T::new();
-    t.app.go(Route::Compute, true);
+    let _ = t.app.update(Msg::Act("settings.compute".into()));
+    assert_eq!((t.app.route.clone(), t.app.sui.page), (Route::Settings, "Compute"));
     let (req, _) = t.only(m::COLAB_STATUS);
     t.answer(req, m::COLAB_STATUS, Ok(json!({"enabled": false, "monthly_cap_cu": 180.0, "user_reserve_cu": 20.0, "month_used_cu": 12.5, "max_vms": 3, "max_accel_vms": 1, "rates": {},
         "blocked": "an unnamed VM appeared", "jobs": [{"session": "hk-gq-e7", "slug": "gq", "exp": "e0007", "machine": "T4", "phase": "launched", "reserve_cu": 4.5}], "rev": "r1"})));
     assert!(matches!(t.app.r.got.get(&Key::Colab), Some(Got::Colab(s)) if s.jobs.len() == 1 && s.blocked.is_some()));
-    let _ = crate::ui::compute_view::view(&t.app);
+    let _ = crate::ui::compute_view::config(&t.app);
     // On: one write with the revision; the shared handling asks to confirm, then it re-reads.
     let _ = t.app.update(Msg::R(RMsg::ColabEnable(true)));
     let (req, params) = t.only(m::COLAB_SET_ENABLED);
@@ -1099,9 +1088,7 @@ fn competition_tabs_and_the_watch() {
     let _ = t.app.update(Msg::Act("records.open".into()));
     assert_eq!(t.app.comp_tab(), Some(CompTab::More));
     assert!(t.app.shown_panes().contains(&Pane::Records));
-    // Compute stays a side pane until the Activity sheet replaces it.
-    let _ = t.app.update(Msg::TogglePane(Pane::Compute));
-    assert_eq!(t.app.right_pane(), Some(Pane::Compute));
+    assert_eq!(t.app.right_pane(), None, "no side pane is left");
 }
 
 /// The experiment drawer opens over any screen (here the inbox's "Detail ›"), never navigates,
@@ -1202,4 +1189,22 @@ fn overview_gap_falls_back_to_the_target() {
     assert!((g - 0.02).abs() < 1e-9 && what == "to top 3");
     c.top3_lb = Some(1.0);
     assert_eq!(crate::ui::overview::gap(&t.app, &c), None, "degenerate top 3 and no target: no gap");
+}
+
+/// The Activity sheet: opened from the meters (or g c), it polls only while open; Esc closes.
+#[test]
+fn activity_sheet_polls_only_while_open() {
+    let mut t = T::new();
+    t.set_vm(|vm| vm.comps = vec![comp("titanic")]);
+    t.app.go(Route::Overview, true);
+    t.calls();
+    assert!(t.app.r_subscription().is_none(), "closed: no poll");
+    let _ = t.app.update(Msg::Act("nav.compute".into()));
+    assert!(t.app.activity_open());
+    let cs = t.calls();
+    assert!(cs.iter().any(|c| c.1 == m::LIMITS_STATUS) && cs.iter().any(|c| c.1 == m::COMPUTE_OCCUPANCY), "the sheet reads the live status");
+    assert!(t.app.r_subscription().is_some(), "open and focused: the 2 s poll");
+    let _ = crate::ui::compute_view::activity(&t.app);
+    t.key("escape", false, false);
+    assert!(!t.app.activity_open() && t.app.r_subscription().is_none());
 }

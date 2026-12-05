@@ -33,7 +33,6 @@ pub enum Route {
     /// Everything waiting on you: decisions (gates), alerts, kickoffs (was the Inbox).
     NeedsYou,
     Ideas,
-    Compute,
     Settings,
     Comp(String),
     Kickoff,
@@ -46,7 +45,6 @@ impl Route {
             Route::Overview => "overview".into(),
             Route::NeedsYou => "needs".into(),
             Route::Ideas => "ideas".into(),
-            Route::Compute => "compute".into(),
             Route::Settings => "settings".into(),
             Route::Comp(s) => format!("comp:{s}"),
             Route::Kickoff => "kickoff".into(),
@@ -59,7 +57,8 @@ impl Route {
             // "inbox": the old name, kept for saved layouts and scripts.
             "needs" | "inbox" => Route::NeedsYou,
             "ideas" => Route::Ideas,
-            "compute" => Route::Compute,
+            // The Compute screen of older versions: its settings are Settings › Compute now.
+            "compute" => Route::Settings,
             "settings" => Route::Settings,
             "kickoff" => Route::Kickoff,
             "setup" => Route::Setup,
@@ -78,7 +77,6 @@ impl Route {
             Route::Overview => "Overview",
             Route::NeedsYou => "Needs you",
             Route::Ideas => "Ideas",
-            Route::Compute => "Compute",
             Route::Settings => "Settings",
             Route::Comp(_) => "Competition",
             Route::Kickoff => "New competition",
@@ -95,7 +93,6 @@ pub enum Pane {
     Ideas,
     Plan,
     Jobs,
-    Compute,
     /// Exact-objective competitions: the per-task bank (M10, `crate::ui::objective_view`).
     Objective,
     /// Git, facts, audits, digest, event log, sources (M10, `crate::ui::records`).
@@ -103,7 +100,7 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 8] = [Pane::Ledger, Pane::Map, Pane::Ideas, Pane::Plan, Pane::Jobs, Pane::Compute, Pane::Objective, Pane::Records];
+    pub const ALL: [Pane; 7] = [Pane::Ledger, Pane::Map, Pane::Ideas, Pane::Plan, Pane::Jobs, Pane::Objective, Pane::Records];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -112,7 +109,6 @@ impl Pane {
             Pane::Ideas => "ideas",
             Pane::Plan => "plan",
             Pane::Jobs => "jobs",
-            Pane::Compute => "compute",
             Pane::Objective => "objective",
             Pane::Records => "records",
         }
@@ -129,7 +125,6 @@ impl Pane {
             Pane::Ideas => "Ideas & tombstones",
             Pane::Plan => "Plan",
             Pane::Jobs => "Jobs & quota",
-            Pane::Compute => "Compute",
             Pane::Objective => "Objective",
             Pane::Records => "Records & digest",
         }
@@ -141,7 +136,6 @@ impl Pane {
             Pane::Ledger | Pane::Map | Pane::Objective => Some(CompTab::Progress),
             Pane::Ideas | Pane::Plan => Some(CompTab::Ideas),
             Pane::Jobs | Pane::Records => Some(CompTab::More),
-            Pane::Compute => None,
         }
     }
 
@@ -154,7 +148,6 @@ impl Pane {
             Pane::Ideas => Icon::Lightbulb,
             Pane::Plan => Icon::Map,
             Pane::Jobs => Icon::CloudCog,
-            Pane::Compute => Icon::Cpu,
             Pane::Objective => Icon::Target,
             Pane::Records => Icon::ScrollText,
         }
@@ -381,6 +374,8 @@ pub enum Msg {
     TogglePane(Pane),
     /// Switch the competition on screen to a tab.
     Tab(CompTab),
+    /// The Activity sheet open or closed.
+    Activity(bool),
     PaneExpand,
     PaneClose,
     DragStart(Drag),
@@ -546,6 +541,8 @@ pub struct App {
     pub watching: Option<String>,
     /// The experiment drawer fills the main area (Ctrl+Shift+E).
     pub detail_wide: bool,
+    /// The Activity sheet is open (live workers, occupancy, usage, tokens).
+    pub activity: bool,
     pub focus_exp: Option<String>,
     pub wizard: Wizard,
     pub sui: SettingsUi,
@@ -632,6 +629,7 @@ impl App {
             tslug: None,
             watching: None,
             detail_wide: false,
+            activity: false,
             focus_exp: None,
             wizard: Wizard::default(),
             sui: SettingsUi { page: "General", search: String::new(), highlight: None, edits: BTreeMap::new(), quiet: None },
@@ -667,6 +665,9 @@ impl App {
         app.go(route, false);
         if let Some(t) = args.open.as_deref().and_then(Route::parse_tab) {
             app.set_tab(t);
+        }
+        if args.open.as_deref() == Some("compute") {
+            app.sui.page = "Compute";
         }
         if let Some(p) = args.pane.as_deref().and_then(Pane::parse) {
             if p.tab().is_some() {
@@ -1010,6 +1011,11 @@ impl App {
         Some(self.sx.comp.tab)
     }
 
+    /// The Activity sheet is on screen.
+    pub fn activity_open(&self) -> bool {
+        self.activity
+    }
+
     /// The live transcript is on screen.
     pub fn live_shown(&self) -> bool {
         self.comp_tab() == Some(CompTab::Live)
@@ -1115,7 +1121,7 @@ impl App {
         let mut v = vec![];
         let km = &self.keymap;
         if mode == PaletteMode::All {
-            for (r, label, act) in [(Route::Overview, "Overview", "nav.overview"), (Route::NeedsYou, "Needs you", "nav.inbox"), (Route::Ideas, "Ideas", "nav.ideas"), (Route::Compute, "Compute", "nav.compute"), (Route::Settings, "Settings", "nav.settings"), (Route::Setup, "Setup wizard", ""), (Route::Kickoff, "New competition (kickoff)", "")] {
+            for (r, label, act) in [(Route::Overview, "Overview", "nav.overview"), (Route::NeedsYou, "Needs you", "nav.inbox"), (Route::Ideas, "Ideas", "nav.ideas"), (Route::Settings, "Settings", "nav.settings"), (Route::Setup, "Setup wizard", ""), (Route::Kickoff, "New competition (kickoff)", "")] {
                 v.push(Item::new(format!("screen:{}", r.key()), Kind::Screen, label, "screen").hint(km.hint(act)));
             }
             for (i, c) in self.vm.sorted(false).iter().enumerate() {
@@ -1221,7 +1227,17 @@ impl App {
             "nav.overview" => self.go(Route::Overview, true),
             "nav.inbox" => self.go(Route::NeedsYou, true),
             "nav.ideas" => self.go(Route::Ideas, true),
-            "nav.compute" => self.go(Route::Compute, true),
+            "nav.compute" => {
+                self.activity = !self.activity;
+                self.r_show();
+            }
+            "settings.compute" => {
+                self.activity = false;
+                self.go(Route::Settings, true);
+                self.sui.search.clear();
+                self.sui.page = "Compute";
+                self.r_show();
+            }
             "nav.settings" => self.go(Route::Settings, true),
             "nav.ledger" => {
                 if self.current_slug().is_none() {
@@ -1660,6 +1676,11 @@ impl App {
             }
             Msg::Act(a) => return self.action(&a),
             Msg::Tab(t) => self.set_tab(t),
+            Msg::Activity(on) => {
+                self.activity = on;
+                self.r_show();
+            }
+            Msg::PaneClose if self.activity => self.activity = false,
             Msg::TogglePane(p) => {
                 let next = if self.right_pane() == Some(p) { None } else { Some(p) };
                 self.set_pane(next);
@@ -2127,6 +2148,9 @@ impl App {
             self.focus_exp = None;
             return Task::none();
         }
+        if std::mem::take(&mut self.activity) {
+            return Task::none();
+        }
         if self.cheatsheet {
             self.cheatsheet = false;
         } else if self.menu.take().is_some() || self.rename.take().is_some() {
@@ -2490,7 +2514,11 @@ mod tests {
 
     #[test]
     fn routes_round_trip() {
-        for r in [Route::Overview, Route::NeedsYou, Route::Ideas, Route::Compute, Route::Settings, Route::Comp("titanic".into()), Route::Kickoff, Route::Setup] {
+        assert_eq!(Route::parse("compute"), Route::Settings, "the old Compute screen");
+        assert_eq!(Route::parse("inbox"), Route::NeedsYou, "the old Inbox");
+        assert_eq!(Route::parse_tab("comp:titanic/live"), Some(CompTab::Live));
+        assert_eq!(Route::parse("comp:titanic/live"), Route::Comp("titanic".into()));
+        for r in [Route::Overview, Route::NeedsYou, Route::Ideas, Route::Settings, Route::Comp("titanic".into()), Route::Kickoff, Route::Setup] {
             assert_eq!(Route::parse(&r.key()), r);
         }
         assert_eq!(Route::parse("garbage"), Route::Overview);

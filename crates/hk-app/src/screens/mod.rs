@@ -430,11 +430,6 @@ pub fn wanted(app: &App) -> Vec<DKey> {
                 v.extend(ideas_keys(app, &s));
             }
         }
-        Route::Compute => {
-            if let Some(s) = crate::data::tokens_slug(app) {
-                v.push(DKey::RReport(s));
-            }
-        }
         _ => {}
     }
     if let Some(s) = pane_slug {

@@ -14,7 +14,6 @@ pub fn main_view(app: &App) -> El<'_> {
         Route::Comp(s) => crate::screens::comp::view(app, s),
         Route::NeedsYou => crate::screens::inbox::view(app),
         Route::Ideas => crate::screens::ideas::view(app),
-        Route::Compute => super::compute_view::view(app),
         Route::Settings => super::settings_view::view(app),
         Route::Kickoff => crate::screens::kickoff::view(app),
         Route::Setup => super::wizard::view(app),
@@ -87,7 +86,6 @@ pub fn pane_body(app: &App, p: Pane) -> El<'_> {
             crate::screens::plan::pane(app, &s)
         }
         Pane::Jobs => super::ledger_view::jobs_pane(app),
-        Pane::Compute => super::compute_view::pane(app),
         Pane::Objective => super::objective_view::pane(app),
         Pane::Records => super::records::pane(app),
     }
