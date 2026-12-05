@@ -300,6 +300,165 @@ pub fn hill_climb(metric: &str, dir: Direction, y: &[f64], preds: &[Vec<f64>], m
     Ok((w, cur))
 }
 
+/// Out-of-fold blend folds.
+pub const BLEND_FOLDS: usize = 5;
+/// Holdouts smaller than this repeat the folds (`BLEND_REPS` shuffles) and average the
+/// out-of-fold predictions, so one unlucky fold assignment doesn't decide.
+pub const BLEND_SMALL: usize = 200;
+pub const BLEND_REPS: usize = 5;
+
+/// A stable 64-bit mix of (seed, i), for shuffles without a rand crate. Pure.
+fn mix(seed: u64, i: u64) -> u64 {
+    let mut z = seed.wrapping_add(i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Holdout rows grouped by block key (`step::holdout_blocks`: a group, or a time unit), in
+/// first-appearance order, keys kept. Rows without a key are their own block. Pure.
+pub fn keyed_blocks(ids: &[String], blocks: &HashMap<String, String>) -> Vec<(String, Vec<usize>)> {
+    let mut order: Vec<String> = vec![];
+    let mut m: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, id) in ids.iter().enumerate() {
+        let k = blocks.get(id).cloned().unwrap_or_else(|| format!("\u{1}row{i}"));
+        if !m.contains_key(&k) {
+            order.push(k.clone());
+        }
+        m.entry(k).or_default().push(i);
+    }
+    order.into_iter().filter_map(|k| m.remove(&k).map(|v| (k, v))).collect()
+}
+
+/// Fold assignments for the out-of-fold blend (B1): per repetition, a fold id per row.
+/// - With blocks: whole blocks per fold. Under a time scheme the blocks are ordered by their key
+///   (numeric when it parses) and cut into `k` contiguous runs, once; otherwise blocks are
+///   shuffled and dealt round-robin, `reps` times.
+/// - Without blocks: rows sorted by label (ties shuffled) and dealt round-robin, so every fold
+///   gets the same label mix (stratified for classes, by quantile for regression), `reps` times.
+///
+/// Fewer than 2 blocks or rows: no folds. Pure.
+pub fn blend_folds(y: &[f64], blocks: Option<&[(String, Vec<usize>)]>, time: bool, k: usize, reps: usize, seed: u64) -> Vec<Vec<usize>> {
+    let n = y.len();
+    let reps = reps.max(1);
+    match blocks {
+        Some(bl) => {
+            let nb = bl.len();
+            if nb < 2 {
+                return vec![];
+            }
+            let kk = k.clamp(2, nb);
+            if time {
+                let mut ord: Vec<usize> = (0..nb).collect();
+                ord.sort_by(|&a, &b| match (bl[a].0.parse::<f64>(), bl[b].0.parse::<f64>()) {
+                    (Ok(x), Ok(z)) => x.total_cmp(&z),
+                    _ => bl[a].0.cmp(&bl[b].0),
+                });
+                let mut f = vec![0; n];
+                for (pos, &bi) in ord.iter().enumerate() {
+                    for &r in &bl[bi].1 {
+                        f[r] = pos * kk / nb;
+                    }
+                }
+                return vec![f];
+            }
+            (0..reps)
+                .map(|rep| {
+                    let s = seed ^ mix(0xB1E4D, rep as u64);
+                    let mut ord: Vec<usize> = (0..nb).collect();
+                    ord.sort_by_key(|&b| mix(s, b as u64));
+                    let mut f = vec![0; n];
+                    for (pos, &bi) in ord.iter().enumerate() {
+                        for &r in &bl[bi].1 {
+                            f[r] = pos % kk;
+                        }
+                    }
+                    f
+                })
+                .collect()
+        }
+        None => {
+            if n < 2 {
+                return vec![];
+            }
+            let kk = k.clamp(2, n);
+            (0..reps)
+                .map(|rep| {
+                    let s = seed ^ mix(0xB1E4D, rep as u64);
+                    let mut ord: Vec<usize> = (0..n).collect();
+                    ord.sort_by(|&a, &b| y[a].total_cmp(&y[b]).then(mix(s, a as u64).cmp(&mix(s, b as u64))));
+                    // Deal round-robin from a random offset per stratum run, so fold 0 isn't
+                    // always the one that gets the extra rows.
+                    let off = (mix(s, u64::MAX) % kk as u64) as usize;
+                    let mut f = vec![0; n];
+                    for (pos, &r) in ord.iter().enumerate() {
+                        f[r] = (pos + off) % kk;
+                    }
+                    f
+                })
+                .collect()
+        }
+    }
+}
+
+/// The out-of-fold blend and its check (B1).
+#[derive(Clone, Debug)]
+pub struct OofBlend {
+    /// Per row: the blend with weights fitted on the other folds (averaged over repetitions).
+    pub oof: Vec<f64>,
+    pub score: f64,
+    /// The best single candidate on the full holdout (what a blend has to displace).
+    pub best_single: usize,
+    pub single_score: f64,
+    /// Paired bootstrap of `oof` against the best single, by block when there are blocks.
+    pub check: crate::accept::Acceptance,
+}
+
+/// Out-of-fold blend: for every fold, hill-climb weights on the other folds and apply them to
+/// this fold; a row's blended prediction never comes from weights that saw its label. The check
+/// compares those predictions with the best single candidate as chosen on the full holdout,
+/// whose score carries the selection optimism, so the comparison leans against the blend.
+/// `boot_blocks`: row groups for the block bootstrap. Pure.
+#[allow(clippy::too_many_arguments)]
+pub fn oof_blend(metric: &str, dir: Direction, y: &[f64], preds: &[Vec<f64>], folds: &[Vec<usize>], boot_blocks: Option<&[Vec<usize>]>, b: usize, seed: u64) -> Result<OofBlend> {
+    if preds.len() < 2 || folds.is_empty() {
+        bail!("need 2+ candidates and folds");
+    }
+    let n = y.len();
+    let (mut sum, mut cnt) = (vec![0.0; n], vec![0usize; n]);
+    let pick = |idx: &[usize], v: &[f64]| idx.iter().map(|&i| v[i]).collect::<Vec<f64>>();
+    for f in folds {
+        let k = f.iter().copied().max().unwrap_or(0) + 1;
+        for fold in 0..k {
+            let (val, fit): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| f[i] == fold);
+            if val.is_empty() || fit.is_empty() {
+                continue;
+            }
+            let pf: Vec<Vec<f64>> = preds.iter().map(|p| pick(&fit, p)).collect();
+            let (w, _) = hill_climb(metric, dir, &pick(&fit, y), &pf, 50).with_context(|| format!("fitting blend weights without fold {fold}"))?;
+            let pv: Vec<Vec<f64>> = preds.iter().map(|p| pick(&val, p)).collect();
+            for (j, v) in val.iter().zip(weighted(&pv, &w)) {
+                sum[*j] += v;
+                cnt[*j] += 1;
+            }
+        }
+    }
+    if cnt.iter().any(|c| *c == 0) {
+        bail!("some holdout rows got no out-of-fold prediction");
+    }
+    let oof: Vec<f64> = sum.iter().zip(&cnt).map(|(s, c)| s / *c as f64).collect();
+    let oof_score = score(metric, y, &oof)?;
+    let singles: Vec<f64> = preds.iter().map(|p| score(metric, y, p)).collect::<Result<_>>()?;
+    let mut best_single = 0;
+    for i in 1..singles.len() {
+        if dir.better(singles[i], singles[best_single]) {
+            best_single = i;
+        }
+    }
+    let check = crate::accept::paired_bootstrap_vecs(metric, dir, y, &oof, &preds[best_single], boot_blocks, 0.0, crate::accept::MIN_P_BETTER, b, seed)?;
+    Ok(OofBlend { oof, score: oof_score, best_single, single_score: singles[best_single], check })
+}
+
 /// Read one numeric target column aligned to `ids` order.
 fn read_aligned(path: &Path, id_col: &str, target: &str, ids: &[String]) -> Result<Vec<f64>> {
     let (h, rows) = read_csv(path)?;
@@ -325,9 +484,11 @@ pub enum BlendOutcome {
     Scored(crate::step::Committed),
 }
 
-/// Ensemble phase: hill-climb blend of the banked candidates on the holdout, with a nested
-/// 2-fold check (weights fitted on one half must beat the best single on the other half, both
-/// ways), then scored through the normal acceptance path as a harness experiment.
+/// Ensemble phase: hill-climb blend of the banked candidates, judged out of fold (`oof_blend`:
+/// block-aware 5-fold, repeated for small holdouts). The out-of-fold blend must beat the best
+/// single by paired bootstrap; then it is scored through the normal acceptance path as a
+/// harness experiment, on the out-of-fold predictions only. Test weights are refitted on the
+/// full holdout after that check.
 pub fn blend(ws: &Ws, comp: &Comp) -> Result<BlendOutcome> {
     if comp.target_cols.len() != 1 || !blendable(&comp.metric) || comp.scorer != ScorerType::Holdout {
         return Ok(BlendOutcome::Skipped(format!("blend needs one numeric target and a blendable metric (have {} / {:?})", comp.metric, comp.scorer)));
@@ -361,34 +522,41 @@ pub fn blend(ws: &Ws, comp: &Comp) -> Result<BlendOutcome> {
     if hp.len() < 2 {
         return Ok(BlendOutcome::Skipped("fewer than 2 readable candidates".into()));
     }
-    // Nested check on two halves (by row position).
-    let halves: [Vec<usize>; 2] = [(0..y.len()).filter(|i| i % 2 == 0).collect(), (0..y.len()).filter(|i| i % 2 == 1).collect()];
-    let pick = |idx: &[usize], v: &[f64]| idx.iter().map(|&i| v[i]).collect::<Vec<f64>>();
-    for k in 0..2 {
-        let (fit, val) = (&halves[k], &halves[1 - k]);
-        let yf = pick(fit, &y);
-        let pf: Vec<Vec<f64>> = hp.iter().map(|p| pick(fit, p)).collect();
-        let (w, _) = hill_climb(&comp.metric, comp.direction, &yf, &pf, 50)?;
-        let yv = pick(val, &y);
-        let pv: Vec<Vec<f64>> = hp.iter().map(|p| pick(val, p)).collect();
-        let blend_v = score(&comp.metric, &yv, &weighted(&pv, &w))?;
-        // Best single as chosen on the fitting half.
-        let singles: Vec<f64> = pf.iter().map(|p| score(&comp.metric, &yf, p)).collect::<Result<_>>()?;
-        let mut bi = 0;
-        for i in 1..singles.len() {
-            if comp.direction.better(singles[i], singles[bi]) {
-                bi = i;
-            }
-        }
-        let single_v = score(&comp.metric, &yv, &pv[bi])?;
-        if comp.direction.gain(blend_v, single_v) < 0.0 {
-            return Ok(BlendOutcome::Rejected(format!("nested check failed: half {k} weights score {blend_v:.6} on the other half vs best single {single_v:.6}")));
-        }
+    // Out-of-fold check (B1): weights fitted on 4 folds score the 5th, folds made of whole
+    // blocks (groups, or contiguous time units) when the split has them, stratified by label
+    // otherwise; small holdouts repeat the folds. Only these out-of-fold predictions are
+    // scored and go to the acceptance bootstrap: no row is judged by weights fitted on it.
+    let scheme = crate::cv::spec_of(comp).scheme;
+    let keyed = if scheme.structured() { crate::step::holdout_blocks(ws).map(|m| keyed_blocks(&lids, &m)) } else { None };
+    let reps = if y.len() < BLEND_SMALL { BLEND_REPS } else { 1 };
+    let folds = blend_folds(&y, keyed.as_deref(), scheme.is_time(), BLEND_FOLDS, reps, comp.seed);
+    if folds.is_empty() {
+        return Ok(BlendOutcome::Skipped("too few holdout blocks or rows for out-of-fold blending".into()));
     }
-    let (w, hold) = hill_climb(&comp.metric, comp.direction, &y, &hp, 50)?;
+    let boot: Option<Vec<Vec<usize>>> = keyed.as_ref().map(|k| k.iter().map(|(_, r)| r.clone()).collect());
+    let ob = oof_blend(&comp.metric, comp.direction, &y, &hp, &folds, boot.as_deref(), crate::accept::BOOTSTRAP_B, comp.seed)?;
+    let hold = ob.score;
+    let fold_note = format!(
+        "{BLEND_FOLDS}-fold out-of-fold{}{}",
+        match (&keyed, scheme.is_time()) {
+            (Some(k), true) => format!(", contiguous time blocks ({} blocks)", k.len()),
+            (Some(k), false) => format!(", whole groups ({} blocks)", k.len()),
+            (None, _) => ", stratified rows".to_string(),
+        },
+        if folds.len() > 1 { format!(", {} repetitions", folds.len()) } else { String::new() }
+    );
+    if comp.direction.gain(ob.score, ob.single_score) <= 0.0 || !ob.check.accept {
+        return Ok(BlendOutcome::Rejected(format!(
+            "out-of-fold blend {:.6} vs best single {} {:.6} ({fold_note}): {}",
+            ob.score, names[ob.best_single], ob.single_score, ob.check.detail
+        )));
+    }
+    // Accepted on out-of-fold evidence: only now are the test weights refitted on the full
+    // holdout. They never score the holdout rows.
+    let (w, _) = hill_climb(&comp.metric, comp.direction, &y, &hp, 50)?;
     let used: Vec<(String, f64)> = names.iter().cloned().zip(w.iter().copied()).filter(|(_, x)| *x > 0.0).collect();
     if used.len() < 2 {
-        return Ok(BlendOutcome::Rejected("hill climb kept a single model".into()));
+        return Ok(BlendOutcome::Rejected("the full-holdout refit kept a single model".into()));
     }
     // Same weights on the test predictions (id order of the first used candidate).
     let first = cands.iter().find(|c| c.exp == used[0].0).context("candidate vanished")?;
@@ -402,10 +570,9 @@ pub fn blend(ws: &Ws, comp: &Comp) -> Result<BlendOutcome> {
         tw.push(*wt);
     }
     let test_blend = weighted(&tp, &tw);
-    let hold_blend = {
-        let ws_: Vec<f64> = w.clone();
-        weighted(&hp, &ws_)
-    };
+    // The holdout file is the out-of-fold blend: the spot check, the acceptance bootstrap
+    // against the champion and later reads of this candidate all see honest predictions.
+    let hold_blend = ob.oof.clone();
     let exp = crate::step::next_exp_id(ws)?;
     let out = out_dir(ws, &exp);
     crate::paths::ensure_dir(&out)?;
@@ -413,6 +580,29 @@ pub fn blend(ws: &Ws, comp: &Comp) -> Result<BlendOutcome> {
     let mut hs = format!("{},{}\n", comp.id_col, target);
     for (id, v) in lraw.iter().zip(&hold_blend) {
         hs.push_str(&format!("{id},{v}\n"));
+    }
+    // Sealed vault rows (vault.rs) get the refitted weights, which never saw them, so the
+    // final-pick check can score the blend there; every open scorer skips them.
+    if let Ok((vids, vraw)) = ids_of(&crate::vault::labels_path(ws), &comp.id_col) {
+        let mut vp = vec![];
+        let mut vw = vec![];
+        for (e, wt) in &used {
+            let c = cands.iter().find(|c| &c.exp == e).context("candidate vanished")?;
+            match read_aligned(Path::new(&c.holdout_preds), &comp.id_col, target, &vids) {
+                Ok(p) => vp.push(if rank { ranks(&p) } else { p }),
+                Err(err) => {
+                    println!("  blend: no vault rows ({e}: {err:#})");
+                    vp.clear();
+                    break;
+                }
+            }
+            vw.push(*wt);
+        }
+        if vp.len() == used.len() && !vids.is_empty() {
+            for (id, v) in vraw.iter().zip(weighted(&vp, &vw)) {
+                hs.push_str(&format!("{id},{v}\n"));
+            }
+        }
     }
     std::fs::write(out.join("hk_holdout_preds.csv"), hs)?;
     let mut ts = format!("{},{}\n", comp.id_col, target);
@@ -425,7 +615,7 @@ pub fn blend(ws: &Ws, comp: &Comp) -> Result<BlendOutcome> {
         exp: exp.clone(),
         idea: format!("harness blend ({}): {recipe}", if rank { "rank average" } else { "weighted average" }),
         started: Some(now()),
-        notes: format!("greedy hill-climb on the holdout, nested 2-fold check passed; holdout {hold:.6}"),
+        notes: format!("greedy hill-climb; {fold_note} holdout {hold:.6} (best single {:.6}); test weights refitted on the full holdout", ob.single_score),
         ..Default::default()
     };
     store::save_json(&ws.jobs_dir().join(&exp).join("meta.json"), &meta)?;
@@ -442,40 +632,112 @@ pub fn blend(ws: &Ws, comp: &Comp) -> Result<BlendOutcome> {
 
 // ---------- final picks ----------
 
+/// A candidate's holdout predictions for the final-pick diversity choice (B8).
+#[derive(Clone, Debug)]
+pub enum PickPreds {
+    /// Scores or probabilities (several columns flattened row by row).
+    Numeric(Vec<f64>),
+    /// Class labels (strings, booleans, or integer class ids under a label metric).
+    Labels(Vec<String>),
+    /// Not comparable: why.
+    Unreadable(String),
+}
+
+/// Similarity of two candidates' holdout predictions: Pearson for numeric predictions, 1 minus
+/// the disagreement rate for labels. None when they can't be compared (unreadable, different
+/// kinds or lengths, constant numeric predictions): never a silent 1.0. Pure.
+pub fn similarity(a: &PickPreds, b: &PickPreds) -> Option<f64> {
+    match (a, b) {
+        (PickPreds::Numeric(x), PickPreds::Numeric(z)) if x.len() == z.len() && x.len() >= 2 => {
+            let var = |v: &[f64]| {
+                let m = v.iter().sum::<f64>() / v.len() as f64;
+                v.iter().map(|t| (t - m).powi(2)).sum::<f64>()
+            };
+            (var(x) > 0.0 && var(z) > 0.0).then(|| pearson(x, z))
+        }
+        (PickPreds::Labels(x), PickPreds::Labels(z)) if x.len() == z.len() && !x.is_empty() => {
+            let agree = x.iter().zip(z).filter(|(p, q)| p == q).count();
+            Some(agree as f64 / x.len() as f64)
+        }
+        _ => None,
+    }
+}
+
 /// Choose 2 finals by holdout evidence only: the best holdout, and among the strong candidates
-/// (within `tol_rel` relative of the best) the one least correlated with it. Pure.
-pub fn pick_finals(cands: &[(String, f64, Vec<f64>)], dir: Direction, tol_rel: f64) -> Option<(String, Option<String>)> {
-    let best = cands.iter().filter(|c| !c.1.is_nan()).fold(None::<&(String, f64, Vec<f64>)>, |acc, c| match acc {
-        Some(a) if !dir.better(c.1, a.1) => Some(a),
-        _ => Some(c),
-    })?;
-    let tol = tol_rel * best.1.abs().max(1e-12);
-    let strong: Vec<&(String, f64, Vec<f64>)> = cands.iter().filter(|c| c.0 != best.0 && !c.1.is_nan() && dir.gain(c.1, best.1) >= -tol).collect();
-    let second = if strong.is_empty() {
-        // Nothing within tolerance: the next best.
-        cands.iter().filter(|c| c.0 != best.0 && !c.1.is_nan()).fold(None::<&(String, f64, Vec<f64>)>, |acc, c| match acc {
+/// (within `tol_rel` relative of the best) the one least similar to it (`similarity`). Strong
+/// candidates whose similarity can't be measured rank after every measured one; if none can be
+/// measured, the strongest is taken. Pure.
+pub fn pick_finals(cands: &[(String, f64, PickPreds)], dir: Direction, tol_rel: f64) -> Option<(String, Option<String>)> {
+    let next_best = |skip: &str| {
+        cands.iter().filter(|c| c.0 != skip && !c.1.is_nan()).fold(None::<&(String, f64, PickPreds)>, |acc, c| match acc {
             Some(a) if !dir.better(c.1, a.1) => Some(a),
             _ => Some(c),
         })
-    } else {
-        strong.into_iter().min_by(|a, b| pearson(&a.2, &best.2).total_cmp(&pearson(&b.2, &best.2)))
     };
+    let best = next_best("\u{0}")?;
+    let tol = tol_rel * best.1.abs().max(1e-12);
+    let strong: Vec<(&(String, f64, PickPreds), Option<f64>)> = cands
+        .iter()
+        .filter(|c| c.0 != best.0 && !c.1.is_nan() && dir.gain(c.1, best.1) >= -tol)
+        .map(|c| (c, similarity(&c.2, &best.2)))
+        .collect();
+    let measured = strong.iter().filter_map(|(c, s)| s.map(|s| (*c, s))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(c, _)| c);
+    // Nothing within tolerance, or nothing measurable: the next best by holdout.
+    let second = measured.or_else(|| next_best(&best.0));
     Some((best.0.clone(), second.map(|s| s.0.clone())))
+}
+
+/// Read a candidate's holdout predictions for `similarity`, aligned to `ids`. Label metrics
+/// and non-numeric cells give labels; a missing target column (per-class probability columns)
+/// reads every non-id column as numbers.
+fn pick_preds(path: &Path, comp: &Comp, ids: &[String]) -> PickPreds {
+    let read = || -> Result<PickPreds> {
+        let (h, rows) = read_csv(path)?;
+        let ic = col(&h, &comp.id_col)?;
+        let tcols: Vec<usize> = match comp.target_cols.first().and_then(|t| h.iter().position(|c| c == t)) {
+            Some(t) => vec![t],
+            None => (0..h.len()).filter(|&j| j != ic).collect(),
+        };
+        if tcols.is_empty() {
+            bail!("no prediction columns");
+        }
+        let mut m: HashMap<String, &Vec<String>> = HashMap::new();
+        for r in &rows {
+            m.insert(id_key(r.get(ic).context("short row")?), r);
+        }
+        let mut cells: Vec<String> = vec![];
+        for id in ids {
+            let r = m.get(id).with_context(|| format!("missing id {id}"))?;
+            for &j in &tcols {
+                cells.push(crate::rescore::norm_bool(r.get(j).context("short row")?));
+            }
+        }
+        let label_metric = matches!(comp.metric.as_str(), "accuracy" | "f1");
+        let nums: Option<Vec<f64>> = cells.iter().map(|c| c.parse::<f64>().ok()).collect();
+        Ok(match nums {
+            Some(v) if !label_metric => PickPreds::Numeric(v),
+            _ => PickPreds::Labels(cells),
+        })
+    };
+    read().unwrap_or_else(|e| PickPreds::Unreadable(format!("{e:#}")))
 }
 
 /// Default final picks from the bank (holdout preds aligned to the labels).
 pub fn default_finals(ws: &Ws, comp: &Comp) -> Result<Option<(String, Option<String>)>> {
     let labels = ws.split_dir().join("holdout_labels.csv");
     let mut cands = vec![];
-    let ids = ids_of(&labels, &comp.id_col).map(|x| x.0).ok();
+    let ids = ids_of(&labels, &comp.id_col).map(|x| x.0);
     for c in kept(ws)? {
         if !Path::new(&c.test_preds).exists() || crate::twins::is_twin(ws, &c.exp) || !crate::cv::in_current_epoch(ws, &c.exp) {
             continue;
         }
-        let preds = match (&ids, comp.target_cols.first()) {
-            (Some(ids), Some(t)) => read_aligned(Path::new(&c.holdout_preds), &comp.id_col, t, ids).unwrap_or_default(),
-            _ => vec![],
+        let preds = match &ids {
+            Ok(ids) => pick_preds(Path::new(&c.holdout_preds), comp, ids),
+            Err(e) => PickPreds::Unreadable(format!("holdout labels: {e:#}")),
         };
+        if let PickPreds::Unreadable(why) = &preds {
+            println!("  final picks: {} predictions not comparable ({why}); it ranks after measured candidates for diversity", c.exp);
+        }
         cands.push((c.exp, c.holdout, preds));
     }
     Ok(pick_finals(&cands, comp.direction, 0.01))
@@ -519,19 +781,146 @@ mod tests {
         let near_copy: Vec<f64> = base.iter().map(|v| v + 0.01 * lcg(&mut s)).collect();
         let different: Vec<f64> = (0..200).map(|_| lcg(&mut s)).collect();
         let weak_and_different: Vec<f64> = (0..200).map(|_| lcg(&mut s)).collect();
+        let n = PickPreds::Numeric;
         let cands = vec![
-            ("best".to_string(), 0.900, base.clone()),
-            ("copy".to_string(), 0.899, near_copy),
-            ("diff".to_string(), 0.896, different),
-            ("weak".to_string(), 0.800, weak_and_different),
+            ("best".to_string(), 0.900, n(base.clone())),
+            ("copy".to_string(), 0.899, n(near_copy)),
+            ("diff".to_string(), 0.896, n(different)),
+            ("weak".to_string(), 0.800, n(weak_and_different)),
         ];
         let (a, b) = pick_finals(&cands, Direction::Max, 0.01).unwrap();
         assert_eq!(a, "best");
         assert_eq!(b.as_deref(), Some("diff"));
         // Min direction and nothing within tolerance: next best.
-        let c2 = vec![("x".to_string(), 1.0, base.clone()), ("y".to_string(), 2.0, base.clone()), ("z".to_string(), 3.0, base)];
+        let c2 = vec![("x".to_string(), 1.0, n(base.clone())), ("y".to_string(), 2.0, n(base.clone())), ("z".to_string(), 3.0, n(base))];
         assert_eq!(pick_finals(&c2, Direction::Min, 0.01).unwrap(), ("x".to_string(), Some("y".to_string())));
         assert!(pick_finals(&[], Direction::Max, 0.01).is_none());
+    }
+
+    /// B8: label predictions (strings, booleans) are compared by disagreement rate, and an
+    /// unreadable candidate is never treated as perfectly correlated or as the most different.
+    #[test]
+    fn final_pick_on_labels_uses_disagreement_and_never_defaults() {
+        let lab = |v: &[&str]| PickPreds::Labels(v.iter().map(|s| s.to_string()).collect());
+        let best = lab(&["True", "False", "True", "True", "False", "True"]);
+        let cands = vec![
+            ("best".to_string(), 0.80, best.clone()),
+            ("same".to_string(), 0.80, best.clone()),
+            ("two_off".to_string(), 0.799, lab(&["False", "False", "True", "False", "False", "True"])),
+            ("broken".to_string(), 0.7995, PickPreds::Unreadable("missing id 3".into())),
+        ];
+        assert_eq!(similarity(&cands[0].2, &cands[2].2), Some(4.0 / 6.0));
+        assert_eq!(similarity(&cands[0].2, &cands[3].2), None);
+        assert_eq!(pick_finals(&cands, Direction::Max, 0.01).unwrap().1.as_deref(), Some("two_off"));
+        // Only unmeasurable strong candidates: the strongest of them, not an arbitrary one.
+        let only = vec![
+            ("best".to_string(), 0.80, best.clone()),
+            ("u1".to_string(), 0.799, PickPreds::Unreadable("x".into())),
+            ("u2".to_string(), 0.7999, PickPreds::Unreadable("y".into())),
+        ];
+        assert_eq!(pick_finals(&only, Direction::Max, 0.01).unwrap().1.as_deref(), Some("u2"));
+        // Constant numeric predictions have no correlation: not comparable, not 1.0.
+        assert_eq!(similarity(&PickPreds::Numeric(vec![1.0; 5]), &PickPreds::Numeric(vec![1.0, 2.0, 3.0, 4.0, 5.0])), None);
+        assert_eq!(similarity(&PickPreds::Numeric(vec![1.0, 2.0]), &lab(&["a", "b"])), None);
+    }
+
+    #[test]
+    fn pick_preds_reads_labels_booleans_and_probability_columns() {
+        let d = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = (0..4).map(|i| i.to_string()).collect();
+        let comp = Comp { id_col: "id".into(), target_cols: vec!["y".into()], metric: "accuracy".into(), ..Default::default() };
+        let p = d.path().join("a.csv");
+        std::fs::write(&p, "id,y\n3,True\n0,False\n1,True\n2,False\n").unwrap();
+        match pick_preds(&p, &comp, &ids) {
+            PickPreds::Labels(v) => assert_eq!(v, vec!["0", "1", "0", "1"]),
+            other => panic!("{other:?}"),
+        }
+        // Integer class ids under a label metric are labels, not numbers.
+        std::fs::write(&p, "id,y\n0,2\n1,0\n2,1\n3,2\n").unwrap();
+        assert!(matches!(pick_preds(&p, &comp, &ids), PickPreds::Labels(_)));
+        // Multiclass probabilities: no target column, every class column flattened.
+        let comp = Comp { metric: "logloss".into(), ..comp };
+        std::fs::write(&p, "id,a,b\n0,0.1,0.9\n1,0.5,0.5\n2,0.2,0.8\n3,0.7,0.3\n").unwrap();
+        match pick_preds(&p, &comp, &ids) {
+            PickPreds::Numeric(v) => assert_eq!(v.len(), 8),
+            other => panic!("{other:?}"),
+        }
+        std::fs::write(&p, "id,y\n0,0.1\n").unwrap();
+        assert!(matches!(pick_preds(&p, &comp, &ids), PickPreds::Unreadable(_)));
+    }
+
+    /// B1: 20 pure-noise candidates. Hill-climbing on the full holdout finds a blend that looks
+    /// better than every single; out of fold it doesn't, and the blend is rejected.
+    #[test]
+    fn oof_blend_rejects_pure_noise_candidates() {
+        for seed in [1u64, 2, 3] {
+            let mut s = seed * 7919;
+            let n = 500;
+            let y: Vec<f64> = (0..n).map(|_| (lcg(&mut s) > 0.5) as u8 as f64).collect();
+            let preds: Vec<Vec<f64>> = (0..20).map(|_| ranks(&(0..n).map(|_| lcg(&mut s)).collect::<Vec<f64>>())).collect();
+            // The in-sample blend overfits: better than the best single on the same rows.
+            let (_, in_sample) = hill_climb("auc", Direction::Max, &y, &preds, 50).unwrap();
+            let best = preds.iter().map(|p| score("auc", &y, p).unwrap()).fold(0.0, f64::max);
+            assert!(in_sample > best, "in-sample hill climb should look better: {in_sample} vs {best}");
+            let folds = blend_folds(&y, None, false, BLEND_FOLDS, 1, seed);
+            let ob = oof_blend("auc", Direction::Max, &y, &preds, &folds, None, 1000, seed).unwrap();
+            assert!(!ob.check.accept, "seed {seed}: noise blend accepted: {}", ob.check.detail);
+            assert!(ob.score < in_sample, "out of fold must not keep the in-sample optimism");
+            // Also with blocks (groups of 10 rows) and with a small repeated holdout.
+            let keyed: Vec<(String, Vec<usize>)> = (0..n / 10).map(|g| (format!("g{g}"), (g * 10..g * 10 + 10).collect())).collect();
+            let bf = blend_folds(&y, Some(&keyed), false, BLEND_FOLDS, 1, seed);
+            let boot: Vec<Vec<usize>> = keyed.iter().map(|(_, r)| r.clone()).collect();
+            let ob = oof_blend("auc", Direction::Max, &y, &preds, &bf, Some(&boot), 1000, seed).unwrap();
+            assert!(!ob.check.accept, "seed {seed}: blocked noise blend accepted: {}", ob.check.detail);
+            let (ys, ps): (Vec<f64>, Vec<Vec<f64>>) = (y[..150].to_vec(), preds.iter().map(|p| p[..150].to_vec()).collect());
+            let sf = blend_folds(&ys, None, false, BLEND_FOLDS, BLEND_REPS, seed);
+            assert_eq!(sf.len(), BLEND_REPS);
+            let ob = oof_blend("auc", Direction::Max, &ys, &ps, &sf, None, 1000, seed).unwrap();
+            assert!(!ob.check.accept, "seed {seed}: small noise blend accepted: {}", ob.check.detail);
+        }
+    }
+
+    /// The out-of-fold check still accepts a real blend: independent errors average out.
+    #[test]
+    fn oof_blend_accepts_independent_errors() {
+        let mut s = 11u64;
+        let n = 600;
+        let y: Vec<f64> = (0..n).map(|_| lcg(&mut s) * 10.0).collect();
+        let preds: Vec<Vec<f64>> = (0..3).map(|_| y.iter().map(|v| v + (lcg(&mut s) - 0.5) * 5.0).collect()).collect();
+        let folds = blend_folds(&y, None, false, BLEND_FOLDS, 1, 5);
+        let ob = oof_blend("rmse", Direction::Min, &y, &preds, &folds, None, 1000, 5).unwrap();
+        assert!(ob.check.accept && ob.score < ob.single_score * 0.9, "{}", ob.check.detail);
+    }
+
+    #[test]
+    fn blend_folds_keep_blocks_whole_and_time_contiguous() {
+        let y: Vec<f64> = (0..100).map(|i| (i % 3) as f64).collect();
+        // Time blocks given out of order by key: folds follow the key order, contiguous.
+        let keyed: Vec<(String, Vec<usize>)> = (0..10).rev().map(|b| (format!("{}", b * 100), (b * 10..b * 10 + 10).collect())).collect();
+        let f = blend_folds(&y, Some(&keyed), true, 5, 5, 1);
+        assert_eq!(f.len(), 1, "time folds are not repeated");
+        for b in 0..10 {
+            assert!((b * 10..b * 10 + 10).all(|r| f[0][r] == b / 2), "block {b} -> fold {}", b / 2);
+        }
+        // Group blocks: whole, every fold used, reshuffled per repetition.
+        let g = blend_folds(&y, Some(&keyed), false, 5, 3, 1);
+        assert_eq!(g.len(), 3);
+        for rep in &g {
+            for (_, rows) in &keyed {
+                assert!(rows.iter().all(|&r| rep[r] == rep[rows[0]]), "a block was split");
+            }
+            assert_eq!(rep.iter().copied().collect::<HashSet<_>>().len(), 5);
+        }
+        assert_ne!(g[0], g[1]);
+        // Rows: stratified by label, folds the same size.
+        let r = blend_folds(&y, None, false, 5, 1, 1);
+        for f in 0..5 {
+            let rows: Vec<usize> = (0..100).filter(|&i| r[0][i] == f).collect();
+            assert_eq!(rows.len(), 20);
+            let ones = rows.iter().filter(|&&i| y[i] == 1.0).count();
+            assert!((6..=7).contains(&ones), "fold {f}: {ones} rows of class 1");
+        }
+        assert!(blend_folds(&y, Some(&keyed[..1]), false, 5, 1, 1).is_empty());
     }
 
     #[test]

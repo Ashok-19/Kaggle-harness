@@ -19,8 +19,12 @@ pub struct GateVm {
     pub reject: &'static str,
     /// Approving cannot be taken back once applied (held 60 s by the service).
     pub irreversible: bool,
-    /// When it auto-applies (plan diffs, final picks).
+    /// A time on the gate: when it applies by itself (plan diffs, see `auto_apply`), or only
+    /// a deadline (final picks: they never decide themselves, `daemon::final_pick`).
     pub due: Option<String>,
+    /// `due` is when the gate applies by itself (plan diffs only). Otherwise it is a deadline
+    /// and nothing happens without you.
+    pub auto_apply: bool,
     /// A decision is waiting out its undo window: (decision, until, deferred).
     pub pending: Option<(String, String, bool)>,
     pub decided_via: Option<String>,
@@ -186,6 +190,7 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
         reject,
         irreversible: g.irreversible,
         due: g.due.clone(),
+        auto_apply: auto_applies(&g.kind),
         pending: g.pending.as_ref().map(|pu| (pu.decision.clone(), pu.until.clone(), pu.deferred)),
         decided_via: g.decided_via.clone(),
         picks,
@@ -194,6 +199,30 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
         rev: g.rev.clone(),
         never_auto,
     }
+}
+
+/// Gate kinds whose `due` is an auto-apply time: only plan diffs (`daemon::apply_due_plan_diffs`).
+/// Final picks carry Kaggle's deadline in `due`, and are rejected unanswered when it passes
+/// (`daemon::finals_expired`): nothing is ever submitted for you.
+pub fn auto_applies(kind: &str) -> bool {
+    kind == "plan_diff"
+}
+
+/// The countdown line for a gate and its tooltip: ("Applies in 3h 11m", "Applies by itself at
+/// 14:00 unless you veto it") or ("Deadline in 2d 19h · nothing is submitted unless you
+/// approve", "…"). The one place this wording lives (inbox cards, the gate box, the strips).
+pub fn due_line(v: &GateVm, now: chrono::DateTime<chrono::Utc>, twelve: bool) -> Option<(String, String)> {
+    let d = v.due.as_deref()?;
+    let cd = crate::fmt::countdown(d, now)?;
+    let at = crate::fmt::clock(d, twelve);
+    Some(if v.auto_apply {
+        (if cd == "due" { "Applies now".to_string() } else { format!("Applies in {cd}") }, format!("Applies by itself at {at} unless you veto it"))
+    } else {
+        (
+            if cd == "due" { "Deadline passed · nothing was submitted".to_string() } else { format!("Deadline in {cd} · nothing is submitted unless you approve") },
+            format!("Deadline at {at}. Nothing is submitted unless you approve; unanswered, the gate closes at the deadline and Kaggle picks by its own rule."),
+        )
+    })
 }
 
 /// Fraction of a veto window left (1 → 0), for the countdown ring. The window starts when the
@@ -241,6 +270,26 @@ mod tests {
             let v = gate_vm(&g(k, json!({})));
             assert!(!v.recap.is_empty(), "{k}");
         }
+    }
+
+    #[test]
+    fn final_picks_never_decide_themselves() {
+        let now = crate::fmt::parse_ts("2026-11-29T00:00:00Z").unwrap();
+        let mut f = g("final_pick", json!({"picks": ["e0004", "e0006"]}));
+        f.due = Some("2026-12-01T19:00:00Z".into());
+        let v = gate_vm(&f);
+        assert!(!v.auto_apply);
+        let (line, tip) = due_line(&v, now, false).unwrap();
+        assert!(line.starts_with("Deadline in ") && line.contains("nothing is submitted unless you approve"), "{line}");
+        for bad in ["itself", "Applies", "Decides"] {
+            assert!(!line.contains(bad) && !tip.contains(bad), "{line} / {tip}");
+        }
+        let mut pd = g("plan_diff", json!({}));
+        pd.due = Some("2026-11-29T03:11:00Z".into());
+        let v = gate_vm(&pd);
+        assert!(v.auto_apply);
+        assert!(due_line(&v, now, false).unwrap().0.starts_with("Applies in "));
+        assert!(due_line(&gate_vm(&g("submit", json!({}))), now, false).is_none());
     }
 
     #[test]

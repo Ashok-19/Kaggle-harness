@@ -3,3 +3,4 @@
 spike/*/target
 .claude/worktrees/
 __pycache__/
+review-pack/

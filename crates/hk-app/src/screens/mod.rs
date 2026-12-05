@@ -23,7 +23,9 @@ pub mod ideas_model;
 pub mod inbox;
 pub mod kickoff;
 pub mod kickoff_model;
+pub mod needs;
 pub mod plan;
+pub mod strip;
 pub mod widgets;
 
 #[cfg(test)]
@@ -94,21 +96,42 @@ pub struct CompUi {
     pub view_menu: bool,
     /// The transcript's run: live, or a past run pinned from the run picker (read-only).
     pub pick: crate::backend::RunPick,
+    /// The tab on screen (restored per competition from the layout when it opens).
+    pub tab: crate::app::CompTab,
+    /// What the Progress tab shows.
+    pub progress: crate::app::ProgressMode,
+    /// The More tab shows Jobs & quota (else the records section `RState::tab`).
+    pub more_jobs: bool,
+    /// Live's "Recent results" rail is open.
+    pub rail: bool,
+    /// The decision strip is expanded off Live.
+    pub strip_open: bool,
 }
 
 impl Default for CompUi {
     fn default() -> Self {
-        CompUi { hide: 0, tools_open: false, find_open: false, find_q: String::new(), find: None, mode: comp_model::Mode::Idea, run: None, slug: None, carded: None, focus: false, note: None, restored: None, view_menu: false, pick: Default::default() }
+        CompUi {
+            hide: 0,
+            tools_open: false,
+            find_open: false,
+            find_q: String::new(),
+            find: None,
+            mode: comp_model::Mode::Idea,
+            run: None,
+            slug: None,
+            carded: None,
+            focus: false,
+            note: None,
+            restored: None,
+            view_menu: false,
+            pick: Default::default(),
+            tab: Default::default(),
+            progress: Default::default(),
+            more_jobs: false,
+            rail: false,
+            strip_open: false,
+        }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ITab {
-    #[default]
-    Board,
-    Directions,
-    Research,
-    Tombstones,
 }
 
 /// The research tab's views.
@@ -129,8 +152,14 @@ pub struct IdeasUi {
     pub ask_q: String,
     pub ask_hook: String,
     pub ask_kill: String,
-    pub slug: Option<String>,
-    pub tab: ITab,
+    /// The list's status filter (remembered per competition in the layout).
+    pub filter: ideas_model::IdeaFilter,
+    /// The Research sub-view is open (in place of the list).
+    pub research: bool,
+    /// The directions section is unfolded.
+    pub directions_open: bool,
+    /// An idea to point at (a palette pick): its row is highlighted.
+    pub focus: Option<String>,
     pub source: Option<String>,
     pub new_text: String,
     pub new_pri: u8,
@@ -164,6 +193,35 @@ pub struct Sx {
     resyncs: u32,
     /// Gate decisions sent and not answered yet: (slug, id).
     pub deciding: BTreeSet<(String, String)>,
+    /// Needs you shows one competition (None: all).
+    pub needs_filter: Option<String>,
+    /// Overview cards opened by hand (healthy ones are one line otherwise).
+    pub overview_open: BTreeSet<String>,
+}
+
+impl IdeasUi {
+    /// A name from `--tab` or the e2e hook's `tab`: a filter ("queued", "dead ends", the old
+    /// "board" and "tombstones"), "directions" or "research". False when it names none.
+    pub fn apply_name(&mut self, name: &str) -> bool {
+        let n = name.trim().to_lowercase();
+        if let Some(f) = ideas_model::IdeaFilter::parse(&n) {
+            self.filter = f;
+            self.research = false;
+            return true;
+        }
+        match n.as_str() {
+            "directions" => {
+                self.directions_open = true;
+                self.research = false;
+                true
+            }
+            "research" => {
+                self.research = true;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Sx {
@@ -244,6 +302,16 @@ pub enum CMsg {
     PickRun(String),
     /// Open a right pane from the view menu (it stays open if it already is).
     OpenPane(crate::app::Pane),
+    /// Live's "Recent results" rail on or off.
+    Rail,
+    /// Show an experiment's run in Live (from the experiment drawer): (slug, exp).
+    ShowRun(String, String),
+    /// The decision strip expanded or collapsed (off Live).
+    Strip,
+    /// The Progress tab's mode.
+    Progress(crate::app::ProgressMode),
+    /// The More tab: Jobs & quota (None) or a records section.
+    More(Option<crate::data::Tab>),
 }
 
 #[derive(Clone, Debug)]
@@ -251,12 +319,28 @@ pub enum GMsg {
     Decide(String, String, bool),
     Cursor(usize),
     Plan(String, String, bool),
+    /// Open Needs you on this gate (slug, id): the whole case before deciding.
+    Review(String, String),
+    /// Open a competition on a tab (the plan behind a plan change, …).
+    Open(String, crate::app::CompTab),
+    /// Needs you: one competition or all.
+    Filter(Option<String>),
+    /// An Overview card opened or closed by hand.
+    Card(String),
 }
 
 #[derive(Clone, Debug)]
 pub enum IMsg {
-    Comp(String),
-    Tab(ITab),
+    /// The list's status filter.
+    Filter(ideas_model::IdeaFilter),
+    /// The Research sub-view open or closed.
+    Research(bool),
+    /// The directions section folded or unfolded.
+    Directions(bool),
+    /// A new priority for one of your ideas (the ↑ / ↓ buttons): (id, priority).
+    Priority(String, u8),
+    /// Run this queued idea now: the Run-one-experiment question, prefilled with it.
+    RunNow(String),
     Source(Option<String>),
     NewText(String),
     NewPri(u8),
@@ -337,7 +421,7 @@ pub enum Got {
 /// The keys the screen on view needs.
 pub fn wanted(app: &App) -> Vec<DKey> {
     let mut v = vec![];
-    let pane = app.right_pane();
+    let panes = app.shown_panes();
     let pane_slug = app.current_slug().or_else(|| app.tslug.clone());
     match &app.route {
         Route::Kickoff => {
@@ -349,7 +433,9 @@ pub fn wanted(app: &App) -> Vec<DKey> {
             let c = app.vm.comp(s);
             if c.is_some_and(|c| c.kickoff_stage.as_deref().is_some_and(|k| k != "approved")) {
                 v.push(DKey::Kickoff(s.clone()));
-            } else {
+            } else if app.live_shown() {
+                // Only Live reads the log, the runs and the stage (Progress, Ideas and More
+                // have their own reads).
                 v.push(DKey::Log(s.clone()));
                 v.push(DKey::Runs(s.clone()));
                 if let Some(e) = app.sx.comp.run.as_deref().and_then(run_exp) {
@@ -360,7 +446,7 @@ pub fn wanted(app: &App) -> Vec<DKey> {
                 }
             }
         }
-        Route::Inbox => {
+        Route::NeedsYou => {
             for gt in app.vm.gates.iter().filter(|g| g.status == "open") {
                 if gt.kind == "final_pick" {
                     for e in gates_model::gate_vm(gt).picks {
@@ -369,23 +455,15 @@ pub fn wanted(app: &App) -> Vec<DKey> {
                 }
             }
         }
-        Route::Ideas => {
-            if let Some(s) = ideas_slug(app) {
-                v.extend(ideas_keys(app, &s));
-            }
-        }
-        Route::Compute => {
-            if let Some(s) = crate::data::tokens_slug(app) {
-                v.push(DKey::RReport(s));
-            }
-        }
         _ => {}
     }
     if let Some(s) = pane_slug {
-        match pane {
-            Some(crate::app::Pane::Ideas) => v.extend(ideas_keys(app, &s)),
-            Some(crate::app::Pane::Plan) => v.extend([DKey::Plan(s.clone()), DKey::PlanHistory(s)]),
-            _ => {}
+        for pane in panes {
+            match pane {
+                crate::app::Pane::Ideas => v.extend(ideas_keys(app, &s)),
+                crate::app::Pane::Plan => v.extend([DKey::Plan(s.clone()), DKey::PlanHistory(s.clone())]),
+                _ => {}
+            }
         }
     }
     v.sort();
@@ -398,7 +476,7 @@ pub fn wanted(app: &App) -> Vec<DKey> {
 fn ideas_keys(app: &App, s: &str) -> Vec<DKey> {
     let s = s.to_string();
     let mut v = vec![DKey::Ideas(s.clone()), DKey::Tombstones(s.clone()), DKey::Directions(s.clone())];
-    if app.sx.ideas.tab == ITab::Research {
+    if app.sx.ideas.research {
         v.extend([DKey::RQuestions(s.clone()), DKey::RPapers(s.clone()), DKey::RClaims(s.clone()), DKey::RReport(s)]);
     }
     v
@@ -410,15 +488,6 @@ pub fn run_exp(run: &str) -> Option<String> {
     crate::palette::exp_id(e).filter(|x| x == e)
 }
 
-pub fn ideas_slug(app: &App) -> Option<String> {
-    app.sx.ideas.slug
-        .clone()
-        .filter(|s| app.vm.comp(s).is_some())
-        .or_else(|| app.current_slug())
-        .or_else(|| app.tslug.clone())
-        .or_else(|| app.vm.sorted(false).iter().find(|c| c.approved).map(|c| c.slug.clone()))
-        .or_else(|| app.sidebar_slugs().first().cloned())
-}
 
 fn stamp(app: &App, k: &DKey) -> u64 {
     k.topics().iter().map(|t| app.vm.stamp(t, k.slug())).max().unwrap_or(0)
@@ -723,8 +792,8 @@ pub fn key(app: &mut App, cands: &[Combo], named: Option<&'static str>, typing: 
         }
     }
     match &app.route {
-        Route::Inbox if !typing => {
-            let order: Vec<(String, String)> = gates_model::inbox_order(&app.vm.gates).iter().map(|g| (g.slug.clone(), g.id.clone())).collect();
+        Route::NeedsYou if !typing => {
+            let order: Vec<(String, String)> = needs::gates(app, app.sx.needs_filter.as_deref()).iter().map(|g| (g.slug.clone(), g.id.clone())).collect();
             let cur = app.cursor.and_then(|c| order.get(c.min(order.len().saturating_sub(1)))).cloned();
             if let Some((s, id)) = cur {
                 if plain("a") || plain("enter") {
@@ -766,11 +835,21 @@ pub fn action(app: &mut App, a: &str) -> Option<Task<Msg>> {
 pub fn tick_every(app: &App) -> Option<Duration> {
     let now = chrono::Utc::now();
     let soon = |d: &str| crate::fmt::secs_until(d, now).is_some_and(|s| s > 0 && s < 3 * 3600);
-    let gates_shown = matches!(app.route, Route::Inbox) || app.right_pane().is_some_and(|p| matches!(p, crate::app::Pane::Gates | crate::app::Pane::Plan)) || matches!(app.route, Route::Comp(_));
-    if gates_shown && app.vm.gates.iter().any(|g| g.pending.is_some() || g.due.as_deref().is_some_and(soon)) {
+    // Seconds only where a countdown in seconds is on screen: Needs you, and any decision
+    // waiting out its undo window (strips show it everywhere). Elsewhere due times tick per
+    // minute (the app's clock already does for a veto under an hour), so idle draws nothing.
+    let pending = app.vm.gates.iter().any(|g| g.pending.is_some());
+    let gates_shown = matches!(app.route, Route::NeedsYou | Route::Overview | Route::Comp(_));
+    if gates_shown && pending {
         return Some(Duration::from_secs(1));
     }
-    if let Route::Comp(s) = &app.route {
+    if matches!(app.route, Route::NeedsYou) && app.vm.gates.iter().any(|g| g.due.as_deref().is_some_and(|d| crate::fmt::secs_until(d, now).is_some_and(|s| s > 0 && s < 3600))) {
+        return Some(Duration::from_secs(1));
+    }
+    if gates_shown && app.vm.gates.iter().any(|g| g.due.as_deref().is_some_and(soon)) {
+        return Some(Duration::from_secs(60));
+    }
+    if let (Route::Comp(s), true) = (&app.route, app.live_shown()) {
         if let Some(st) = comp::stage_vm(app, s) {
             if st.live() && crate::fmt::secs_until(&st.started, now).is_some_and(|x| x > -7200) {
                 return Some(Duration::from_secs(1));
@@ -812,9 +891,3 @@ pub fn on_transcript(app: &mut App, run: &str, reset: bool) {
     }
 }
 
-/// Leaving a route: remember where the transcript was.
-pub fn on_leave(app: &mut App) {
-    if let Route::Comp(s) = app.route.clone() {
-        comp::remember(app, &s);
-    }
-}

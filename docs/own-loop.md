@@ -24,6 +24,11 @@ Status: built in 0.1.26 (1 Dec 2026), off by default. Revision 2: `claude` keeps
   - **Held results:** its result goes back only after that message's `message_stop` plus 300 ms. `claude` runs tools while a reply still streams and sends the next request only when every result is back. So a rate event on that reply (an overage) is read first.
   - **On any stop:** results stay unanswered and `claude` is killed.
   - **Checks before each call:** the usage governor and the global overage stop.
+- **Concurrency (review B2, Dec 2026):**
+  - The running tool call is polled inside the same loop as `claude`'s stream, the socket and a 100 ms tick. Overage, the usage governor, preemption and the deadline therefore stop a session in the middle of a tool call. The call is dropped unanswered, and bwrap's pid namespace takes the command's processes down with it.
+  - Socket reads happen in their own tasks.
+  - A result waiting for `message_stop` is released after 10 s if that never arrives, and the transcript logs `held_release`.
+- **Bounded memory (review B5):** command output keeps 2 MB in RAM and spills up to 16 MB to `/tmp/hk-out`. Read streams the file, capped at `READ_CAP` per reply. The sha is computed in a streamed pass.
 - **Long sessions.** `context_management` in `CLAUDE_CODE_EXTRA_BODY` clears old tool results on Anthropic's side.
   - It triggers at 75% of the role's ceiling, keeps the last 6 tool uses and must free at least 50% of the ceiling. Below that, a clear re-writes more than a restart rebuilds.
   - Goal and plan results are excluded. The model's own calls are never cleared (`clear_tool_inputs: false`): when they were, Haiku started writing the placeholder text instead of calling tools.

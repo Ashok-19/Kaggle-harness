@@ -9,8 +9,10 @@
 //!   strategist): a `cv_change` gate that never auto-applies. Approval starts a new split epoch
 //!   once the lanes have drained; acceptance, champion, bank and blends stay within one epoch, and
 //!   the champion plus the top 5 banked runs are rerun on CPU under the new split.
-//! - The lint refuses KFold / ShuffleSplit / a shuffled `train_test_split` under a time or group
-//!   scheme (`lint_cv`), and hard-coded CUDA devices always (`lint_device`).
+//! - The lint refuses row-random splits under a time or group scheme (`lint_cv`, a Python AST
+//!   check: sklearn splitters, `cv=`-less or `cv=<int>` CV helpers, a shuffled
+//!   `train_test_split`, `lgb.cv`/`xgb.cv`/`catboost.cv` without folds), and hard-coded CUDA
+//!   devices always (`lint_device`).
 
 use crate::model::*;
 use crate::ops;
@@ -278,24 +280,152 @@ fn code_lines(src: &str) -> impl Iterator<Item = (usize, &str)> {
     src.lines().enumerate().map(|(i, l)| (i + 1, l.split('#').next().unwrap_or(""))).filter(|(_, l)| !l.trim().is_empty())
 }
 
-/// Under a time or group scheme: no KFold, ShuffleSplit or shuffled train_test_split (use
-/// `hk.cv_splits(df)`). Pure; line-based on code with comments stripped.
+/// The CV lint (Python AST, so comments, docstrings, multiline calls, aliases and re-bound names
+/// are handled): `argv[2]` is the scheme; prints a JSON list of problems; a syntax error prints
+/// none (the main lint reports it).
+const LINT_CV_PY: &str = r#"
+import ast, json, sys
+src = sys.stdin.read()
+SCHEME = sys.argv[2] if len(sys.argv) > 2 else "time"
+try:
+    tree = ast.parse(src, "solution.py")
+except SyntaxError:
+    print("[]")
+    sys.exit(0)
+SPLITTERS = {"KFold", "StratifiedKFold", "RepeatedKFold", "RepeatedStratifiedKFold", "ShuffleSplit",
+             "StratifiedShuffleSplit", "GroupKFold", "StratifiedGroupKFold", "GroupShuffleSplit",
+             "LeaveOneOut", "LeavePOut", "LeaveOneGroupOut", "LeavePGroupsOut", "TimeSeriesSplit"}
+GROUP_OK = {"GroupKFold", "StratifiedGroupKFold", "GroupShuffleSplit", "LeaveOneGroupOut", "LeavePGroupsOut"}
+TIME_OK = {"TimeSeriesSplit"}
+OK = GROUP_OK if SCHEME in ("group", "stratified_group") else TIME_OK if SCHEME == "time" else set()
+# Functions and estimators that run their own (stratified) KFold when cv is left out or an int.
+CV_USERS = {"cross_val_score", "cross_validate", "cross_val_predict", "learning_curve", "validation_curve",
+            "permutation_test_score", "GridSearchCV", "RandomizedSearchCV", "HalvingGridSearchCV",
+            "HalvingRandomSearchCV", "RFECV", "CalibratedClassifierCV", "LogisticRegressionCV", "RidgeCV",
+            "RidgeClassifierCV", "LassoCV", "ElasticNetCV", "LarsCV", "LassoLarsCV", "StackingClassifier",
+            "StackingRegressor", "SequentialFeatureSelector", "TunedThresholdClassifierCV"}
+# Booster cv functions: folds= (or this positional index) carries explicit folds.
+GBDT_CV = {"lightgbm": 3, "xgboost": 5, "catboost": None}
+mods = {}    # local name -> module path ("lgb" -> "lightgbm")
+names = {}   # local name -> canonical name ("KF" -> "KFold", "lcv" -> "lightgbm.cv")
+for n in ast.walk(tree):
+    if isinstance(n, ast.Import):
+        for a in n.names:
+            if a.asname:
+                mods[a.asname] = a.name
+            else:
+                mods[a.name.split(".")[0]] = a.name.split(".")[0]
+    elif isinstance(n, ast.ImportFrom):
+        m = n.module or ""
+        for a in n.names:
+            local = a.asname or a.name
+            if a.name in GBDT_CV or m.split(".")[0] == "sklearn" and a.name == "model_selection":
+                mods[local] = (m + "." + a.name) if m else a.name
+            elif a.name == "cv" and m.split(".")[0] in GBDT_CV:
+                names[local] = m.split(".")[0] + ".cv"
+            else:
+                names[local] = a.name
+# Plain re-bindings: KF = KFold, split = train_test_split.
+for _ in range(3):
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            v = n.value
+            if isinstance(v, ast.Name) and (v.id in names or v.id in SPLITTERS or v.id in CV_USERS or v.id == "train_test_split"):
+                names[n.targets[0].id] = names.get(v.id, v.id)
+            elif isinstance(v, ast.Attribute) and (v.attr in SPLITTERS or v.attr in CV_USERS or v.attr == "train_test_split"):
+                names[n.targets[0].id] = v.attr
+def root(e):
+    while isinstance(e, ast.Attribute):
+        e = e.value
+    return e.id if isinstance(e, ast.Name) else None
+def canon(f):
+    """Canonical name of a called expression."""
+    if isinstance(f, ast.Name):
+        return names.get(f.id, f.id)
+    if isinstance(f, ast.Attribute):
+        r = root(f)
+        top = mods.get(r, r) if r else None
+        top = (top or "").split(".")[0]
+        if f.attr == "cv" and top in GBDT_CV and isinstance(f.value, ast.Name):
+            return top + ".cv"
+        return f.attr
+    return None
+def kw(call, name):
+    for k in call.keywords:
+        if k.arg == name:
+            return k
+    return None
+def has_star(call):
+    return any(k.arg is None for k in call.keywords) or any(isinstance(a, ast.Starred) for a in call.args)
+def is_none(e):
+    return isinstance(e, ast.Constant) and e.value is None
+out = []
+def add(n, m):
+    out.append((n.lineno, m))
+for n in ast.walk(tree):
+    if not isinstance(n, ast.Call):
+        continue
+    c = canon(n.func)
+    if c in SPLITTERS and c not in OK:
+        add(n, "%s ignores the %s CV scheme; use `hk.cv_splits(df)` for train/validation index pairs" % (c, SCHEME))
+    elif c == "train_test_split":
+        s = kw(n, "shuffle")
+        if not (s is not None and isinstance(s.value, ast.Constant) and s.value.value is False):
+            add(n, "a shuffled train_test_split ignores the %s CV scheme; use `hk.cv_splits(df)`" % SCHEME)
+    elif c in CV_USERS:
+        k = kw(n, "cv")
+        if k is None and has_star(n):
+            continue
+        v = None if k is None else k.value
+        if v is None or is_none(v) or (isinstance(v, ast.Constant) and isinstance(v.value, int) and not isinstance(v.value, bool)):
+            add(n, "%s(cv=%s) runs its own KFold, which ignores the %s CV scheme; pass cv=list(hk.cv_splits(df))" % (c, "default" if v is None or is_none(v) else repr(v.value), SCHEME))
+    elif c and c.endswith(".cv") and c[:-3] in GBDT_CV:
+        lib = c[:-3]
+        k = kw(n, "folds")
+        pos = GBDT_CV[lib]
+        given = (k is not None and not is_none(k.value)) or (pos is not None and len(n.args) > pos and not is_none(n.args[pos]))
+        if not given and not (k is None and has_star(n)):
+            add(n, "%s without folds= splits rows itself (nfold), which ignores the %s CV scheme; pass folds=list(hk.cv_splits(df))" % (c, SCHEME))
+seen = set(); res = []
+for ln, m in sorted(out, key=lambda x: x[0]):
+    s = "line %d: %s" % (ln, m)
+    if s not in seen:
+        seen.add(s); res.append(s)
+print(json.dumps(res))
+"#;
+
+/// Under a time or group scheme: no row-random splits (use `hk.cv_splits(df)`). Flags, on the
+/// AST: sklearn splitters other than the scheme's own (group schemes may use GroupKFold and
+/// relatives, `time` TimeSeriesSplit, `group_time` none), however imported or aliased;
+/// `cross_val_score`/`cross_validate`/`GridSearchCV`/... with `cv` left out or an int; a
+/// `train_test_split` without `shuffle=False`; `lgb.cv`/`xgb.cv`/`catboost.cv` without `folds=`.
+/// Runs python3 as a budgeted Ast helper job; if it cannot run, that is the problem reported.
 pub fn lint_cv(src: &str, scheme: Scheme) -> Vec<String> {
     if !scheme.structured() {
         return vec![];
     }
-    let re = regex::Regex::new(r"\b(KFold|StratifiedKFold|RepeatedKFold|RepeatedStratifiedKFold|ShuffleSplit|StratifiedShuffleSplit)\s*\(").unwrap();
-    let tts = regex::Regex::new(r"\btrain_test_split\s*\(").unwrap();
-    let mut out = vec![];
-    for (n, l) in code_lines(src) {
-        if let Some(m) = re.captures(l) {
-            out.push(format!("line {n}: {} ignores the {} CV scheme; use `hk.cv_splits(df)` for train/validation index pairs", &m[1], scheme.as_str()));
+    let t0 = std::time::Instant::now();
+    let args = ["-I".to_string(), "-B".into(), "-c".into(), LINT_CV_PY.into(), "-".into(), scheme.as_str().into()];
+    let out = crate::limits::job_command(crate::limits::JobClass::Ast, "python3", &args).and_then(|mut c| {
+        use std::io::Write;
+        c.env("PYTHONDONTWRITEBYTECODE", "1").env("PYTHONIOENCODING", "utf-8").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let mut child = c.spawn()?;
+        if let Some(mut si) = child.stdin.take() {
+            let _ = si.write_all(src.as_bytes());
         }
-        if tts.is_match(l) && !l.replace(' ', "").contains("shuffle=False") {
-            out.push(format!("line {n}: a shuffled train_test_split ignores the {} CV scheme; use `hk.cv_splits(df)`", scheme.as_str()));
-        }
+        Ok(child.wait_with_output()?)
+    });
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => return vec![format!("the CV lint could not run python3: {e}")],
+    };
+    if let Err(e) = crate::limits::check_job(crate::limits::JobClass::Ast, "cv lint", &out.status, t0.elapsed()) {
+        return vec![format!("the CV lint failed: {e:#}")];
     }
-    out
+    match serde_json::from_slice::<Vec<String>>(&out.stdout) {
+        Ok(p) => p,
+        Err(_) => vec![format!("the CV lint failed to run: {}", String::from_utf8_lossy(&out.stderr).trim())],
+    }
 }
 
 /// Hard-coded CUDA devices: kernels may run on CPU, so devices come from `hk.DEVICE`. Pure.
@@ -433,11 +563,11 @@ pub fn maybe_start_epoch(ws: &Ws, in_flight: usize) -> Result<Option<Vec<String>
             std::fs::rename(sd.join(f), arch.join(f))?;
         }
     }
-    let mut st = crate::context::load_state(ws)?;
-    let old_champ = st.champion.take().map(|c| c.exp);
-    st.prev_champion = None;
-    st.split_sha = None;
-    crate::context::save_state(&ws, &st)?;
+    let old_champ = crate::context::update_state(ws, |st| {
+        st.prev_champion = None;
+        st.split_sha = None;
+        st.champion.take().map(|c| c.exp)
+    })?;
     // Champion and top 5 banked of the old epoch, rerun unchanged on CPU under the new split.
     let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
     let mut banked: Vec<(String, f64)> = crate::bank::latest(ws)?.into_values().filter(|b| b.status == BankStatus::Kept).map(|b| (b.exp, b.holdout)).collect();
@@ -550,6 +680,46 @@ mod tests {
         let p = lint_device(d);
         assert_eq!(p.len(), 4, "{p:?}");
         assert!(p.iter().all(|x| x.contains("hk.DEVICE")));
+    }
+
+    #[test]
+    fn cv_lint_catches_each_bypass() {
+        let bad = [
+            ("multiline call", "from sklearn.model_selection import KFold\nkf = KFold(\n    n_splits=5,\n)\n", "line 2: KFold"),
+            ("aliased import", "from sklearn.model_selection import StratifiedKFold as SKF\ns = SKF(5)\n", "line 2: StratifiedKFold"),
+            ("module alias", "import sklearn.model_selection as ms\ns = ms.KFold(5)\n", "line 2: KFold"),
+            ("submodule alias", "from sklearn import model_selection as ms\ns = ms.ShuffleSplit(5)\n", "line 2: ShuffleSplit"),
+            ("re-bound name", "from sklearn.model_selection import KFold\nK = KFold\ns = K(5)\n", "line 3: KFold"),
+            ("cross_val_score cv=int", "from sklearn.model_selection import cross_val_score\ns = cross_val_score(m, X, y,\n  cv=5)\n", "line 2: cross_val_score(cv=5)"),
+            ("cross_val_score default", "from sklearn.model_selection import cross_val_score as cvs\ns = cvs(m, X, y)\n", "line 2: cross_val_score(cv=default)"),
+            ("GridSearchCV cv=int", "from sklearn.model_selection import GridSearchCV\ng = GridSearchCV(m, {}, cv=3)\n", "line 2: GridSearchCV"),
+            ("aliased train_test_split", "from sklearn.model_selection import train_test_split as tts\na = tts(X,\n  test_size=0.2)\n", "line 2: a shuffled train_test_split"),
+            ("lgb.cv", "import lightgbm as lgb\nr = lgb.cv(params, ds, nfold=5)\n", "line 2: lightgbm.cv"),
+            ("xgb.cv", "import xgboost as xgb\nr = xgb.cv(params, d, 100, nfold=5)\n", "line 2: xgboost.cv"),
+            ("catboost cv", "from catboost import cv\nr = cv(pool, params, fold_count=5)\n", "line 2: catboost.cv"),
+            ("catboost.cv", "import catboost as cb\nr = cb.cv(pool, params)\n", "line 2: catboost.cv"),
+            ("GroupKFold ignores time", "from sklearn.model_selection import GroupKFold\ng = GroupKFold(5)\n", "line 2: GroupKFold"),
+        ];
+        for (what, src, want) in bad {
+            let p = lint_cv(src, Scheme::Time);
+            assert!(p.iter().any(|x| x.starts_with(want) && x.contains("hk.cv_splits")), "{what}: {p:?}");
+        }
+        let good = [
+            ("hk folds", "import hk\nfolds = list(hk.cv_splits(df))\nfrom sklearn.model_selection import cross_val_score\ns = cross_val_score(m, X, y, cv=folds)\n"),
+            ("lgb folds", "import lightgbm as lgb\nr = lgb.cv(params, ds, folds=folds)\n"),
+            ("xgb positional folds", "import xgboost as xgb\nr = xgb.cv(params, d, 100, 3, False, folds)\n"),
+            ("unshuffled split", "from sklearn.model_selection import train_test_split\na = train_test_split(X,\n    shuffle=False)\n"),
+            ("docstring", "'''KFold(5) and lgb.cv(p, d)'''\nx = 1\n"),
+            ("TimeSeriesSplit", "from sklearn.model_selection import TimeSeriesSplit\nt = TimeSeriesSplit(5)\n"),
+            ("other .cv", "r = results.cv(1)\n"),
+            ("syntax error", "def f(:\n"),
+        ];
+        for (what, src) in good {
+            let p = lint_cv(src, Scheme::Time);
+            assert!(p.is_empty(), "{what}: {p:?}");
+        }
+        assert!(lint_cv("from sklearn.model_selection import TimeSeriesSplit\nt = TimeSeriesSplit(5)\n", Scheme::Group).iter().any(|x| x.contains("TimeSeriesSplit")));
+        assert!(lint_cv("import lightgbm as lgb\nr = lgb.cv(params, ds)\n", Scheme::Random).is_empty(), "random schemes are not linted");
     }
 
     #[test]

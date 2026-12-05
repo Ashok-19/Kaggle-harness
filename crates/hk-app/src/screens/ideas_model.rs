@@ -1,34 +1,107 @@
-//! The ideas board (queued / running / done / rejected), research paper cards from idea refs,
-//! and the directions rules: what each class becomes, and which edits loosen a direction (those
-//! ask for confirmation; tightening is one click).
+//! The ideas list (one status at a time: queued / running / done / rejected / dead ends),
+//! research paper cards from idea refs, and the directions rules: what each class becomes, and
+//! which edits loosen a direction (those ask for confirmation; tightening is one click).
 
 use hk_proto as p;
 
-pub const COLUMNS: &[(&str, &str)] = &[("queued", "Queued"), ("running", "Running"), ("done", "Done"), ("rejected", "Rejected")];
+/// The list's status filter (Ideas & Plan, docs/ui-ia-plan.md §3.5). Dead ends are the
+/// tombstones: claims ruled out by evidence or by your avoid directions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IdeaFilter {
+    #[default]
+    Queued,
+    Running,
+    Done,
+    Rejected,
+    DeadEnds,
+}
 
-/// Board columns in order, each newest first, with an optional source filter.
-pub fn board<'a>(ideas: &'a [p::Idea], source: Option<&str>) -> Vec<(&'static str, Vec<&'a p::Idea>)> {
-    COLUMNS
+impl IdeaFilter {
+    pub const ALL: [IdeaFilter; 5] = [IdeaFilter::Queued, IdeaFilter::Running, IdeaFilter::Done, IdeaFilter::Rejected, IdeaFilter::DeadEnds];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            IdeaFilter::Queued => "queued",
+            IdeaFilter::Running => "running",
+            IdeaFilter::Done => "done",
+            IdeaFilter::Rejected => "rejected",
+            IdeaFilter::DeadEnds => "dead_ends",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            IdeaFilter::Queued => "Queued",
+            IdeaFilter::Running => "Running",
+            IdeaFilter::Done => "Done",
+            IdeaFilter::Rejected => "Rejected",
+            IdeaFilter::DeadEnds => "Dead ends",
+        }
+    }
+
+    /// Lenient: the stored key, a label, or the old board names; anything else is None (the
+    /// caller falls back to Queued and nothing else in the layout is lost).
+    pub fn parse(s: &str) -> Option<IdeaFilter> {
+        match s.trim().to_lowercase().replace([' ', '-'], "_").as_str() {
+            "queued" | "board" => Some(IdeaFilter::Queued),
+            "running" => Some(IdeaFilter::Running),
+            "done" => Some(IdeaFilter::Done),
+            "rejected" | "withdrawn" => Some(IdeaFilter::Rejected),
+            "dead_ends" | "deadends" | "tombstones" => Some(IdeaFilter::DeadEnds),
+            _ => None,
+        }
+    }
+
+    /// The filter an idea of this status shows under.
+    pub fn of_status(status: &str) -> IdeaFilter {
+        match status {
+            "queued" => IdeaFilter::Queued,
+            "running" => IdeaFilter::Running,
+            "rejected" | "withdrawn" => IdeaFilter::Rejected,
+            _ => IdeaFilter::Done,
+        }
+    }
+}
+
+/// The ideas under one status filter (not Dead ends: those are tombstones), with an optional
+/// source filter. Queued: by priority (1 first), then oldest first (the order pick_next
+/// roughly uses); the others newest first.
+pub fn list<'a>(ideas: &'a [p::Idea], filter: IdeaFilter, source: Option<&str>) -> Vec<&'a p::Idea> {
+    if filter == IdeaFilter::DeadEnds {
+        return vec![];
+    }
+    let mut v: Vec<&p::Idea> = ideas.iter().filter(|i| IdeaFilter::of_status(&i.status) == filter && source.is_none_or(|s| i.source == s)).collect();
+    if filter == IdeaFilter::Queued {
+        v.sort_by(|a, b| a.draft.priority.unwrap_or(3).cmp(&b.draft.priority.unwrap_or(3)).then(a.ts.cmp(&b.ts)));
+    } else {
+        v.sort_by(|a, b| b.ts.cmp(&a.ts));
+    }
+    v
+}
+
+/// The count on each filter chip (dead ends: the tombstones not retired).
+pub fn counts(ideas: &[p::Idea], tombstones: &[p::Tombstone], source: Option<&str>) -> Vec<(IdeaFilter, usize)> {
+    IdeaFilter::ALL
         .iter()
-        .map(|(st, label)| {
-            let mut v: Vec<&p::Idea> = ideas.iter().filter(|i| column_of(&i.status) == *st && source.is_none_or(|s| i.source == s)).collect();
-            // Queued: by priority (1 first), then oldest first (the order pick_next roughly uses).
-            if *st == "queued" {
-                v.sort_by(|a, b| a.draft.priority.unwrap_or(3).cmp(&b.draft.priority.unwrap_or(3)).then(a.ts.cmp(&b.ts)));
-            } else {
-                v.sort_by(|a, b| b.ts.cmp(&a.ts));
-            }
-            (*label, v)
+        .map(|f| match f {
+            IdeaFilter::DeadEnds => (*f, tombstones.iter().filter(|t| !t.retired).count()),
+            _ => (*f, list(ideas, *f, source).len()),
         })
         .collect()
 }
 
-fn column_of(status: &str) -> &'static str {
-    match status {
-        "queued" => "queued",
-        "running" => "running",
-        "rejected" | "withdrawn" => "rejected",
-        _ => "done",
+/// The top queued idea (the one a manual step runs by default).
+pub fn top_queued(ideas: &[p::Idea]) -> Option<&p::Idea> {
+    list(ideas, IdeaFilter::Queued, None).into_iter().next()
+}
+
+/// A priority one step up (towards P1) or down (towards P5), if there is room.
+pub fn nudge(priority: Option<u8>, up: bool) -> Option<u8> {
+    let p = priority.unwrap_or(3).clamp(1, 5);
+    match up {
+        true if p > 1 => Some(p - 1),
+        false if p < 5 => Some(p + 1),
+        _ => None,
     }
 }
 
@@ -112,17 +185,28 @@ mod tests {
     }
 
     #[test]
-    fn board_columns() {
+    fn list_filters() {
         let v = vec![idea("i1", "queued", "user", 3, "1"), idea("i2", "queued", "strategist", 1, "2"), idea("i3", "done", "research", 2, "3"), idea("i4", "withdrawn", "user", 2, "4"), idea("i5", "running", "auditor", 2, "5")];
-        let b = board(&v, None);
-        let ids = |i: usize| b[i].1.iter().map(|x| x.id.as_str()).collect::<Vec<_>>();
-        assert_eq!(ids(0), vec!["i2", "i1"], "priority 1 first");
-        assert_eq!(ids(1), vec!["i5"]);
-        assert_eq!(ids(2), vec!["i3"]);
-        assert_eq!(ids(3), vec!["i4"], "withdrawn sits with rejected");
-        assert_eq!(board(&v, Some("user"))[0].1.len(), 1);
+        let ids = |f: IdeaFilter, src: Option<&str>| list(&v, f, src).iter().map(|x| x.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids(IdeaFilter::Queued, None), vec!["i2", "i1"], "priority 1 first");
+        assert_eq!(ids(IdeaFilter::Running, None), vec!["i5"]);
+        assert_eq!(ids(IdeaFilter::Done, None), vec!["i3"]);
+        assert_eq!(ids(IdeaFilter::Rejected, None), vec!["i4"], "withdrawn sits with rejected");
+        assert!(ids(IdeaFilter::DeadEnds, None).is_empty(), "dead ends are tombstones, not ideas");
+        assert_eq!(ids(IdeaFilter::Queued, Some("user")), vec!["i1"]);
+        let tomb = vec![p::Tombstone { id: "t1".into(), ..Default::default() }, p::Tombstone { id: "t2".into(), retired: true, ..Default::default() }];
+        assert_eq!(counts(&v, &tomb, None), vec![(IdeaFilter::Queued, 2), (IdeaFilter::Running, 1), (IdeaFilter::Done, 1), (IdeaFilter::Rejected, 1), (IdeaFilter::DeadEnds, 1)]);
+        assert_eq!(top_queued(&v).map(|i| i.id.as_str()), Some("i2"));
         assert!(editable(&v[0]) && !editable(&v[1]) && withdrawable(&v[1]) && !withdrawable(&v[2]));
         assert_eq!(research_ideas(&v).len(), 1);
+        // The filter's stored name parses leniently; old board names still mean something.
+        for f in IdeaFilter::ALL {
+            assert_eq!(IdeaFilter::parse(f.key()), Some(f));
+            assert_eq!(IdeaFilter::parse(f.label()), Some(f));
+        }
+        assert_eq!(IdeaFilter::parse("tombstones"), Some(IdeaFilter::DeadEnds));
+        assert_eq!(IdeaFilter::parse("sideways"), None);
+        assert_eq!((nudge(Some(2), true), nudge(Some(1), true), nudge(Some(5), false), nudge(None, false)), (Some(1), None, None, Some(4)));
     }
 
     #[test]

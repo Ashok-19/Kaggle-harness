@@ -243,17 +243,15 @@ fn report<'a>(app: &'a App, title: &'a str, body: &'a str) -> El<'a> {
 
 fn menu<'a>(app: &'a App, m: &'a Menu) -> El<'a> {
     let close = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(Msg::Menu(None)).on_right_press(Msg::Menu(None));
-    let inline_side = app.layout.sidebar_visible && !app.layout.right_expanded && app.size.width >= super::shell::SIDEBAR_OVERLAY_BELOW;
+    let inline_side = app.layout.sidebar_visible && app.size.width >= super::shell::SIDEBAR_OVERLAY_BELOW;
     let sb = if inline_side { app.layout.sidebar_width + 7.0 } else { 0.0 };
     let placed: El<'a> = match m {
         // Under the title (which starts after the sidebar).
         Menu::Actions => container(crate::screens::comp::actions_menu(app)).padding(pad(48.0, 0.0, 0.0, sb + 8.0)).into(),
         // Above the composer, at the left edge of the column.
         Menu::Slash => {
-            let pane = match app.right_pane() {
-                Some(_) if !app.layout.right_expanded => app.layout.right_width.max(super::shell::PANE_MIN) + 7.0,
-                _ => 0.0,
-            };
+            // Live's Recent results rail takes the right edge.
+            let pane = if app.live_shown() && app.sx.comp.rail { 241.0 } else { 0.0 };
             let menu_c = container(row![crate::screens::comp::actions_menu(app), spacer()]).max_width(app.settings.transcript_column());
             container(container(menu_c).padding([0.0, theme::space::GUTTER]).center_x(Length::Fill)).padding(pad(0.0, pane, 112.0, sb)).align_bottom(Length::Fill).into()
         }

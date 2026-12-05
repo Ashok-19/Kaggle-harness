@@ -129,7 +129,7 @@ pub async fn split(ws: &Ws) -> Result<()> {
     install_sample(ws, &comp, &split, &out)?;
     let sha = store::sha256_hex(&split_bytes);
     // The sealed vault (vault.rs): a fifth of the holdout that only final picks are scored on.
-    match crate::vault::carve(ws, &sha, &out.join("hk_holdout_labels.csv"), holdout_blocks(ws).as_ref()) {
+    match crate::vault::carve(ws, &sha, &out.join("hk_holdout_labels.csv"), &comp.id_col, holdout_blocks(ws).as_ref()) {
         Ok(v) => println!("vault: {v}"),
         Err(e) => println!("vault not carved: {e:#}"),
     }
@@ -138,12 +138,12 @@ pub async fn split(ws: &Ws) -> Result<()> {
     ep.scheme = Some(crate::cv::spec_of(&comp));
     ep.started.get_or_insert_with(now);
     crate::cv::save_epoch(ws, &ep)?;
-    let mut st = context::load_state(ws)?;
-    st.split_sha = Some(sha.clone());
-    if st.phase == "onboard" {
-        st.phase = "explore".into();
-    }
-    crate::context::save_state(&ws, &st)?;
+    context::update_state(ws, |st| {
+        st.split_sha = Some(sha.clone());
+        if st.phase == "onboard" {
+            st.phase = "explore".into();
+        }
+    })?;
     ops::event(ws, "split_done", json!({"sha": sha, "holdout": split.holdout_ids.len(), "folds_rows": split.folds.len(), "scheme": split.scheme().as_str(), "epoch": ep.epoch}))?;
     println!(
         "split installed: {} holdout ids, {} fold rows, sha {}",
@@ -181,6 +181,13 @@ async fn split_adapter(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<()> {
     std::fs::write(sd.join("split.json"), &split_bytes)?;
     std::fs::copy(out.join("hk_holdout_labels.json"), sd.join("holdout_labels.json"))?;
     let sha = store::sha256_hex(&split_bytes);
+    // The sealed vault (vault.rs): a fifth of the holdout units, by whole group, as a uid list
+    // the metric step leaves out of every score but the final-pick check.
+    let groups: Option<std::collections::HashMap<String, String>> = split.extra.get("holdout_groups").and_then(|g| serde_json::from_value(g.clone()).ok()).filter(|g: &std::collections::HashMap<String, String>| !g.is_empty());
+    match crate::vault::carve_units(ws, &sha, &split.holdout_ids, groups.as_ref()) {
+        Ok(v) => println!("vault: {v}"),
+        Err(e) => println!("vault not carved: {e:#}"),
+    }
     let mut ep = crate::cv::load_epoch(ws)?;
     ep.split_sha = Some(sha.clone());
     ep.started.get_or_insert_with(now);
@@ -208,11 +215,10 @@ fn install_sample(ws: &Ws, comp: &Comp, split: &Split, out: &Path) -> Result<()>
 }
 
 pub fn next_exp_id(ws: &Ws) -> Result<String> {
-    let mut st = context::load_state(ws)?;
-    st.next_exp_seq += 1;
-    let id = format!("e{:04}", st.next_exp_seq);
-    crate::context::save_state(&ws, &st)?;
-    Ok(id)
+    context::update_state(ws, |st| {
+        st.next_exp_seq += 1;
+        format!("e{:04}", st.next_exp_seq)
+    })
 }
 
 pub fn worker_spec(ws: &Ws, comp: &Comp, exp: &str, prompt: String, socket: &Path, round: u32) -> Result<WorkerSpec> {
@@ -1273,7 +1279,9 @@ pub fn holdout_blocks(ws: &Ws) -> Option<std::collections::HashMap<String, Strin
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, res: kernel::HkResult, holdout: f64, ac: &ApplyCtx) -> Result<LedgerRow> {
     let exp = meta.exp.as_str();
-    let mut st = context::load_state(ws)?;
+    // A snapshot: the slow work below (re-score, bootstrap, analysis) runs without the state
+    // lock; the changes are applied by one `update_state` at the end.
+    let st = context::load_state(ws)?;
     let champ = st.champion.clone();
     let gain = champ.as_ref().map(|c| comp.direction.gain(holdout, c.holdout));
 
@@ -1360,14 +1368,24 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
                 let groups: Option<std::collections::HashMap<String, String>> = load_split(ws).ok().and_then(|s| s.extra.get("holdout_groups").and_then(|g| serde_json::from_value(g.clone()).ok()));
                 match (load(&meta.exp), load(&c.exp)) {
                     (Some(cu), Some(hu)) => accept::paired_bootstrap_units(&cu, &hu, groups.as_ref(), comp.direction, context::MIN_EFFECT, min_p, accept::BOOTSTRAP_B, comp.seed).unwrap_or_else(|e| accept::Acceptance { accept: false, gain: comp.direction.gain(holdout, c.holdout), p_better: f64::NAN, ci_low: f64::NAN, ci_high: f64::NAN, detail: format!("unit bootstrap unavailable ({e}); not promoted") }),
-                    // A non-decomposable adapter metric: a relative gain, never a coin flip.
-                    _ => accept::deterministic(holdout, c.holdout, comp.direction, MIN_REL_EFFECT),
+                    // A non-decomposable adapter metric (docs/adaptive-validation.md): both runs
+                    // scored on the same B fixed half-samples of the holdout groups, seeded per
+                    // epoch; P(better) over the paired resamples against the same reuse-adjusted
+                    // bar (min_p) and 30-group guard as every bootstrap.
+                    _ => {
+                        let opts = crate::vault::resample_opts(ws, comp, "open");
+                        let champ_preds = ws.jobs_dir().join(&c.exp).join("full").join("out").join("hk_holdout_preds.csv");
+                        let r = crate::vault::adapter_metric(ws, comp, &preds, &opts)
+                            .and_then(|cv| Ok((cv, crate::vault::adapter_metric(ws, comp, &champ_preds, &opts)?)))
+                            .and_then(|(cv, hv)| crate::vault::paired_from_resamples(&cv, &hv, comp.direction, context::MIN_EFFECT, min_p));
+                        r.unwrap_or_else(|e| accept::Acceptance { accept: false, gain: comp.direction.gain(holdout, c.holdout), p_better: f64::NAN, ci_low: f64::NAN, ci_high: f64::NAN, detail: format!("fixed-resample comparison unavailable ({e:#}); not promoted") })
+                    }
                 }
             }
             _ => accept::deterministic(holdout, c.holdout, comp.direction, MIN_REL_EFFECT),
         }),
     };
-    let is_champion = status == ExpStatus::Scored
+    let wants_champion = status == ExpStatus::Scored
         && spot_ok != Some(false)
         && !audit_failed
         && pa.twin_class() != Some("twin")
@@ -1375,23 +1393,35 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
             None => champ.is_none(),
             Some(a) => a.accept,
         };
-    if pa.analysis.relabelled {
-        st.mislabels += 1;
-        if st.mislabels >= crate::family::MISLABEL_LIMIT && !st.ignore_family_labels {
-            st.ignore_family_labels = true;
-            ops::event(ws, "family_labels_ignored", json!({"mislabels": st.mislabels}))?;
-        }
-    }
     crate::family::record(ws, &pa.analysis)?;
-    if is_champion {
-        st.prev_champion = st.champion.clone();
-        st.champion = Some(Champion { exp: exp.into(), holdout, lb: None });
-        st.champion_changed = true;
-        st.stall = 0;
-    } else if status == ExpStatus::Scored {
-        st.stall += 1;
+    // Promotion is decided against the champion it was compared with: if another writer moved
+    // the champion meanwhile, this acceptance is stale and the run is not promoted.
+    let (is_champion, labels_ignored) = context::update_state(ws, |s| {
+        let mut labels_ignored = None;
+        if pa.analysis.relabelled {
+            s.mislabels += 1;
+            if s.mislabels >= crate::family::MISLABEL_LIMIT && !s.ignore_family_labels {
+                s.ignore_family_labels = true;
+                labels_ignored = Some(s.mislabels);
+            }
+        }
+        let promote = wants_champion && s.champion.as_ref().map(|c| &c.exp) == champ.as_ref().map(|c| &c.exp);
+        if promote {
+            s.prev_champion = s.champion.clone();
+            s.champion = Some(Champion { exp: exp.into(), holdout, lb: None });
+            s.champion_changed = true;
+            s.stall = 0;
+        } else if status == ExpStatus::Scored {
+            s.stall += 1;
+        }
+        (promote, labels_ignored)
+    })?;
+    if let Some(n) = labels_ignored {
+        ops::event(ws, "family_labels_ignored", json!({"mislabels": n}))?;
     }
-    crate::context::save_state(&ws, &st)?;
+    if wants_champion && !is_champion {
+        ops::event(ws, "promotion_stale", json!({"exp": exp, "compared_with": champ.as_ref().map(|c| &c.exp)}))?;
+    }
 
     let card = json!({
         "exp": exp,

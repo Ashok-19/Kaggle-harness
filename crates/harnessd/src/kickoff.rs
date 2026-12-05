@@ -2074,14 +2074,14 @@ pub async fn apply_approval(ws: &Ws) -> Result<String> {
             }
         }
     }
-    let mut s = crate::context::load_state(ws)?;
-    if s.strategist_runs == 0 {
-        // Plan v1 exists: the loop's first look ("onboarding" strategist run) is skipped.
-        s.strategist_runs = 1;
-        s.last_strategist = Some(now());
-        s.last_proposals = n_seed;
-    }
-    crate::context::save_state(&ws, &s)?;
+    crate::context::update_state(ws, |s| {
+        if s.strategist_runs == 0 {
+            // Plan v1 exists: the loop's first look ("onboarding" strategist run) is skipped.
+            s.strategist_runs = 1;
+            s.last_strategist = Some(now());
+            s.last_proposals = n_seed;
+        }
+    })?;
     log_transcript(ws, json!({"kind": "approved", "applied": lines}))?;
     crate::ops::event(ws, "kickoff_approved", json!({"directions": d.directions.len(), "seed_ideas": n_seed}))?;
     Ok(lines.join("\n"))

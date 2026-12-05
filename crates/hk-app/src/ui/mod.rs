@@ -362,12 +362,30 @@ impl App {
         let tk = &self.tk;
         let shell = shell::shell(self);
         let mut layers: Vec<El<'_>> = vec![shell];
+        layers.extend(activity_sheet(self));
+        layers.extend(ledger_view::detail_drawer(self));
         layers.extend(records::drawer(self));
         layers.extend(overlays::layers(self));
         layers.push(edges(tk));
         let root = container(stack(layers)).width(Length::Fill).height(Length::Fill).style(theme::bg(tk.bg));
         crate::bench::Probe::new(root).into()
     }
+}
+
+/// The Activity sheet: over the main area from the sidebar's edge, a click outside or Esc
+/// closes it.
+fn activity_sheet(app: &App) -> Option<El<'_>> {
+    if !app.activity_open() {
+        return None;
+    }
+    let tk = &app.tk;
+    let km = &app.keymap;
+    let head = row![section(tk, "Activity"), spacer(), icon_btn(tk, Icon::X, km.tip("Close", "pane.close"), Some(Msg::Activity(false)), false)].align_y(iced::Alignment::Center);
+    let body = scroll(tk, container(compute_view::activity(app)).padding(pad(0.0, 12.0, 24.0, 0.0))).height(Length::Fill);
+    let panel = container(iced::widget::column![head, hairline(tk), body].spacing(12)).padding(18).width(Length::Fixed(560.0f32.min((app.size.width - 80.0).max(320.0)))).height(Length::Fill).style(theme::floating(tk));
+    let side = if app.layout.sidebar_visible && app.size.width >= shell::SIDEBAR_OVERLAY_BELOW { app.layout.sidebar_width + 7.0 } else { 0.0 };
+    let scrim = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(Msg::Activity(false));
+    Some(container(row![Space::new().width(side), panel, scrim]).width(Length::Fill).height(Length::Fill).padding(pad(theme::space::TITLE_BAR + 1.0, 0.0, 0.0, 0.0)).into())
 }
 
 /// Invisible strips on the window edges for resizing (the window is frameless).

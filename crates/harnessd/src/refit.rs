@@ -239,7 +239,7 @@ pub fn plan(ws: &Ws, comp: &Comp, gate: &str, picks: &[String]) -> Result<Refit>
         match crate::step::load_split(ws) {
             Ok(split) => {
                 r.split_sha = crate::isolate::split_sha(&split);
-                let v: HashSet<String> = vault::vault_ids(ws)?.into_iter().collect();
+                let v: HashSet<String> = vault::vault_ids(ws, &comp.id_col)?.into_iter().collect();
                 let (added, excluded, note) = refit_rows(&split, &v);
                 r.n_added = added.len();
                 r.n_excluded = excluded;
@@ -342,7 +342,7 @@ async fn step_kaggle(ws: &Ws, comp: &Comp, kg: &Kaggle, r: &mut Refit) -> Result
         fail_all(r, "the split changed after the final-pick gate opened");
         return Ok(());
     }
-    let vault = vault::vault_ids(ws)?;
+    let vault = vault::vault_ids(ws, &comp.id_col)?;
     let vset: HashSet<String> = vault.iter().cloned().collect();
     let (added, _, _) = refit_rows(&split, &vset);
     // 1. The refit data kernel (fit + open holdout labelled; vault features only).
@@ -478,7 +478,7 @@ fn outcome(ws: &Ws, comp: &Comp, p: &PickPlan) -> Result<Value> {
         let o = out_dir(ws, &p.exp);
         (full_out(ws, &p.exp).join("hk_holdout_preds.csv"), o.join("hk_holdout_preds.csv"), o.join("submission.csv"))
     } else {
-        let keep: HashSet<String> = vault::vault_ids(ws)?.iter().map(|i| crate::rescore::id_key(i)).collect();
+        let keep: HashSet<String> = vault::vault_ids(ws, &comp.id_col)?.iter().map(|i| crate::rescore::id_key(i)).collect();
         let dir = ws.jobs_dir().join(&p.exp).join("refit");
         let of = |f: &dyn Fn(&str) -> PathBuf| p.members.iter().map(|(m, w)| (f(m), *w)).collect::<Vec<_>>();
         weigh(&of(&|m| full_out(ws, m).join("hk_holdout_preds.csv")), p.rank, Some(&keep), &dir.join("asis_vault_preds.csv"))?;

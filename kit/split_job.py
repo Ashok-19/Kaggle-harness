@@ -67,18 +67,42 @@ def time_key(s):
     return (t - pd.Timestamp("1970-01-01")).dt.total_seconds().to_numpy(dtype=float)
 
 
-def encode(df, drop):
+MAX_MODEL_COLS = 200
+IMP_COLS = 60
+
+
+def _enc1(s):
+    if s.dtype.kind in "iufb":
+        return s.astype(float).to_numpy()
+    t = s.astype(str)
+    return t.map(t.value_counts()).to_numpy().astype(float)
+
+
+def encode(df, drop, max_cols=MAX_MODEL_COLS):
     X = df.drop(columns=[c for c in drop if c in df.columns])
-    cols = list(X.columns)[:200]
-    out = {}
-    for c in cols:
-        s = X[c]
-        if s.dtype.kind in "iufb":
-            out[c] = s.astype(float).to_numpy()
-        else:
-            codes = s.astype(str).map(s.astype(str).value_counts()).to_numpy().astype(float)
-            out[c] = codes
-    return pd.DataFrame(out)
+    cols = list(X.columns)[:max_cols]
+    return pd.DataFrame({c: _enc1(X[c]) for c in cols})
+
+
+def rank_columns(df, y, seed, n_rows=20000):
+    """Every column, most separating first: |AUC - 0.5| of the encoded column alone against `y`,
+    on a row sample. Cheap (one rank per column), so no column is skipped for its position."""
+    rng = np.random.RandomState(seed)
+    idx = rng.choice(len(df), min(n_rows, len(df)), replace=False) if len(df) > n_rows else np.arange(len(df))
+    ys = np.asarray(y)[idx]
+    n1 = float(ys.sum())
+    n0 = float(len(ys) - n1)
+    scores = []
+    for c in df.columns:
+        v = _enc1(df[c].iloc[idx])
+        if n1 == 0 or n0 == 0 or not np.isfinite(v).any():
+            scores.append((c, 0.0))
+            continue
+        v = np.where(np.isfinite(v), v, np.nanmin(v[np.isfinite(v)]) - 1.0)
+        r = pd.Series(v).rank().to_numpy()
+        auc = (r[ys == 1].sum() - n1 * (n1 + 1) / 2.0) / (n1 * n0)
+        scores.append((c, abs(auc - 0.5)))
+    return [c for c, _ in sorted(scores, key=lambda x: -x[1])]
 
 
 def adv_auc(a, b, drop, seed):
@@ -91,23 +115,28 @@ def adv_auc(a, b, drop, seed):
         a = a.iloc[rng.choice(len(a), max(fa, 1), replace=False)]
         b = b.iloc[rng.choice(len(b), max(MAX_ADV_ROWS - fa, 1), replace=False)]
     cols = [c for c in a.columns if c in b.columns and c not in drop]
-    X = encode(pd.concat([a[cols], b[cols]], ignore_index=True), [])
+    both = pd.concat([a[cols], b[cols]], ignore_index=True)
     y = np.r_[np.zeros(len(a)), np.ones(len(b))]
-    if len(X.columns) == 0 or min(len(a), len(b)) < 10:
+    if len(cols) == 0 or min(len(a), len(b)) < 10:
         return None, []
+    # Every column is ranked by a cheap univariate check; the model and the permutation
+    # importance take the strongest, whatever their position in the file.
+    ranked = rank_columns(both, y, seed)
+    X = encode(both[ranked], [])
     oof = np.zeros(len(y))
     imp = np.zeros(len(X.columns))
     for tr, va in StratifiedKFold(5, shuffle=True, random_state=seed).split(X, y):
         m = HistGradientBoostingClassifier(max_iter=100, random_state=seed)
         m.fit(X.iloc[tr], y[tr])
         oof[va] = m.predict_proba(X.iloc[va])[:, 1]
-    # Importance: drop in AUC when a column is permuted (one pass, on a 20k sample).
+    # Importance: drop in AUC when a column is permuted (one pass, on a 20k sample), for the
+    # IMP_COLS columns the prefilter ranks highest.
     base = roc_auc_score(y, oof)
     m = HistGradientBoostingClassifier(max_iter=100, random_state=seed).fit(X, y)
     idx = rng.choice(len(y), min(20000, len(y)), replace=False)
     Xs, ys = X.iloc[idx].copy(), y[idx]
     p0 = roc_auc_score(ys, m.predict_proba(Xs)[:, 1])
-    for j, c in enumerate(X.columns[:60]):
+    for j, c in enumerate(X.columns[:IMP_COLS]):
         keep = Xs[c].to_numpy().copy()
         Xs[c] = rng.permutation(keep)
         imp[j] = max(p0 - roc_auc_score(ys, m.predict_proba(Xs)[:, 1]), 0.0)
@@ -152,8 +181,9 @@ def holdout_adversarial(train, test, drop, seed, frac):
     """The train rows that look most like test (option only; offered when AUC >= 0.7)."""
     from sklearn.ensemble import HistGradientBoostingClassifier
     cols = [c for c in train.columns if c in test.columns and c not in drop]
-    X = encode(pd.concat([train[cols], test[cols]], ignore_index=True), [])
+    both = pd.concat([train[cols], test[cols]], ignore_index=True)
     lab = np.r_[np.zeros(len(train)), np.ones(len(test))]
+    X = encode(both[rank_columns(both, lab, seed)], [])
     p = np.zeros(len(train))
     tr_idx = np.arange(len(train))
     for k, (a, b) in enumerate(KFold(5, shuffle=True, random_state=seed).split(tr_idx)):

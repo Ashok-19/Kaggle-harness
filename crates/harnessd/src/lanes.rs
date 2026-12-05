@@ -1130,11 +1130,11 @@ pub async fn apply(ws: &Ws, comp: &Comp, auditor: Auditor) -> Result<Vec<Committ
         if lane.audit_ok.is_none() && row.champion {
             // No verdict: never promoted.
             row.champion = false;
-            let mut st = crate::context::load_state(ws)?;
-            if st.champion.as_ref().map(|c| c.exp == exp).unwrap_or(false) {
-                st.champion = st.prev_champion.take();
-                crate::context::save_state(&ws, &st)?;
-            }
+            crate::context::update_state(ws, |st| {
+                if st.champion.as_ref().map(|c| c.exp == exp).unwrap_or(false) {
+                    st.champion = st.prev_champion.take();
+                }
+            })?;
         }
         if let Some(src) = lane.rerun_of() {
             note_rerun(ws, &exp, src, s.holdout, lane.full.as_ref().map(|p| p.accel != "Cpu").unwrap_or(false))?;

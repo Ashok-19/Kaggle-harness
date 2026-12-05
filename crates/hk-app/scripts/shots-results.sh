@@ -109,6 +109,9 @@ stop() { kill "$APP" 2>/dev/null || true; wait "$APP" 2>/dev/null || true; APP=;
 
 # POLISH=1: only the polish shots (docs/app-restyle.md: run picker, tooltip delay, pane and
 # chevron motion end states), then an idle check with a tooltip open. Files are numbered from
+# NOTE (UI IA overhaul, docs/ui-ia-plan.md): the click coordinates in sections 2, 3 and POLISH
+# were read before the competition tabs and the drawer existed; read them again with
+# DISCOVER=1 before trusting those shots. The benches and plain --open shots need no change.
 # POLISH_N (default 127). Control positions (window pixels at 1900x1060): FIND_X/FIND_Y (the
 # find icon), PICK_X/PICK_Y (the run picker), OPT_Y (its second option), PANE_X/PANE_Y (the
 # ledger pane icon), GROUP_X/GROUP_Y (the "Competitions" group header). DISCOVER=1 takes one
@@ -149,8 +152,8 @@ if [ -z "${NO_SHOTS:-}" ]; then
   stop
 
   echo "2. ledger, chart, detail"
-  layout ', "right_pane": "ledger", "right_expanded": true'
-  start --open comp:titanic
+  layout ""
+  start --open comp:titanic/progress
   click 1695 133          # range: all
   hover 170 293           # an LB dot: crosshair + tooltip
   shot 21-ledger-chart
@@ -192,22 +195,22 @@ if [ -z "${NO_SHOTS:-}" ]; then
   stop
 
   echo "4. objective bank (exact-objective demo competition)"
-  layout ', "right_pane": "objective", "right_expanded": true'
-  start --open comp:quantum
+  layout ""
+  start --open comp:quantum --pane objective
   shot 32-objective-bank
   stop
 
   echo "5. light theme"
   sed -i 's/^theme = "dark"/theme = "light"/' "$TMP/cfg/hk/app.toml"
-  layout ', "right_pane": "ledger", "right_expanded": false, "right_width": 900'
-  start --open comp:titanic
+  layout ""
+  start --open comp:titanic/progress
   shot 33-light-ledger-pane
   stop
   sed -i 's/^theme = "light"/theme = "dark"/' "$TMP/cfg/hk/app.toml"
 fi
 
 echo "6. benches"
-layout ', "right_pane": "ledger", "right_expanded": true'
+layout ""
 FF=()
 for i in 1 2 3 4 5 6; do
   r=$( (app --open comp:titanic --bench startup) 2>/dev/null | sed -n 's/^BENCH //p')
@@ -219,7 +222,7 @@ echo "  first frame, ledger pane open (ms): ${FF[*]} → median $median"
 layout ""
 idle=$( (HK_BENCH_SECS=${IDLE_SECS:-20} HK_BENCH_SETTLE=4 app --open overview --bench idle) 2>/dev/null | sed -n 's/^BENCH //p')
 echo "  idle (overview): $idle"
-layout ', "right_pane": "ledger", "right_expanded": true'
+layout ""
 if [ -z "${NO_SHOTS:-}" ]; then
   ( (HK_BENCH_SECS=20 HK_BENCH_SETTLE=3 HK_BENCH_ROWS=10000 app --open comp:titanic --bench scroll) 2>/dev/null | sed -n 's/^BENCH //p' >"$TMP/scroll.txt" ) & SB=$!
   sleep 10; shot 34-ledger-10k-rows-scrolling; wait "$SB"
@@ -235,7 +238,7 @@ if [ -n "${BENCH_ALL:-}" ]; then
   echo "  idle (competition): $cidle"
   tscroll=$( (HK_BENCH_SECS=20 HK_BENCH_SETTLE=3 app --open comp:titanic --bench tscroll) 2>/dev/null | sed -n 's/^BENCH //p')
   echo "  transcript scroll (3000 items): $tscroll"
-  typing=$( (HK_BENCH_SECS=20 HK_BENCH_SETTLE=3 app --open comp:titanic --bench type) 2>/dev/null | sed -n 's/^BENCH //p')
+  typing=$( (HK_BENCH_SECS=20 HK_BENCH_SETTLE=3 app --open comp:titanic/live --bench type) 2>/dev/null | sed -n 's/^BENCH //p')
   echo "  typing: $typing"
 fi
 echo "  loadavg: $(cut -d' ' -f1-3 /proc/loadavg)"

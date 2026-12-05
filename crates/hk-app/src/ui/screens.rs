@@ -1,8 +1,7 @@
-//! The main-area router, the right pane's router, and the shared service empty state and
-//! activity line.
+//! The main-area router, and the shared service empty state and activity line.
 
 use super::*;
-use crate::app::{Pane, Route};
+use crate::app::Route;
 use crate::fmt;
 use crate::model::ServiceState;
 use iced::widget::column;
@@ -12,9 +11,7 @@ pub fn main_view(app: &App) -> El<'_> {
     match &app.route {
         Route::Overview => super::overview::view(app),
         Route::Comp(s) => crate::screens::comp::view(app, s),
-        Route::Inbox => crate::screens::inbox::view(app),
-        Route::Ideas => crate::screens::ideas::view(app),
-        Route::Compute => super::compute_view::view(app),
+        Route::NeedsYou => crate::screens::inbox::view(app),
         Route::Settings => super::settings_view::view(app),
         Route::Kickoff => crate::screens::kickoff::view(app),
         Route::Setup => super::wizard::view(app),
@@ -64,35 +61,4 @@ pub fn activity_line(app: &App, slug: &str) -> Option<El<'static>> {
         r
     };
     Some(r.into())
-}
-
-/// The right pane's content for `p`.
-pub fn pane_body(app: &App, p: Pane) -> El<'_> {
-    let tk = &app.tk;
-    // The competition on screen, or the last one opened (panes stay useful on other screens).
-    let slug = app.current_slug().or_else(|| app.tslug.clone());
-    let need_comp = || -> El<'_> { empty_state(tk, Icon::Flag, "This pane shows one competition: open one first.", Some(("Open the overview", Msg::Nav(Route::Overview)))) };
-    match p {
-        Pane::Ledger => super::ledger_view::ledger_pane(app),
-        Pane::Map => {
-            let Some(s) = slug else { return need_comp() };
-            super::tree_view::pane(app, &s)
-        }
-        Pane::Ideas => {
-            let Some(s) = slug else { return need_comp() };
-            crate::screens::ideas::pane(app, &s)
-        }
-        Pane::Gates => {
-            let Some(s) = slug else { return need_comp() };
-            crate::screens::inbox::pane(app, &s)
-        }
-        Pane::Plan => {
-            let Some(s) = slug else { return need_comp() };
-            crate::screens::plan::pane(app, &s)
-        }
-        Pane::Jobs => super::ledger_view::jobs_pane(app),
-        Pane::Compute => super::compute_view::pane(app),
-        Pane::Objective => super::objective_view::pane(app),
-        Pane::Records => super::records::pane(app),
-    }
 }

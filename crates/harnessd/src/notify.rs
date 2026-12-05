@@ -84,13 +84,16 @@ pub fn save_cfg_in(home: &Path, c: &SlackCfg) -> Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     paths::ensure_dir(home)?;
     let p = cfg_path_in(home);
-    let tmp = p.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&tmp);
+    // Unique temp name: two writers never share (or delete) each other's half-written file.
+    let tmp = p.with_extension(format!("json.tmp.{}.{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)));
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
     f.write_all((serde_json::to_string_pretty(c)? + "\n").as_bytes())?;
     drop(f);
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(&tmp, &p)?;
+    if let Err(e) = std::fs::rename(&tmp, &p) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 

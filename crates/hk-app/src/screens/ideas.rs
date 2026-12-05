@@ -1,13 +1,17 @@
-//! Ideas & directions: the board (queued / running / done / rejected; user, strategist,
-//! research and auditor sources; priority, family), add / edit / withdraw, the tombstones,
-//! the directions editor (class, how it is enforced; add, edit, retire — loosening asks first,
-//! through the service's confirmation) and the research lane: its questions (Ask, on/off),
-//! papers, claims, ideas and payoff report.
+//! Ideas & Plan's ideas (docs/ui-ia-plan.md §3.5): one "+ Add idea" bar, status chips (Queued
+//! by default, Running, Done, Rejected, Dead ends) with counts and a source filter, then one
+//! scannable list: each idea's full text, why, reason, family and age, with its actions (Edit
+//! and ↑ / ↓ priority for your own queued ideas, Run now and Withdraw for any queued one, the
+//! experiment it became). Dead ends are the tombstones. The directions editor (class, how it is
+//! enforced; add, edit, retire — loosening asks first, through the service's confirmation) is
+//! a foldable section; the research lane (questions with Ask and on/off, papers, claims, ideas,
+//! payoff) is a sub-view.
 
 use super::ideas_model::{self as im};
 use super::widgets::{card, seg, title};
-use super::{i, DKey, Got, IMsg, ITab, RTab};
-use crate::app::{App, Msg, OnOk, Route};
+use super::ideas_model::IdeaFilter;
+use super::{i, Ask, DKey, Got, IMsg, RTab};
+use crate::app::{App, Msg, OnOk};
 use crate::fmt;
 use crate::theme::{self, Tokens};
 use crate::ui::*;
@@ -16,23 +20,49 @@ use iced::widget::{button, column, container, row, text_input};
 use iced::{Alignment, Length, Task};
 use serde_json::json;
 
+/// The competition on screen (Ideas & Plan is one of its tabs).
 fn slug(app: &App) -> Option<String> {
-    match &app.route {
-        Route::Ideas => super::ideas_slug(app),
-        _ => app.current_slug().or_else(|| app.tslug.clone()),
-    }
+    app.current_slug().or_else(|| app.tslug.clone())
 }
 
 pub fn update(app: &mut App, msg: IMsg) -> Task<Msg> {
     let s = slug(app);
+    match msg {
+        IMsg::Filter(f) => {
+            app.sx.ideas.focus = None;
+            app.set_ideas_filter(f);
+            return Task::none();
+        }
+        IMsg::Research(on) => {
+            app.sx.ideas.research = on;
+            super::refresh(app);
+            return Task::none();
+        }
+        IMsg::Directions(on) => {
+            app.sx.ideas.directions_open = on;
+            return Task::none();
+        }
+        IMsg::Priority(id, pr) => {
+            let Some(s) = s else { return Task::none() };
+            let rev = app.sx.store.ideas(&s).and_then(|l| l.iter().find(|x| x.id == id).map(|x| x.rev.clone())).unwrap_or_default();
+            let mut params = json!({"slug": s, "id": id, "priority": pr.clamp(1, 5)});
+            if !rev.is_empty() {
+                params["expect_rev"] = json!(rev);
+            }
+            app.call(m::IDEA_EDIT, params, format!("{id} to P{pr}"), OnOk::Screen(Got::Wrote(format!("{id} is P{pr} now"), vec![DKey::Ideas(s)])));
+            return Task::none();
+        }
+        IMsg::RunNow(text) => {
+            let Some(s) = s else { return Task::none() };
+            // The same question as Actions › Step, with this idea instead of the top one.
+            app.sx.ask = Some(Ask { slug: s, action: "step".into(), title: "Run one experiment".into(), body: "The worker implements this idea now. The service then asks to confirm: it spends Claude usage and Kaggle quota.".into(), input: text });
+            return iced::widget::operation::focus(super::comp::ASK_ID);
+        }
+        _ => {}
+    }
     let ui = &mut app.sx.ideas;
     match msg {
-        IMsg::Comp(x) => {
-            ui.slug = Some(x);
-            ui.edit = None;
-            ui.dir_edit = None;
-        }
-        IMsg::Tab(t) => ui.tab = t,
+        IMsg::Filter(_) | IMsg::Research(_) | IMsg::Directions(_) | IMsg::Priority(..) | IMsg::RunNow(_) => {}
         IMsg::Source(x) => ui.source = x,
         IMsg::NewText(t) => ui.new_text = t,
         IMsg::NewPri(p) => ui.new_pri = p,
@@ -158,71 +188,35 @@ pub fn update(app: &mut App, msg: IMsg) -> Task<Msg> {
 
 // ---------- views ----------
 
-/// The Ideas route: pick a competition, then the tabs.
-pub fn view(app: &App) -> El<'_> {
-    let tk = &app.tk;
-    let comps = app.vm.sorted(false);
-    if comps.is_empty() {
-        let body: El<'_> = if app.vm.conn == crate::model::Conn::Connected {
-            container(column![txt(tk, "No competitions yet").size(tk.section), small(tk, "Ideas belong to a competition."), vgap(6.0), primary_btn(tk, "New competition", Some(Msg::Nav(Route::Kickoff)))].spacing(6).align_x(Alignment::Center)).padding(40).center_x(Length::Fill).into()
-        } else {
-            crate::ui::screens::service_empty(app)
-        };
-        return column_page(tk, column![heading(tk, "Ideas"), body].spacing(20));
-    }
-    let sel = super::ideas_slug(app);
-    // The competition: a header dropdown.
-    let mut opts: Vec<(String, String)> = vec![];
-    for c in comps {
-        let n = app.sx.store.ideas(&c.slug).map(|l| l.iter().filter(|x| x.status == "queued").count());
-        let lbl = match n {
-            Some(n) => format!("{} · {n} queued", c.name),
-            None => c.name.clone(),
-        };
-        opts.push((lbl, c.slug.clone()));
-    }
-    let cur = sel.as_deref().and_then(|s| opts.iter().find(|(_, x)| x == s)).map(|(l, _)| l.clone());
-    let labels: Vec<String> = opts.iter().map(|(l, _)| l.clone()).collect();
-    let chooser = dropdown(tk, labels, cur, "Competition", 260, move |l| opts.iter().find(|(x, _)| *x == l).map(|(_, s)| i(IMsg::Comp(s.clone()))).unwrap_or(Msg::Menu(None)));
-    let tab = app.sx.ideas.tab;
-    let tabs = seg(tk, vec![("Board".into(), tab == ITab::Board, i(IMsg::Tab(ITab::Board))), ("Directions".into(), tab == ITab::Directions, i(IMsg::Tab(ITab::Directions))), ("Research".into(), tab == ITab::Research, i(IMsg::Tab(ITab::Research))), ("Tombstones".into(), tab == ITab::Tombstones, i(IMsg::Tab(ITab::Tombstones)))]);
-    let head = column![row![heading(tk, "Ideas & directions"), spacer(), chooser].align_y(Alignment::Center), small(tk, "What the loop will try, what it must not, and how your directions are enforced."), vgap(8.0), tabs].spacing(4);
-    let body: El<'_> = match &sel {
-        None => small(tk, "Pick a competition.").into(),
-        Some(s) => match tab {
-            ITab::Board => board(app, s, false),
-            ITab::Directions => directions(app, s),
-            ITab::Research => research(app, s),
-            ITab::Tombstones => tombstones(app, s),
-        },
-    };
-    // The kanban needs the width: a wider column than the 760 page.
-    let w = if tab == ITab::Board { 1280.0 } else { theme::space::COLUMN };
-    scroll(tk, container(column![head, body].spacing(20).max_width(w)).padding(pad(32.0, 24.0, 48.0, 24.0)).center_x(Length::Fill)).height(Length::Fill).into()
-}
-
-/// The ideas pane (one competition): the board stacked, then directions and tombstones.
+/// Ideas & Plan's ideas (one competition): the list, or the Research sub-view.
 pub fn pane(app: &App, slug: &str) -> El<'static> {
     let tk = &app.tk;
-    let tab = app.sx.ideas.tab;
-    let tabs = seg(tk, vec![("Board".into(), tab == ITab::Board, i(IMsg::Tab(ITab::Board))), ("Directions".into(), tab == ITab::Directions, i(IMsg::Tab(ITab::Directions))), ("Research".into(), tab == ITab::Research, i(IMsg::Tab(ITab::Research))), ("Tombstones".into(), tab == ITab::Tombstones, i(IMsg::Tab(ITab::Tombstones)))]);
-    let body = match tab {
-        ITab::Board => board(app, slug, true),
-        ITab::Directions => directions(app, slug),
-        ITab::Research => research(app, slug),
-        ITab::Tombstones => tombstones(app, slug),
-    };
-    column![tabs, body].spacing(14).into()
+    let ui = &app.sx.ideas;
+    if ui.research {
+        let back = text_btn(tk, "‹ Ideas", Some(i(IMsg::Research(false))));
+        return column![back, research(app, slug)].spacing(12).into();
+    }
+    let n_dirs = app.sx.store.directions(slug).map(|l| l.directions.iter().filter(|d| d.status == "active").count());
+    let dir_head = button(row![chevron(app, if ui.directions_open { 90.0 } else { 0.0 }, 12.0, tk.muted), label(tk, "Directions"), num(tk, n_dirs.map(|n| n.to_string()).unwrap_or_default()).size(tk.label).color(tk.faint), small(tk, "your rules: agents never write these")].spacing(8).align_y(Alignment::Center)).padding([4, 0]).style(theme::ghost(tk, false)).on_press(i(IMsg::Directions(!ui.directions_open)));
+    let mut col = column![dir_head].spacing(12);
+    if ui.directions_open {
+        col = col.push(directions(app, slug));
+    }
+    col = col.push(hairline(tk));
+    col = col.push(list(app, slug));
+    let lane = app.sx.store.r_questions(slug).map(|q| format!("{} · {}/{} questions open", if q.enabled { "on" } else { "off" }, q.open, q.max_open)).unwrap_or_default();
+    col = col.push(hairline(tk));
+    col = col.push(row![text_btn(tk, "Research lane ›", Some(i(IMsg::Research(true)))), small(tk, lane)].spacing(8).align_y(Alignment::Center));
+    col.into()
 }
 
-
-fn board(app: &App, slug: &str, stacked: bool) -> El<'static> {
+/// The "+ Add idea" bar, the filter chips and the source filter, then the list.
+fn list(app: &App, slug: &str) -> El<'static> {
     let tk = &app.tk;
     let ui = &app.sx.ideas;
     let can = app.vm.can_write();
-    // Add.
     let add = row![
-        text_input("A new idea for the queue (what to change, and why it should help)…", &ui.new_text).on_input(|t| i(IMsg::NewText(t))).on_submit(i(IMsg::Add)).font(tk.ui).size(tk.size).padding([7, 12]).style(theme::input(tk)),
+        text_input("+ Add idea: what to change, and why it should help", &ui.new_text).on_input(|t| i(IMsg::NewText(t))).on_submit(i(IMsg::Add)).font(tk.ui).size(tk.size).padding([7, 12]).style(theme::input(tk)),
         priority_pick(tk, ui.new_pri, IMsg::NewPri),
         primary_btn(tk, "Add", (can && ui.new_text.trim().chars().count() >= 8).then(|| i(IMsg::Add))),
     ]
@@ -231,75 +225,88 @@ fn board(app: &App, slug: &str, stacked: bool) -> El<'static> {
     let Some(ideas) = app.sx.store.ideas(slug) else {
         return column![add, super::read_line(app, &DKey::Ideas(slug.into()), "the ideas", "Loading ideas…")].spacing(12).into();
     };
+    let tombs = app.sx.store.tombstones(slug);
+    let mut chips: Vec<(String, bool, Msg)> = vec![];
+    for (f, n) in im::counts(ideas, tombs, ui.source.as_deref()) {
+        chips.push((format!("{} {n}", f.label()), ui.filter == f, i(IMsg::Filter(f))));
+    }
     let srcs = ["user", "strategist", "research", "auditor", "worker", "harness"];
     let mut filt: Vec<String> = vec!["All sources".into()];
     for s in srcs.iter().filter(|s| ideas.iter().any(|x| x.source == **s)) {
         filt.push(crate::fmt::cap(s));
     }
     let cur_src = ui.source.as_deref().map(crate::fmt::cap).unwrap_or_else(|| "All sources".into());
-    let src_pick = dropdown(tk, filt, Some(cur_src), "Source", 160, |l| i(IMsg::Source(if l == "All sources" { None } else { Some(l.to_lowercase()) })));
-    let cols = im::board(ideas, ui.source.as_deref());
-    let mut grid = row![].spacing(12);
-    let mut stack_col = column![].spacing(14);
-    for (label_s, list) in cols {
-        let mut c = column![row![label(tk, label_s), num(tk, list.len().to_string()).size(tk.label).color(tk.faint)].spacing(6)].spacing(8);
-        for it in list.iter().take(if label_s == "Done" || label_s == "Rejected" { 25 } else { 60 }) {
-            c = c.push(idea_card(app, slug, it));
-        }
-        if list.is_empty() {
-            c = c.push(small(tk, "None").color(tk.faint));
-        }
-        if stacked {
-            stack_col = stack_col.push(c);
-        } else {
-            grid = grid.push(container(c).width(Length::FillPortion(1)));
-        }
+    let mut bar = row![seg(tk, chips), spacer()].spacing(8).align_y(Alignment::Center);
+    if ui.filter != IdeaFilter::DeadEnds {
+        bar = bar.push(dropdown(tk, filt, Some(cur_src), "Source", 160, |l| i(IMsg::Source(if l == "All sources" { None } else { Some(l.to_lowercase()) }))));
     }
-    let body: El<'_> = if stacked { stack_col.into() } else { grid.into() };
-    column![add, row![src_pick].spacing(8).align_y(Alignment::Center), body].spacing(12).into()
+    let mut col = column![add, bar].spacing(12);
+    if ui.filter == IdeaFilter::DeadEnds {
+        col = col.push(tombstones(app, slug));
+        return col.into();
+    }
+    let rows = im::list(ideas, ui.filter, ui.source.as_deref());
+    if rows.is_empty() {
+        col = col.push(small(tk, format!("No {} ideas{}.", ui.filter.label().to_lowercase(), ui.source.as_deref().map(|s| format!(" from {s}")).unwrap_or_default())));
+    }
+    let mut l = column![].spacing(0);
+    for it in rows {
+        l = l.push(hairline(tk));
+        l = l.push(idea_row(app, slug, it));
+    }
+    col.push(l).into()
 }
 
-fn idea_card(app: &App, slug: &str, it: &p::Idea) -> El<'static> {
+/// One idea: priority, full text (never cut mid-sentence), why and reason, a muted meta line,
+/// and its actions.
+fn idea_row(app: &App, slug: &str, it: &p::Idea) -> El<'static> {
     let tk = &app.tk;
     let ui = &app.sx.ideas;
     let can = app.vm.can_write();
-    // "i0010 · strategist · P1", muted; the family on its own muted line.
-    let mut m = format!("{} · {}", it.id, it.source);
-    if let Some(p) = it.draft.priority {
-        m.push_str(&format!(" · P{p}"));
-    }
-    let mut head = row![container(meta(tk, m)).width(Length::Fill).clip(true)].spacing(6).align_y(Alignment::Center);
-    if let Some(e) = &it.exp {
-        head = head.push(link(tk, format!("{e} ›"), Some(super::c(super::CMsg::OpenExp(slug.to_string(), e.clone())))));
-    }
-    let mut col = column![head].spacing(4);
-    if let Some(f) = &it.draft.family {
-        col = col.push(tip(tk, container(meta(tk, f.clone())).clip(true), format!("Family: {f}"), iced::widget::tooltip::Position::Bottom));
-    }
+    let pri = it.draft.priority.map(|p| format!("P{p}")).unwrap_or_else(|| "P–".into());
+    let mut body = column![].spacing(4);
     match &ui.edit {
         Some((id, t, pr)) if *id == it.id => {
-            col = col.push(text_input("The idea", t).on_input(|x| i(IMsg::EditText(x))).on_submit(i(IMsg::EditSave)).font(tk.ui).size(tk.size).padding([6, 8]).style(theme::input(tk)));
-            col = col.push(row![priority_pick(tk, *pr, IMsg::EditPri), spacer(), secondary_btn(tk, "Cancel", Some(i(IMsg::Edit(None)))), primary_btn(tk, "Save", can.then(|| i(IMsg::EditSave)))].spacing(6).align_y(Alignment::Center));
+            body = body.push(text_input("The idea", t).on_input(|x| i(IMsg::EditText(x))).on_submit(i(IMsg::EditSave)).font(tk.ui).size(tk.size).padding([6, 8]).style(theme::input(tk)));
+            body = body.push(row![priority_pick(tk, *pr, IMsg::EditPri), spacer(), secondary_btn(tk, "Cancel", Some(i(IMsg::Edit(None)))), primary_btn(tk, "Save", can.then(|| i(IMsg::EditSave)))].spacing(6).align_y(Alignment::Center));
         }
         _ => {
-            col = col.push(txt(tk, super::clip(&it.draft.text, 220)).size(tk.small).color(tk.text));
+            body = body.push(txt(tk, it.draft.text.clone()));
             if !it.draft.mechanism.is_empty() {
-                col = col.push(small(tk, format!("Why: {}", super::clip(&it.draft.mechanism, 140))));
+                body = body.push(small(tk, format!("Why: {}", it.draft.mechanism)).color(tk.text2));
             }
             if let Some(r) = &it.reason {
-                col = col.push(small(tk, format!("Reason: {}", super::clip(r, 140))).color(tk.faint));
+                body = body.push(small(tk, format!("Reason: {r}")).color(tk.faint));
             }
-            let mut acts = row![tip(tk, small(tk, fmt::ago(&it.ts, app.now)).color(tk.faint), fmt::utc(&it.ts), iced::widget::tooltip::Position::Bottom), spacer()].spacing(2).align_y(Alignment::Center);
-            if im::editable(it) {
-                acts = acts.push(text_btn(tk, "Edit", can.then(|| i(IMsg::Edit(Some((it.id.clone(), it.draft.text.clone(), it.draft.priority.unwrap_or(2))))))));
-            }
-            if im::withdrawable(it) {
-                acts = acts.push(text_btn(tk, "Withdraw", can.then(|| i(IMsg::Withdraw(slug.to_string(), it.id.clone())))));
-            }
-            col = col.push(acts);
         }
     }
-    container(col).padding([10, 12]).width(Length::Fill).style(theme::card(tk)).into()
+    let mut m = format!("{} · {}", it.id, it.source);
+    if let Some(f) = &it.draft.family {
+        m.push_str(&format!(" · {f}"));
+    }
+    m.push_str(&format!(" · {}", fmt::ago(&it.ts, app.now)));
+    let mut acts = row![tip(tk, meta(tk, m), fmt::utc(&it.ts), iced::widget::tooltip::Position::Bottom), spacer()].spacing(2).align_y(Alignment::Center);
+    if let Some(e) = &it.exp {
+        acts = acts.push(link(tk, format!("{e} ›"), Some(super::c(super::CMsg::OpenExp(slug.to_string(), e.clone())))));
+    }
+    if ui.edit.as_ref().is_none_or(|e| e.0 != it.id) {
+        if im::editable(it) {
+            acts = acts.push(tip(tk, icon_btn_sm(tk, Icon::ChevronUp, "Raise the priority".into(), im::nudge(it.draft.priority, true).filter(|_| can).map(|p| i(IMsg::Priority(it.id.clone(), p)))), "Raise the priority (P1 runs first)".into(), iced::widget::tooltip::Position::Top));
+            acts = acts.push(tip(tk, icon_btn_sm(tk, Icon::ChevronDown, "Lower the priority".into(), im::nudge(it.draft.priority, false).filter(|_| can).map(|p| i(IMsg::Priority(it.id.clone(), p)))), "Lower the priority".into(), iced::widget::tooltip::Position::Top));
+            acts = acts.push(text_btn(tk, "Edit", can.then(|| i(IMsg::Edit(Some((it.id.clone(), it.draft.text.clone(), it.draft.priority.unwrap_or(2))))))));
+        }
+        if it.status == "queued" {
+            acts = acts.push(tip(tk, text_btn(tk, "Run now", app.vm.can_dispatch().then(|| i(IMsg::RunNow(it.draft.text.clone())))), "Run one experiment on this idea now (the service asks to confirm)".into(), iced::widget::tooltip::Position::Top));
+        }
+        if im::withdrawable(it) {
+            acts = acts.push(tip(tk, text_btn(tk, "Withdraw", can.then(|| i(IMsg::Withdraw(slug.to_string(), it.id.clone())))), "Veto it: the loop never runs it".into(), iced::widget::tooltip::Position::Top));
+        }
+    }
+    body = body.push(acts);
+    let focus = ui.focus.as_deref() == Some(it.id.as_str());
+    let r = row![container(num(tk, pri).size(tk.small).color(if it.draft.priority == Some(1) { tk.text } else { tk.muted })).width(28), body.width(Length::Fill)].spacing(10).align_y(Alignment::Start);
+    let bg = if focus { tk.selected } else { iced::Color::TRANSPARENT };
+    container(r).padding([10, 8]).width(Length::Fill).style(theme::panel(bg, iced::Color::TRANSPARENT, theme::radius::CARD)).into()
 }
 
 fn directions(app: &App, slug: &str) -> El<'static> {
@@ -416,7 +423,7 @@ fn research(app: &App, slug: &str) -> El<'static> {
     let full = qs.is_some_and(|q| q.open >= q.max_open);
     let mut hooks: Vec<(String, bool, Msg)> = vec![("plan".into(), ui.ask_hook.is_empty() || ui.ask_hook == "plan", i(IMsg::AskHook("plan".into())))];
     if let Some(ideas) = app.sx.store.ideas(slug) {
-        for it in im::board(ideas, None).into_iter().find(|(l, _)| *l == "Queued").map(|x| x.1).unwrap_or_default().into_iter().take(4) {
+        for it in im::list(ideas, IdeaFilter::Queued, None).into_iter().take(4) {
             hooks.push((it.id.clone(), ui.ask_hook == it.id, i(IMsg::AskHook(it.id.clone()))));
         }
     }

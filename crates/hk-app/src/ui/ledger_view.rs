@@ -298,13 +298,8 @@ pub fn ledger_pane(app: &App) -> El<'_> {
     let Some(slug) = crate::data::pane_slug(app) else {
         return need_comp(tk);
     };
-    if let Some((s, e)) = &app.r.detail {
-        if *s == slug {
-            return detail(app, s, e);
-        }
-    }
     let t = app.r.table(&slug);
-    let chart_h = if app.layout.right_expanded {
+    let chart_h = if app.comp_tab() == Some(crate::app::CompTab::Progress) {
         300.0
     } else {
         220.0
@@ -389,6 +384,18 @@ pub fn diff_lines<'a>(tk: &Tokens, diff: &str, max: usize) -> El<'a> {
     crate::ui::scroll(tk, col).direction(scrollable::Direction::Horizontal(theme::scrollbar())).style(theme::scroll(tk)).into()
 }
 
+/// The experiment drawer: the detail of one experiment over whatever screen is open (the
+/// ledger, Live's rail and result cards, Needs you, the palette). Esc or Ctrl+W closes it.
+pub fn detail_drawer(app: &App) -> Option<El<'_>> {
+    let tk = &app.tk;
+    let (slug, exp) = app.r.detail.as_ref()?;
+    let w = if app.detail_wide { Length::Fill } else { Length::Fixed(720.0f32.min((app.size.width - 120.0).max(360.0))) };
+    let panel = container(detail(app, slug, exp)).padding(18).width(w).height(Length::Fill).style(theme::floating(tk));
+    let scrim = iced::widget::mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(r(RMsg::CloseDetail));
+    let row_: El<'_> = if app.detail_wide { row![panel].into() } else { row![scrim, panel].into() };
+    Some(container(row_).width(Length::Fill).height(Length::Fill).padding(pad(theme::space::TITLE_BAR + 1.0, 0.0, 0.0, 0.0)).style(theme::bg(theme::alpha(tk.scrim, 0.5))).into())
+}
+
 fn detail<'a>(app: &'a App, slug: &'a str, exp: &'a str) -> El<'a> {
     let tk = &app.tk;
     let prec = app.settings.data.score_precision.as_str();
@@ -401,8 +408,20 @@ fn detail<'a>(app: &'a App, slug: &'a str, exp: &'a str) -> El<'a> {
             ("solution.py".into(), app.r.detail_tab == DetailTab::Solution, Some(r(RMsg::DetailTab(DetailTab::Solution)))),
         ],
     );
-    let back = button(row![icon_c(Icon::ChevronLeft, 14.0, tk.link), text("Ledger").font(tk.ui).size(tk.size).color(tk.link)].spacing(2).align_y(Alignment::Center)).padding([4, 6]).style(theme::ghost(tk, false)).on_press(r(RMsg::CloseDetail));
-    let head = row![back, section(tk, exp), spacer(), tabs, icon_btn(tk, Icon::Refresh, "Reload".into(), Some(r(RMsg::Refresh(ek.clone()))), false)].spacing(8).align_y(Alignment::Center);
+    let km = &app.keymap;
+    let name = app.vm.comp(slug).map(|c| c.name.clone()).unwrap_or_else(|| slug.to_string());
+    let head = row![
+        section(tk, exp),
+        small(tk, format!("· {name}")),
+        spacer(),
+        tabs,
+        text_btn(tk, "Transcript ›", Some(crate::screens::c(crate::screens::CMsg::ShowRun(slug.to_string(), exp.to_string())))),
+        icon_btn(tk, Icon::Refresh, "Reload".into(), Some(r(RMsg::Refresh(ek.clone()))), false),
+        icon_btn(tk, if app.detail_wide { Icon::Minimize } else { Icon::Maximize }, km.tip(if app.detail_wide { "Narrow the drawer" } else { "Widen the drawer" }, "pane.expand"), Some(Msg::PaneExpand), app.detail_wide),
+        icon_btn(tk, Icon::X, km.tip("Close", "pane.close"), Some(r(RMsg::CloseDetail)), false),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
     let Some(Got::Exp(d)) = app.r.got.get(&ek) else {
         return column![
             head,

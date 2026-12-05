@@ -340,8 +340,8 @@ pub fn charge_of(run: &str, raw_role: &str, model: &str, usage: &Usage, subtype:
 /// Append a charge and fold it into the rollup, under one lock (locked read-modify-write).
 pub fn append_in(ws_root: &Path, c: &Charge) -> Result<()> {
     let p = tokens_path(ws_root);
-    let _l = store::lock_exclusive(&p)?;
-    store::append_jsonl(&p, c)?;
+    let l = store::lock_exclusive(&p)?;
+    store::append_jsonl_held(&l, &p, c)?;
     let mut r = load_rollup(ws_root);
     r.add(c);
     store::save_json(&rollup_path(ws_root), &r)
@@ -359,8 +359,8 @@ pub fn record_in(home: &Path, run_dir: &Path, raw_role: &str, model: &str, usage
     append_in(&root, &c)?;
     if let (true, Some(d)) = (c.solo, c.five_hour_delta) {
         let sp = samples_path(home);
-        let _l = store::lock_exclusive(&sp)?;
-        store::append_jsonl(&sp, &Sample { ts: c.ts, class: c.class.clone(), mass: c.mass, delta: d })?;
+        let l = store::lock_exclusive(&sp)?;
+        store::append_jsonl_held(&l, &sp, &Sample { ts: c.ts, class: c.class.clone(), mass: c.mass, delta: d })?;
     }
     Ok(Some(c))
 }
