@@ -88,6 +88,116 @@ fn reap_strays() -> usize {
     n
 }
 
+/// Bash output held in RAM; past it the output streams to the spill file.
+pub const BASH_MEM_CAP: usize = 2 << 20;
+/// The spill file's cap; output past it is still read (so the command never blocks) and dropped.
+pub const BASH_SPILL_CAP: u64 = 16 << 20;
+/// The end of an output past BASH_MEM_CAP, kept in RAM for the reply's tail.
+const BASH_TAIL_KEEP: usize = 64 << 10;
+
+/// A command's output, bounded in RAM: all of it up to BASH_MEM_CAP; past that the first
+/// BASH_MEM_CAP bytes and a rolling tail, with the stream (up to BASH_SPILL_CAP) on disk.
+struct Collected {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    total: u64,
+    spilled: Option<PathBuf>,
+    spill_bytes: u64,
+}
+
+fn collect_output(mut out: impl Read, n: u64) -> Collected {
+    let mut c = Collected { head: Vec::new(), tail: Vec::new(), total: 0, spilled: None, spill_bytes: 0 };
+    let mut file: Option<std::fs::File> = None;
+    let mut overflow = false;
+    let mut chunk = vec![0u8; 64 << 10];
+    loop {
+        let k = match out.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(k) => k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let b = &chunk[..k];
+        c.total += k as u64;
+        if !overflow && c.head.len() + k <= BASH_MEM_CAP {
+            c.head.extend_from_slice(b);
+            continue;
+        }
+        if !overflow {
+            overflow = true;
+            c.tail.extend_from_slice(&c.head[c.head.len().saturating_sub(BASH_TAIL_KEEP)..]);
+            // Everything so far goes to the spill file first; the rest of the stream follows.
+            let d = Path::new(SPILL_DIR);
+            let p = d.join(format!("out-{n}.txt"));
+            if let Ok(mut f) = std::fs::create_dir_all(d).and_then(|_| std::fs::File::create(&p)) {
+                if f.write_all(&c.head).is_ok() {
+                    c.spilled = Some(p);
+                    c.spill_bytes = c.head.len() as u64;
+                    file = Some(f);
+                }
+            }
+        }
+        if let Some(f) = file.as_mut() {
+            let w = (BASH_SPILL_CAP.saturating_sub(c.spill_bytes) as usize).min(k);
+            if w > 0 && f.write_all(&b[..w]).is_ok() {
+                c.spill_bytes += w as u64;
+            }
+        }
+        c.tail.extend_from_slice(b);
+        if c.tail.len() > 2 * BASH_TAIL_KEEP {
+            c.tail.drain(..c.tail.len() - BASH_TAIL_KEEP);
+        }
+    }
+    if let Some(f) = file.as_mut() {
+        if c.total > c.spill_bytes {
+            let _ = f.write_all(format!("\n[... output cut here: {} more bytes were dropped ...]\n", c.total - c.spill_bytes).as_bytes());
+        }
+    }
+    c
+}
+
+impl Collected {
+    /// The reply text: the whole output, or its head and tail capped at BASH_CAP characters with
+    /// a note naming the spill file.
+    fn body(&self, n: u64) -> String {
+        if self.total <= self.head.len() as u64 {
+            let text = String::from_utf8_lossy(&self.head).into_owned();
+            let sp = if text.chars().count() > BASH_CAP { spill(n, &text) } else { None };
+            return cap_text(&text, BASH_CAP, sp.as_deref());
+        }
+        let head: String = String::from_utf8_lossy(&self.head).chars().take(BASH_CAP * 3 / 8).collect();
+        let t = String::from_utf8_lossy(&self.tail);
+        let tn = t.chars().count();
+        let tail: String = t.chars().skip(tn.saturating_sub(BASH_CAP * 5 / 8)).collect();
+        let note = match &self.spilled {
+            Some(p) if self.total > self.spill_bytes => format!("\n[... {} bytes of output in all, characters cut; the first {} MB are in {}, the rest was dropped ...]\n", self.total, BASH_SPILL_CAP >> 20, p.display()),
+            Some(p) => format!("\n[... {} bytes of output in all, characters cut; the full output is in {} ...]\n", self.total, p.display()),
+            None => format!("\n[... {} bytes of output in all, characters cut ...]\n", self.total),
+        };
+        format!("{head}{note}{tail}")
+    }
+}
+
+/// sha256 of a file, streamed (no whole-file buffer).
+pub fn file_sha(p: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut f = std::fs::File::open(p)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        let k = match f.read(&mut buf) {
+            Ok(k) => k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if k == 0 {
+            break;
+        }
+        h.update(&buf[..k]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
 pub fn bash(cwd: &Path, cmd: &str, timeout: Duration, n: u64, in_jail: bool) -> Value {
     let started = Instant::now();
     let mut child = match Command::new("bash")
@@ -103,13 +213,9 @@ pub fn bash(cwd: &Path, cmd: &str, timeout: Duration, n: u64, in_jail: bool) -> 
         Ok(c) => c,
         Err(e) => return json!({"ok": false, "text": format!("could not start bash: {e}")}),
     };
-    let mut out = child.stdout.take().unwrap();
+    let out = child.stdout.take().unwrap();
     let pid = child.id() as i32;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out.read_to_end(&mut buf);
-        buf
-    });
+    let reader = std::thread::spawn(move || collect_output(out, n));
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
@@ -130,11 +236,9 @@ pub fn bash(cwd: &Path, cmd: &str, timeout: Duration, n: u64, in_jail: bool) -> 
         libc::kill(-pid, libc::SIGKILL);
     }
     let strays = if in_jail { reap_strays() } else { 0 };
-    let buf = reader.join().unwrap_or_default();
-    let text = String::from_utf8_lossy(&buf).into_owned();
+    let collected = reader.join().unwrap_or_else(|_| Collected { head: Vec::new(), tail: Vec::new(), total: 0, spilled: None, spill_bytes: 0 });
     let exit = status.and_then(|s| s.code()).unwrap_or(-1);
-    let sp = if text.chars().count() > BASH_CAP { spill(n, &text) } else { None };
-    let mut body = cap_text(&text, BASH_CAP, sp.as_deref());
+    let mut body = collected.body(n);
     if timed_out {
         body.push_str(&format!("\n[killed: the command ran past its {} s timeout]", timeout.as_secs()));
     }
@@ -148,40 +252,112 @@ pub fn bash(cwd: &Path, cmd: &str, timeout: Duration, n: u64, in_jail: bool) -> 
 }
 
 pub fn read(cwd: &Path, path: &str, offset: Option<usize>, limit: Option<usize>) -> Value {
+    use sha2::{Digest, Sha256};
     let p = abs(cwd, path);
     if p.is_dir() {
         return json!({"ok": false, "text": format!("{} is a directory; use Glob or Bash ls", p.display())});
     }
-    let bytes = match std::fs::read(&p) {
-        Ok(b) => b,
-        Err(e) => return json!({"ok": false, "text": format!("cannot read {}: {e}", p.display())}),
+    let cant = |e: std::io::Error| json!({"ok": false, "text": format!("cannot read {}: {e}", p.display())});
+    let len = match std::fs::metadata(&p) {
+        Ok(m) => m.len(),
+        Err(e) => return cant(e),
     };
-    let sha = sha_hex(&bytes);
     let lower = p.to_string_lossy().to_lowercase();
     if [".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf"].iter().any(|e| lower.ends_with(e)) {
+        let sha = file_sha(&p).unwrap_or_default();
         return json!({"ok": false, "text": "images and PDFs can't be read here; describe or convert them with Bash (python) instead", "sha": sha});
     }
-    if bytes.iter().take(8000).any(|b| *b == 0) {
-        return json!({"ok": false, "text": format!("{} looks binary ({} bytes); inspect it with Bash (python)", p.display(), bytes.len()), "sha": sha});
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let start = offset.unwrap_or(1).max(1);
-    let lim = limit.unwrap_or(READ_LINES).max(1);
-    let total = text.lines().count();
-    let mut out = String::new();
-    let mut shown = 0;
-    for (i, line) in text.lines().enumerate().skip(start - 1).take(lim) {
-        let l: String = if line.chars().count() > READ_LINE_CHARS { line.chars().take(READ_LINE_CHARS).collect::<String>() + " [line cut]" } else { line.to_string() };
-        out.push_str(&format!("{:>6}\t{l}\n", i + 1));
-        shown += 1;
-        if out.len() > READ_CAP {
-            out.push_str(&format!("[... cut at {READ_CAP} characters: read on with offset={} ...]\n", i + 2));
-            break;
+    let mut f = match std::fs::File::open(&p) {
+        Ok(f) => f,
+        Err(e) => return cant(e),
+    };
+    // Sniff the first 8 KB for binary before reading on.
+    let mut sniff = vec![0u8; 8000];
+    let mut got = 0;
+    while got < sniff.len() {
+        match f.read(&mut sniff[got..]) {
+            Ok(0) => break,
+            Ok(k) => got += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return cant(e),
         }
     }
+    sniff.truncate(got);
+    if sniff.contains(&0) {
+        let sha = file_sha(&p).unwrap_or_default();
+        return json!({"ok": false, "text": format!("{} looks binary ({len} bytes); inspect it with Bash (python)", p.display()), "sha": sha});
+    }
+    // One streamed pass: the sha and the line count cover the whole file (Write and Edit check
+    // the sha); only the requested lines are kept, each capped, the reply capped at READ_CAP.
+    let start = offset.unwrap_or(1).max(1);
+    let lim = limit.unwrap_or(READ_LINES).max(1);
+    let line_bytes = READ_LINE_CHARS * 4;
+    let mut h = Sha256::new();
+    let mut rd = std::io::BufReader::with_capacity(64 << 10, std::io::Cursor::new(sniff).chain(f));
+    let mut out = String::new();
+    let mut shown = 0usize;
+    let mut cut = false;
+    // Lines seen so far; the current line's kept bytes, whether bytes were dropped, its length.
+    let mut total = 0usize;
+    let mut cur: Vec<u8> = Vec::new();
+    let mut cur_dropped = false;
+    let mut cur_len = 0usize;
+    let emit = |idx: usize, bytes: &[u8], dropped: bool, out: &mut String, shown: &mut usize, cut: &mut bool| {
+        if idx + 1 < start || *shown >= lim || *cut {
+            return;
+        }
+        let line = String::from_utf8_lossy(bytes);
+        let l: String = if dropped || line.chars().count() > READ_LINE_CHARS { line.chars().take(READ_LINE_CHARS).collect::<String>() + " [line cut]" } else { line.into_owned() };
+        out.push_str(&format!("{:>6}\t{l}\n", idx + 1));
+        *shown += 1;
+        if out.len() > READ_CAP {
+            out.push_str(&format!("[... cut at {READ_CAP} characters: read on with offset={} ...]\n", idx + 2));
+            *cut = true;
+        }
+    };
+    loop {
+        let buf = match rd.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return cant(e),
+        };
+        if buf.is_empty() {
+            break;
+        }
+        h.update(buf);
+        let k = buf.len();
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let (piece, nl) = match rest.iter().position(|b| *b == b'\n') {
+                Some(i) => (&rest[..i], true),
+                None => (rest, false),
+            };
+            cur_len += piece.len();
+            if total + 1 >= start && shown < lim && !cut {
+                let room = line_bytes.saturating_sub(cur.len());
+                cur.extend_from_slice(&piece[..room.min(piece.len())]);
+                cur_dropped |= piece.len() > room;
+            }
+            rest = &rest[piece.len() + nl as usize..];
+            if nl {
+                let l: &[u8] = if !cur_dropped && cur.last() == Some(&b'\r') { &cur[..cur.len() - 1] } else { &cur };
+                emit(total, l, cur_dropped, &mut out, &mut shown, &mut cut);
+                total += 1;
+                cur.clear();
+                cur_dropped = false;
+                cur_len = 0;
+            }
+        }
+        rd.consume(k);
+    }
+    if cur_len > 0 {
+        emit(total, &cur, cur_dropped, &mut out, &mut shown, &mut cut);
+        total += 1;
+    }
+    let sha = hex::encode(h.finalize());
     if total == 0 {
         out = "(empty file)\n".into();
-    } else if start - 1 + shown < total && !out.ends_with("...]\n") {
+    } else if !cut && start - 1 + shown < total {
         out.push_str(&format!("[{} more lines: read on with offset={}]\n", total - (start - 1 + shown), start + shown));
     }
     json!({"ok": true, "text": out, "sha": sha})
@@ -454,8 +630,8 @@ pub fn handle(cwd: &Path, req: &Value, in_jail: bool) -> Value {
         "edit" => edit(cwd, s("path").unwrap_or(""), s("old").unwrap_or(""), s("new").unwrap_or(""), req.get("all").and_then(Value::as_bool).unwrap_or(false), s("expect_sha")),
         "glob" => glob(cwd, s("pattern").unwrap_or("*"), s("path")),
         "grep" => grep(cwd, req),
-        "sha" => match std::fs::read(abs(cwd, s("path").unwrap_or(""))) {
-            Ok(b) => json!({"ok": true, "text": "", "sha": sha_hex(&b)}),
+        "sha" => match file_sha(&abs(cwd, s("path").unwrap_or(""))) {
+            Ok(sha) => json!({"ok": true, "text": "", "sha": sha}),
             Err(e) => json!({"ok": false, "text": e.to_string()}),
         },
         "ping" => json!({"ok": true, "text": "pong"}),
@@ -600,5 +776,68 @@ mod tests {
         assert_eq!((r["id"].as_u64(), r["ok"].as_bool()), (Some(7), Some(true)));
         assert_eq!(handle(d.path(), &json!({"id": 8, "op": "sha", "path": "x"}), false)["sha"], sha_hex(b"y"));
         assert_eq!(handle(d.path(), &json!({"id": 9, "op": "nope"}), false)["ok"], false);
+    }
+
+    #[test]
+    fn bash_output_stays_bounded_in_ram_and_on_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let n = 9_000_000 + std::process::id() as u64;
+        // 50 MB of output, then a last line the reply's tail must keep.
+        let r = bash(d.path(), "head -c 52428800 /dev/zero | tr '\\0' 'a'; echo; echo THE-END", Duration::from_secs(60), n, false);
+        let t = r["text"].as_str().unwrap();
+        assert!(t.len() < BASH_CAP * 4 + 500, "reply {} bytes", t.len());
+        assert!(t.contains("52428809 bytes of output") && t.contains("the rest was dropped") && t.trim_end().ends_with("THE-END"), "{}", &t[t.len().saturating_sub(400)..]);
+        let sp = Path::new(SPILL_DIR).join(format!("out-{n}.txt"));
+        let size = std::fs::metadata(&sp).unwrap().len();
+        let _ = std::fs::remove_file(&sp);
+        assert!(size >= BASH_SPILL_CAP && size < BASH_SPILL_CAP + 200, "spill file {size} bytes");
+        // Output between the reply cap and the RAM cap is kept whole on disk, as before.
+        let r = bash(d.path(), "head -c 100000 /dev/zero | tr '\\0' 'b'", Duration::from_secs(10), n + 1, false);
+        assert!(r["text"].as_str().unwrap().contains("characters cut"));
+        let sp = Path::new(SPILL_DIR).join(format!("out-{}.txt", n + 1));
+        assert_eq!(std::fs::metadata(&sp).unwrap().len(), 100_000);
+        let _ = std::fs::remove_file(&sp);
+    }
+
+    #[test]
+    fn read_streams_large_files_and_caps_the_reply() {
+        let d = tempfile::tempdir().unwrap();
+        // ~50 MB in 500k lines of 100 bytes.
+        let line = format!("{}\n", "x".repeat(99));
+        {
+            let mut f = std::io::BufWriter::new(std::fs::File::create(d.path().join("big.txt")).unwrap());
+            for _ in 0..500_000 {
+                f.write_all(line.as_bytes()).unwrap();
+            }
+        }
+        let sha = file_sha(&d.path().join("big.txt")).unwrap();
+        let r = read(d.path(), "big.txt", None, None);
+        let t = r["text"].as_str().unwrap();
+        assert_eq!(r["sha"], sha.as_str(), "the sha covers the whole file");
+        assert!(t.len() <= READ_CAP + 500 && t.contains(&format!("cut at {READ_CAP} characters")), "{}", &t[t.len().saturating_sub(200)..]);
+        let t = read(d.path(), "big.txt", None, Some(10))["text"].as_str().unwrap().to_string();
+        assert!(t.contains("499990 more lines: read on with offset=11"), "{t}");
+        let r = read(d.path(), "big.txt", Some(499_999), Some(10));
+        let t = r["text"].as_str().unwrap();
+        assert!(t.contains("499999\t") && t.contains("500000\t") && !t.contains("more lines"), "{t}");
+        // One 50 MB line with no newline: cut per line, the reply stays small.
+        {
+            let mut f = std::io::BufWriter::new(std::fs::File::create(d.path().join("one.txt")).unwrap());
+            for _ in 0..500_000 {
+                f.write_all(&line.as_bytes()[..99]).unwrap();
+                f.write_all(b"y").unwrap();
+            }
+        }
+        let r = read(d.path(), "one.txt", None, None);
+        let t = r["text"].as_str().unwrap();
+        assert!(r["ok"] == true && t.len() < READ_LINE_CHARS + 100 && t.contains("[line cut]"), "{} bytes", t.len());
+        assert_eq!(r["sha"], file_sha(&d.path().join("one.txt")).unwrap().as_str());
+        // Binary is sniffed from the head; CRLF and a last line without a newline read as before.
+        std::fs::write(d.path().join("b.bin"), b"ab\0cd").unwrap();
+        assert!(read(d.path(), "b.bin", None, None)["text"].as_str().unwrap().contains("looks binary (5 bytes)"));
+        std::fs::write(d.path().join("c.txt"), "a\r\nb").unwrap();
+        assert_eq!(read(d.path(), "c.txt", None, None)["text"], "     1\ta\n     2\tb\n");
+        std::fs::write(d.path().join("e.txt"), "").unwrap();
+        assert_eq!(read(d.path(), "e.txt", None, None)["text"], "(empty file)\n");
     }
 }
