@@ -134,7 +134,8 @@ fn titlebar(app: &App) -> El<'_> {
     };
     // The objective bank only for exact-objective competitions.
     let exact = app.current_slug().and_then(|s| app.vm.comp(&s)).map(|c| c.scorer == "exact_objective").unwrap_or(false);
-    for p in Pane::ALL.into_iter().filter(|p| *p != Pane::Objective || exact || app.right_pane() == Some(Pane::Objective)) {
+    // Panes whose content is a competition tab have no toggle (never two copies of one view).
+    for p in Pane::ALL.into_iter().filter(|p| p.tab().is_none()).filter(|p| *p != Pane::Objective || exact || app.right_pane() == Some(Pane::Objective)) {
         panes = panes.push(icon_btn(tk, p.icon(), km.tip(p.label(), pane_act(p)), Some(Msg::TogglePane(p)), app.right_pane() == Some(p)));
     }
     // "All paused" only when there is something to pause: at least one approved competition.

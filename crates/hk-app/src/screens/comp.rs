@@ -1,12 +1,15 @@
-//! The competition view: header strip, task-stage card with the activity timer, recent result
-//! cards, the worker strip (stop, expand), the hk-ui transcript with its toolbar (role filter,
-//! tools collapse/expand, find, F8, copy), the open gates of this competition, the composer
-//! (an idea or a message to the strategist; slash commands; drafts kept) and the Actions menu.
+//! The competition view: a tab bar (Progress · Ideas & Plan · Live · More, docs/ui-ia-plan.md
+//! §R) over one tab. Live is the run: header strip, task-stage card with the activity timer,
+//! recent result cards and the "Recent results" rail, the worker strip (stop, expand), the
+//! hk-ui transcript with its toolbar (role filter, tools collapse/expand, find, F8, copy), the
+//! open gates of this competition, the composer (an idea or a message to the strategist; slash
+//! commands; drafts kept). Progress hosts the ledger, the trajectory tree and the objective;
+//! Ideas & Plan the plan, ideas, directions and research; More jobs and the records.
 
 use super::comp_model::{self as cm, Mode, St};
 use super::widgets::title;
 use super::{c, g, run_exp, Ask, CMsg, DKey, GMsg, Got};
-use crate::app::{App, Msg, OnOk, Pane, Route, Tone, Undo};
+use crate::app::{App, CompTab, Msg, OnOk, Pane, ProgressMode, Route, Tone, Undo};
 use crate::fmt;
 use crate::theme;
 use crate::ui::*;
@@ -246,6 +249,26 @@ pub fn update(app: &mut App, msg: CMsg) -> Task<Msg> {
                 app.set_pane(Some(p));
             }
         }
+        CMsg::Rail => {
+            app.sx.comp.rail = !app.sx.comp.rail;
+            app.sx.comp.view_menu = false;
+            if let Some(s) = app.current_slug() {
+                app.layout.comps.entry(s).or_default().rail = app.sx.comp.rail;
+                app.save_layout();
+            }
+            super::refresh(app);
+        }
+        CMsg::Progress(m) => app.set_progress(m),
+        CMsg::More(t) => {
+            match t {
+                None => app.sx.comp.more_jobs = true,
+                Some(t) => {
+                    app.sx.comp.more_jobs = false;
+                    app.r.tab = t;
+                }
+            }
+            app.set_tab(CompTab::More);
+        }
     }
     Task::none()
 }
@@ -337,10 +360,113 @@ pub fn view<'a>(app: &'a App, slug: &'a str) -> El<'a> {
         let body = super::kickoff::flow(app, slug);
         return column_page(tk, column![heading(tk, cp.name.clone()), small(tk, "Kickoff in progress: the loop starts when you approve the draft."), body].spacing(16));
     }
-    let mut top = column![header(app, cp)].spacing(6);
-    if cp.meta.archived {
-        top = top.push(small(tk, "Archived: read-only. Unarchive it from the ⋯ menu to make changes."));
+    let body: El<'a> = match app.sx.comp.tab {
+        CompTab::Live => live(app, slug, cp),
+        CompTab::Progress => progress(app, slug, cp),
+        CompTab::Ideas => ideas_plan(app, slug),
+        CompTab::More => more(app, slug),
+    };
+    let main: El<'a> = column![tab_bar(app, cp), hairline(tk), container(body).width(Length::Fill).height(Length::Fill)].into();
+    match &app.sx.ask {
+        Some(a) if a.slug == slug => stack![main, ask_dialog(app, a)].into(),
+        _ => main,
     }
+}
+
+/// The tabs, then (off Live) the one-line status: champion, LB, experiments, paused; an
+/// archived competition says so in one muted line.
+fn tab_bar<'a>(app: &'a App, cs: &'a hk_proto::CompSummary) -> El<'a> {
+    let tk = &app.tk;
+    let cur = app.sx.comp.tab;
+    let mut tabs = row![].spacing(4).align_y(Alignment::End);
+    for t in CompTab::ALL {
+        let on = t == cur;
+        let mut lbl = row![text(t.label()).font(if on { semibold(tk.ui) } else { medium(tk.ui) }).size(tk.size).color(if on { tk.text } else { tk.muted }).wrapping(iced::widget::text::Wrapping::None)].spacing(6).align_y(Alignment::Center);
+        // A live run: the accent dot on the Live tab (static; the clock does not tick for it).
+        if t == CompTab::Live && app.vm.activity.get(&cs.slug).is_some_and(|a| a.live) {
+            lbl = lbl.push(container(Space::new()).width(6).height(6).style(theme::panel(tk.accent, tk.accent, 3.0)));
+        }
+        let underline = container(Space::new()).width(Length::Fill).height(2).style(theme::bg(if on { tk.text } else { iced::Color::TRANSPARENT }));
+        let b = button(column![container(lbl).padding([6, 10]), underline].width(Length::Shrink)).padding(0).style(theme::ghost(tk, false)).on_press(Msg::Tab(t));
+        tabs = tabs.push(b);
+    }
+    let mut r = row![tabs].spacing(16).align_y(Alignment::Center);
+    if cur != CompTab::Live {
+        let prec = app.settings.data.score_precision.as_str();
+        let mut parts: Vec<String> = vec![];
+        if let Some(ch) = &cs.champion {
+            parts.push(format!("Champion {} ({})", fmt::score(ch.holdout, prec), ch.exp));
+            if let Some(lb) = ch.lb {
+                parts.push(format!("LB {}", fmt::score(lb, prec)));
+            }
+        }
+        parts.push(plural(cs.experiments as usize, "experiment", "experiments"));
+        if cs.activity == "paused" {
+            parts.push("Paused".into());
+        }
+        r = r.push(spacer());
+        r = r.push(container(meta(tk, parts.join(" · "))).clip(true));
+    }
+    let mut col = column![r].spacing(2);
+    if cs.meta.archived {
+        col = col.push(meta(tk, "Archived: read-only. Unarchive it from the ⋯ menu to make changes."));
+    }
+    container(col).padding(pad(6.0, theme::space::GUTTER, 0.0, theme::space::GUTTER)).width(Length::Fill).into()
+}
+
+/// Progress: the ledger and chart, the trajectory tree, or (exact-objective) the objective.
+fn progress<'a>(app: &'a App, slug: &'a str, cs: &'a hk_proto::CompSummary) -> El<'a> {
+    let tk = &app.tk;
+    let exact = cs.scorer == "exact_objective";
+    let mut mode = app.sx.comp.progress;
+    if mode == ProgressMode::Objective && !exact {
+        mode = ProgressMode::Ledger;
+    }
+    let mut items = vec![("Ledger & chart".to_string(), mode == ProgressMode::Ledger, Some(c(CMsg::Progress(ProgressMode::Ledger)))), ("Trajectories".to_string(), mode == ProgressMode::Tree, Some(c(CMsg::Progress(ProgressMode::Tree))))];
+    if exact {
+        items.push(("Objective".to_string(), mode == ProgressMode::Objective, Some(c(CMsg::Progress(ProgressMode::Objective)))));
+    }
+    let seg = crate::ui::shell::segmented(tk, items);
+    let body: El<'a> = match mode {
+        ProgressMode::Ledger => crate::ui::ledger_view::ledger_pane(app),
+        ProgressMode::Tree => scroll(tk, crate::ui::tree_view::pane(app, slug)).height(Length::Fill).into(),
+        ProgressMode::Objective => scroll(tk, crate::ui::objective_view::pane(app)).height(Length::Fill).into(),
+    };
+    column![row![seg].align_y(Alignment::Center), container(body).width(Length::Fill).height(Length::Fill)].spacing(12).padding(pad(12.0, theme::space::GUTTER, 12.0, theme::space::GUTTER)).height(Length::Fill).into()
+}
+
+/// Ideas & Plan: the plan (pending changes with Veto / Apply), then ideas, directions,
+/// research and dead ends.
+fn ideas_plan<'a>(app: &'a App, slug: &'a str) -> El<'a> {
+    let tk = &app.tk;
+    let body = column![section(tk, "Plan"), super::plan::pane(app, slug), hairline(tk), section(tk, "Ideas"), super::ideas::pane(app, slug)].spacing(14);
+    scroll(tk, container(container(body).max_width(1100)).padding(pad(16.0, theme::space::GUTTER, 48.0, theme::space::GUTTER)).center_x(Length::Fill)).height(Length::Fill).into()
+}
+
+/// More: jobs and quota, and the records (digest, event log, facts, audits, git, sources,
+/// CV & package, competition settings), with the prompt inspector.
+fn more<'a>(app: &'a App, slug: &'a str) -> El<'a> {
+    let tk = &app.tk;
+    let jobs = app.sx.comp.more_jobs;
+    let item = |l: &'static str, on: bool, m: Msg| -> El<'a> {
+        button(container(text(l).font(tk.ui).size(tk.size).color(if on { tk.text } else { tk.muted })).center_y(Length::Fill)).width(Length::Fill).height(32).padding([0, 10]).style(theme::row_style(tk, on, false)).on_press(m).into()
+    };
+    let mut nav = column![item("Jobs & quota", jobs, c(CMsg::More(None)))].spacing(2);
+    for t in crate::data::Tab::ALL {
+        nav = nav.push(item(t.label(), !jobs && app.r.tab == t, c(CMsg::More(Some(t)))));
+    }
+    nav = nav.push(container(hairline(tk)).padding([6, 0]));
+    nav = nav.push(item("Inspect prompt", false, Msg::R(crate::data::RMsg::Drawer(Some((slug.to_string(), "experimenter".into()))))));
+    let body: El<'a> = if jobs { crate::ui::ledger_view::jobs_pane(app) } else { crate::ui::records::body(app, slug) };
+    let body = scroll(tk, container(container(body).max_width(theme::space::COLUMN + 160.0)).padding(pad(16.0, theme::space::GUTTER, 48.0, theme::space::GUTTER))).height(Length::Fill).width(Length::Fill);
+    row![container(nav).width(190).padding(pad(16.0, 0.0, 0.0, 12.0)), vline(tk), body].height(Length::Fill).into()
+}
+
+/// Live: the run's transcript, its stage card and activity, the gate box and the composer;
+/// the "Recent results" rail on the right when it is on.
+fn live<'a>(app: &'a App, slug: &'a str, cp: &'a hk_proto::CompSummary) -> El<'a> {
+    let tk = &app.tk;
+    let top = column![header(app, cp)].spacing(6);
     let head = container(in_column(app, top)).padding(pad(10.0, 0.0, 6.0, 0.0)).width(Length::Fill);
     let has_t = app.tslug.as_deref() == Some(slug) && !app.transcript.is_empty();
     let body: El<'_> = if has_t {
@@ -368,7 +494,7 @@ pub fn view<'a>(app: &'a App, slug: &'a str) -> El<'a> {
             stack![tv, container(jump).align_bottom(Length::Fill).center_x(Length::Fill).padding(pad(0.0, 0.0, 12.0, 0.0))].into()
         }
     } else if app.vm.conn == crate::model::Conn::Connected {
-        empty_state(tk, Icon::Message, "The live transcript appears here once a worker runs.", Some(("Open the ledger", Msg::TogglePane(Pane::Ledger))))
+        empty_state(tk, Icon::Message, "The live transcript appears here once a worker runs.", Some(("Open Progress", Msg::Tab(CompTab::Progress))))
     } else {
         crate::ui::screens::service_empty(app)
     };
@@ -394,11 +520,36 @@ pub fn view<'a>(app: &'a App, slug: &'a str) -> El<'a> {
     }
     col = col.push(composer(app, slug));
     let main: El<'_> = col.into();
-    let main: El<'_> = if app.sx.comp.view_menu { stack![main, view_menu(app, slug)].into() } else { main };
-    match &app.sx.ask {
-        Some(a) if a.slug == slug => stack![main, ask_dialog(app, a)].into(),
-        _ => main,
+    let main: El<'_> = if app.sx.comp.rail { row![container(main).width(Length::Fill), vline(tk), rail(app, slug)].into() } else { main };
+    if app.sx.comp.view_menu {
+        stack![main, view_menu(app, slug)].into()
+    } else {
+        main
     }
+}
+
+/// Live's "Recent results" rail: the last experiments with score and status; a click opens
+/// the detail.
+fn rail<'a>(app: &'a App, slug: &'a str) -> El<'a> {
+    let tk = &app.tk;
+    let prec = &app.settings.data.score_precision;
+    let rows = cm::recent_results(app.sx.store.log(&DKey::Log(slug.into())), 10);
+    let mut col = column![row![label(tk, "Recent results"), spacer(), icon_btn_sm(tk, Icon::X, "Hide the rail".into(), Some(c(CMsg::Rail)))].align_y(Alignment::Center)].spacing(2);
+    if rows.is_empty() {
+        col = col.push(small(tk, "No results yet."));
+    }
+    for (exp, h, champ, status, ts) in rows {
+        let v = h.map(|h| fmt::score(h, prec)).unwrap_or_else(|| fmt::cap(&status));
+        let mut r = row![num(tk, exp.clone()).size(tk.small)].spacing(6).align_y(Alignment::Center);
+        if champ {
+            r = r.push(icon_c(Icon::Crown, 12.0, tk.warn));
+        }
+        r = r.push(spacer());
+        r = r.push(num(tk, v).size(tk.small).color(if champ { tk.text } else { tk.muted }));
+        let line = column![r, small(tk, format!("{} · {}", fmt::cap(&status), fmt::ago(&ts, app.now))).color(tk.faint)].spacing(0);
+        col = col.push(button(line).width(Length::Fill).padding([5, 8]).style(theme::row_style(tk, false, false)).on_press(c(CMsg::OpenExp(slug.to_string(), exp))));
+    }
+    container(scroll(tk, col.padding(pad(12.0, 8.0, 12.0, 8.0))).height(Length::Fill)).width(240).height(Length::Fill).into()
 }
 
 /// One muted metadata line ("Champion 0.8436 (e0004) · LB 0.8014 · 6 experiments · resumed
@@ -458,6 +609,7 @@ fn header<'a>(app: &'a App, cs: &'a hk_proto::CompSummary) -> El<'a> {
     }
     r = r.push(icon_btn(tk, Icon::ArrowDown, km.tip("Next experiment, gate or error", "transcript.next"), Some(c(CMsg::NextStop)), false));
     r = r.push(icon_btn(tk, Icon::Copy, "Copy the last message · select text and Ctrl+C for more".into(), Some(c(CMsg::CopyLast)), false));
+    r = r.push(icon_btn(tk, Icon::PanelRight, "Recent results rail".into(), Some(c(CMsg::Rail)), app.sx.comp.rail));
     let verbose = app.sx.comp.tools_open;
     r = r.push(tip(tk, button(container(row![text(if verbose { "Verbose" } else { "Normal" }).font(medium(tk.ui)).size(tk.small).color(tk.muted), icon_c(Icon::ChevronDown, 12.0, tk.muted)].spacing(4).align_y(Alignment::Center)).center_y(Length::Fill)).height(28).padding([0, 8]).style(theme::ghost(tk, app.sx.comp.view_menu)).on_press(c(CMsg::ViewMenu(!app.sx.comp.view_menu))), "View: tool detail, what to show, recent results".into(), iced::widget::tooltip::Position::Bottom));
     let mut col = column![r].spacing(2);
@@ -502,12 +654,13 @@ fn view_menu<'a>(app: &'a App, slug: &str) -> El<'a> {
         item(on(hk_ui::Role::Tool as u32), "Tool lines".into(), None, c(CMsg::Hide(hk_ui::Role::Tool as u32))),
         item(on(hk_ui::Role::Card as u32), "Result cards".into(), None, c(CMsg::Hide(hk_ui::Role::Card as u32))),
         item((!app.sx.comp.focus).then_some(Icon::Check), "Task card and activity".into(), None, c(CMsg::Focus)),
+        item(app.sx.comp.rail.then_some(Icon::Check), "Recent results rail".into(), None, c(CMsg::Rail)),
     ]
     .spacing(0);
     // Exact-objective competitions: the objective (goal, bank, dead ends, shared tools).
     if app.vm.comp(slug).is_some_and(|c| c.scorer == "exact_objective") {
         col = col.push(container(hairline(tk)).padding([4, 0]));
-        col = col.push(item(Some(Pane::Objective.icon()), "Objective: goal, bank, dead ends, tools".into(), None, c(CMsg::OpenPane(Pane::Objective))));
+        col = col.push(item(Some(Pane::Objective.icon()), "Objective: goal, bank, dead ends, tools".into(), None, c(CMsg::Progress(ProgressMode::Objective))));
     }
     let rows = cm::recent_results(app.sx.store.log(&DKey::Log(slug.into())), 4);
     if !rows.is_empty() {
@@ -521,7 +674,7 @@ fn view_menu<'a>(app: &'a App, slug: &str) -> El<'a> {
     }
     let panel = container(col).padding(6).width(300).style(theme::floating(tk));
     let close = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(c(CMsg::ViewMenu(false)));
-    let pr = if app.right_pane().is_some() && !app.layout.right_expanded { 8.0 } else { theme::space::GUTTER };
+    let pr = if app.sx.comp.rail { 248.0 } else if app.right_pane().is_some() && !app.layout.right_expanded { 8.0 } else { theme::space::GUTTER };
     stack![close, container(opaque(panel)).align_right(Length::Fill).padding(pad(44.0, pr, 0.0, 0.0))].into()
 }
 

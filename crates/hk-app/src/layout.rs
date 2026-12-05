@@ -26,7 +26,17 @@ impl Default for Window {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompView {
+    /// The side pane of older versions: read (and ignored) so old files load, never written.
+    #[serde(skip_serializing)]
     pub pane: Option<String>,
+    /// The tab last shown (`progress`, `ideas`, `live`, `more`). Plain text on purpose: an
+    /// unknown value falls back to Progress instead of failing the whole file (which would
+    /// lose the drafts with it).
+    pub tab: Option<String>,
+    /// The Progress tab's mode (`ledger`, `tree`, `objective`), leniently like `tab`.
+    pub progress: Option<String>,
+    /// Live's "Recent results" rail is open.
+    pub rail: bool,
     /// (item index, offset in px) when the transcript was not following the tail.
     pub scroll: Option<(usize, f32)>,
     pub ledger: serde_json::Value,
@@ -123,5 +133,24 @@ mod tests {
         assert_eq!(back.recent, l.recent);
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(Layout::load(std::path::Path::new("/nonexistent/x.json")), Layout::default());
+    }
+
+    #[test]
+    fn unknown_tab_values_keep_the_rest_of_the_file() {
+        let d = std::env::temp_dir().join(format!("hk-app-layout-tab-{}", std::process::id()));
+        let f = d.join("layout.json");
+        let text = r#"{"route": "comp:titanic", "right_pane": "ledger", "drafts": {"idea:titanic": "try knn"},
+            "comps": {"titanic": {"pane": "map", "tab": "nonsense", "progress": "sideways", "rail": true}}}"#;
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(&f, text).unwrap();
+        let l = Layout::load(&f);
+        assert_eq!(l.drafts.get("idea:titanic").map(String::as_str), Some("try knn"), "drafts survive");
+        let cv = &l.comps["titanic"];
+        assert_eq!(crate::app::CompTab::parse(cv.tab.as_deref().unwrap()), None, "an unknown tab falls back");
+        assert!(cv.rail);
+        // The old per-competition pane is read but never written back.
+        assert_eq!(cv.pane.as_deref(), Some("map"));
+        assert!(!l.to_json().contains("\"pane\""));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

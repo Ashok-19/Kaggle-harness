@@ -61,9 +61,14 @@ impl Route {
             "settings" => Route::Settings,
             "kickoff" => Route::Kickoff,
             "setup" => Route::Setup,
-            s if s.starts_with("comp:") => Route::Comp(s[5..].to_string()),
+            s if s.starts_with("comp:") => Route::Comp(s[5..].split('/').next().unwrap_or("").to_string()),
             _ => Route::Overview,
         }
+    }
+
+    /// The tab in a route key such as `comp:titanic/live` (--open, the e2e hook).
+    pub fn parse_tab(s: &str) -> Option<CompTab> {
+        s.strip_prefix("comp:").and_then(|r| r.split_once('/')).and_then(|(_, t)| CompTab::parse(t))
     }
 
     pub fn title(&self) -> &'static str {
@@ -131,6 +136,16 @@ impl Pane {
         }
     }
 
+    /// The competition tab that hosts this pane's content now (None: still a side pane).
+    pub fn tab(self) -> Option<CompTab> {
+        match self {
+            Pane::Ledger | Pane::Map | Pane::Objective => Some(CompTab::Progress),
+            Pane::Ideas | Pane::Plan => Some(CompTab::Ideas),
+            Pane::Jobs | Pane::Records => Some(CompTab::More),
+            Pane::Gates | Pane::Compute => None,
+        }
+    }
+
     /// The Lucide icon of the title-bar toggle.
     pub fn icon(self) -> crate::icons::Icon {
         use crate::icons::Icon;
@@ -145,6 +160,67 @@ impl Pane {
             Pane::Objective => Icon::Target,
             Pane::Records => Icon::ScrollText,
         }
+    }
+}
+
+/// A competition's tabs (docs/ui-ia-plan.md §R): results, ideas and plan, the live run, the rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompTab {
+    #[default]
+    Progress,
+    Ideas,
+    Live,
+    More,
+}
+
+impl CompTab {
+    pub const ALL: [CompTab; 4] = [CompTab::Progress, CompTab::Ideas, CompTab::Live, CompTab::More];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            CompTab::Progress => "progress",
+            CompTab::Ideas => "ideas",
+            CompTab::Live => "live",
+            CompTab::More => "more",
+        }
+    }
+
+    /// Lenient: an unknown value is None (a stored layout never fails to load over it).
+    pub fn parse(s: &str) -> Option<CompTab> {
+        CompTab::ALL.into_iter().find(|t| t.key() == s.trim().to_lowercase())
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CompTab::Progress => "Progress",
+            CompTab::Ideas => "Ideas & Plan",
+            CompTab::Live => "Live",
+            CompTab::More => "More",
+        }
+    }
+}
+
+/// What the Progress tab shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProgressMode {
+    #[default]
+    Ledger,
+    Tree,
+    /// Exact-objective competitions only.
+    Objective,
+}
+
+impl ProgressMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            ProgressMode::Ledger => "ledger",
+            ProgressMode::Tree => "tree",
+            ProgressMode::Objective => "objective",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ProgressMode> {
+        [ProgressMode::Ledger, ProgressMode::Tree, ProgressMode::Objective].into_iter().find(|m| m.key() == s)
     }
 }
 
@@ -305,6 +381,8 @@ pub enum Msg {
     Forward,
     Act(String),
     TogglePane(Pane),
+    /// Switch the competition on screen to a tab.
+    Tab(CompTab),
     PaneExpand,
     PaneClose,
     DragStart(Drag),
@@ -466,6 +544,8 @@ pub struct App {
     pub transcript: hk_ui::Transcript,
     tapply: Applier,
     pub tslug: Option<String>,
+    /// The competition whose transcript the backend streams (only while Live is shown).
+    pub watching: Option<String>,
     pub focus_exp: Option<String>,
     pub wizard: Wizard,
     pub sui: SettingsUi,
@@ -550,6 +630,7 @@ impl App {
             transcript,
             tapply: Applier::default(),
             tslug: None,
+            watching: None,
             focus_exp: None,
             wizard: Wizard::default(),
             sui: SettingsUi { page: "General", search: String::new(), highlight: None, edits: BTreeMap::new(), quiet: None },
@@ -576,9 +657,22 @@ impl App {
         for p in app.keymap.problems.clone() {
             app.toast(format!("keymap.toml: {p}"), Tone::Err);
         }
+        // A side pane saved by an older version whose content is a competition tab now opens
+        // as that tab instead (never both: they share the ledger's detail state).
+        if app.right_pane().is_some_and(|p| p.tab().is_some()) {
+            app.layout.right_pane = None;
+            app.layout.right_expanded = false;
+        }
         app.go(route, false);
+        if let Some(t) = args.open.as_deref().and_then(Route::parse_tab) {
+            app.set_tab(t);
+        }
         if let Some(p) = args.pane.as_deref().and_then(Pane::parse) {
-            app.layout.right_pane = Some(p.key().into());
+            if p.tab().is_some() {
+                app.show_in_tab(p);
+            } else {
+                app.layout.right_pane = Some(p.key().into());
+            }
         }
         match args.tab.as_deref() {
             Some("board") => app.sx.ideas.tab = crate::screens::ITab::Board,
@@ -629,7 +723,7 @@ impl App {
     fn next_region(&mut self) -> Task<Msg> {
         use iced::widget::operation;
         let has_pane = self.right_pane().is_some();
-        let has_composer = matches!(self.route, Route::Comp(_));
+        let has_composer = self.live_shown();
         for _ in 0..4 {
             self.region = (self.region + 1) % 4;
             match self.region {
@@ -786,13 +880,8 @@ impl App {
         if r == self.route {
             return;
         }
-        crate::screens::on_leave(self);
-        if let Route::Comp(old) = &self.route {
-            let seq = self.vm.seq;
-            if self.vm.can_write() || self.vm.service.mock {
-                self.call(m::COMP_SEEN, json!({"slug": old, "seq": seq}), "mark seen", OnOk::Silent);
-            }
-        }
+        // "Since you last looked" follows the live run: only leaving Live marks it seen.
+        self.leave_live();
         if record {
             self.back.push(self.route.clone());
             if self.back.len() > 100 {
@@ -808,12 +897,14 @@ impl App {
             if self.tslug.as_deref() != Some(&s) {
                 // A new competition follows its live run.
                 self.sx.comp.pick = Default::default();
-                self.send(Cmd::Watch(Some(s.clone())));
             }
-            if let Some(p) = self.layout.comps.get(&s).and_then(|c| c.pane.clone()).and_then(|p| Pane::parse(&p)) {
-                self.layout.right_pane = Some(p.key().into());
-            }
+            // The first visit lands on Progress; after that, the tab you left it on.
+            let v = self.layout.comps.get(&s).cloned().unwrap_or_default();
+            self.sx.comp.tab = v.tab.as_deref().and_then(CompTab::parse).unwrap_or_default();
+            self.sx.comp.progress = v.progress.as_deref().and_then(ProgressMode::parse).unwrap_or_default();
+            self.sx.comp.rail = v.rail;
         }
+        self.sync_watch();
         self.save_layout();
         self.r_show();
         crate::screens::refresh(self);
@@ -870,6 +961,11 @@ impl App {
 
     pub(crate) fn set_pane(&mut self, p: Option<Pane>) {
         use crate::motion::Key;
+        // Panes whose content is a competition tab open that tab (never a second copy).
+        if let Some(t) = p.filter(|p| p.tab().is_some()) {
+            self.show_in_tab(t);
+            return;
+        }
         let (old, on, now) = (self.right_pane(), self.motion_on(), Instant::now());
         match (old, p) {
             (None, Some(_)) => {
@@ -889,12 +985,118 @@ impl App {
         if p.is_none() {
             self.layout.right_expanded = false;
         }
-        if let Some(s) = self.current_slug() {
-            self.layout.comps.entry(s).or_default().pane = self.layout.right_pane.clone();
-        }
         self.save_layout();
         self.r_show();
         crate::screens::refresh(self);
+    }
+
+    // ---------- competition tabs ----------
+
+    /// The tab on screen: a competition (not in kickoff) is open.
+    pub fn comp_tab(&self) -> Option<CompTab> {
+        let Route::Comp(s) = &self.route else { return None };
+        if crate::screens::kickoff::in_kickoff(self, s) {
+            return None;
+        }
+        Some(self.sx.comp.tab)
+    }
+
+    /// The live transcript is on screen.
+    pub fn live_shown(&self) -> bool {
+        self.comp_tab() == Some(CompTab::Live)
+    }
+
+    /// The panes whose content is on screen: the side pane (Gates, Compute) and the ones the
+    /// current competition tab hosts. Every read and poll keyed on "what is shown" asks this.
+    pub fn shown_panes(&self) -> Vec<Pane> {
+        let mut v: Vec<Pane> = self.right_pane().into_iter().collect();
+        match self.comp_tab() {
+            Some(CompTab::Progress) => v.push(match self.sx.comp.progress {
+                ProgressMode::Ledger => Pane::Ledger,
+                ProgressMode::Tree => Pane::Map,
+                ProgressMode::Objective => Pane::Objective,
+            }),
+            Some(CompTab::Ideas) => v.extend([Pane::Plan, Pane::Ideas]),
+            Some(CompTab::More) => v.push(if self.sx.comp.more_jobs { Pane::Jobs } else { Pane::Records }),
+            _ => {}
+        }
+        v
+    }
+
+    /// Switch the competition on screen to `t` (remembered per competition).
+    pub fn set_tab(&mut self, t: CompTab) {
+        let Some(s) = self.current_slug() else { return };
+        if self.sx.comp.tab != t {
+            if t != CompTab::Live {
+                self.leave_live();
+            }
+            self.sx.comp.tab = t;
+            self.sx.comp.view_menu = false;
+        }
+        self.layout.comps.entry(s).or_default().tab = Some(t.key().to_string());
+        self.sync_watch();
+        self.save_layout();
+        self.r_show();
+        crate::screens::refresh(self);
+    }
+
+    pub fn set_progress(&mut self, m: ProgressMode) {
+        self.sx.comp.progress = m;
+        if let Some(s) = self.current_slug() {
+            self.layout.comps.entry(s).or_default().progress = Some(m.key().to_string());
+        }
+        self.set_tab(CompTab::Progress);
+    }
+
+    /// Open the tab (and mode or section) that hosts `p`'s content, in the competition on
+    /// screen or the last one opened.
+    pub fn show_in_tab(&mut self, p: Pane) {
+        let Some(t) = p.tab() else { return };
+        let slug = self.current_slug().or_else(|| self.tslug.clone()).or_else(|| self.sidebar_slugs().first().cloned());
+        let Some(slug) = slug else {
+            self.toast("Open a competition first", Tone::Info);
+            return;
+        };
+        if self.current_slug().as_deref() != Some(&slug) {
+            self.go(Route::Comp(slug), true);
+        }
+        match p {
+            Pane::Ledger => self.set_progress(ProgressMode::Ledger),
+            Pane::Map => self.set_progress(ProgressMode::Tree),
+            Pane::Objective => self.set_progress(ProgressMode::Objective),
+            Pane::Jobs | Pane::Records => {
+                self.sx.comp.more_jobs = p == Pane::Jobs;
+                self.set_tab(t);
+            }
+            _ => self.set_tab(t),
+        }
+    }
+
+    /// Leaving the live transcript: remember its scroll and mark the competition seen.
+    fn leave_live(&mut self) {
+        if !self.live_shown() {
+            return;
+        }
+        let Some(old) = self.current_slug() else { return };
+        crate::screens::comp::remember(self, &old);
+        let seq = self.vm.seq;
+        if self.vm.can_write() || self.vm.service.mock {
+            self.call(m::COMP_SEEN, json!({"slug": old, "seq": seq}), "mark seen", OnOk::Silent);
+        }
+    }
+
+    /// Stream the transcript only while Live is on screen; Progress, Ideas and More never
+    /// read the log or the runs.
+    pub fn sync_watch(&mut self) {
+        let want = if self.live_shown() || crate::bench::mode() == "tscroll" { self.current_slug() } else { None };
+        if want != self.watching {
+            if want.is_some() {
+                // A fresh watch follows the live run.
+                self.sx.comp.pick = Default::default();
+            }
+            self.watching = want.clone();
+            self.send(Cmd::Watch(want));
+        }
     }
 
     // ---------- palette ----------
@@ -1246,9 +1448,8 @@ impl App {
                         // Retry what failed while away; a new service process re-reads all.
                         self.r_reconnected();
                         crate::screens::reconnected(self);
-                        if let Some(s) = self.current_slug() {
-                            self.send(Cmd::Watch(Some(s)));
-                        }
+                        self.watching = None;
+                        self.sync_watch();
                     }
                     self.r_on_vm();
                     crate::screens::on_vm(self);
@@ -1449,6 +1650,7 @@ impl App {
                 }
             }
             Msg::Act(a) => return self.action(&a),
+            Msg::Tab(t) => self.set_tab(t),
             Msg::TogglePane(p) => {
                 let next = if self.right_pane() == Some(p) { None } else { Some(p) };
                 self.set_pane(next);

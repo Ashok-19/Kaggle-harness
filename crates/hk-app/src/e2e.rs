@@ -376,6 +376,7 @@ pub fn state(app: &App) -> Value {
         "route": app.route.key(),
         "selection": app.current_slug(),
         "pane": app.right_pane().map(|p| p.key()),
+        "comp_tab": app.comp_tab().map(|t| t.key()),
         "tab": app.r.tab.label(),
         "settings_page": app.sui.page,
         "connection": match vm.conn { Conn::Connected => "connected", Conn::Connecting => "connecting", Conn::Down => "down" },
@@ -527,9 +528,12 @@ pub fn messages(app: &App, step: &Step) -> Result<Vec<Msg>, String> {
                     _ => ITab::Tombstones,
                 };
                 vec![s(SMsg::I(IMsg::Tab(it)))]
+            } else if let (Route::Comp(_), Some(ct)) = (&app.route, crate::app::CompTab::parse(&tl)) {
+                vec![Msg::Tab(ct)]
             } else {
+                // A records section: shown in the competition's More tab.
                 let tab = crate::data::Tab::ALL.into_iter().find(|x| x.label().to_lowercase().starts_with(&tl)).ok_or_else(|| format!("no records tab '{t}'"))?;
-                vec![Msg::R(RMsg::Tab(tab))]
+                vec![s(SMsg::C(crate::screens::CMsg::More(Some(tab))))]
             }
         }
         Step::Action(a) => vec![Msg::Act(a.clone())],

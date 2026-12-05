@@ -753,11 +753,7 @@ impl App {
         if self.vm.conn != crate::model::Conn::Connected {
             return;
         }
-        let pane = if matches!(self.route, Route::Comp(_)) || self.right_pane().is_some() {
-            self.right_pane()
-        } else {
-            None
-        };
+        let panes = self.shown_panes();
         let slug = pane_slug(self);
         if self.route == Route::Overview {
             for c in self
@@ -785,7 +781,17 @@ impl App {
             }
         }
         let Some(slug) = slug else { return };
-        match pane {
+        for pane in panes {
+            self.r_show_pane(pane, &slug);
+        }
+        if let Some((s, role)) = self.r.drawer.clone() {
+            self.want_once(Key::Debug(s, role));
+        }
+    }
+
+    fn r_show_pane(&mut self, pane: Pane, slug: &str) {
+        let slug = slug.to_string();
+        match Some(pane) {
             Some(Pane::Map) => self.want_once(Key::Tree(slug.clone())),
             Some(Pane::Ledger) => {
                 self.want_once(Key::Funnel(slug.clone()));
@@ -809,9 +815,6 @@ impl App {
             }
             Some(Pane::Records) => self.r_show_tab(&slug),
             _ => {}
-        }
-        if let Some((s, role)) = self.r.drawer.clone() {
-            self.want_once(Key::Debug(s, role));
         }
     }
 
@@ -906,15 +909,14 @@ impl App {
             }
         }
         if self.vm.conn == crate::model::Conn::Connected {
-            if crate::bench::mode() == "scroll" && self.right_pane() != Some(Pane::Ledger) {
-                self.layout.right_pane = Some(Pane::Ledger.key().into());
-                self.layout.right_expanded = true;
+            if crate::bench::mode() == "scroll" && !self.shown_panes().contains(&Pane::Ledger) {
+                self.show_in_tab(Pane::Ledger);
             }
             self.r_show();
         }
     }
 
-    /// Open an experiment's detail in the ledger pane (palette, links, chart and row clicks).
+    /// Open an experiment's detail on the Progress tab (palette, links, chart and row clicks).
     pub fn open_exp(&mut self, slug: &str, exp: &str) {
         if self.current_slug().as_deref() != Some(slug) {
             self.go(Route::Comp(slug.to_string()), true);
@@ -922,29 +924,12 @@ impl App {
         self.focus_exp = Some(exp.to_string());
         self.r.detail = Some((slug.to_string(), exp.to_string()));
         self.r.selected.insert(slug.to_string(), exp.to_string());
-        self.layout.right_pane = Some(Pane::Ledger.key().into());
-        self.layout.comps.entry(slug.to_string()).or_default().pane =
-            self.layout.right_pane.clone();
-        self.save_layout();
+        self.set_progress(crate::app::ProgressMode::Ledger);
         self.want(Key::Exp(slug.into(), exp.into()));
         self.want(Key::Diff(slug.into(), exp.into()));
         self.want_once(Key::Ledger(slug.into()));
     }
 
-    /// Ensure the right pane is open on `p` (used by keyboard actions).
-    fn ensure_pane(&mut self, p: Pane) {
-        if self.right_pane() != Some(p) {
-            self.update_pane(Some(p));
-        }
-    }
-
-    fn update_pane(&mut self, p: Option<Pane>) {
-        self.layout.right_pane = p.map(|p| p.key().to_string());
-        if let Some(s) = self.current_slug() {
-            self.layout.comps.entry(s).or_default().pane = self.layout.right_pane.clone();
-        }
-        self.save_layout();
-    }
 
     fn write(&mut self, method: &str, params: Value, label: impl Into<String>, then: Option<Key>) {
         let label = label.into();
@@ -1633,9 +1618,7 @@ impl App {
                     self.go(Route::Comp(s.clone()), true);
                 }
                 self.r.tab = Tab::Settings;
-                if self.right_pane() != Some(Pane::Records) {
-                    self.update_pane(Some(Pane::Records));
-                }
+                self.show_in_tab(Pane::Records);
                 self.r_show_tab(&s);
             }
             RMsg::CsEdit(k, v) => {
@@ -1886,10 +1869,13 @@ impl App {
     pub fn r_action(&mut self, a: &str) -> bool {
         match a {
             "ledger.export" => {
-                self.ensure_pane(Pane::Ledger);
+                self.show_in_tab(Pane::Ledger);
                 let _ = self.r_update(RMsg::ExportCsv);
             }
-            "records.open" => self.ensure_pane(Pane::Records),
+            "records.open" => {
+                self.sx.comp.more_jobs = false;
+                self.show_in_tab(Pane::Records);
+            }
             "inspect.prompt" => {
                 if let Some(s) = pane_slug(self) {
                     let _ = self.r_update(RMsg::Drawer(Some((s, "experimenter".into()))));

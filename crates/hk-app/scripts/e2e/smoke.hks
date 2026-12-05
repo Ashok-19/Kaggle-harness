@@ -12,7 +12,7 @@ select titanic
 assert route == comp:titanic
 press settings.open titanic
 wait data.CompSettings:titanic == ready
-assert pane == records
+assert comp_tab == more
 assert tab == Settings
 press toast.close
 sleep 500ms

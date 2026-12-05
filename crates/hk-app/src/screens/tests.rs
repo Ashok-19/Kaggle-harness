@@ -375,6 +375,12 @@ fn reads_follow_topic_stamps() {
     let mut t = T::new();
     t.set_vm(|vm| vm.comps = vec![comp("titanic")]);
     t.app.go(Route::Comp("titanic".into()), true);
+    // A first visit lands on Progress, which never reads the log or the runs.
+    assert_eq!(t.app.comp_tab(), Some(crate::app::CompTab::Progress));
+    let cs = t.calls();
+    assert!(cs.iter().all(|c| c.1 != m::EVENTS_QUERY && c.1 != m::RUNS_LIST), "Progress reads no log");
+    assert!(cs.iter().any(|c| c.1 == m::LEDGER_QUERY), "Progress reads the ledger");
+    t.app.set_tab(crate::app::CompTab::Live);
     let cs = t.calls();
     let log = cs.iter().find(|c| c.1 == m::EVENTS_QUERY).expect("the log is read").clone();
     assert!(cs.iter().any(|c| c.1 == m::RUNS_LIST));
@@ -454,6 +460,7 @@ fn transcript_divider_scroll_and_cards() {
         vm.comps = vec![c];
     });
     t.app.go(Route::Comp("titanic".into()), true);
+    t.app.set_tab(crate::app::CompTab::Live);
     t.calls();
     t.app.layout.comps.entry("titanic".into()).or_default().seen_at = Some("2026-11-28T10:00:00Z".into());
     use crate::tmap::TOp;
@@ -475,10 +482,12 @@ fn transcript_divider_scroll_and_cards() {
     assert_eq!(t.app.transcript.len(), n + 1);
     // F8 goes to the next stop (the card).
     t.s(SMsg::C(CMsg::NextStop));
-    // Leaving remembers when you looked.
+    // Leaving Live remembers when you looked; the competition reopens on Live.
     t.app.go(Route::Overview, true);
     let at = crate::fmt::parse_ts(t.app.layout.comps["titanic"].seen_at.as_deref().unwrap()).unwrap();
     assert!((chrono::Utc::now() - at).num_seconds().abs() < 5);
+    assert!(t.calls().iter().any(|c| c.1 == m::COMP_SEEN), "leaving Live marks it seen");
+    assert_eq!(t.app.layout.comps["titanic"].tab.as_deref(), Some("live"));
     // Find: a whole-transcript count.
     t.app.go(Route::Comp("titanic".into()), true);
     t.key("f", true, false);
@@ -517,6 +526,7 @@ fn worker_stop_research_and_order() {
     let mut t = T::new();
     t.set_vm(|vm| vm.comps = vec![comp("titanic"), comp("s5")]);
     t.app.go(Route::Comp("titanic".into()), true);
+    t.app.set_tab(crate::app::CompTab::Live);
     let cs = t.calls();
     let runs = cs.iter().find(|c| c.1 == m::RUNS_LIST).unwrap().clone();
     t.answer(runs.0, m::RUNS_LIST, Ok(json!({"runs": [{"run": "e0007/r0", "role": "experimenter", "exp": "e0007", "bytes": 10, "modified": "2026-11-29T00:00:00Z", "live": true, "started": "2026-11-28T23:50:00Z"}]})));
@@ -592,12 +602,12 @@ fn frames_subscription_only_while_animating() {
     assert!(!subscribed(&t), "done: the subscription ends");
 
     // The right pane slides in and out the same way; closing keeps it drawn until it is out.
-    let _ = t.app.update(Msg::TogglePane(crate::app::Pane::Ledger));
+    let _ = t.app.update(Msg::TogglePane(crate::app::Pane::Gates));
     assert!(subscribed(&t));
     t.app.motion.frame(std::time::Instant::now() + std::time::Duration::from_millis(200));
     assert!(!subscribed(&t));
     let _ = t.app.update(Msg::PaneClose);
-    assert_eq!(t.app.motion.closing_pane, Some(crate::app::Pane::Ledger));
+    assert_eq!(t.app.motion.closing_pane, Some(crate::app::Pane::Gates));
     assert!(subscribed(&t));
     t.app.motion.frame(std::time::Instant::now() + std::time::Duration::from_millis(200));
     assert!(!subscribed(&t) && t.app.motion.closing_pane.is_none());
@@ -606,7 +616,7 @@ fn frames_subscription_only_while_animating() {
     let _ = t.app.update(Msg::Set("appearance.reduce_motion", "on".into()));
     assert!(!t.app.motion_on());
     let _ = t.app.update(Msg::ToggleGroup("Competitions".into()));
-    let _ = t.app.update(Msg::TogglePane(crate::app::Pane::Ledger));
+    let _ = t.app.update(Msg::TogglePane(crate::app::Pane::Gates));
     let _ = t.app.update(Msg::Act("sidebar.toggle".into()));
     assert!(!t.app.motion.active() && !subscribed(&t));
 
@@ -627,6 +637,7 @@ fn transcript_run_picker() {
     let mut t = T::new();
     t.set_vm(|vm| vm.comps = vec![comp("titanic"), comp("quantum")]);
     t.app.go(Route::Comp("titanic".into()), true);
+    t.app.set_tab(crate::app::CompTab::Live);
     let mut watch_runs = vec![];
     let mut runs_req = None;
     while let Ok(c) = t.rx.try_recv() {
@@ -1002,7 +1013,10 @@ fn objective_view_from_the_view_menu() {
     t.calls();
     t.s(SMsg::C(CMsg::ViewMenu(true)));
     t.s(SMsg::C(CMsg::OpenPane(Pane::Objective)));
-    assert_eq!(t.app.right_pane(), Some(Pane::Objective));
+    // The objective is a Progress mode now, never a second side pane.
+    assert_eq!(t.app.right_pane(), None);
+    assert_eq!(t.app.comp_tab(), Some(crate::app::CompTab::Progress));
+    assert_eq!(t.app.sx.comp.progress, crate::app::ProgressMode::Objective);
     assert!(!t.app.sx.comp.view_menu, "the menu closes");
     let cs = t.calls();
     let sreq = cs.iter().find(|c| c.1 == m::OBJECTIVE_STATUS).expect("the status is read").0;
@@ -1054,4 +1068,38 @@ fn coverage_labels_are_words() {
     assert_eq!(coverage_label("no_gos"), "No-gos");
     assert_eq!(coverage_label("hidden_test"), "Hidden test");
     assert_eq!(coverage_label("public_code"), "Public code");
+}
+
+/// Tabs: the first visit lands on Progress, the tab is remembered, only Live streams the
+/// transcript, and a side pane whose content is a tab opens the tab instead.
+#[test]
+fn competition_tabs_and_the_watch() {
+    use crate::app::{CompTab, Pane};
+    let mut t = T::new();
+    t.set_vm(|vm| vm.comps = vec![comp("titanic"), comp("s5")]);
+    t.app.go(Route::Comp("titanic".into()), true);
+    let watches = |t: &mut T| -> Vec<Option<String>> { std::iter::from_fn(|| t.rx.try_recv().ok()).filter_map(|c| if let Cmd::Watch(w) = c { Some(w) } else { None }).collect() };
+    assert_eq!(t.app.comp_tab(), Some(CompTab::Progress));
+    assert!(watches(&mut t).iter().all(|w| w.is_none()), "Progress does not stream the transcript");
+    t.app.set_tab(CompTab::Live);
+    assert_eq!(watches(&mut t), vec![Some("titanic".to_string())]);
+    t.app.set_tab(CompTab::More);
+    assert_eq!(watches(&mut t), vec![None], "leaving Live stops the stream");
+    t.app.go(Route::Comp("s5".into()), true);
+    assert_eq!(t.app.comp_tab(), Some(CompTab::Progress), "a first visit lands on Progress");
+    t.app.go(Route::Comp("titanic".into()), true);
+    assert_eq!(t.app.comp_tab(), Some(CompTab::More), "reopens on the last tab");
+    // The ledger and the records are tabs: their old pane toggles open the tab.
+    let _ = t.app.update(Msg::TogglePane(Pane::Ledger));
+    assert_eq!((t.app.right_pane(), t.app.comp_tab()), (None, Some(CompTab::Progress)));
+    let _ = t.app.update(Msg::TogglePane(Pane::Plan));
+    assert_eq!(t.app.comp_tab(), Some(CompTab::Ideas));
+    let cs = t.calls();
+    assert!(cs.iter().any(|c| c.1 == m::PLAN_GET) && cs.iter().any(|c| c.1 == m::IDEAS_LIST));
+    let _ = t.app.update(Msg::Act("records.open".into()));
+    assert_eq!(t.app.comp_tab(), Some(CompTab::More));
+    assert!(t.app.shown_panes().contains(&Pane::Records));
+    // Gates stay a side pane until the decision strip replaces them.
+    let _ = t.app.update(Msg::TogglePane(Pane::Gates));
+    assert_eq!(t.app.right_pane(), Some(Pane::Gates));
 }

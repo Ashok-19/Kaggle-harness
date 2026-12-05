@@ -304,7 +304,7 @@ pub fn ledger_pane(app: &App) -> El<'_> {
         }
     }
     let t = app.r.table(&slug);
-    let chart_h = if app.layout.right_expanded {
+    let chart_h = if app.layout.right_expanded || app.comp_tab() == Some(crate::app::CompTab::Progress) {
         300.0
     } else {
         220.0
