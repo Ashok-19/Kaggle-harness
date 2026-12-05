@@ -2931,11 +2931,11 @@ mod tests {
         let s = crate::context::load_state(&ws).unwrap();
         assert_eq!(s.strategist_runs, 1, "plan v1 exists: the first strategist run is skipped");
         assert_eq!(crate::ops::gates(&ws).unwrap()[&gate].status, GateStatus::Approved);
-        // Directions are in the strategist and auditor system prompts, not the experimenter's.
+        // Directions are in every role's system prompt, the experimenter's included (wave 2, T2).
         let sp = crate::context::system_prompt(&ws, &comp, "strategist");
         assert!(sp.contains("USER DIRECTIONS") && sp.contains("\"No neural networks.\""));
         assert!(crate::context::system_prompt(&ws, &comp, "auditor").contains("verdict_submit"));
-        assert!(!crate::context::system_prompt(&ws, &comp, "experimenter").contains("USER DIRECTIONS"));
+        assert!(crate::context::system_prompt(&ws, &comp, "experimenter").contains("USER DIRECTIONS"));
         // directions.* over rpc.
         let v = rpc("directions.add", json!({"slug": slug, "text": "Prefer explainable models", "class": "preference", "source": "cli"})).await.unwrap();
         assert_eq!(v["direction"]["id"], "D4");
