@@ -78,9 +78,7 @@ pub fn build(ws: &Ws, comp: &Comp) -> p::ExpTree {
         .filter(|i| i.status == IdeaStatus::Running)
         .filter_map(|i| {
             let exp = i.exp.clone().filter(|e| !have.contains(e))?;
-            let task = crate::famkey::task_of(&i.draft.text);
-            let label = i.draft.family.clone().unwrap_or_else(|| i.draft.text.split_whitespace().take(2).collect::<Vec<_>>().join(" "));
-            let family = if crate::polish::is_polish(&i.draft.text) { POLISH.into() } else { crate::famkey::key_for(&seen, &task, &label) };
+            let family = if crate::polish::is_polish(&i.draft.text) { POLISH.into() } else { crate::famkey::idea_key(&seen, &i.draft.text, i.draft.family.as_deref()) };
             Some(p::TreeNode { exp, ts: ts_s(&i.ts), family, parent: i.draft.parent.clone(), idea: clip(&i.draft.text, 160), outcome: "running".into(), ..Default::default() })
         })
         .collect();
