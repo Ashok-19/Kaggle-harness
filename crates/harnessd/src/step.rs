@@ -128,8 +128,9 @@ pub async fn split(ws: &Ws) -> Result<()> {
     }
     install_sample(ws, &comp, &split, &out)?;
     let sha = store::sha256_hex(&split_bytes);
-    // The sealed vault (vault.rs): a fifth of the holdout that only final picks are scored on.
-    match crate::vault::carve(ws, &sha, &out.join("hk_holdout_labels.csv"), &comp.id_col, holdout_blocks(ws).as_ref()) {
+    // The sealed vault (vault.rs): a fifth of the holdout that only final picks are scored on,
+    // and (V3) a tenth more as the canary, read once at exploit entry.
+    match crate::vault::carve_with(ws, &sha, &out.join("hk_holdout_labels.csv"), &comp.id_col, holdout_blocks(ws).as_ref(), true) {
         Ok(v) => println!("vault: {v}"),
         Err(e) => println!("vault not carved: {e:#}"),
     }
@@ -480,7 +481,7 @@ pub(crate) async fn push_exp_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &S
     let opts = &opts;
     let code = if comp.scorer == crate::model::ScorerType::Adapter {
         let src = crate::adapter::pinned(ws, comp)?;
-        crate::adapter::assemble_job(comp, &src, "experiment", json!({"exp": exp, "mode": mode.as_str(), "kit_sha": kernel::kit_sha(), "time_budget_s": opts.budget_s}), Some(solution))?
+        crate::adapter::assemble_job(comp, &src, "experiment", json!({"exp": exp, "mode": mode.as_str(), "kit_sha": kernel::kit_sha(), "time_budget_s": opts.budget_s, "seed": opts.seed(comp)}), Some(solution))?
     } else {
         kernel::assemble_experiment_with(comp, split, exp, mode, solution, opts)?
     };
@@ -649,10 +650,16 @@ pub(crate) fn score_locally(ws: &Ws, mode: Mode, out: &Path, result: Option<&mut
 }
 
 /// Scored runs compared against a champion in the current split epoch (holdout reuse).
+/// Reseeds (reseed.rs) are no comparison: they are never candidates.
 fn epoch_comparisons(ws: &Ws) -> usize {
     let since = crate::cv::load_epoch(ws).ok().and_then(|e| e.started);
     let rows: Vec<crate::model::LedgerRow> = store::read_jsonl(&ws.ledger()).unwrap_or_default();
-    rows.iter().filter(|r| r.status == ExpStatus::Scored && since.map(|t| r.ts >= t).unwrap_or(true)).count()
+    comparisons_in(&rows, since, &crate::reseed::exps(ws))
+}
+
+/// Pure part of `epoch_comparisons`.
+pub(crate) fn comparisons_in(rows: &[LedgerRow], since: Option<chrono::DateTime<chrono::Utc>>, reseeds: &std::collections::HashSet<String>) -> usize {
+    rows.iter().filter(|r| r.status == ExpStatus::Scored && since.map(|t| r.ts >= t).unwrap_or(true) && !reseeds.contains(&r.exp)).count()
 }
 
 /// What a kernel poll found.
@@ -1309,6 +1316,12 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
     let status = if spot_ok == Some(false) { ExpStatus::ScoreMismatch } else { ExpStatus::Scored };
     let audit_failed = ac.audit_ok == Some(false);
     let mut banked = status == ExpStatus::Scored && !audit_failed && gain.map(|g| g >= 0.0).unwrap_or(true);
+    // V1: a reseed of the champion (reseed.rs) is banked (seed averaging for blends) but is no
+    // candidate: never promoted, and no comparison, stall step or family attempt.
+    let reseed = crate::reseed::all(ws).into_iter().find(|r| r.exp == exp);
+    if reseed.is_some() {
+        banked = status == ExpStatus::Scored && !audit_failed;
+    }
 
     // Public work and local optima (docs/m1-s3.md): family, twins, mislabels, blend value.
     let pa = public_analysis(ws, comp, meta, &st, &kr.out_dir, status)?;
@@ -1324,18 +1337,29 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
     // Holdout reuse: the bar rises with the comparisons this split epoch has already made.
     let comparisons = epoch_comparisons(ws);
     let min_p = accept::reuse_adjusted(min_p, comparisons + 1);
+    // V3: the canary found the open holdout optimistic in this split: the bar is floored.
+    let suspect = crate::vault::floored(0.0, &st) > 0.0;
+    let min_p = crate::vault::floored(min_p, &st);
+    // V1: the seed variance of the gain (reseed pairs of this split), added to the bootstrap's.
+    let (seed_var, seed_note) = if comp.scorer == ScorerType::Holdout || comp.scorer == ScorerType::Adapter {
+        crate::reseed::gain_var_ws(ws, st.split_sha.as_deref(), pa.analysis.family.as_deref(), pa.analysis.champ_family.as_deref())
+    } else {
+        (0.0, String::new())
+    };
     // Rows aren't independent under a time or group scheme: bootstrap by block.
     let blocks = if crate::cv::spec_of(comp).scheme.structured() { holdout_blocks(ws) } else { None };
 
     // Acceptance rule (§8.3): paired bootstrap on holdout rows, or relative gain for
-    // deterministic scorers. The first scored run becomes champion.
+    // deterministic scorers. The first scored run becomes champion. A reseed is compared with
+    // nothing.
     let acceptance = match (&champ, status) {
+        _ if reseed.is_some() => None,
         (_, s) if s != ExpStatus::Scored => None,
         (None, _) => None,
         (Some(c), _) => Some(match comp.scorer {
             ScorerType::Holdout => {
                 let champ_preds = ws.jobs_dir().join(&c.exp).join("full").join("out").join("hk_holdout_preds.csv");
-                match accept::paired_bootstrap_blocks(
+                match accept::paired_bootstrap_blocks_sv(
                     &comp.metric,
                     &comp.id_col,
                     &comp.target_cols,
@@ -1348,6 +1372,7 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
                     accept::BOOTSTRAP_B,
                     comp.seed,
                     blocks.as_ref(),
+                    seed_var,
                 ) {
                     Ok(a) => a,
                     Err(e) => {
@@ -1367,7 +1392,7 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
                 let load = |e: &str| store::load_json::<std::collections::BTreeMap<String, f64>>(&ws.jobs_dir().join(e).join("full").join("out").join("hk_unit_scores.json")).ok();
                 let groups: Option<std::collections::HashMap<String, String>> = load_split(ws).ok().and_then(|s| s.extra.get("holdout_groups").and_then(|g| serde_json::from_value(g.clone()).ok()));
                 match (load(&meta.exp), load(&c.exp)) {
-                    (Some(cu), Some(hu)) => accept::paired_bootstrap_units(&cu, &hu, groups.as_ref(), comp.direction, context::MIN_EFFECT, min_p, accept::BOOTSTRAP_B, comp.seed).unwrap_or_else(|e| accept::Acceptance { accept: false, gain: comp.direction.gain(holdout, c.holdout), p_better: f64::NAN, ci_low: f64::NAN, ci_high: f64::NAN, detail: format!("unit bootstrap unavailable ({e}); not promoted") }),
+                    (Some(cu), Some(hu)) => accept::paired_bootstrap_units_sv(&cu, &hu, groups.as_ref(), comp.direction, context::MIN_EFFECT, min_p, accept::BOOTSTRAP_B, comp.seed, seed_var).unwrap_or_else(|e| accept::Acceptance { accept: false, gain: comp.direction.gain(holdout, c.holdout), p_better: f64::NAN, ci_low: f64::NAN, ci_high: f64::NAN, detail: format!("unit bootstrap unavailable ({e}); not promoted") }),
                     // A non-decomposable adapter metric (docs/adaptive-validation.md): both runs
                     // scored on the same B fixed half-samples of the holdout groups, seeded per
                     // epoch; P(better) over the paired resamples against the same reuse-adjusted
@@ -1377,7 +1402,7 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
                         let champ_preds = ws.jobs_dir().join(&c.exp).join("full").join("out").join("hk_holdout_preds.csv");
                         let r = crate::vault::adapter_metric(ws, comp, &preds, &opts)
                             .and_then(|cv| Ok((cv, crate::vault::adapter_metric(ws, comp, &champ_preds, &opts)?)))
-                            .and_then(|(cv, hv)| crate::vault::paired_from_resamples(&cv, &hv, comp.direction, context::MIN_EFFECT, min_p));
+                            .and_then(|(cv, hv)| crate::vault::paired_from_resamples_sv(&cv, &hv, comp.direction, context::MIN_EFFECT, min_p, seed_var));
                         r.unwrap_or_else(|e| accept::Acceptance { accept: false, gain: comp.direction.gain(holdout, c.holdout), p_better: f64::NAN, ci_low: f64::NAN, ci_high: f64::NAN, detail: format!("fixed-resample comparison unavailable ({e:#}); not promoted") })
                     }
                 }
@@ -1389,11 +1414,16 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
         && spot_ok != Some(false)
         && !audit_failed
         && pa.twin_class() != Some("twin")
+        && reseed.is_none()
         && match &acceptance {
             None => champ.is_none(),
             Some(a) => a.accept,
         };
-    crate::family::record(ws, &pa.analysis)?;
+    // A reseed's analysis is not recorded: family attempts and the diversity quota count
+    // candidates only.
+    if reseed.is_none() {
+        crate::family::record(ws, &pa.analysis)?;
+    }
     // Promotion is decided against the champion it was compared with: if another writer moved
     // the champion meanwhile, this acceptance is stale and the run is not promoted.
     let (is_champion, labels_ignored) = context::update_state(ws, |s| {
@@ -1411,7 +1441,7 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
             s.champion = Some(Champion { exp: exp.into(), holdout, lb: None });
             s.champion_changed = true;
             s.stall = 0;
-        } else if status == ExpStatus::Scored {
+        } else if status == ExpStatus::Scored && reseed.is_none() {
             s.stall += 1;
         }
         (promote, labels_ignored)
@@ -1452,6 +1482,9 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
         "blend_value": pa.analysis.blend_p.map(|p| json!({"p_better": p, "has_blend_value": pa.analysis.blend_ok, "rule": "fixed 50/50 average with the champion, paired bootstrap vs the champion"})),
         "required_p_better": min_p,
         "bootstrap": if blocks.is_some() { "block (by group or time unit)" } else { "rows" },
+        "seed_noise": if acceptance.is_some() && !seed_note.is_empty() { json!({"variance": seed_var, "note": seed_note}) } else { json!(null) },
+        "holdout_suspect": suspect.then_some("the canary found this split's open holdout optimistic: the bar is floored at 0.95"),
+        "reseed": reseed.as_ref().map(|r| json!({"of": r.src, "seed_offset": r.k, "rule": "a reseed of the champion: banked, never promoted, counted in no comparison, stall or family attempt"})),
         "champion_at_dispatch": ac.champion_at_dispatch,
         "champion_at_apply": champ.as_ref().map(|c| &c.exp),
         "audit": match ac.audit_ok { Some(true) => json!("passed before acceptance"), Some(false) => json!(format!("FAILED: {}", ac.audit_note.clone().unwrap_or_default())), None => json!(null) },

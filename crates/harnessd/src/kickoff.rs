@@ -966,6 +966,8 @@ pub fn build_contract(facts: &Facts, st: &KState) -> BTreeMap<String, Field> {
         "metric", "direction", "task", "scorer", "id_col", "target_cols", "train_file", "test_file", "sample_submission", "daily_submission_cap", "entry_deadline", "merger_deadline", "public_code", "cv", "code_competition", "internet",
         // docs/mechanics.md: the CV scheme's columns and mimic score, the Code Requirements contract.
         "cv_time_col", "cv_group_col", "cv_mimic", "cv_offered", "adversarial_auc", "code_cpu_limit_h", "code_gpu_limit_h", "code_internet", "code_output_file", "code_gateway", "hidden_rows",
+        // V2 (lbtrust.rs): the public LB's share of the test data, only when a page quotes it.
+        "public_share",
     ] {
         if let Some(f) = fact(k) {
             c.insert(k.into(), f);
@@ -1119,6 +1121,7 @@ pub fn comp_from_draft(d: &Draft) -> Result<Comp> {
         cv: cv_from_contract(c),
         code: code_from_contract(c),
         exclude_features: c.get("exclude_features").and_then(|f| serde_json::from_value(f.value.clone()).ok()).unwrap_or_default(),
+        public_share: c.get("public_share").and_then(|f| f.value.as_f64()).filter(|s| *s > 0.0 && *s <= 1.0),
         ..Default::default()
     };
     if comp.metric.is_empty() {

@@ -64,11 +64,21 @@ struct Decision {
 }
 
 /// `gains`: per-resample gains, positive = candidate better; non-finite ones (degenerate
-/// resamples) are dropped. Pure.
-fn decide(gain: f64, mut gains: Vec<f64>, units: usize, min_effect: f64, min_p: f64) -> Result<Decision> {
+/// resamples) are dropped. `seed_var` (V1): the training-seed variance of the gain, which a
+/// bootstrap over holdout rows can't see (both prediction files are fixed). Each resampled gain
+/// gets an independent N(0, seed_var) draw, so P(better) and the CI carry both sources. 0 = none
+/// (every caller before the first reseed pair lands). Pure: the draws are seeded.
+fn decide(gain: f64, mut gains: Vec<f64>, units: usize, min_effect: f64, min_p: f64, seed_var: f64) -> Result<Decision> {
     gains.retain(|g| g.is_finite());
     if gains.is_empty() {
         bail!("all bootstrap resamples were degenerate");
+    }
+    if seed_var > 0.0 && seed_var.is_finite() {
+        let sd = seed_var.sqrt();
+        let mut rng = Rng(0x5EED_5EED ^ gains.len() as u64 ^ gain.to_bits());
+        for g in gains.iter_mut() {
+            *g += sd * rng.gauss();
+        }
     }
     let m = gains.len();
     let wins: f64 = gains.iter().map(|&g| if g > 0.0 { 1.0 } else if g == 0.0 { 0.5 } else { 0.0 }).sum();
@@ -100,6 +110,24 @@ impl Rng {
     }
     fn below(&mut self, n: usize) -> usize {
         (((self.next() >> 11) as u128 * n as u128) >> 53) as usize
+    }
+    /// Uniform in (0, 1).
+    fn unit(&mut self) -> f64 {
+        ((self.next() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    }
+    /// Standard normal (Box-Muller).
+    fn gauss(&mut self) -> f64 {
+        let (u, v) = (self.unit(), self.unit());
+        (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+    }
+}
+
+/// The card's note on the seed variance of a decision.
+fn seed_note(seed_var: f64) -> String {
+    if seed_var > 0.0 {
+        format!(" plus seed sd {:.6}", seed_var.sqrt())
+    } else {
+        String::new()
     }
 }
 
@@ -279,6 +307,22 @@ pub fn paired_bootstrap_units(
     b: usize,
     seed: u64,
 ) -> Result<Acceptance> {
+    paired_bootstrap_units_sv(cand, champ, groups, direction, min_effect, min_p, b, seed, 0.0)
+}
+
+/// `paired_bootstrap_units` with the seed variance of the gain added (V1, `decide`).
+#[allow(clippy::too_many_arguments)]
+pub fn paired_bootstrap_units_sv(
+    cand: &std::collections::BTreeMap<String, f64>,
+    champ: &std::collections::BTreeMap<String, f64>,
+    groups: Option<&HashMap<String, String>>,
+    direction: Direction,
+    min_effect: f64,
+    min_p: f64,
+    b: usize,
+    seed: u64,
+    seed_var: f64,
+) -> Result<Acceptance> {
     let ids: Vec<String> = cand.keys().filter(|k| champ.contains_key(*k)).cloned().collect();
     if ids.len() < 2 {
         bail!("only {} unit(s) scored by both runs", ids.len());
@@ -301,7 +345,7 @@ pub fn paired_bootstrap_units(
         }
         draws.push(if n > 0.0 { s / n } else { 0.0 });
     }
-    let dc = decide(gain, draws, blocks.len(), min_effect, min_p)?;
+    let dc = decide(gain, draws, blocks.len(), min_effect, min_p, seed_var)?;
     Ok(Acceptance {
         accept: dc.accept,
         gain,
@@ -309,11 +353,12 @@ pub fn paired_bootstrap_units(
         ci_low: dc.ci_low,
         ci_high: dc.ci_high,
         detail: format!(
-            "unit scores: gain {gain:+.6} (90% CI {:+.6}..{:+.6}) over {} units in {} groups, P(better) {:.3} (need >= {:.2}{}){}",
+            "unit scores: gain {gain:+.6} (90% CI {:+.6}..{:+.6}) over {} units in {} groups{}, P(better) {:.3} (need >= {:.2}{}){}",
             dc.ci_low,
             dc.ci_high,
             ids.len(),
             blocks.len(),
+            seed_note(seed_var),
             dc.p_better,
             dc.need,
             raised(&dc, "groups"),
@@ -328,12 +373,18 @@ pub fn paired_bootstrap_units(
 /// paired difference. `units`: the independent units resampled (groups, else units). Pure.
 #[allow(clippy::too_many_arguments)]
 pub fn paired_resamples(cand_full: f64, champ_full: f64, cand: &[f64], champ: &[f64], units: usize, direction: Direction, min_effect: f64, min_p: f64) -> Result<Acceptance> {
+    paired_resamples_sv(cand_full, champ_full, cand, champ, units, direction, min_effect, min_p, 0.0)
+}
+
+/// `paired_resamples` with the seed variance of the gain added (V1, `decide`).
+#[allow(clippy::too_many_arguments)]
+pub fn paired_resamples_sv(cand_full: f64, champ_full: f64, cand: &[f64], champ: &[f64], units: usize, direction: Direction, min_effect: f64, min_p: f64, seed_var: f64) -> Result<Acceptance> {
     if cand.len() != champ.len() || cand.is_empty() {
         bail!("resample scores differ in count ({} vs {})", cand.len(), champ.len());
     }
     let gain = direction.gain(cand_full, champ_full);
     let gains: Vec<f64> = cand.iter().zip(champ).map(|(c, h)| direction.gain(*c, *h)).collect();
-    let dc = decide(gain, gains, units, min_effect, min_p)?;
+    let dc = decide(gain, gains, units, min_effect, min_p, seed_var)?;
     Ok(Acceptance {
         accept: dc.accept,
         gain,
@@ -347,7 +398,7 @@ pub fn paired_resamples(cand_full: f64, champ_full: f64, cand: &[f64], champ: &[
             dc.p_better,
             dc.m,
             dc.need,
-            raised(&dc, "units"),
+            format!("{}{}", raised(&dc, "units"), seed_note(seed_var)),
             if dc.accept { ": accept" } else { ": reject" }
         ),
     })
@@ -382,6 +433,35 @@ pub fn paired_bootstrap_blocks(
     seed: u64,
     blocks: Option<&HashMap<String, String>>,
 ) -> Result<Acceptance> {
+    paired_bootstrap_blocks_sv(metric, id_col, targets, cand_preds, champ_preds, labels, direction, min_effect, min_p, b, seed, blocks, 0.0)
+}
+
+/// `paired_bootstrap_blocks` with the seed variance of the gain added (V1, `decide`).
+#[allow(clippy::too_many_arguments)]
+pub fn paired_bootstrap_blocks_sv(
+    metric: &str,
+    id_col: &str,
+    targets: &[String],
+    cand_preds: &Path,
+    champ_preds: &Path,
+    labels: &Path,
+    direction: Direction,
+    min_effect: f64,
+    min_p: f64,
+    b: usize,
+    seed: u64,
+    blocks: Option<&HashMap<String, String>>,
+    seed_var: f64,
+) -> Result<Acceptance> {
+    let (ids, mut runs) = load_runs(metric, id_col, targets, labels, &[(cand_preds, "candidate"), (champ_preds, "champion")])?;
+    let hcols = runs.pop().expect("two runs");
+    let ccols = runs.pop().expect("two runs");
+    let bl = blocks.map(|m| block_index(&ids, m)).filter(|b| b.len() >= 2);
+    bootstrap_cols(metric, direction, &ccols, &hcols, ids.len(), bl, min_effect, min_p, b, seed, seed_var)
+}
+
+/// The open holdout labels and each run's predictions aligned to them, parsed per target.
+fn load_runs(metric: &str, id_col: &str, targets: &[String], labels: &Path, runs: &[(&Path, &str)]) -> Result<(Vec<String>, Vec<Vec<Col>>)> {
     if targets.is_empty() {
         bail!("no target columns");
     }
@@ -401,16 +481,99 @@ pub fn paired_bootstrap_blocks(
         bail!("no holdout rows");
     }
     let ylab: Vec<Vec<String>> = ltc.iter().map(|&c| lrows.iter().map(|r| r.get(c).cloned().unwrap_or_default()).collect()).collect();
-    let cand = aligned(cand_preds, id_col, targets, &ids, "candidate")?;
-    let champ = aligned(champ_preds, id_col, targets, &ids, "champion")?;
-    let mut ccols = vec![];
-    let mut hcols = vec![];
-    for k in 0..targets.len() {
-        ccols.push(build_col(metric, &ylab[k], &cand[k])?);
-        hcols.push(build_col(metric, &ylab[k], &champ[k])?);
+    let mut out = vec![];
+    for (path, what) in runs {
+        let p = aligned(path, id_col, targets, &ids, what)?;
+        out.push((0..targets.len()).map(|k| build_col(metric, &ylab[k], &p[k])).collect::<Result<Vec<Col>>>()?);
     }
-    let bl = blocks.map(|m| block_index(&ids, m)).filter(|b| b.len() >= 2);
-    bootstrap_cols(metric, direction, &ccols, &hcols, ids.len(), bl, min_effect, min_p, b, seed)
+    Ok((ids, out))
+}
+
+/// V2 (lbtrust.rs): the sampling spread of paired score differences between consecutive LB
+/// probes, as the public LB would see it. `runs` = [j, k] or [j, k, l] (holdout predictions of
+/// the probed champions, in probe order); every bootstrap draws `n` rows with replacement from
+/// the open holdout and scores all runs on the same rows. Returns, per size in `sizes`, the sd
+/// of D1 = gain(k over j) and (with three runs) of D2 = gain(l over k), and their correlation
+/// (consecutive deltas share run k, so they are not independent). Pure apart from reading files.
+#[allow(clippy::too_many_arguments)]
+pub fn delta_spread(metric: &str, id_col: &str, targets: &[String], labels: &Path, runs: &[&Path], direction: Direction, n: usize, b: usize, seed: u64) -> Result<DeltaSpread> {
+    if !(2..=3).contains(&runs.len()) || n < 2 {
+        bail!("delta_spread takes 2 or 3 runs and n >= 2");
+    }
+    let named: Vec<(&Path, &str)> = runs.iter().map(|p| (*p, "probe")).collect();
+    let (ids, cols) = load_runs(metric, id_col, targets, labels, &named)?;
+    let m = ids.len();
+    let mut rng = Rng(seed ^ 0xD1FF);
+    let mut idx = Vec::with_capacity(n);
+    let (mut d1, mut d2) = (vec![], vec![]);
+    for _ in 0..b {
+        idx.clear();
+        for _ in 0..n {
+            idx.push(rng.below(m));
+        }
+        let s: Vec<Result<f64>> = cols.iter().map(|c| mean_score(metric, c, &idx)).collect();
+        let (Ok(a), Ok(bb)) = (&s[0], &s[1]) else { continue };
+        if cols.len() == 3 {
+            let Ok(c) = &s[2] else { continue };
+            d2.push(direction.gain(*c, *bb));
+        }
+        d1.push(direction.gain(*bb, *a));
+    }
+    Ok(DeltaSpread::from_draws(&d1, &d2))
+}
+
+/// What `delta_spread` measured.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeltaSpread {
+    pub sd1: f64,
+    pub sd2: Option<f64>,
+    pub rho: Option<f64>,
+}
+
+impl DeltaSpread {
+    /// sd of each draw list and their correlation (when both exist). Pure.
+    pub fn from_draws(d1: &[f64], d2: &[f64]) -> DeltaSpread {
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        let sd = |v: &[f64]| {
+            let m = mean(v);
+            (v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (v.len().max(2) - 1) as f64).sqrt()
+        };
+        let sd1 = sd(d1);
+        if d2.len() != d1.len() || d2.is_empty() {
+            return DeltaSpread { sd1, sd2: None, rho: None };
+        }
+        let sd2 = sd(d2);
+        let (m1, m2) = (mean(d1), mean(d2));
+        let cov = d1.iter().zip(d2).map(|(a, b)| (a - m1) * (b - m2)).sum::<f64>() / (d1.len().max(2) - 1) as f64;
+        let rho = if sd1 > 0.0 && sd2 > 0.0 { (cov / (sd1 * sd2)).clamp(-1.0, 1.0) } else { 0.0 };
+        DeltaSpread { sd1, sd2: Some(sd2), rho: Some(rho) }
+    }
+}
+
+// ---------- V1: seed variance from reseeds ----------
+
+/// Pooled seed variance of a holdout score from reseed groups (V1, docs/adaptive-validation.md
+/// "Seed noise"). Each group holds the holdout scores of the reseeds of one champion; the
+/// champion's own score is never in a group, because it was selected for being high (pairing
+/// it with a reseed overstates the variance: the winner's curse). Scores are centred within
+/// their group, so champions of different quality pool cleanly:
+///
+///   σ² = Σ_groups Σ_i (s_i − mean_group)² / Σ_groups (n_group − 1)
+///
+/// Groups with fewer than 2 scores add nothing. Returns (σ², degrees of freedom), or None
+/// without any degree of freedom. Pure.
+pub fn seed_var_pooled(groups: &[Vec<f64>]) -> Option<(f64, usize)> {
+    let (mut ss, mut df) = (0.0, 0usize);
+    for g in groups {
+        let v: Vec<f64> = g.iter().copied().filter(|x| x.is_finite()).collect();
+        if v.len() < 2 {
+            continue;
+        }
+        let m = v.iter().sum::<f64>() / v.len() as f64;
+        ss += v.iter().map(|x| (x - m).powi(2)).sum::<f64>();
+        df += v.len() - 1;
+    }
+    (df > 0).then(|| (ss / df as f64, df))
 }
 
 /// The same paired bootstrap on in-memory numeric predictions (one target): `y` labels, `cand`
@@ -429,6 +592,24 @@ pub fn paired_bootstrap_vecs(
     b: usize,
     seed: u64,
 ) -> Result<Acceptance> {
+    paired_bootstrap_vecs_sv(metric, direction, y, cand, champ, blocks, min_effect, min_p, b, seed, 0.0)
+}
+
+/// `paired_bootstrap_vecs` with the seed variance of the gain added (V1, `decide`).
+#[allow(clippy::too_many_arguments)]
+pub fn paired_bootstrap_vecs_sv(
+    metric: &str,
+    direction: Direction,
+    y: &[f64],
+    cand: &[f64],
+    champ: &[f64],
+    blocks: Option<&[Vec<usize>]>,
+    min_effect: f64,
+    min_p: f64,
+    b: usize,
+    seed: u64,
+    seed_var: f64,
+) -> Result<Acceptance> {
     if y.is_empty() || cand.len() != y.len() || champ.len() != y.len() {
         bail!("bad lengths: {} labels, {} vs {} predictions", y.len(), cand.len(), champ.len());
     }
@@ -438,7 +619,7 @@ pub fn paired_bootstrap_vecs(
     let c = [Col { y: y.to_vec(), p: cand.to_vec() }];
     let h = [Col { y: y.to_vec(), p: champ.to_vec() }];
     let bl = blocks.map(|b| b.to_vec()).filter(|b| b.len() >= 2);
-    bootstrap_cols(metric, direction, &c, &h, y.len(), bl, min_effect, min_p, b, seed)
+    bootstrap_cols(metric, direction, &c, &h, y.len(), bl, min_effect, min_p, b, seed, seed_var)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -453,6 +634,7 @@ fn bootstrap_cols(
     min_p: f64,
     b: usize,
     seed: u64,
+    seed_var: f64,
 ) -> Result<Acceptance> {
     let full: Vec<usize> = (0..n).collect();
     let gain = direction.gain(mean_score(metric, ccols, &full)?, mean_score(metric, hcols, &full)?);
@@ -466,17 +648,18 @@ fn bootstrap_cols(
         gains.push(direction.gain(sc, sh));
     }
     let units = bl.as_ref().map(|b| b.len()).unwrap_or(n);
-    let dc = decide(gain, gains, units, min_effect, min_p)?;
+    let dc = decide(gain, gains, units, min_effect, min_p, seed_var)?;
     let unit = match &bl {
         Some(b) => format!("{} blocks ({n} rows)", b.len()),
         None => format!("{n} rows"),
     };
     let detail = format!(
-        "{metric}: gain {gain:+.6} (90% CI {:+.6}..{:+.6}), P(better) {:.3} over {} resamples of {unit}; need P>={:.2}{} and gain>{min_effect}: {}",
+        "{metric}: gain {gain:+.6} (90% CI {:+.6}..{:+.6}), P(better) {:.3} over {} resamples of {unit}{}; need P>={:.2}{} and gain>{min_effect}: {}",
         dc.ci_low,
         dc.ci_high,
         dc.p_better,
         dc.m,
+        seed_note(seed_var),
         dc.need,
         raised(&dc, if bl.is_some() { "blocks" } else { "rows" }),
         if dc.accept { "accept" } else { "reject" }
@@ -800,5 +983,85 @@ mod tests {
         assert!(!r.accept && r.gain > 0.0 && r.p_better == 1.0);
         let r = deterministic(0.1, 0.0, Direction::Max, 0.01);
         assert!(r.accept);
+    }
+
+    /// V1: the pooled, centred estimator over reseed groups.
+    #[test]
+    fn seed_sigma_from_pairs() {
+        let (v, df) = seed_var_pooled(&[vec![1.0, 3.0], vec![10.0, 12.0, 14.0], vec![5.0]]).unwrap();
+        assert_eq!(df, 3);
+        assert!((v - 10.0 / 3.0).abs() < 1e-12, "{v}");
+        // A group's level doesn't matter, only its spread.
+        let (a, _) = seed_var_pooled(&[vec![0.80, 0.81]]).unwrap();
+        let (b, _) = seed_var_pooled(&[vec![0.90, 0.91]]).unwrap();
+        assert!((a - b).abs() < 1e-12);
+        assert!(seed_var_pooled(&[vec![1.0], vec![], vec![f64::NAN, 2.0]]).is_none(), "no degree of freedom");
+    }
+
+    /// V1 (critique 1): the champion was selected for a high score, so pairing it with its reseed
+    /// overstates σ²; the two reseeds alone, centred, don't. 20 candidates of one family, the best
+    /// observed is champion, two reseeds of it, repeated.
+    #[test]
+    fn seed_sigma_under_selection_uses_only_the_reseeds() {
+        let sigma: f64 = 0.005;
+        let mut rng = Rng(7);
+        let (mut cent, mut paired) = (0.0, 0.0);
+        let trials = 2000;
+        for _ in 0..trials {
+            let mu: Vec<f64> = (0..20).map(|_| 0.003 * rng.gauss()).collect();
+            let obs: Vec<f64> = mu.iter().map(|m| m + sigma * rng.gauss()).collect();
+            let b = (0..20).max_by(|&i, &j| obs[i].total_cmp(&obs[j])).unwrap();
+            let re = [mu[b] + sigma * rng.gauss(), mu[b] + sigma * rng.gauss()];
+            cent += seed_var_pooled(&[re.to_vec()]).unwrap().0;
+            paired += re.iter().map(|r| (obs[b] - r).powi(2) / 2.0).sum::<f64>() / 2.0;
+        }
+        let (cent, paired) = (cent / trials as f64 / sigma.powi(2), paired / trials as f64 / sigma.powi(2));
+        assert!((0.85..1.15).contains(&cent), "centred reseeds: E[σ̂²]/σ² = {cent:.3}");
+        assert!(paired > 1.4, "champion vs reseed is biased up by selection: {paired:.3}");
+    }
+
+    /// V1: a candidate that differs from the champion only by its training seed. A bootstrap over
+    /// holdout rows treats both prediction files as fixed, so a lucky seed looks significant;
+    /// adding σ_seed² (pooled from 5 reseed pairs) to the gain variance brings the false
+    /// promotions back to about the nominal 1 − 0.8. 200 null pairs of seeds.
+    #[test]
+    fn seed_variance_curbs_null_promotions() {
+        let n = 400;
+        let mut rng = Rng(11);
+        let x: Vec<f64> = (0..n).map(|_| 2.0 * rng.unit() - 1.0).collect();
+        let f: Vec<f64> = x.iter().map(|v| (2.0 * v).sin()).collect();
+        let y: Vec<f64> = f.iter().map(|v| v + 0.5 * rng.gauss()).collect();
+        // One training seed: a systematic shift (seen by every row) plus per-row jitter.
+        let model = |s: u64| -> Vec<f64> {
+            let mut r = Rng(10_000 + s);
+            let b = 0.15 * r.gauss();
+            (0..n).map(|i| f[i] + b * x[i] + 0.05 * r.gauss()).collect()
+        };
+        let rmse = |p: &[f64]| (p.iter().zip(&y).map(|(a, b)| (a - b).powi(2)).sum::<f64>() / n as f64).sqrt();
+        let groups: Vec<Vec<f64>> = (0..5).map(|g| vec![rmse(&model(1 + 2 * g)), rmse(&model(2 + 2 * g))]).collect();
+        let (var, _) = seed_var_pooled(&groups).unwrap();
+        let (mut without, mut with) = (0, 0);
+        let k = 200;
+        for i in 0..k {
+            let champ = model(1000 + 2 * i);
+            let cand = model(1001 + 2 * i);
+            let a = paired_bootstrap_vecs("rmse", Direction::Min, &y, &cand, &champ, None, 0.0, 0.8, 200, i).unwrap();
+            let s = paired_bootstrap_vecs_sv("rmse", Direction::Min, &y, &cand, &champ, None, 0.0, 0.8, 200, i, 2.0 * var).unwrap();
+            without += a.accept as u32;
+            with += s.accept as u32;
+            assert_eq!(a.gain, s.gain, "the point gain is unchanged");
+        }
+        let (wo, wi) = (without as f64 / k as f64, with as f64 / k as f64);
+        assert!(wo >= 0.24, "rows alone over-promote null seeds: {wo}");
+        assert!(wi <= 0.23 && wi < wo, "with seed variance: {wi} (without {wo})");
+    }
+
+    #[test]
+    fn delta_spread_correlation() {
+        let d1 = [1.0, 2.0, 3.0, 4.0];
+        let d2 = [-1.0, -2.0, -3.0, -4.0];
+        let s = DeltaSpread::from_draws(&d1, &d2);
+        assert!((s.rho.unwrap() + 1.0).abs() < 1e-12 && (s.sd1 - s.sd2.unwrap()).abs() < 1e-12);
+        assert_eq!(DeltaSpread::from_draws(&d1, &[]).rho, None);
     }
 }

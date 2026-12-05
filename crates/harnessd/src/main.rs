@@ -33,6 +33,8 @@ mod kernel;
 mod isolate;
 mod prior_work;
 mod vault;
+mod reseed;
+mod lbtrust;
 mod famkey;
 mod polish;
 mod adapter;
@@ -537,6 +539,9 @@ enum CompCmd {
     Resume { slug: String },
     /// List workspaces.
     List,
+    /// Set a contract value the pages didn't settle. Keys: public_share (the public LB's share
+    /// of the test data, 0.2 or 20%; "none" clears it).
+    Set { slug: String, key: String, value: String },
 }
 
 #[derive(clap::Args, Clone, Default)]
@@ -1123,6 +1128,19 @@ async fn run(cli: Cli) -> Result<()> {
             CompCmd::Resume { slug } => {
                 ops::set_paused(&Ws::open(&slug)?, false)?;
                 poke_supervisor().await;
+            }
+            CompCmd::Set { slug, key, value } => {
+                let ws = Ws::open(&slug)?;
+                let mut comp = ops::load_comp(&ws)?;
+                match key.as_str() {
+                    "public_share" => {
+                        comp.public_share = lbtrust::parse_share(&value)?;
+                    }
+                    other => anyhow::bail!("unknown key '{other}' (settable: public_share)"),
+                }
+                store::save_json(&ws.comp_json(), &comp)?;
+                ops::event(&ws, "comp_set", serde_json::json!({"key": key, "value": value}))?;
+                println!("{slug}: {key} = {value}");
             }
             CompCmd::List => {
                 let dir = paths::hk_home().join("comps");

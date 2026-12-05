@@ -510,6 +510,8 @@ pub fn propose_change(ws: &Ws, spec: CvSpec, why: &str, by: &str) -> Result<Stri
         }
     }
     let comp = ops::load_comp(ws)?;
+    // V2: an auditor citing a transfer break needs one confirmed by the LB trust model.
+    crate::lbtrust::guard_cv_change(ws, &comp, why, by)?;
     let cur = spec_of(&comp);
     if cur == spec {
         bail!("that is the current scheme");

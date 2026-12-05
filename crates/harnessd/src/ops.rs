@@ -532,12 +532,18 @@ pub enum Probe {
     Submitted { gate: String, lb: Option<f64> },
     /// Left for the user: budget, autonomy off, or the auto submit failed.
     Gate { gate: String, why: String },
+    /// V2: not probed, no submission spent: the public LB can't resolve the change (lbtrust.rs).
+    Skipped { why: String },
 }
 
 /// LB probe for an audited new champion: automatic within (daily cap - reserve), else a user gate.
 pub async fn auto_probe(ws: &Ws, exp: &str) -> Result<Probe> {
     let comp = load_comp(ws)?;
     let (summary, data) = submit_gate_data(ws, exp)?;
+    if let Some(why) = crate::lbtrust::should_skip_probe(ws, &comp, exp) {
+        event(ws, "probe_skipped", json!({"exp": exp, "why": why}))?;
+        return Ok(Probe::Skipped { why });
+    }
     let kg = Kaggle::new().ok();
     let used = used_today(ws, &comp, kg.as_ref()).await?;
     let limit = probe_limit_reached(ws, &comp)?;
@@ -811,6 +817,12 @@ pub fn record_lb(ws: &Ws, exp: &str, holdout: Option<f64>, lb: f64) -> Result<()
         }
     })?;
     event(ws, "lb_score", json!({"exp": exp, "holdout": holdout, "lb": lb}))?;
+    // V2: the probe against the previous one of the epoch, and the two-probe break rule.
+    if let Some(h) = holdout {
+        if let Err(e) = crate::lbtrust::on_lb(ws, exp, h, lb) {
+            event(ws, "lbtrust_error", json!({"exp": exp, "error": format!("{e:#}")}))?;
+        }
+    }
     fire(ws, &Happening::LbScore { exp: exp.into(), holdout, lb });
     println!("{exp}: LB {lb:.5}{}", holdout.map(|h| format!(" (holdout {h:.5})")).unwrap_or_default());
     Ok(())

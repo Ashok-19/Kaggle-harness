@@ -14,6 +14,15 @@
 //! that beat the runner-up on the open holdout but loses to it on the vault with P >= 0.8 is
 //! flagged as holdout overfitting, and a pick whose gain merely changes sign is flagged as such.
 //! Splits made before this have no vault and work as before.
+//!
+//! V3, the canary (docs/adaptive-validation.md "Two-slice vault"): at a new tabular split with
+//! at least `CANARY_MIN_HOLDOUT` holdout rows, a further `CANARY_SHARE` of the holdout (whole
+//! blocks, by a hash salted `canary|`) moves out of the open labels into `canary_labels.csv`.
+//! It is read once, at exploit entry: the current champion is compared with the epoch's first
+//! champion on the open holdout and on the canary. Only when the canary gain is significantly
+//! below the open gain (z >= `CANARY_Z`) is the open holdout flagged optimistic; the acceptance
+//! bar is then floored at `SUSPECT_P` for the rest of the split epoch. Adapter splits have no
+//! canary yet.
 
 use crate::accept::{self, Acceptance};
 use crate::model::{BankStatus, Comp, Direction, ScorerType};
@@ -30,8 +39,40 @@ const MIN_ROWS: usize = 50;
 /// Fixed resamples for a non-decomposable adapter metric (acceptance and the vault check).
 pub const ADAPTER_RESAMPLES: usize = 500;
 
+/// V3: the canary's share of the holdout, carved from the open part.
+pub const CANARY_SHARE: f64 = 0.10;
+/// V3: below this many holdout rows there is no canary. At 1000 the canary has about 100 rows,
+/// enough only to catch gross optimism; fewer would cost the open holdout power for nothing.
+pub const CANARY_MIN_HOLDOUT: usize = 1000;
+/// V3: one-sided z of (open gain − canary gain) that flags the open holdout as optimistic.
+/// Without selection the false-flag rate is at most 1 − Φ(2) ≈ 2.3% (`canary_flag` tests).
+pub const CANARY_Z: f64 = 2.0;
+/// V3: the acceptance bar's floor once the canary flagged the split.
+pub const SUSPECT_P: f64 = 0.95;
+
 pub fn labels_path(ws: &Ws) -> std::path::PathBuf {
     ws.split_dir().join("vault_labels.csv")
+}
+
+pub fn canary_path(ws: &Ws) -> std::path::PathBuf {
+    ws.split_dir().join("canary_labels.csv")
+}
+
+/// Is this (non-vault) key in the canary? The open part is 1 − SHARE of the holdout, so the
+/// threshold is CANARY_SHARE / (1 − SHARE). Deterministic in (split sha, key). Pure.
+pub fn in_canary(split_sha: &str, key: &str) -> bool {
+    let h = store::sha256_hex(format!("canary|{split_sha}|{key}").as_bytes());
+    let v = u32::from_str_radix(&h[..8], 16).unwrap_or(u32::MAX);
+    (v as f64) / (u32::MAX as f64) < CANARY_SHARE / (1.0 - SHARE)
+}
+
+/// The acceptance bar with the canary's floor (`State.holdout_suspect` for the current split).
+pub fn floored(min_p: f64, st: &crate::model::State) -> f64 {
+    if st.holdout_suspect.is_some() && st.holdout_suspect == st.split_sha {
+        min_p.max(SUSPECT_P)
+    } else {
+        min_p
+    }
 }
 
 /// Adapter competitions: the sealed uids (read by `kit/adapter_metric.py` from the labels' dir).
@@ -55,7 +96,16 @@ pub fn in_vault(split_sha: &str, key: &str) -> bool {
 /// the open rows and write the vault rows apart. The id is read from the `id_col` column (by
 /// name). `blocks`: id -> block (whole blocks go together).
 pub fn carve(ws: &Ws, split_sha: &str, full_labels: &Path, id_col: &str, blocks: Option<&HashMap<String, String>>) -> Result<Value> {
+    carve_with(ws, split_sha, full_labels, id_col, blocks, false)
+}
+
+/// `carve`, and with `canary` (V3, new splits) also the canary: when the holdout has at least
+/// `CANARY_MIN_HOLDOUT` rows, `CANARY_SHARE` of it (whole blocks, from the non-vault part)
+/// moves to `canary_labels.csv`. Scorers skip canary rows like vault rows (they aren't in the
+/// open labels); the data kernel still writes their features, so every run predicts them.
+pub fn carve_with(ws: &Ws, split_sha: &str, full_labels: &Path, id_col: &str, blocks: Option<&HashMap<String, String>>, canary: bool) -> Result<Value> {
     let _ = std::fs::remove_file(uids_path(ws));
+    let _ = std::fs::remove_file(canary_path(ws));
     let text = std::fs::read_to_string(full_labels).context("read the holdout labels")?;
     let mut lines = text.lines();
     let header = lines.next().context("empty labels file")?.to_string();
@@ -72,9 +122,18 @@ pub fn carve(ws: &Ws, split_sha: &str, full_labels: &Path, id_col: &str, blocks:
         return Ok(json!({"vault": 0, "open": rows.len(), "why": "too few holdout rows for a vault"}));
     }
     let write = |p: std::path::PathBuf, v: &[&str]| std::fs::write(p, format!("{header}\n{}\n", v.join("\n")));
+    let (cana, open): (Vec<&str>, Vec<&str>) = if canary && rows.len() >= CANARY_MIN_HOLDOUT {
+        open.into_iter().partition(|l| in_canary(split_sha, &key_of(&id_of(l))))
+    } else {
+        (vec![], open)
+    };
     write(labels_path(ws), &vault)?;
     write(ws.split_dir().join("holdout_labels.csv"), &open)?;
-    let info = json!({"split_sha": split_sha, "vault": vault.len(), "open": open.len(), "share": SHARE, "by_block": blocks.is_some()});
+    if !cana.is_empty() {
+        write(canary_path(ws), &cana)?;
+    }
+    let info = json!({"split_sha": split_sha, "vault": vault.len(), "open": open.len(), "share": SHARE, "by_block": blocks.is_some(),
+                      "canary": cana.len(), "canary_share": if cana.is_empty() { 0.0 } else { CANARY_SHARE }});
     store::save_json(&ws.split_dir().join("vault.json"), &info)?;
     Ok(info)
 }
@@ -158,13 +217,87 @@ pub fn adapter_paired(ws: &Ws, comp: &Comp, cand: &Value, champ: &Value, min_eff
 
 /// The fixed-resample comparison of two metric outputs. Pure.
 pub fn paired_from_resamples(cand: &Value, champ: &Value, direction: Direction, min_effect: f64, min_p: f64) -> Result<Acceptance> {
+    paired_from_resamples_sv(cand, champ, direction, min_effect, min_p, 0.0)
+}
+
+/// `paired_from_resamples` with the seed variance of the gain added (V1). Pure.
+pub fn paired_from_resamples_sv(cand: &Value, champ: &Value, direction: Direction, min_effect: f64, min_p: f64, seed_var: f64) -> Result<Acceptance> {
     let rs = |v: &Value| -> Option<Vec<f64>> { v["resamples"].as_array().map(|a| a.iter().map(|x| x.as_f64().unwrap_or(f64::NAN)).collect()) };
     let (Some(c), Some(h)) = (rs(cand), rs(champ)) else { bail!("no fixed-resample scores") };
     if cand["resample_key"] != champ["resample_key"] || cand["resample_key"].is_null() {
         bail!("the two runs were not resampled on the same units");
     }
     let n_units = cand["resample_units"].as_u64().unwrap_or(0) as usize;
-    accept::paired_resamples(cand["score"].as_f64().unwrap_or(f64::NAN), champ["score"].as_f64().unwrap_or(f64::NAN), &c, &h, n_units, direction, min_effect, min_p)
+    accept::paired_resamples_sv(cand["score"].as_f64().unwrap_or(f64::NAN), champ["score"].as_f64().unwrap_or(f64::NAN), &c, &h, n_units, direction, min_effect, min_p, seed_var)
+}
+
+// ---------- V3: the canary at exploit entry ----------
+
+/// The bootstrap sd of a gain, from its 90% interval (5th..95th percentile). Pure.
+pub fn sd_from_ci(a: &Acceptance) -> f64 {
+    ((a.ci_high - a.ci_low) / (2.0 * 1.6449)).abs()
+}
+
+/// Does the canary say the open holdout is optimistic? Only when the open gain is positive and
+/// the canary gain is significantly below it: z = (open − canary) / sqrt(sd_open² + sd_canary²)
+/// >= `CANARY_Z`. "Canary P(better) < 0.5" would fire on about a fifth of real gains at ~100
+/// canary rows (critique §4); this fires on at most 1 − Φ(2) of honest ones. Returns (flag, z). Pure.
+pub fn canary_flag(open_gain: f64, open_sd: f64, canary_gain: f64, canary_sd: f64) -> (bool, f64) {
+    let s = (open_sd.powi(2) + canary_sd.powi(2)).sqrt();
+    if !(s > 0.0) || !open_gain.is_finite() || !canary_gain.is_finite() {
+        return (false, f64::NAN);
+    }
+    let z = (open_gain - canary_gain) / s;
+    (open_gain > 0.0 && z >= CANARY_Z, z)
+}
+
+/// The first champion of the current split epoch (ledger order).
+fn first_champion(ws: &Ws) -> Option<String> {
+    let rows: Vec<crate::model::LedgerRow> = store::read_jsonl(&ws.ledger()).ok()?;
+    rows.into_iter().filter(|r| r.champion && crate::cv::in_current_epoch(ws, &r.exp)).map(|r| r.exp).next()
+}
+
+/// V3: read the canary once per split, at exploit entry. The current champion is compared with
+/// the epoch's first champion on the open holdout and on the canary (the same paired bootstrap);
+/// `canary_flag` decides. A flag sets `State.holdout_suspect` (the bar's floor). Nothing is read
+/// (and the canary stays unspent) when there is no canary, no second champion yet, or the canary
+/// of this split was read already. Returns what it found (`status` says which).
+pub fn check_canary(ws: &Ws, comp: &Comp) -> Result<Value> {
+    let st = crate::context::load_state(ws)?;
+    let Some(sha) = st.split_sha.clone() else { return Ok(json!({"status": "no split"})) };
+    if !canary_path(ws).exists() || comp.scorer != ScorerType::Holdout {
+        return Ok(json!({"status": "no canary in this split"}));
+    }
+    if st.canary_read.as_deref() == Some(sha.as_str()) {
+        return Ok(json!({"status": "already read"}));
+    }
+    let Some(now_c) = st.champion.as_ref().map(|c| c.exp.clone()) else { return Ok(json!({"status": "no champion"})) };
+    let Some(first) = first_champion(ws) else { return Ok(json!({"status": "no champion in this epoch"})) };
+    if first == now_c {
+        return Ok(json!({"status": "no promotion since the epoch's first champion", "champion": now_c}));
+    }
+    let blocks = if crate::cv::spec_of(comp).scheme.structured() { crate::step::holdout_blocks(ws) } else { None };
+    let cmp = |labels: &Path| accept::paired_bootstrap_blocks(&comp.metric, &comp.id_col, &comp.target_cols, &preds_of(ws, &now_c), &preds_of(ws, &first), labels, comp.direction, 0.0, accept::MIN_P_BETTER, accept::BOOTSTRAP_B, comp.seed ^ 0xCA4A, blocks.as_ref());
+    let open = cmp(&ws.split_dir().join("holdout_labels.csv"))?;
+    let canary = cmp(&canary_path(ws))?;
+    // Read: from here on the canary counts as spent, whatever it says.
+    let (flag, z) = canary_flag(open.gain, sd_from_ci(&open), canary.gain, sd_from_ci(&canary));
+    crate::context::update_state(ws, |s| {
+        s.canary_read = Some(sha.clone());
+        if flag {
+            s.holdout_suspect = Some(sha.clone());
+        }
+    })?;
+    let out = json!({
+        "status": if flag { "holdout_optimism" } else { "consistent" },
+        "split_sha": sha, "champion": now_c, "first_champion": first,
+        "open": {"gain": open.gain, "p_better": open.p_better, "ci": [open.ci_low, open.ci_high]},
+        "canary": {"gain": canary.gain, "p_better": canary.p_better, "ci": [canary.ci_low, canary.ci_high]},
+        "z": z, "z_needed": CANARY_Z, "flag": flag,
+        "rule": "flag when the canary gain is significantly below the open gain (one-sided z >= 2); a flag floors the acceptance bar at 0.95 for this split epoch",
+    });
+    store::save_json(&ws.split_dir().join("canary_check.json"), &out)?;
+    Ok(out)
 }
 
 // ---------- the final-pick check ----------
@@ -343,6 +476,131 @@ mod tests {
         // Behind the runner-up on the open holdout already: being behind on the vault is consistent.
         assert!(verdict(Some(-0.01), &a(-0.02, 0.05)).starts_with("consistent"));
         assert!(verdict(None, &a(0.0, 0.5)).starts_with("no open"));
+    }
+
+    /// V3: canary rows come only from the open part, are about a tenth of the holdout, are
+    /// stable, keep blocks whole, and appear in neither the open labels nor the vault.
+    #[test]
+    fn canary_disjoint_from_open_and_vault() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "v".into(), root: d.path().to_path_buf() };
+        std::fs::create_dir_all(ws.split_dir()).unwrap();
+        let full = d.path().join("full.csv");
+        std::fs::write(&full, (0..3000).fold(String::from("id,y\n"), |s, i| s + &format!("{i},{}\n", i % 2))).unwrap();
+        let ids = |p: &Path| -> std::collections::HashSet<String> { std::fs::read_to_string(p).unwrap().lines().skip(1).map(|l| l.split(',').next().unwrap().to_string()).collect() };
+        let info = carve_with(&ws, "sha", &full, "id", None, true).unwrap();
+        let (o, v, c) = (ids(&ws.split_dir().join("holdout_labels.csv")), ids(&labels_path(&ws)), ids(&canary_path(&ws)));
+        assert!(o.is_disjoint(&v) && o.is_disjoint(&c) && v.is_disjoint(&c));
+        assert_eq!(o.len() + v.len() + c.len(), 3000);
+        assert!((200..=400).contains(&c.len()), "about a tenth: {info}");
+        assert_eq!(info["canary"].as_u64().unwrap() as usize, c.len());
+        carve_with(&ws, "sha", &full, "id", None, true).unwrap();
+        assert_eq!(ids(&canary_path(&ws)), c, "stable");
+        // Below CANARY_MIN_HOLDOUT, or without the flag (old callers): no canary, none left over.
+        std::fs::write(&full, (0..900).fold(String::from("id,y\n"), |s, i| s + &format!("{i},1\n"))).unwrap();
+        assert_eq!(carve_with(&ws, "sha", &full, "id", None, true).unwrap()["canary"], 0);
+        assert!(!canary_path(&ws).exists());
+        // Whole blocks.
+        std::fs::write(&full, (0..3000).fold(String::from("id,y\n"), |s, i| s + &format!("{i},1\n"))).unwrap();
+        let blocks: HashMap<String, String> = (0..3000).map(|i| (i.to_string(), format!("b{}", i / 10))).collect();
+        carve_with(&ws, "sha2", &full, "id", Some(&blocks), true).unwrap();
+        let c: std::collections::HashSet<usize> = ids(&canary_path(&ws)).iter().map(|s| s.parse().unwrap()).collect();
+        assert!(!c.is_empty() && c.iter().all(|i| (i / 10 * 10..i / 10 * 10 + 10).all(|j| c.contains(&j))), "blocks are whole");
+    }
+
+    /// V3 (critique §4): the canary's false-flag rate on honest gains, and its power when the
+    /// champion was picked as the best of many null candidates on the open holdout. Normal
+    /// approximation of both gains, at the sizes of a 1000-row holdout (700 open, 100 canary).
+    #[test]
+    fn canary_false_flag_rate_by_simulation() {
+        let mut s = 99u64;
+        let mut gauss = || {
+            let (u, v) = (lcg(&mut s).max(1e-12), lcg(&mut s));
+            (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+        };
+        // Per-row sd of the paired difference; sd of a mean over n rows = sd_row / sqrt(n).
+        let sd_row = 0.3;
+        let (so, sc) = (sd_row / 700f64.sqrt(), sd_row / 100f64.sqrt());
+        let trials = 20_000;
+        for delta in [0.0, 0.01, 0.03, 0.1] {
+            let flags = (0..trials)
+                .filter(|_| {
+                    let o = delta + so * gauss();
+                    let c = delta + sc * gauss();
+                    canary_flag(o, so, c, sc).0
+                })
+                .count();
+            let rate = flags as f64 / trials as f64;
+            assert!(rate <= 0.03, "honest gain {delta}: false flags {rate}");
+        }
+        // Selection: the best of 50 null candidates on the open holdout.
+        let flags = (0..2000)
+            .filter(|_| {
+                let o = (0..50).map(|_| so * gauss()).fold(f64::MIN, f64::max);
+                let c = sc * gauss();
+                canary_flag(o, so, c, sc).0
+            })
+            .count();
+        // About 10% at these sizes (python check: 0.098): a 100-row canary catches only gross
+        // optimism, which is why it needs n_holdout >= 1000 (docs/adaptive-validation.md).
+        assert!(flags as f64 / 2000.0 >= 0.06, "selection optimism is caught at least sometimes: {flags}/2000");
+        assert!(!canary_flag(-0.01, so, -0.5, sc).0, "no positive open gain: nothing to be optimistic about");
+    }
+
+    fn lcg(s: &mut u64) -> f64 {
+        *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*s >> 11) as f64) / (1u64 << 53) as f64
+    }
+
+    #[test]
+    fn optimism_flag_floors_bar() {
+        let mut st = crate::model::State { split_sha: Some("s1".into()), ..Default::default() };
+        assert_eq!(floored(0.8, &st), 0.8);
+        st.holdout_suspect = Some("s1".into());
+        assert_eq!(floored(0.8, &st), SUSPECT_P);
+        assert_eq!(floored(0.97, &st), 0.97);
+        st.split_sha = Some("s2".into());
+        assert_eq!(floored(0.8, &st), 0.8, "a new split epoch clears the floor");
+    }
+
+    /// V3: the canary is read once per split; a champion that is no better on the canary than its
+    /// open gain says is flagged.
+    #[test]
+    fn canary_read_once() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "v".into(), root: d.path().to_path_buf() };
+        for p in [ws.split_dir(), ws.jobs_dir()] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let comp = Comp { slug: "v".into(), competition: "v".into(), metric: "accuracy".into(), id_col: "id".into(), target_cols: vec!["y".into()], ..Default::default() };
+        store::save_json(&ws.comp_json(), &comp).unwrap();
+        // Labels: 1 everywhere. First champion e1 right on 60% of rows; e2 right on 90% of
+        // open rows but no better than e1 on the canary.
+        let n = 2000;
+        std::fs::write(d.path().join("full.csv"), (0..n).fold(String::from("id,y\n"), |s, i| s + &format!("{i},1\n"))).unwrap();
+        let info = carve_with(&ws, "sha", &d.path().join("full.csv"), "id", None, true).unwrap();
+        assert!(info["canary"].as_u64().unwrap() > 100);
+        let canary: std::collections::HashSet<String> = std::fs::read_to_string(canary_path(&ws)).unwrap().lines().skip(1).map(|l| l.split(',').next().unwrap().to_string()).collect();
+        let runs: [(&str, fn(usize, bool) -> bool); 2] = [("e1", |i, _| i % 10 < 6), ("e2", |i, c| if c { i % 10 < 6 } else { i % 10 < 9 })];
+        for (e, right) in runs {
+            let dir = preds_of(&ws, e);
+            std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+            let body = (0..n).fold(String::from("id,y\n"), |s, i| s + &format!("{i},{}\n", right(i, canary.contains(&i.to_string())) as u8));
+            std::fs::write(dir, body).unwrap();
+        }
+        let row = |e: &str| json!({"exp": e, "ts": crate::model::now(), "idea": "x", "parent": null, "status": "scored", "holdout": 0.7, "pred_hash": null, "runtime_s": null,
+                                   "kernel_ref": null, "failure": null, "notes": "", "usage": crate::model::Usage::default(), "debug_rounds": 0, "spot_check": null,
+                                   "banked": true, "champion": true, "kit_sha": null});
+        store::append_jsonl(&ws.ledger(), &row("e1")).unwrap();
+        store::append_jsonl(&ws.ledger(), &row("e2")).unwrap();
+        let st = crate::model::State { split_sha: Some("sha".into()), champion: Some(crate::model::Champion { exp: "e2".into(), holdout: 0.9, lb: None }), ..Default::default() };
+        store::save_json(&ws.state_json(), &st).unwrap();
+        let r = check_canary(&ws, &comp).unwrap();
+        assert_eq!(r["status"], "holdout_optimism", "{r}");
+        assert!(r["z"].as_f64().unwrap() >= CANARY_Z);
+        let st = crate::context::load_state(&ws).unwrap();
+        assert_eq!((st.canary_read.as_deref(), st.holdout_suspect.as_deref()), (Some("sha"), Some("sha")));
+        assert_eq!(check_canary(&ws, &comp).unwrap()["status"], "already read");
     }
 
     #[test]

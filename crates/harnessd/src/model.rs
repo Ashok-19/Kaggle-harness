@@ -196,6 +196,12 @@ pub struct Comp {
     /// The numeric target (display-only in the app for now; `target` is the words).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_score: Option<f64>,
+    // wave2-A
+    /// V2: the share of the test set the public LB scores (0..1), quoted from the pages at
+    /// kickoff ("approximately 20% of the test data") or set with `hk comp set`. None: the LB
+    /// trust model is off (lbtrust.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_share: Option<f64>,
 }
 
 fn default_lanes() -> u32 {
@@ -341,6 +347,7 @@ impl Default for Comp {
             code: None,
             lanes: default_lanes(),
             target_score: None,
+            public_share: None,
         }
     }
 }
@@ -542,6 +549,17 @@ pub struct State {
     /// Champions that already got their ablation-first idea.
     #[serde(default)]
     pub ablated: Vec<String>,
+    // wave2-A (validation: reseeds, LB trust, canary)
+    /// V1: reseeds waiting for a free lane, as "<champion exp>:<k>" (reseed.rs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reseed_queue: Vec<String>,
+    /// V3: the split (sha) whose canary was read; the canary is read once per split.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_read: Option<String>,
+    /// V3: the split (sha) the canary found optimistic: the acceptance bar is floored at
+    /// `vault::SUSPECT_P` for the rest of that split epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdout_suspect: Option<String>,
 }
 
 /// The single live plan.
