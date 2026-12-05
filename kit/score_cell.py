@@ -345,8 +345,24 @@ def _run(sol, res):
     code = bool(cfg.get("code_competition"))
     idc, targets, seed = cfg["id_col"], cfg["target_cols"], int(cfg["seed"])
 
-    isolated = bool(cfg.get("isolated"))
-    if isolated:
+    # Endgame refit (docs/mechanics.md §6): trained on fit + open holdout (the refit data
+    # kernel's hk_data_refit.parquet); it predicts only the sealed vault rows (features without
+    # labels) and test. No vault label is on this machine; the harness scores the vault.
+    refit = cfg["mode"] == "refit"
+    isolated = bool(cfg.get("isolated")) or refit
+    if refit:
+        d = _find_dir(root, "hk_data_refit.parquet", "hk_data_vault_x.parquet")
+        with open(os.path.join(d, "hk_data_meta.json")) as f:
+            dmeta = json.load(f)
+        if dmeta.get("mode") != "refit":
+            raise ValueError("refit kernel attached a data kernel of mode %r" % dmeta.get("mode"))
+        fit_df = pd.read_parquet(os.path.join(d, "hk_data_refit.parquet"))
+        hold = pd.read_parquet(os.path.join(d, "hk_data_vault_x.parquet"))
+        test = pd.read_parquet(os.path.join(d, "hk_data_test.parquet"))
+        res["n_dropped_gap"] = int(dmeta.get("n_dropped", 0))
+        res["n_refit_added"] = int(dmeta.get("n_added", 0))
+        classes = dmeta.get("classes") if cfg["task"] != "regression" else None
+    elif isolated:
         # Label isolation: only the harness data kernel's output is attached (fit side,
         # holdout features without targets, test). No holdout label is on this machine; the
         # harness scores the holdout predictions locally.
@@ -481,6 +497,10 @@ def main(sol, load_error=None):
         else:
             _run(sol, res)
             res["ok"] = True
+            # hk.freeze values: recorded by a full run, used by a refit (docs/mechanics.md §6).
+            fz = getattr(sys.modules.get("hk"), "_FROZEN", None)
+            if fz:
+                res["frozen"] = dict(fz)
     except BaseException:
         res["error"] = traceback.format_exc()[-3000:]
         res["holdout_score"] = res["pred_hash"] = None

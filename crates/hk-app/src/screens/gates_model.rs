@@ -104,6 +104,17 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
             if !rule.is_empty() {
                 recap.push(format!("Rule: {rule}"));
             }
+            // E2: endgame refits (compute only; the user's choice per pick decides the file).
+            if let Some(rf) = d.get("refits").and_then(|r| r.as_object()) {
+                for (e, r) in rf {
+                    let choice = d.pointer(&format!("/choices/{e}")).and_then(|c| c.as_str()).unwrap_or("asis");
+                    let why = s(r, "why");
+                    recap.push(match s(r, "status").as_str() {
+                        "done" => format!("{e}: refit vault {} vs as-is {}, recommends {} ({why}); submitting {choice}", r["refit_vault"], r["asis_vault"], s(r, "recommend")),
+                        st => format!("{e}: refit {st}{}; submitting {choice}", if why.is_empty() { String::new() } else { format!(" ({why})") }),
+                    });
+                }
+            }
             recap.push("After the harness submits them, tick both on the Kaggle website.".into());
             ("Final picks", "Approve", "Reject")
         }

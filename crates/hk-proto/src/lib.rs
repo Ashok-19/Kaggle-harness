@@ -225,6 +225,8 @@ pub mod kinds {
     pub const GATE_PENDING: &str = "gate.pending";
     pub const GATE_UNDONE: &str = "gate.undone";
     pub const GATE_FAILED: &str = "gate.failed";
+    /// An open gate's data changed (final-pick refit results, the user's choice).
+    pub const GATE_UPDATED: &str = "gate.updated";
     pub const LEDGER_ROW: &str = "ledger.row";
     pub const CHAMPION_NEW: &str = "champion.new";
     pub const CHAMPION_REVOKED: &str = "champion.revoked";
@@ -1093,6 +1095,19 @@ pub struct GateDecideParams {
     /// Attribution (default "app").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    #[serde(flatten)]
+    pub m: Mutation,
+}
+
+/// `gate.choose`: on an open final-pick gate, submit `exp` as-is or as its finished refit when
+/// the gate is approved. Submits nothing by itself.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GateChooseParams {
+    pub slug: String,
+    pub id: String,
+    pub exp: String,
+    /// "asis" | "refit"
+    pub choice: String,
     #[serde(flatten)]
     pub m: Mutation,
 }

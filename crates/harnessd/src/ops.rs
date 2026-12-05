@@ -239,6 +239,49 @@ pub fn hand_to_user(ws: &Ws, id: &str, why: &str) -> Result<()> {
     store::append_jsonl_held(&l, &ws.gates(), &Gate { summary, data, ts: now(), ..g })
 }
 
+/// Rewrite an OPEN gate's data in place (a new row, same id, still open), under the gates lock:
+/// the final-pick gate gains its refit results as the refits finish (E2). The gate's rev changes,
+/// so an app approval of the older view is refused as stale. Returns false (nothing written)
+/// when the gate is gone or no longer open, or `f` changed nothing.
+pub fn update_open_gate(ws: &Ws, id: &str, f: impl FnOnce(&mut Value)) -> Result<bool> {
+    let _l = store::lock_exclusive(&ws.gates())?;
+    let Some(g) = gates(ws)?.get(id).cloned() else { return Ok(false) };
+    if g.status != GateStatus::Open {
+        return Ok(false);
+    }
+    let mut data = g.data.clone();
+    f(&mut data);
+    if data == g.data {
+        return Ok(false);
+    }
+    store::append_jsonl(&ws.gates(), &Gate { data, ts: now(), ..g })?;
+    Ok(true)
+}
+
+/// The user's per-pick choice on an open final-pick gate (E2): "asis" or "refit". Only the user
+/// sets it (`hk gate choose`, the app's `gate.choose`); the harness never does. Choosing
+/// "refit" needs a finished refit whose file is on disk. Nothing is submitted here: approving
+/// the gate submits the chosen files.
+pub fn set_final_choice(ws: &Ws, id: &str, exp: &str, choice: &str) -> Result<()> {
+    anyhow::ensure!(matches!(choice, "asis" | "refit"), "choice must be asis or refit, not {choice}");
+    let g = gates(ws)?.get(id).cloned().with_context(|| format!("no gate {id}"))?;
+    anyhow::ensure!(g.kind == "final_pick", "gate {id} is a {} gate, not final_pick", g.kind);
+    anyhow::ensure!(g.status == GateStatus::Open, "gate {id} is already {:?}", g.status);
+    let picks: Vec<String> = g.data.get("picks").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or_default();
+    anyhow::ensure!(picks.iter().any(|p| p == exp), "{exp} is not a pick of gate {id} ({})", picks.join(", "));
+    if choice == "refit" {
+        let r = crate::refit::pick_refit(&g.data, exp);
+        let file = r.as_ref().and_then(|r| r["file"].as_str()).map(std::path::PathBuf::from);
+        anyhow::ensure!(r.as_ref().and_then(|r| r["status"].as_str()) == Some("done") && file.map(|f| f.exists()).unwrap_or(false), "{exp} has no finished refit ({})", r.as_ref().and_then(|r| r["why"].as_str().or(r["status"].as_str())).unwrap_or("none"));
+    }
+    let ok = update_open_gate(ws, id, |d| {
+        d["choices"][exp] = json!(choice);
+        d["chosen_by"][exp] = json!("user");
+    })?;
+    event(ws, "final_choice", json!({"gate": id, "exp": exp, "choice": choice, "changed": ok}))?;
+    Ok(())
+}
+
 pub fn decide(ws: &Ws, g: &Gate, status: GateStatus, data: Value) -> Result<()> {
     store::append_jsonl(
         &ws.gates(),
@@ -674,11 +717,12 @@ pub fn late_window_open(comp: &Comp, now: chrono::DateTime<chrono::Utc>) -> bool
 
 /// The reserve automatic probes keep free right now. In the late window it opens (the slots
 /// would be lost at the reset otherwise; an automatic probe only ever fires for a new
-/// champion or promotion, so whatever takes them beats the day's earlier probes). The last
-/// two days before the final deadline always keep 2 free for the finals.
+/// champion or promotion, so whatever takes them beats the day's earlier probes). From the
+/// final-pick gate (T-72h) on, 2 always stay free for the finals: the user may approve on any
+/// of those days, and a chosen refit file is a new upload that needs its own slot (E2).
 pub fn auto_reserve(comp: &Comp, now: chrono::DateTime<chrono::Utc>) -> u32 {
     let mut r = if late_window_open(comp, now) { 0 } else { reserve_for(comp) };
-    if crate::daemon::final_deadline(comp).map(|d| d - now <= chrono::Duration::hours(48)).unwrap_or(false) {
+    if crate::daemon::final_deadline(comp).map(|d| d - now <= chrono::Duration::hours(72)).unwrap_or(false) {
         r = r.max(2);
     }
     r
@@ -746,11 +790,18 @@ pub async fn submit_finals(ws: &Ws, g: &Gate, via: &str) -> Result<Value> {
         return Ok(json!({"picks": picks, "submitted": [], "via": via, "user_must_select": true}));
     }
     submit_guard(ws, "final picks", &g.id)?;
+    // E2: per pick the file the user chose on the gate (as-is unless they chose a finished refit).
+    let files = final_files(ws, &g.data, &picks);
+    let late: Vec<&FinalFile> = files.iter().filter(|f| f.note.is_some()).collect();
+    if !late.is_empty() {
+        let body = late.iter().map(|f| format!("{}: {}", f.exp, f.note.clone().unwrap_or_default())).collect::<Vec<_>>().join("; ");
+        event(ws, "refit_fallback", json!({"gate": g.id, "why": body}))?;
+        notify_level(crate::slackfmt::Level::Post, &format!("hk {}: final picks submitted as-is", ws.slug), &body);
+    }
     let kg = Kaggle::new()?;
-    let tag = |e: &str| format!("hk {} {e} final-pick", ws.slug);
     let subs = kg.submissions(&comp.competition).await.unwrap_or_default();
     let newest: Vec<String> = subs.iter().take(picks.len()).filter_map(|s| s.get("description").and_then(|d| d.as_str()).map(String::from)).collect();
-    let already = picks.iter().all(|p| newest.iter().any(|d| d.starts_with(&tag(p))));
+    let already = files.iter().all(|f| newest.iter().any(|d| d.starts_with(&f.tag(&ws.slug))));
     let mut submitted = vec![];
     if !already {
         let used = used_today(ws, &comp, Some(&kg)).await?;
@@ -758,24 +809,71 @@ pub async fn submit_finals(ws: &Ws, g: &Gate, via: &str) -> Result<Value> {
             bail!("not enough submissions left today for the finals ({used} used of {})", comp.daily_submission_cap);
         }
         // Submit in reverse so the best-holdout pick is the newest.
-        for e in picks.iter().rev() {
-            let f = submission_file(ws, e);
+        for f in files.iter().rev() {
             let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
-            let h = rows.iter().rev().find(|r| &r.exp == e).and_then(|r| r.holdout);
-            let msg = format!("{} holdout {}", tag(e), h.map(|h| format!("{h:.5}")).unwrap_or("-".into()));
-            submit_file(ws, &kg, &comp, e, &g.id, &f, &msg, via).await?;
-            submitted.push(e.clone());
+            let h = rows.iter().rev().find(|r| r.exp == f.exp).and_then(|r| r.holdout);
+            let msg = format!("{} {}", f.tag(&ws.slug), h.map(|h| format!("{h:.5}")).unwrap_or("-".into()));
+            submit_file(ws, &kg, &comp, &f.exp, &g.id, &f.file, &msg, via).await?;
+            submitted.push(json!({"exp": f.exp, "variant": f.variant}));
         }
     }
     let body = format!(
         "ACTION NEEDED: open https://www.kaggle.com/competitions/{}/submissions and tick these as your 2 final submissions: {}. The Kaggle CLI cannot select finals; if you don't tick them, Kaggle picks by public score.",
         comp.competition,
-        picks.iter().map(|p| tag(p)).collect::<Vec<_>>().join(" and ")
+        files.iter().map(|f| f.tag(&ws.slug)).collect::<Vec<_>>().join(" and ")
     );
-    event(ws, "finals_ready", json!({"picks": picks, "submitted": submitted, "via": via}))?;
+    let chosen: serde_json::Map<String, Value> = files.iter().map(|f| (f.exp.clone(), json!(f.variant))).collect();
+    event(ws, "finals_ready", json!({"picks": picks, "submitted": submitted, "files": chosen, "via": via}))?;
     notify_level(crate::slackfmt::Level::Ping, &format!("hk {}: select your final submissions on Kaggle", ws.slug), &body);
     println!("{body}");
-    Ok(json!({"picks": picks, "submitted": submitted, "via": via, "user_must_select": true}))
+    Ok(json!({"picks": picks, "submitted": submitted, "files": chosen, "via": via, "user_must_select": true}))
+}
+
+/// One final pick's file, as approved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FinalFile {
+    pub exp: String,
+    /// "asis" | "refit"
+    pub variant: &'static str,
+    pub file: std::path::PathBuf,
+    /// Why a refit the user chose fell back to as-is.
+    pub note: Option<String>,
+}
+
+impl FinalFile {
+    /// The submission message prefix (`hk <slug> <exp> final-pick holdout|refit`).
+    pub fn tag(&self, slug: &str) -> String {
+        format!("hk {slug} {} final-pick {}", self.exp, if self.variant == "refit" { "refit" } else { "holdout" })
+    }
+}
+
+/// The files approving a final-pick gate submits (E2): per pick, the refit file only when the
+/// user chose "refit" on the gate and the finished refit's file still has the sha256 shown on the
+/// gate; otherwise the as-is file (with a note when a chosen refit could not be used). Pure apart
+/// from reading the files.
+pub fn final_files(ws: &Ws, data: &Value, picks: &[String]) -> Vec<FinalFile> {
+    picks
+        .iter()
+        .map(|e| {
+            let asis = FinalFile { exp: e.clone(), variant: "asis", file: submission_file(ws, e), note: None };
+            let r = crate::refit::pick_refit(data, e).unwrap_or(Value::Null);
+            if data.pointer(&format!("/choices/{e}")).and_then(|c| c.as_str()) != Some("refit") {
+                // Approved while its refit still ran: as-is, and the user is told.
+                if r["status"].as_str() == Some("running") {
+                    return FinalFile { note: Some("its refit was still running at approval; the as-is file was submitted".into()), ..asis };
+                }
+                return asis;
+            }
+            if r["status"].as_str() != Some("done") {
+                return FinalFile { note: Some(format!("the refit was not finished ({}); the as-is file was submitted", r["status"].as_str().unwrap_or("none"))), ..asis };
+            }
+            let f = std::path::PathBuf::from(r["file"].as_str().unwrap_or_default());
+            match std::fs::read(&f) {
+                Ok(b) if Some(store::sha256_hex(&b).as_str()) == r["sha256"].as_str() => FinalFile { exp: e.clone(), variant: "refit", file: f, note: None },
+                _ => FinalFile { note: Some("the refit file is missing or changed since the gate showed it; the as-is file was submitted".into()), ..asis },
+            }
+        })
+        .collect()
 }
 
 /// Entry check: reading our own submissions fails with 403 until the user has joined the

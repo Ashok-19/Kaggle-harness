@@ -81,6 +81,8 @@ methods! {
     GATE_APPROVE = "gate.approve": Write,
     GATE_REJECT = "gate.reject": Write,
     GATE_UNDO = "gate.undo": Write,
+    // Final-pick gate: the user's per-pick choice, as-is or the finished refit (E2).
+    GATE_CHOOSE = "gate.choose": Write,
     PLAN_GET = "plan.get": Read,
     PLAN_VETO = "plan.veto": Write,
     PLAN_APPLY = "plan.apply": Write,
