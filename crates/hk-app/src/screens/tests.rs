@@ -1278,3 +1278,60 @@ fn ideas_list_filters_and_actions() {
     t.s(SMsg::I(IMsg::Add));
     t.only(m::IDEA_ADD);
 }
+
+fn final_gate(rev: &str) -> p::GateView {
+    let mut g = gate_due("titanic", "g9", "final_pick", Some((chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339()));
+    g.rev = rev.into();
+    g.data = json!({"picks": ["e1", "e2"], "choices": {"e1": "asis", "e2": "asis"},
+        "refits": {"e1": {"status": "done", "asis_vault": 0.81, "refit_vault": 0.83, "recommend": "refit", "why": "refit wins on the vault"},
+                   "e2": {"status": "running", "members": {"e2": "running"}}}});
+    g
+}
+
+/// Final picks with refits: choosing dispatches gate.choose for that pick with the gate's
+/// revision; the refit cannot be chosen while it runs; a stale refusal reloads the gates and
+/// says so on the card; no strip approves final picks in one click.
+#[test]
+fn final_pick_refit_choice() {
+    use crate::screens::gates_model as gm;
+    let mut t = T::new();
+    t.set_vm(|vm| {
+        vm.comps = vec![comp("titanic")];
+        vm.gates = vec![final_gate("r1")];
+    });
+    t.app.go(Route::NeedsYou, true);
+    t.calls();
+    let _ = crate::screens::inbox::view(&t.app);
+    // Original → Refit for the finished one.
+    t.s(SMsg::G(GMsg::Choose("titanic".into(), "g9".into(), "e1".into(), "refit".into())));
+    let (req, p) = t.only(m::GATE_CHOOSE);
+    assert_eq!((p["exp"].as_str(), p["choice"].as_str(), p["expect_rev"].as_str(), p["id"].as_str()), (Some("e1"), Some("refit"), Some("r1"), Some("g9")));
+    // While it is in flight, nothing else is sent for this gate.
+    t.s(SMsg::G(GMsg::Choose("titanic".into(), "g9".into(), "e1".into(), "asis".into())));
+    assert!(t.calls().is_empty());
+    // The gate moved on meanwhile: stale. The gates are read again and the card says why.
+    t.answer(req, m::GATE_CHOOSE, Err(RpcError { code: codes::STALE_REV, message: "stale".into(), data: None }));
+    let refreshed = std::iter::from_fn(|| t.rx.try_recv().ok()).any(|c| matches!(c, Cmd::Refresh(crate::model::Fetch::Gates)));
+    assert!(refreshed, "the gates are read again");
+    assert!(t.app.sx.gate_note.as_ref().is_some_and(|(s, id, n)| s == "titanic" && id == "g9" && n.contains("changed since you looked")));
+    assert!(t.app.sx.deciding.is_empty());
+    // Refit is not offered while the refit runs: no call, a short note.
+    let v = gm::gate_vm(&t.app.vm.gates[0]);
+    assert!(!v.picks.iter().find(|p| p.exp == "e2").unwrap().can_refit());
+    t.s(SMsg::G(GMsg::Choose("titanic".into(), "g9".into(), "e2".into(), "refit".into())));
+    assert!(t.calls().iter().all(|c| c.1 != m::GATE_CHOOSE), "a running refit cannot be chosen");
+    assert!(t.toast_has("not finished"));
+    // Choosing what is already chosen sends nothing.
+    t.s(SMsg::G(GMsg::Choose("titanic".into(), "g9".into(), "e2".into(), "asis".into())));
+    assert!(t.calls().is_empty());
+    // A successful choice clears the note and reloads.
+    t.set_vm(|vm| vm.gates = vec![final_gate("r2")]);
+    t.s(SMsg::G(GMsg::Choose("titanic".into(), "g9".into(), "e1".into(), "refit".into())));
+    let (req, p) = t.only(m::GATE_CHOOSE);
+    assert_eq!(p["expect_rev"], "r2");
+    t.answer(req, m::GATE_CHOOSE, Ok(json!({})));
+    assert!(t.app.sx.gate_note.is_none() && t.toast_has("will be submitted as its refit"));
+    // Final picks are never approved from a strip: Review only.
+    let _ = crate::screens::strip::overview(&t.app);
+    assert!(gm::gate_vm(&t.app.vm.gates[0]).irreversible);
+}

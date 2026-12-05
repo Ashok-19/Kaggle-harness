@@ -43,6 +43,39 @@ pub struct Pick {
     pub exp: String,
     pub holdout: Option<f64>,
     pub lb: Option<f64>,
+    /// The endgame refit of this pick (`refits.<exp>`, harnessd refit.rs), once planned.
+    pub refit: Option<Refit>,
+    /// What approving submits for it: "asis" (the default) or "refit" (`choices.<exp>`).
+    pub choice: String,
+}
+
+/// A pick's refit on train + holdout: its status and, when done, the vault comparison.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refit {
+    /// "running" | "done" | "failed" | "as-is only"
+    pub status: String,
+    pub asis_vault: Option<f64>,
+    pub refit_vault: Option<f64>,
+    /// "refit" | "asis"
+    pub recommend: Option<String>,
+    pub why: String,
+    pub p_refit_loses: Option<f64>,
+}
+
+impl Pick {
+    /// The refit can be chosen: it finished and passed through the vault check.
+    pub fn can_refit(&self) -> bool {
+        self.refit.as_ref().is_some_and(|r| r.status == "done")
+    }
+}
+
+fn refit_of(d: &Value, exp: &str) -> Option<Refit> {
+    let r = d.get("refits")?.get(exp)?;
+    if !r.is_object() {
+        return None;
+    }
+    let f = |k: &str| r.get(k).and_then(|x| x.as_f64()).filter(|x| x.is_finite());
+    Some(Refit { status: s(r, "status"), asis_vault: f("asis_vault"), refit_vault: f("refit_vault"), recommend: r.get("recommend").and_then(|x| x.as_str()).map(String::from), why: s(r, "why"), p_refit_loses: f("p_refit_loses") })
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -97,7 +130,8 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
             let info = d.get("info").and_then(|i| i.as_array()).cloned().unwrap_or_default();
             for e in strs(&d["picks"]) {
                 let row = info.iter().find(|r| r["exp"].as_str() == Some(e.as_str()));
-                picks.push(Pick { exp: e.clone(), holdout: row.and_then(|r| r["holdout"].as_f64()), lb: row.and_then(|r| r["lb_sanity"].as_f64()) });
+                let choice = d.pointer(&format!("/choices/{e}")).and_then(|c| c.as_str()).unwrap_or("asis").to_string();
+                picks.push(Pick { exp: e.clone(), holdout: row.and_then(|r| r["holdout"].as_f64()), lb: row.and_then(|r| r["lb_sanity"].as_f64()), refit: refit_of(d, &e), choice });
                 exps.push(e);
             }
             let rule = s(d, "rule");
@@ -115,7 +149,7 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
                     });
                 }
             }
-            recap.push("After the harness submits them, tick both on the Kaggle website.".into());
+            recap.push("Nothing is submitted unless you approve. Approving submits each pick as you chose it (original or refit); then tick both on the Kaggle website.".into());
             ("Final picks", "Approve", "Reject")
         }
         "mission" => ("Objective contract", "Approve", "Reject"),
@@ -290,6 +324,25 @@ mod tests {
         assert!(v.auto_apply);
         assert!(due_line(&v, now, false).unwrap().0.starts_with("Applies in "));
         assert!(due_line(&gate_vm(&g("submit", json!({}))), now, false).is_none());
+    }
+
+    #[test]
+    fn final_pick_refits_and_choices() {
+        let mut gv = g("final_pick", json!({"picks": ["e1", "e2", "e3"], "choices": {"e1": "refit"},
+            "refits": {"e1": {"status": "done", "asis_vault": 0.81, "refit_vault": 0.83, "recommend": "refit", "why": "refit wins", "p_refit_loses": 0.04},
+                       "e2": {"status": "running", "members": {"e2": "queued"}},
+                       "e3": {"status": "as-is only", "why": "not tabular"}}}));
+        gv.rev = "r7".into();
+        let v = gate_vm(&gv);
+        let p = |e: &str| v.picks.iter().find(|x| x.exp == e).unwrap().clone();
+        assert_eq!(p("e1").choice, "refit");
+        assert_eq!(p("e2").choice, "asis", "as-is by default");
+        assert!(p("e1").can_refit() && !p("e2").can_refit() && !p("e3").can_refit());
+        assert_eq!(p("e1").refit.unwrap().refit_vault, Some(0.83));
+        assert!(v.recap.iter().any(|r| r.contains("Nothing is submitted unless you approve")));
+        // A gate from before refits existed: no refit, as-is.
+        let old = gate_vm(&g("final_pick", json!({"picks": ["e1"]})));
+        assert!(old.picks[0].refit.is_none() && old.picks[0].choice == "asis");
     }
 
     #[test]

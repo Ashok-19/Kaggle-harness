@@ -197,6 +197,9 @@ pub struct Sx {
     pub needs_filter: Option<String>,
     /// Overview cards opened by hand (healthy ones are one line otherwise).
     pub overview_open: BTreeSet<String>,
+    /// A gate that changed under you (a stale-revision refusal): (slug, gate, note). Shown on
+    /// its card until the next decision; the gates are read again.
+    pub gate_note: Option<(String, String, String)>,
 }
 
 impl IdeasUi {
@@ -327,6 +330,8 @@ pub enum GMsg {
     Filter(Option<String>),
     /// An Overview card opened or closed by hand.
     Card(String),
+    /// A final pick submitted as is or as its refit: (slug, gate, exp, "asis" | "refit").
+    Choose(String, String, String, String),
 }
 
 #[derive(Clone, Debug)]
@@ -414,6 +419,8 @@ pub enum Got {
     Wrote(String, Vec<DKey>),
     /// A gate decision from these screens (undo toast).
     Decided(String, String, String),
+    /// `gate.choose` on a final-pick gate: (slug, gate, toast text).
+    Chose(String, String, String),
 }
 
 // ---------- data ----------
@@ -549,8 +556,13 @@ pub fn got(app: &mut App, g: Got, label: String, method: String, params: Value, 
         Ok(v) => v,
         Err(e) => {
             app.sx.kick.busy = None;
-            if let Got::Decided(s, id, _) = &g {
+            if let Got::Decided(s, id, _) | Got::Chose(s, id, _) = &g {
                 app.sx.deciding.remove(&(s.clone(), id.clone()));
+                if e.is_stale() {
+                    // The gate moved on (a refit finished, a choice made elsewhere): what you
+                    // saw is no longer what would be submitted. Read it again and say so.
+                    app.sx.gate_note = Some((s.clone(), id.clone(), "This changed since you looked (a refit finished or a choice was made elsewhere): it has been reloaded, check it again.".into()));
+                }
             }
             if let Some(cf) = e.needs_confirmation() {
                 app.confirm = Some(Confirm { rows: crate::app::diff_rows(&cf.before, &cf.after), summary: cf.summary, method, params, pending: Pending { label, on_ok: OnOk::Screen(g) } });
@@ -643,8 +655,15 @@ pub fn got(app: &mut App, g: Got, label: String, method: String, params: Value, 
                 want(app, k);
             }
         }
+        Got::Chose(slug, id, text) => {
+            app.sx.deciding.remove(&(slug.clone(), id.clone()));
+            app.sx.gate_note = None;
+            app.toast(text, Tone::Ok);
+            app.send(crate::backend::Cmd::Refresh(crate::model::Fetch::Gates));
+        }
         Got::Decided(slug, id, text) => {
             app.sx.deciding.remove(&(slug.clone(), id.clone()));
+            app.sx.gate_note = None;
             let token = v.get("undo_token").and_then(|t| t.as_str()).map(String::from);
             let until = v.get("undo_until").and_then(|t| t.as_str()).map(String::from);
             app.toast_undo(text, Tone::Ok, token.map(|token| Undo::Gate { token }));

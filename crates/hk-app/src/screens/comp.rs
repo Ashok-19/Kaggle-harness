@@ -815,7 +815,11 @@ pub fn gate_box<'a>(app: &'a App, v: &super::gates_model::GateVm, more: usize) -
         let busy = app.sx.deciding.contains(&(v.slug.clone(), v.id.clone()));
         let no_b = secondary_btn(tk, v.reject, can.then_some(no));
         let yes_b = primary_btn(tk, if busy { "Sending…" } else { v.approve }, can.then_some(yes));
-        if can {
+        if v.irreversible {
+            // Final picks and LB submits are reviewed in full in Needs you (refits, choices,
+            // the vault): never one click from a strip.
+            r = r.push(text_btn(tk, "Review ›", Some(g(GMsg::Review(v.slug.clone(), v.id.clone())))));
+        } else if can {
             r = r.push(no_b);
             r = r.push(yes_b);
         } else {
