@@ -546,6 +546,8 @@ pub struct App {
     pub tslug: Option<String>,
     /// The competition whose transcript the backend streams (only while Live is shown).
     pub watching: Option<String>,
+    /// The experiment drawer fills the main area (Ctrl+Shift+E).
+    pub detail_wide: bool,
     pub focus_exp: Option<String>,
     pub wizard: Wizard,
     pub sui: SettingsUi,
@@ -631,6 +633,7 @@ impl App {
             tapply: Applier::default(),
             tslug: None,
             watching: None,
+            detail_wide: false,
             focus_exp: None,
             wizard: Wizard::default(),
             sui: SettingsUi { page: "General", search: String::new(), highlight: None, edits: BTreeMap::new(), quiet: None },
@@ -1655,6 +1658,12 @@ impl App {
                 let next = if self.right_pane() == Some(p) { None } else { Some(p) };
                 self.set_pane(next);
             }
+            // The experiment drawer, when open, is the "pane" these keys act on.
+            Msg::PaneExpand if self.r.detail.is_some() => self.detail_wide = !self.detail_wide,
+            Msg::PaneClose if self.r.detail.is_some() => {
+                self.r.detail = None;
+                self.focus_exp = None;
+            }
             Msg::PaneExpand => {
                 if self.right_pane().is_some() {
                     self.layout.right_expanded = !self.layout.right_expanded;
@@ -2106,6 +2115,10 @@ impl App {
             return Task::none();
         }
         if self.r.drawer.take().is_some() || std::mem::take(&mut self.r.columns_menu) {
+            return Task::none();
+        }
+        if self.r.detail.take().is_some() {
+            self.focus_exp = None;
             return Task::none();
         }
         if self.cheatsheet {

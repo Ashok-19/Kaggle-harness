@@ -362,6 +362,7 @@ impl App {
         let tk = &self.tk;
         let shell = shell::shell(self);
         let mut layers: Vec<El<'_>> = vec![shell];
+        layers.extend(ledger_view::detail_drawer(self));
         layers.extend(records::drawer(self));
         layers.extend(overlays::layers(self));
         layers.push(edges(tk));

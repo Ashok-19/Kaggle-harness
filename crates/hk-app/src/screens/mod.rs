@@ -273,6 +273,8 @@ pub enum CMsg {
     OpenPane(crate::app::Pane),
     /// Live's "Recent results" rail on or off.
     Rail,
+    /// Show an experiment's run in Live (from the experiment drawer): (slug, exp).
+    ShowRun(String, String),
     /// The Progress tab's mode.
     Progress(crate::app::ProgressMode),
     /// The More tab: Jobs & quota (None) or a records section.

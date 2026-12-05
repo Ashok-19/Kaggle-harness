@@ -259,6 +259,18 @@ pub fn update(app: &mut App, msg: CMsg) -> Task<Msg> {
             super::refresh(app);
         }
         CMsg::Progress(m) => app.set_progress(m),
+        CMsg::ShowRun(s, e) => {
+            app.r.detail = None;
+            if app.current_slug().as_deref() != Some(s.as_str()) {
+                app.go(Route::Comp(s.clone()), true);
+            }
+            app.set_tab(CompTab::Live);
+            let pick = crate::backend::RunPick::Exp(e);
+            if app.sx.comp.pick != pick {
+                app.sx.comp.pick = pick.clone();
+                app.send(crate::backend::Cmd::WatchRun(pick));
+            }
+        }
         CMsg::More(t) => {
             match t {
                 None => app.sx.comp.more_jobs = true,

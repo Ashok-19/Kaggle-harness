@@ -1103,3 +1103,28 @@ fn competition_tabs_and_the_watch() {
     let _ = t.app.update(Msg::TogglePane(Pane::Gates));
     assert_eq!(t.app.right_pane(), Some(Pane::Gates));
 }
+
+/// The experiment drawer opens over any screen (here the inbox's "Detail ›"), never navigates,
+/// reads the experiment, and Esc closes it.
+#[test]
+fn experiment_drawer_opens_anywhere() {
+    let mut t = T::new();
+    t.set_vm(|vm| vm.comps = vec![comp("titanic")]);
+    t.app.go(Route::Inbox, true);
+    t.calls();
+    t.s(SMsg::C(CMsg::OpenExp("titanic".into(), "e0004".into())));
+    assert_eq!(t.app.route, Route::Inbox, "the drawer does not navigate");
+    assert_eq!(t.app.r.detail, Some(("titanic".into(), "e0004".into())));
+    let cs = t.calls();
+    assert!(cs.iter().any(|c| c.1 == m::EXP_GET && c.2["exp"] == "e0004"), "the experiment is read");
+    let _ = t.app.update(Msg::PaneExpand);
+    assert!(t.app.detail_wide);
+    t.key("escape", false, false);
+    assert!(t.app.r.detail.is_none());
+    // "Transcript ›" shows the experiment's run in Live.
+    t.s(SMsg::C(CMsg::OpenExp("titanic".into(), "e0004".into())));
+    t.s(SMsg::C(CMsg::ShowRun("titanic".into(), "e0004".into())));
+    assert_eq!(t.app.comp_tab(), Some(crate::app::CompTab::Live));
+    assert_eq!(t.app.sx.comp.pick, crate::backend::RunPick::Exp("e0004".into()));
+    assert!(t.app.r.detail.is_none());
+}

@@ -780,6 +780,12 @@ impl App {
                 self.want_once(Key::Tokens(s));
             }
         }
+        // The experiment drawer, over any screen.
+        if let Some((s, e)) = self.r.detail.clone() {
+            self.want_once(Key::Exp(s.clone(), e.clone()));
+            self.want_once(Key::Diff(s.clone(), e));
+            self.want_once(Key::Ledger(s));
+        }
         let Some(slug) = slug else { return };
         for pane in panes {
             self.r_show_pane(pane, &slug);
@@ -797,10 +803,6 @@ impl App {
                 self.want_once(Key::Funnel(slug.clone()));
                 self.want_once(Key::Ledger(slug.clone()));
                 self.want_once(Key::Series(slug.clone()));
-                if let Some((s, e)) = self.r.detail.clone() {
-                    self.want_once(Key::Exp(s.clone(), e.clone()));
-                    self.want_once(Key::Diff(s, e));
-                }
             }
             Some(Pane::Jobs) => {
                 self.want_once(Key::Jobs(slug.clone()));
@@ -916,15 +918,13 @@ impl App {
         }
     }
 
-    /// Open an experiment's detail on the Progress tab (palette, links, chart and row clicks).
+    /// Open an experiment's detail in the drawer, over whatever is on screen (palette, links,
+    /// the chart, ledger rows, Live's rail, Needs you's "Detail ›"): it never navigates.
     pub fn open_exp(&mut self, slug: &str, exp: &str) {
-        if self.current_slug().as_deref() != Some(slug) {
-            self.go(Route::Comp(slug.to_string()), true);
-        }
         self.focus_exp = Some(exp.to_string());
         self.r.detail = Some((slug.to_string(), exp.to_string()));
         self.r.selected.insert(slug.to_string(), exp.to_string());
-        self.set_progress(crate::app::ProgressMode::Ledger);
+        self.menu = None;
         self.want(Key::Exp(slug.into(), exp.into()));
         self.want(Key::Diff(slug.into(), exp.into()));
         self.want_once(Key::Ledger(slug.into()));
