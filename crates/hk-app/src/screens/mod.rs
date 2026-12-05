@@ -161,7 +161,6 @@ pub struct IdeasUi {
     pub ask_q: String,
     pub ask_hook: String,
     pub ask_kill: String,
-    pub slug: Option<String>,
     pub tab: ITab,
     pub source: Option<String>,
     pub new_text: String,
@@ -309,7 +308,6 @@ pub enum GMsg {
 
 #[derive(Clone, Debug)]
 pub enum IMsg {
-    Comp(String),
     Tab(ITab),
     Source(Option<String>),
     NewText(String),
@@ -425,11 +423,6 @@ pub fn wanted(app: &App) -> Vec<DKey> {
                 }
             }
         }
-        Route::Ideas => {
-            if let Some(s) = ideas_slug(app) {
-                v.extend(ideas_keys(app, &s));
-            }
-        }
         _ => {}
     }
     if let Some(s) = pane_slug {
@@ -463,15 +456,6 @@ pub fn run_exp(run: &str) -> Option<String> {
     crate::palette::exp_id(e).filter(|x| x == e)
 }
 
-pub fn ideas_slug(app: &App) -> Option<String> {
-    app.sx.ideas.slug
-        .clone()
-        .filter(|s| app.vm.comp(s).is_some())
-        .or_else(|| app.current_slug())
-        .or_else(|| app.tslug.clone())
-        .or_else(|| app.vm.sorted(false).iter().find(|c| c.approved).map(|c| c.slug.clone()))
-        .or_else(|| app.sidebar_slugs().first().cloned())
-}
 
 fn stamp(app: &App, k: &DKey) -> u64 {
     k.topics().iter().map(|t| app.vm.stamp(t, k.slug())).max().unwrap_or(0)

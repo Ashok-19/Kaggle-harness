@@ -424,7 +424,10 @@ fn reads_follow_topic_stamps() {
 fn ideas_and_directions_writes() {
     let mut t = T::new();
     t.set_vm(|vm| vm.comps = vec![comp("titanic")]);
-    t.app.go(Route::Ideas, true);
+    // Ideas are a competition tab (g d / nav.ideas opens it).
+    t.app.go(Route::Comp("titanic".into()), true);
+    let _ = t.app.update(Msg::Act("nav.ideas".into()));
+    assert_eq!(t.app.comp_tab(), Some(crate::app::CompTab::Ideas));
     let cs = t.calls();
     for mm in [m::IDEAS_LIST, m::TOMBSTONES_LIST, m::DIRECTIONS_LIST] {
         assert!(cs.iter().any(|c| c.1 == mm), "{mm}");
@@ -542,8 +545,7 @@ fn worker_stop_research_and_order() {
     t.answer(req, m::WORKER_STOP, Ok(json!({"ok": true, "slug": "titanic", "run": "e0007/r0", "unit": "hk-x.scope", "role": "experimenter", "exp": "e0007", "requeue": true})));
     assert!(t.toast_has("stop sent"));
     // The research tab reads the lane's memory; Ask sends the user's question with its hook.
-    t.app.go(Route::Ideas, true);
-    t.s(SMsg::I(IMsg::Comp("titanic".into())));
+    t.app.set_tab(crate::app::CompTab::Ideas);
     t.s(SMsg::I(IMsg::Tab(ITab::Research)));
     let cs = t.calls();
     for mm in [m::RESEARCH_QUESTIONS, m::RESEARCH_PAPERS, m::RESEARCH_CLAIMS, m::RESEARCH_REPORT] {
@@ -1001,8 +1003,7 @@ fn objective_view_from_the_view_menu() {
     t.calls();
     t.s(SMsg::C(CMsg::ViewMenu(true)));
     t.s(SMsg::C(CMsg::OpenPane(Pane::Objective)));
-    // The objective is a Progress mode now, never a second side pane.
-    assert_eq!(t.app.right_pane(), None);
+    // The objective is a Progress mode now, never a side pane.
     assert_eq!(t.app.comp_tab(), Some(crate::app::CompTab::Progress));
     assert_eq!(t.app.sx.comp.progress, crate::app::ProgressMode::Objective);
     assert!(!t.app.sx.comp.view_menu, "the menu closes");
@@ -1080,7 +1081,7 @@ fn competition_tabs_and_the_watch() {
     assert_eq!(t.app.comp_tab(), Some(CompTab::More), "reopens on the last tab");
     // The ledger and the records are tabs: their old pane toggles open the tab.
     let _ = t.app.update(Msg::TogglePane(Pane::Ledger));
-    assert_eq!((t.app.right_pane(), t.app.comp_tab()), (None, Some(CompTab::Progress)));
+    assert_eq!(t.app.comp_tab(), Some(CompTab::Progress));
     let _ = t.app.update(Msg::TogglePane(Pane::Plan));
     assert_eq!(t.app.comp_tab(), Some(CompTab::Ideas));
     let cs = t.calls();
@@ -1088,7 +1089,6 @@ fn competition_tabs_and_the_watch() {
     let _ = t.app.update(Msg::Act("records.open".into()));
     assert_eq!(t.app.comp_tab(), Some(CompTab::More));
     assert!(t.app.shown_panes().contains(&Pane::Records));
-    assert_eq!(t.app.right_pane(), None, "no side pane is left");
 }
 
 /// The experiment drawer opens over any screen (here the inbox's "Detail ›"), never navigates,

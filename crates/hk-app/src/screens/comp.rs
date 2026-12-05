@@ -245,9 +245,7 @@ pub fn update(app: &mut App, msg: CMsg) -> Task<Msg> {
         }
         CMsg::OpenPane(p) => {
             app.sx.comp.view_menu = false;
-            if app.right_pane() != Some(p) {
-                app.set_pane(Some(p));
-            }
+            app.show_in_tab(p);
         }
         CMsg::Rail => {
             app.sx.comp.rail = !app.sx.comp.rail;
@@ -699,7 +697,7 @@ fn view_menu<'a>(app: &'a App, slug: &str) -> El<'a> {
     }
     let panel = container(col).padding(6).width(300).style(theme::floating(tk));
     let close = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(c(CMsg::ViewMenu(false)));
-    let pr = if app.sx.comp.rail { 248.0 } else if app.right_pane().is_some() && !app.layout.right_expanded { 8.0 } else { theme::space::GUTTER };
+    let pr = if app.sx.comp.rail { 248.0 } else { theme::space::GUTTER };
     stack![close, container(opaque(panel)).align_right(Length::Fill).padding(pad(44.0, pr, 0.0, 0.0))].into()
 }
 
