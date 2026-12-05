@@ -257,7 +257,7 @@ fn inbox_keys_undo_and_read_only() {
         vm.comps = vec![comp("titanic"), comp("s5")];
         vm.gates = vec![gate("titanic", "g002", "submit", "2026-11-29T01:00:00Z"), gate("s5", "g001", "direction_drift", "2026-11-29T02:00:00Z")];
     });
-    t.app.go(Route::Inbox, true);
+    t.app.go(Route::NeedsYou, true);
     t.calls();
     // J moves the cursor (the shell's list.next), A approves the gate under it.
     let order: Vec<String> = gates_model::inbox_order(&t.app.vm.gates).iter().map(|g| g.id.clone()).collect();
@@ -375,6 +375,12 @@ fn reads_follow_topic_stamps() {
     let mut t = T::new();
     t.set_vm(|vm| vm.comps = vec![comp("titanic")]);
     t.app.go(Route::Comp("titanic".into()), true);
+    // A first visit lands on Progress, which never reads the log or the runs.
+    assert_eq!(t.app.comp_tab(), Some(crate::app::CompTab::Progress));
+    let cs = t.calls();
+    assert!(cs.iter().all(|c| c.1 != m::EVENTS_QUERY && c.1 != m::RUNS_LIST), "Progress reads no log");
+    assert!(cs.iter().any(|c| c.1 == m::LEDGER_QUERY), "Progress reads the ledger");
+    t.app.set_tab(crate::app::CompTab::Live);
     let cs = t.calls();
     let log = cs.iter().find(|c| c.1 == m::EVENTS_QUERY).expect("the log is read").clone();
     assert!(cs.iter().any(|c| c.1 == m::RUNS_LIST));
@@ -418,7 +424,10 @@ fn reads_follow_topic_stamps() {
 fn ideas_and_directions_writes() {
     let mut t = T::new();
     t.set_vm(|vm| vm.comps = vec![comp("titanic")]);
-    t.app.go(Route::Ideas, true);
+    // Ideas are a competition tab (g d / nav.ideas opens it).
+    t.app.go(Route::Comp("titanic".into()), true);
+    let _ = t.app.update(Msg::Act("nav.ideas".into()));
+    assert_eq!(t.app.comp_tab(), Some(crate::app::CompTab::Ideas));
     let cs = t.calls();
     for mm in [m::IDEAS_LIST, m::TOMBSTONES_LIST, m::DIRECTIONS_LIST] {
         assert!(cs.iter().any(|c| c.1 == mm), "{mm}");
@@ -454,6 +463,7 @@ fn transcript_divider_scroll_and_cards() {
         vm.comps = vec![c];
     });
     t.app.go(Route::Comp("titanic".into()), true);
+    t.app.set_tab(crate::app::CompTab::Live);
     t.calls();
     t.app.layout.comps.entry("titanic".into()).or_default().seen_at = Some("2026-11-28T10:00:00Z".into());
     use crate::tmap::TOp;
@@ -475,10 +485,12 @@ fn transcript_divider_scroll_and_cards() {
     assert_eq!(t.app.transcript.len(), n + 1);
     // F8 goes to the next stop (the card).
     t.s(SMsg::C(CMsg::NextStop));
-    // Leaving remembers when you looked.
+    // Leaving Live remembers when you looked; the competition reopens on Live.
     t.app.go(Route::Overview, true);
     let at = crate::fmt::parse_ts(t.app.layout.comps["titanic"].seen_at.as_deref().unwrap()).unwrap();
     assert!((chrono::Utc::now() - at).num_seconds().abs() < 5);
+    assert!(t.calls().iter().any(|c| c.1 == m::COMP_SEEN), "leaving Live marks it seen");
+    assert_eq!(t.app.layout.comps["titanic"].tab.as_deref(), Some("live"));
     // Find: a whole-transcript count.
     t.app.go(Route::Comp("titanic".into()), true);
     t.key("f", true, false);
@@ -517,6 +529,7 @@ fn worker_stop_research_and_order() {
     let mut t = T::new();
     t.set_vm(|vm| vm.comps = vec![comp("titanic"), comp("s5")]);
     t.app.go(Route::Comp("titanic".into()), true);
+    t.app.set_tab(crate::app::CompTab::Live);
     let cs = t.calls();
     let runs = cs.iter().find(|c| c.1 == m::RUNS_LIST).unwrap().clone();
     t.answer(runs.0, m::RUNS_LIST, Ok(json!({"runs": [{"run": "e0007/r0", "role": "experimenter", "exp": "e0007", "bytes": 10, "modified": "2026-11-29T00:00:00Z", "live": true, "started": "2026-11-28T23:50:00Z"}]})));
@@ -532,8 +545,7 @@ fn worker_stop_research_and_order() {
     t.answer(req, m::WORKER_STOP, Ok(json!({"ok": true, "slug": "titanic", "run": "e0007/r0", "unit": "hk-x.scope", "role": "experimenter", "exp": "e0007", "requeue": true})));
     assert!(t.toast_has("stop sent"));
     // The research tab reads the lane's memory; Ask sends the user's question with its hook.
-    t.app.go(Route::Ideas, true);
-    t.s(SMsg::I(IMsg::Comp("titanic".into())));
+    t.app.set_tab(crate::app::CompTab::Ideas);
     t.s(SMsg::I(IMsg::Tab(ITab::Research)));
     let cs = t.calls();
     for mm in [m::RESEARCH_QUESTIONS, m::RESEARCH_PAPERS, m::RESEARCH_CLAIMS, m::RESEARCH_REPORT] {
@@ -591,22 +603,10 @@ fn frames_subscription_only_while_animating() {
     t.app.motion.frame(std::time::Instant::now() + std::time::Duration::from_millis(200));
     assert!(!subscribed(&t), "done: the subscription ends");
 
-    // The right pane slides in and out the same way; closing keeps it drawn until it is out.
-    let _ = t.app.update(Msg::TogglePane(crate::app::Pane::Ledger));
-    assert!(subscribed(&t));
-    t.app.motion.frame(std::time::Instant::now() + std::time::Duration::from_millis(200));
-    assert!(!subscribed(&t));
-    let _ = t.app.update(Msg::PaneClose);
-    assert_eq!(t.app.motion.closing_pane, Some(crate::app::Pane::Ledger));
-    assert!(subscribed(&t));
-    t.app.motion.frame(std::time::Instant::now() + std::time::Duration::from_millis(200));
-    assert!(!subscribed(&t) && t.app.motion.closing_pane.is_none());
-
     // Reduce-motion: the same changes are instant, with no frames at all.
     let _ = t.app.update(Msg::Set("appearance.reduce_motion", "on".into()));
     assert!(!t.app.motion_on());
     let _ = t.app.update(Msg::ToggleGroup("Competitions".into()));
-    let _ = t.app.update(Msg::TogglePane(crate::app::Pane::Ledger));
     let _ = t.app.update(Msg::Act("sidebar.toggle".into()));
     assert!(!t.app.motion.active() && !subscribed(&t));
 
@@ -627,6 +627,7 @@ fn transcript_run_picker() {
     let mut t = T::new();
     t.set_vm(|vm| vm.comps = vec![comp("titanic"), comp("quantum")]);
     t.app.go(Route::Comp("titanic".into()), true);
+    t.app.set_tab(crate::app::CompTab::Live);
     let mut watch_runs = vec![];
     let mut runs_req = None;
     while let Ok(c) = t.rx.try_recv() {
@@ -754,7 +755,7 @@ fn e2e_failed_wait_stops_the_run() {
     let (res, _) = t.run_script("nav inbox\nwait route == overview timeout=1\nnav compute\n");
     let e = res.unwrap_err();
     assert!(e.starts_with("line 2:") && e.contains("timed out") && e.contains("it is inbox"), "{e}");
-    assert_eq!(t.app.route, Route::Inbox, "nothing after the failed step ran");
+    assert_eq!(t.app.route, Route::NeedsYou, "nothing after the failed step ran");
     // An action that cannot run (no such competition) fails too.
     let (res, _) = t.run_script("select nowhere\n");
     assert!(res.unwrap_err().contains("no competition 'nowhere'"));
@@ -1002,7 +1003,9 @@ fn objective_view_from_the_view_menu() {
     t.calls();
     t.s(SMsg::C(CMsg::ViewMenu(true)));
     t.s(SMsg::C(CMsg::OpenPane(Pane::Objective)));
-    assert_eq!(t.app.right_pane(), Some(Pane::Objective));
+    // The objective is a Progress mode now, never a side pane.
+    assert_eq!(t.app.comp_tab(), Some(crate::app::CompTab::Progress));
+    assert_eq!(t.app.sx.comp.progress, crate::app::ProgressMode::Objective);
     assert!(!t.app.sx.comp.view_menu, "the menu closes");
     let cs = t.calls();
     let sreq = cs.iter().find(|c| c.1 == m::OBJECTIVE_STATUS).expect("the status is read").0;
@@ -1031,12 +1034,13 @@ fn objective_view_from_the_view_menu() {
 fn colab_card_reads_status_and_toggles() {
     use crate::data::{Got, Key, RMsg};
     let mut t = T::new();
-    t.app.go(Route::Compute, true);
+    let _ = t.app.update(Msg::Act("settings.compute".into()));
+    assert_eq!((t.app.route.clone(), t.app.sui.page), (Route::Settings, "Compute"));
     let (req, _) = t.only(m::COLAB_STATUS);
     t.answer(req, m::COLAB_STATUS, Ok(json!({"enabled": false, "monthly_cap_cu": 180.0, "user_reserve_cu": 20.0, "month_used_cu": 12.5, "max_vms": 3, "max_accel_vms": 1, "rates": {},
         "blocked": "an unnamed VM appeared", "jobs": [{"session": "hk-gq-e7", "slug": "gq", "exp": "e0007", "machine": "T4", "phase": "launched", "reserve_cu": 4.5}], "rev": "r1"})));
     assert!(matches!(t.app.r.got.get(&Key::Colab), Some(Got::Colab(s)) if s.jobs.len() == 1 && s.blocked.is_some()));
-    let _ = crate::ui::compute_view::view(&t.app);
+    let _ = crate::ui::compute_view::config(&t.app);
     // On: one write with the revision; the shared handling asks to confirm, then it re-reads.
     let _ = t.app.update(Msg::R(RMsg::ColabEnable(true)));
     let (req, params) = t.only(m::COLAB_SET_ENABLED);
@@ -1054,4 +1058,153 @@ fn coverage_labels_are_words() {
     assert_eq!(coverage_label("no_gos"), "No-gos");
     assert_eq!(coverage_label("hidden_test"), "Hidden test");
     assert_eq!(coverage_label("public_code"), "Public code");
+}
+
+/// Tabs: the first visit lands on Progress, the tab is remembered, only Live streams the
+/// transcript, and a side pane whose content is a tab opens the tab instead.
+#[test]
+fn competition_tabs_and_the_watch() {
+    use crate::app::{CompTab, Pane};
+    let mut t = T::new();
+    t.set_vm(|vm| vm.comps = vec![comp("titanic"), comp("s5")]);
+    t.app.go(Route::Comp("titanic".into()), true);
+    let watches = |t: &mut T| -> Vec<Option<String>> { std::iter::from_fn(|| t.rx.try_recv().ok()).filter_map(|c| if let Cmd::Watch(w) = c { Some(w) } else { None }).collect() };
+    assert_eq!(t.app.comp_tab(), Some(CompTab::Progress));
+    assert!(watches(&mut t).iter().all(|w| w.is_none()), "Progress does not stream the transcript");
+    t.app.set_tab(CompTab::Live);
+    assert_eq!(watches(&mut t), vec![Some("titanic".to_string())]);
+    t.app.set_tab(CompTab::More);
+    assert_eq!(watches(&mut t), vec![None], "leaving Live stops the stream");
+    t.app.go(Route::Comp("s5".into()), true);
+    assert_eq!(t.app.comp_tab(), Some(CompTab::Progress), "a first visit lands on Progress");
+    t.app.go(Route::Comp("titanic".into()), true);
+    assert_eq!(t.app.comp_tab(), Some(CompTab::More), "reopens on the last tab");
+    // The ledger and the records are tabs: their old pane toggles open the tab.
+    let _ = t.app.update(Msg::TogglePane(Pane::Ledger));
+    assert_eq!(t.app.comp_tab(), Some(CompTab::Progress));
+    let _ = t.app.update(Msg::TogglePane(Pane::Plan));
+    assert_eq!(t.app.comp_tab(), Some(CompTab::Ideas));
+    let cs = t.calls();
+    assert!(cs.iter().any(|c| c.1 == m::PLAN_GET) && cs.iter().any(|c| c.1 == m::IDEAS_LIST));
+    let _ = t.app.update(Msg::Act("records.open".into()));
+    assert_eq!(t.app.comp_tab(), Some(CompTab::More));
+    assert!(t.app.shown_panes().contains(&Pane::Records));
+}
+
+/// The experiment drawer opens over any screen (here the inbox's "Detail ›"), never navigates,
+/// reads the experiment, and Esc closes it.
+#[test]
+fn experiment_drawer_opens_anywhere() {
+    let mut t = T::new();
+    t.set_vm(|vm| vm.comps = vec![comp("titanic")]);
+    t.app.go(Route::NeedsYou, true);
+    t.calls();
+    t.s(SMsg::C(CMsg::OpenExp("titanic".into(), "e0004".into())));
+    assert_eq!(t.app.route, Route::NeedsYou, "the drawer does not navigate");
+    assert_eq!(t.app.r.detail, Some(("titanic".into(), "e0004".into())));
+    let cs = t.calls();
+    assert!(cs.iter().any(|c| c.1 == m::EXP_GET && c.2["exp"] == "e0004"), "the experiment is read");
+    let _ = t.app.update(Msg::PaneExpand);
+    assert!(t.app.detail_wide);
+    t.key("escape", false, false);
+    assert!(t.app.r.detail.is_none());
+    // "Transcript ›" shows the experiment's run in Live.
+    t.s(SMsg::C(CMsg::OpenExp("titanic".into(), "e0004".into())));
+    t.s(SMsg::C(CMsg::ShowRun("titanic".into(), "e0004".into())));
+    assert_eq!(t.app.comp_tab(), Some(crate::app::CompTab::Live));
+    assert_eq!(t.app.sx.comp.pick, crate::backend::RunPick::Exp("e0004".into()));
+    assert!(t.app.r.detail.is_none());
+}
+
+fn gate_due(slug: &str, id: &str, kind: &str, due: Option<String>) -> p::GateView {
+    p::GateView { slug: slug.into(), id: id.into(), kind: kind.into(), status: "open".into(), ts: "2026-11-29T00:00:00Z".into(), summary: "s".into(), data: json!({}), irreversible: kind == "final_pick" || kind == "submit", due, decided_via: None, pending: None, rev: "r".into() }
+}
+
+/// Needs you counts alerts as well as gates: the service down, an idle or failing competition,
+/// the GPU quota used up, a kickoff waiting.
+#[test]
+fn needs_you_counts_alerts() {
+    use crate::screens::needs;
+    let mut t = T::new();
+    let old = (chrono::Utc::now() - chrono::Duration::hours(9)).to_rfc3339();
+    t.set_vm(|vm| {
+        let mut failing = comp("failing");
+        failing.errors_24h = 4;
+        vm.comps = vec![comp("idle"), failing, p::CompSummary { running: true, ..comp("busy") }];
+        vm.activity.insert("idle".into(), crate::model::Activity { text: "step done".into(), ts: old.clone(), live: false });
+        vm.activity.insert("busy".into(), crate::model::Activity { text: "smoke".into(), ts: old.clone(), live: true });
+        vm.quota = Some(p::Quota { quota: json!({"gpu_used_hours": 30.0, "gpu_quota_hours": 30.0}), sessions: Value::Null });
+        vm.gates = vec![gate_due("idle", "g1", "plan_diff", None)];
+    });
+    let a = needs::alerts(&t.app);
+    let texts: Vec<&str> = a.iter().map(|x| x.text.as_str()).collect();
+    assert!(texts.iter().any(|x| x.starts_with("idle: idle")), "{texts:?}");
+    assert!(texts.iter().any(|x| x.contains("4 errors in 24 h")), "{texts:?}");
+    assert!(texts.iter().any(|x| x.contains("GPU quota used up")), "{texts:?}");
+    assert!(!texts.iter().any(|x| x.starts_with("busy")), "a running competition is not idle");
+    assert_eq!(needs::count(&t.app), 1 + a.len());
+    t.set_vm(|vm| vm.service.state = ServiceState::Failed);
+    assert!(needs::alerts(&t.app).iter().any(|x| x.text == "The service failed" && x.severe));
+}
+
+/// "Review ›" opens Needs you on that decision; the Overview strip ticks per minute for a due
+/// time, per second only while a decision waits out its undo window.
+#[test]
+fn strip_review_and_clock() {
+    use std::time::Duration;
+    let mut t = T::new();
+    let due = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    t.set_vm(|vm| {
+        vm.comps = vec![comp("titanic"), comp("s5")];
+        vm.gates = vec![gate_due("s5", "g7", "final_pick", Some((chrono::Utc::now() + chrono::Duration::days(3)).to_rfc3339())), gate_due("titanic", "g2", "plan_diff", Some(due.clone()))];
+    });
+    t.app.go(Route::Overview, true);
+    assert_eq!(crate::screens::tick_every(&t.app), Some(Duration::from_secs(60)), "minutes on the Overview");
+    t.s(SMsg::G(GMsg::Review("s5".into(), "g7".into())));
+    assert_eq!(t.app.route, Route::NeedsYou);
+    let order: Vec<String> = crate::screens::needs::gates(&t.app, None).iter().map(|g| g.id.clone()).collect();
+    assert_eq!(t.app.cursor, order.iter().position(|i| i == "g7"));
+    // The filter narrows what J/K walk.
+    t.s(SMsg::G(GMsg::Filter(Some("titanic".into()))));
+    assert_eq!(crate::screens::needs::gates(&t.app, t.app.sx.needs_filter.as_deref()).len(), 1);
+    t.app.go(Route::Overview, true);
+    t.set_vm(|vm| vm.gates[1].pending = Some(p::PendingUndo { token: "u".into(), until: "x".into(), decision: "approve".into(), deferred: true }));
+    assert_eq!(crate::screens::tick_every(&t.app), Some(Duration::from_secs(1)), "an undo window counts seconds");
+    // The competition's strip: one line off Live, expanded on click.
+    t.app.go(Route::Comp("titanic".into()), true);
+    assert!(!t.app.sx.comp.strip_open);
+    t.s(SMsg::C(CMsg::Strip));
+    assert!(t.app.sx.comp.strip_open);
+}
+
+/// The Overview's gap: to the public top 3, or to the target when the top 3 is degenerate.
+#[test]
+fn overview_gap_falls_back_to_the_target() {
+    let mut t = T::new();
+    let mut c = comp("titanic");
+    c.champion = Some(p::ChampionView { exp: "e4".into(), holdout: 0.84, lb: Some(0.80) });
+    c.top3_lb = Some(0.82);
+    t.set_vm(|vm| vm.comps = vec![c.clone()]);
+    let (g, what) = crate::ui::overview::gap(&t.app, &c).unwrap();
+    assert!((g - 0.02).abs() < 1e-9 && what == "to top 3");
+    c.top3_lb = Some(1.0);
+    assert_eq!(crate::ui::overview::gap(&t.app, &c), None, "degenerate top 3 and no target: no gap");
+}
+
+/// The Activity sheet: opened from the meters (or g c), it polls only while open; Esc closes.
+#[test]
+fn activity_sheet_polls_only_while_open() {
+    let mut t = T::new();
+    t.set_vm(|vm| vm.comps = vec![comp("titanic")]);
+    t.app.go(Route::Overview, true);
+    t.calls();
+    assert!(t.app.r_subscription().is_none(), "closed: no poll");
+    let _ = t.app.update(Msg::Act("nav.compute".into()));
+    assert!(t.app.activity_open());
+    let cs = t.calls();
+    assert!(cs.iter().any(|c| c.1 == m::LIMITS_STATUS) && cs.iter().any(|c| c.1 == m::COMPUTE_OCCUPANCY), "the sheet reads the live status");
+    assert!(t.app.r_subscription().is_some(), "open and focused: the 2 s poll");
+    let _ = crate::ui::compute_view::activity(&t.app);
+    t.key("escape", false, false);
+    assert!(!t.app.activity_open() && t.app.r_subscription().is_none());
 }

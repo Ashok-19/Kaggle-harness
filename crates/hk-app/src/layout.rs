@@ -26,7 +26,19 @@ impl Default for Window {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompView {
+    /// The side pane of older versions: read (and ignored) so old files load, never written.
+    #[serde(skip_serializing)]
     pub pane: Option<String>,
+    /// The tab last shown (`progress`, `ideas`, `live`, `more`). Plain text on purpose: an
+    /// unknown value falls back to Progress instead of failing the whole file (which would
+    /// lose the drafts with it).
+    pub tab: Option<String>,
+    /// The Progress tab's mode (`ledger`, `tree`, `objective`), leniently like `tab`.
+    pub progress: Option<String>,
+    /// Live's "Recent results" rail is open.
+    pub rail: bool,
+    /// The gap to the top 3 (or the target) when you last left it: the Overview's arrow.
+    pub gap_seen: Option<f64>,
     /// (item index, offset in px) when the transcript was not following the tail.
     pub scroll: Option<(usize, f32)>,
     pub ledger: serde_json::Value,
@@ -41,10 +53,10 @@ pub struct Layout {
     pub window: Window,
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
-    /// The open right pane (ledger, ideas, plan, jobs, gates, compute), if any.
+    /// The side pane of older versions: read so old files load, never written (side panes are
+    /// competition tabs now).
+    #[serde(skip_serializing)]
     pub right_pane: Option<String>,
-    pub right_width: f32,
-    pub right_expanded: bool,
     /// The route as text (`overview`, `inbox`, `comp:titanic`, ...).
     pub route: String,
     pub comps: BTreeMap<String, CompView>,
@@ -65,8 +77,6 @@ impl Default for Layout {
             sidebar_visible: true,
             sidebar_width: 320.0,
             right_pane: None,
-            right_width: 480.0,
-            right_expanded: false,
             route: "overview".into(),
             comps: BTreeMap::new(),
             drafts: BTreeMap::new(),
@@ -88,7 +98,6 @@ impl Layout {
 
     fn clamped(mut self) -> Layout {
         self.sidebar_width = self.sidebar_width.clamp(220.0, 520.0);
-        self.right_width = self.right_width.clamp(320.0, 1000.0);
         self.window.width = self.window.width.clamp(800.0, 7680.0);
         self.window.height = self.window.height.clamp(560.0, 4320.0);
         self.recent.truncate(50);
@@ -123,5 +132,24 @@ mod tests {
         assert_eq!(back.recent, l.recent);
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(Layout::load(std::path::Path::new("/nonexistent/x.json")), Layout::default());
+    }
+
+    #[test]
+    fn unknown_tab_values_keep_the_rest_of_the_file() {
+        let d = std::env::temp_dir().join(format!("hk-app-layout-tab-{}", std::process::id()));
+        let f = d.join("layout.json");
+        let text = r#"{"route": "comp:titanic", "right_pane": "ledger", "drafts": {"idea:titanic": "try knn"},
+            "comps": {"titanic": {"pane": "map", "tab": "nonsense", "progress": "sideways", "rail": true}}}"#;
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(&f, text).unwrap();
+        let l = Layout::load(&f);
+        assert_eq!(l.drafts.get("idea:titanic").map(String::as_str), Some("try knn"), "drafts survive");
+        let cv = &l.comps["titanic"];
+        assert_eq!(crate::app::CompTab::parse(cv.tab.as_deref().unwrap()), None, "an unknown tab falls back");
+        assert!(cv.rail);
+        // The old per-competition pane is read but never written back.
+        assert_eq!(cv.pane.as_deref(), Some("map"));
+        assert!(!l.to_json().contains("\"pane\"") && !l.to_json().contains("right_pane"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

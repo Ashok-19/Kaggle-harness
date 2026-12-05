@@ -157,13 +157,19 @@ pub const ACTIONS: &[(&str, &str, &str)] = &[
     ("nav.back", "Back", "Navigation"),
     ("nav.forward", "Forward", "Navigation"),
     ("nav.overview", "Overview", "Navigation"),
-    ("nav.inbox", "Inbox", "Navigation"),
-    ("nav.ideas", "Ideas", "Navigation"),
-    ("nav.compute", "Compute", "Navigation"),
+    ("nav.inbox", "Needs you", "Navigation"),
+    ("nav.ideas", "Ideas & Plan", "Navigation"),
+    ("nav.compute", "Activity (live usage)", "Navigation"),
+    ("settings.compute", "Compute limits and schedules", "Navigation"),
     ("nav.settings", "Settings", "Navigation"),
-    ("nav.ledger", "Ledger pane", "Navigation"),
+    ("nav.ledger", "Progress: ledger and chart", "Navigation"),
+    ("progress.tree", "Progress: trajectories", "Navigation"),
+    ("comp.tab.live", "Live", "Navigation"),
+    ("comp.tab.more", "More: jobs and records", "Navigation"),
+    ("comp.tab.next", "Next competition tab", "Navigation"),
+    ("comp.tab.prev", "Previous competition tab", "Navigation"),
     ("focus.region", "Next region", "Navigation"),
-    ("records.open", "Records & digest pane", "Navigation"),
+    ("records.open", "More: records and digest", "Navigation"),
     ("ledger.export", "Export the ledger view as CSV", "Results"),
     ("inspect.prompt", "Inspect the experimenter's prompt", "Results"),
     ("comp.1", "Competition 1", "Competitions"),
@@ -188,8 +194,8 @@ pub const ACTIONS: &[(&str, &str, &str)] = &[
     ("list.page_down", "Page down", "Lists"),
     ("list.page_up", "Page up", "Lists"),
     ("sidebar.toggle", "Show or hide the sidebar", "Layout"),
-    ("pane.expand", "Expand the right pane", "Layout"),
-    ("pane.close", "Close the right pane", "Layout"),
+    ("pane.expand", "Widen the experiment drawer", "Layout"),
+    ("pane.close", "Close the drawer or the Activity sheet", "Layout"),
     ("zoom.in", "Zoom in", "Layout"),
     ("zoom.out", "Zoom out", "Layout"),
     ("zoom.reset", "Reset zoom", "Layout"),
@@ -201,6 +207,23 @@ pub const ACTIONS: &[(&str, &str, &str)] = &[
 
 pub fn action_label(id: &str) -> &'static str {
     ACTIONS.iter().find(|a| a.0 == id).map(|a| a.1).unwrap_or("?")
+}
+
+/// Defaults added with the competition tabs (docs/ui-ia-plan.md §R.2 #13). They yield to the
+/// user's own bindings: one that conflicts with a user binding is dropped, so an existing
+/// keymap.toml that already uses, say, `g t` keeps working unchanged.
+pub const SOFT: &[(&str, &str)] = &[
+    ("nav.inbox", "g n"),
+    ("nav.ledger", "g p"),
+    ("progress.tree", "g t"),
+    ("comp.tab.live", "g l"),
+    ("comp.tab.more", "g m"),
+    ("comp.tab.next", "ctrl+tab"),
+    ("comp.tab.prev", "ctrl+shift+tab"),
+];
+
+fn is_soft(seq: &Seq, action: &str) -> bool {
+    SOFT.iter().any(|(a, k)| *a == action && parse_seq(k).ok().as_ref() == Some(seq))
 }
 
 fn defaults(preset: &str) -> Vec<(&'static str, &'static str)> {
@@ -251,6 +274,7 @@ fn defaults(preset: &str) -> Vec<(&'static str, &'static str)> {
         ("help.keys", "?"),
         ("help.keys", "f1"),
     ];
+    v.extend(SOFT.iter().copied());
     if preset == "vim-lists" {
         v.extend([("list.first", "g g"), ("list.last", "shift+g"), ("list.page_down", "ctrl+d"), ("list.page_up", "ctrl+u")]);
     }
@@ -340,7 +364,13 @@ impl Keymap {
         }
         let defaults = km.bindings.clone();
         let build = |user: &BTreeMap<String, Vec<Seq>>| -> Vec<(Seq, String)> {
-            let mut b: Vec<(Seq, String)> = defaults.iter().filter(|(_, a)| !user.contains_key(a)).cloned().collect();
+            let mut b: Vec<(Seq, String)> = defaults
+                .iter()
+                .filter(|(_, a)| !user.contains_key(a))
+                // A soft default gives way to any user binding it would shadow or be shadowed by.
+                .filter(|(sq, a)| !(is_soft(sq, a) && user.values().flatten().any(|u| conflicts(u, sq))))
+                .cloned()
+                .collect();
             for (a, seqs) in user {
                 b.extend(seqs.iter().map(|s| (s.clone(), a.clone())));
             }
@@ -542,6 +572,22 @@ mod tests {
         let bad = Keymap::load("default", Some("not toml ["));
         assert!(!bad.problems.is_empty());
         assert_eq!(bad.hint("palette.open").as_deref(), Some("Ctrl+K"));
+    }
+
+    #[test]
+    fn new_defaults_yield_to_user_bindings() {
+        // A keymap.toml written before the tabs existed, binding "g t" and "g l".
+        let km = Keymap::load("default", Some("[bindings]\n\"transcript.find\" = \"g t\"\n\"undo\" = \"g l\"\n"));
+        assert!(km.problems.is_empty(), "{:?}", km.problems);
+        assert_eq!(km.keys_for("transcript.find"), vec!["G T"]);
+        assert_eq!(km.keys_for("undo"), vec!["G L"]);
+        assert!(km.keys_for("progress.tree").is_empty() && km.keys_for("comp.tab.live").is_empty(), "the new defaults stepped aside");
+        assert_eq!(km.keys_for("comp.tab.more"), vec!["G M"], "the others stay");
+        assert!(km.conflicts().is_empty());
+        // Every action id of the previous version still resolves (old keymap files stay valid).
+        for id in ["nav.inbox", "nav.ideas", "nav.compute", "nav.ledger", "records.open", "pane.expand", "pane.close", "goto.experiment"] {
+            assert!(ACTIONS.iter().any(|a| a.0 == id), "{id}");
+        }
     }
 
     #[test]

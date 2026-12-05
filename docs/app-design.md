@@ -70,10 +70,10 @@ The harness app is modelled on the Claude Code desktop app's look and feel. This
 | Claude Code desktop | Harness app |
 |---|---|
 | Sessions grouped by folder, plus Pinned | Competitions grouped (active, finished, hackathons), plus Pinned. Each row has a status dot (running / waiting on a gate / paused / limit-paused), the champion score and the gap to the frontier, and a badge for open gates. |
-| Nav items | Inbox (all open gates), Ideas (every competition), Compute (limits and live usage), Settings. |
-| Mode switch | Overview (all competitions on one screen) / Competition. |
+| Nav items | Needs you (decisions, alerts, kickoffs; badge) and Overview. Settings is a gear in the footer; live usage is the Activity sheet behind the footer meters (docs/ui-ia-plan.md). |
+| Mode switch | None: the sidebar's Overview row and competition rows do this (removed in the IA overhaul). |
 | Title with dropdown | Competition name and phase. The dropdown has pause/resume, open the workspace, open on Kaggle, and open the git repo. |
-| Title-bar pane icons | Ledger (with the CV vs LB chart), Ideas & tombstones, Plan (with pending diffs), Jobs & quota, Diff, Compute, Gates. |
+| Title-bar pane icons | None. A competition has tabs instead: Progress (ledger and chart, trajectories, objective), Ideas & Plan, Live, More (jobs, records, settings); experiment detail opens in a drawer over any screen. |
 | Transcript | The live worker transcript: strategist, experimenter and auditor turns. Tool calls collapse to one muted line. Each experiment ends in a result card: holdout score, gain, CI, P(better), spot check, audit verdict. Phase changes are chapter dividers. |
 | Task-list card | The current step cycle: worker → lint → smoke → full → score → audit, with live states. |
 | Live activity line + timer | What is running right now, e.g. "smoke kernel on Kaggle · 2m 14s ›" or "strategist reading discussions · 48s ›". |

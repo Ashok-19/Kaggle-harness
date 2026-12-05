@@ -799,6 +799,20 @@ pub fn pane(app: &App) -> El<'_> {
     .into()
 }
 
+/// One records section (the More tab's body): `RState::tab`.
+pub fn body<'a>(app: &'a App, slug: &str) -> El<'a> {
+    match app.r.tab {
+        Tab::Digest => digest(app, slug),
+        Tab::Events => events(app, slug),
+        Tab::Facts => facts(app, slug),
+        Tab::Audits => audits(app, slug),
+        Tab::Git => git(app, slug),
+        Tab::Sources => sources(app, slug),
+        Tab::Cv => cv_package(app, slug),
+        Tab::Settings => settings_tab(app, slug),
+    }
+}
+
 /// The Inspect-prompt drawer (an overlay from the right edge).
 pub fn drawer(app: &App) -> Option<El<'_>> {
     let tk = &app.tk;

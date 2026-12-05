@@ -1058,7 +1058,9 @@ pub struct GateView {
     /// Approving cannot be undone after the fact (submit, final_pick, mission, kickoff): the
     /// app's approval waits 60 s.
     pub irreversible: bool,
-    /// Auto-apply / deadline time (plan_diff veto window, final picks).
+    /// A time on the gate. For `plan_diff` it is when the diff applies by itself (the veto
+    /// window); for `final_pick` it is only Kaggle's final deadline: finals never apply or
+    /// submit by themselves.
     #[serde(default)]
     pub due: Option<String>,
     /// How it was decided: "via app", "via 👍", "via button", "via cli", "veto window passed".

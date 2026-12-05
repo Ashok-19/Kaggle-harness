@@ -7,7 +7,7 @@
 use super::ideas_model::{self as im};
 use super::widgets::{card, seg, title};
 use super::{i, DKey, Got, IMsg, ITab, RTab};
-use crate::app::{App, Msg, OnOk, Route};
+use crate::app::{App, Msg, OnOk};
 use crate::fmt;
 use crate::theme::{self, Tokens};
 use crate::ui::*;
@@ -16,22 +16,15 @@ use iced::widget::{button, column, container, row, text_input};
 use iced::{Alignment, Length, Task};
 use serde_json::json;
 
+/// The competition on screen (Ideas & Plan is one of its tabs).
 fn slug(app: &App) -> Option<String> {
-    match &app.route {
-        Route::Ideas => super::ideas_slug(app),
-        _ => app.current_slug().or_else(|| app.tslug.clone()),
-    }
+    app.current_slug().or_else(|| app.tslug.clone())
 }
 
 pub fn update(app: &mut App, msg: IMsg) -> Task<Msg> {
     let s = slug(app);
     let ui = &mut app.sx.ideas;
     match msg {
-        IMsg::Comp(x) => {
-            ui.slug = Some(x);
-            ui.edit = None;
-            ui.dir_edit = None;
-        }
         IMsg::Tab(t) => ui.tab = t,
         IMsg::Source(x) => ui.source = x,
         IMsg::NewText(t) => ui.new_text = t,
@@ -159,49 +152,7 @@ pub fn update(app: &mut App, msg: IMsg) -> Task<Msg> {
 // ---------- views ----------
 
 /// The Ideas route: pick a competition, then the tabs.
-pub fn view(app: &App) -> El<'_> {
-    let tk = &app.tk;
-    let comps = app.vm.sorted(false);
-    if comps.is_empty() {
-        let body: El<'_> = if app.vm.conn == crate::model::Conn::Connected {
-            container(column![txt(tk, "No competitions yet").size(tk.section), small(tk, "Ideas belong to a competition."), vgap(6.0), primary_btn(tk, "New competition", Some(Msg::Nav(Route::Kickoff)))].spacing(6).align_x(Alignment::Center)).padding(40).center_x(Length::Fill).into()
-        } else {
-            crate::ui::screens::service_empty(app)
-        };
-        return column_page(tk, column![heading(tk, "Ideas"), body].spacing(20));
-    }
-    let sel = super::ideas_slug(app);
-    // The competition: a header dropdown.
-    let mut opts: Vec<(String, String)> = vec![];
-    for c in comps {
-        let n = app.sx.store.ideas(&c.slug).map(|l| l.iter().filter(|x| x.status == "queued").count());
-        let lbl = match n {
-            Some(n) => format!("{} · {n} queued", c.name),
-            None => c.name.clone(),
-        };
-        opts.push((lbl, c.slug.clone()));
-    }
-    let cur = sel.as_deref().and_then(|s| opts.iter().find(|(_, x)| x == s)).map(|(l, _)| l.clone());
-    let labels: Vec<String> = opts.iter().map(|(l, _)| l.clone()).collect();
-    let chooser = dropdown(tk, labels, cur, "Competition", 260, move |l| opts.iter().find(|(x, _)| *x == l).map(|(_, s)| i(IMsg::Comp(s.clone()))).unwrap_or(Msg::Menu(None)));
-    let tab = app.sx.ideas.tab;
-    let tabs = seg(tk, vec![("Board".into(), tab == ITab::Board, i(IMsg::Tab(ITab::Board))), ("Directions".into(), tab == ITab::Directions, i(IMsg::Tab(ITab::Directions))), ("Research".into(), tab == ITab::Research, i(IMsg::Tab(ITab::Research))), ("Tombstones".into(), tab == ITab::Tombstones, i(IMsg::Tab(ITab::Tombstones)))]);
-    let head = column![row![heading(tk, "Ideas & directions"), spacer(), chooser].align_y(Alignment::Center), small(tk, "What the loop will try, what it must not, and how your directions are enforced."), vgap(8.0), tabs].spacing(4);
-    let body: El<'_> = match &sel {
-        None => small(tk, "Pick a competition.").into(),
-        Some(s) => match tab {
-            ITab::Board => board(app, s, false),
-            ITab::Directions => directions(app, s),
-            ITab::Research => research(app, s),
-            ITab::Tombstones => tombstones(app, s),
-        },
-    };
-    // The kanban needs the width: a wider column than the 760 page.
-    let w = if tab == ITab::Board { 1280.0 } else { theme::space::COLUMN };
-    scroll(tk, container(column![head, body].spacing(20).max_width(w)).padding(pad(32.0, 24.0, 48.0, 24.0)).center_x(Length::Fill)).height(Length::Fill).into()
-}
-
-/// The ideas pane (one competition): the board stacked, then directions and tombstones.
+/// Ideas & Plan's ideas (one competition): the board stacked, directions, research, dead ends.
 pub fn pane(app: &App, slug: &str) -> El<'static> {
     let tk = &app.tk;
     let tab = app.sx.ideas.tab;

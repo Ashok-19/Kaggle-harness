@@ -120,7 +120,7 @@ fn limit_inputs<'a>(
 /// The adaptive controller's state: this screen's live `limits.status` read while it is on
 /// screen, else the last `limits.adaptive` event / `limits.get` (the app never polls for it).
 pub fn adaptive(app: &App) -> Option<&hk_proto::AdaptiveStatus> {
-    let on = app.route == crate::app::Route::Compute || app.right_pane() == Some(crate::app::Pane::Compute);
+    let on = app.activity_open();
     if on {
         if let Some(Got::LimitsStatus(st)) = app.r.got.get(&Key::LimitsStatus) {
             if let Some(a) = &st.adaptive {
@@ -959,10 +959,13 @@ fn tokens<'a>(app: &'a App) -> El<'a> {
     column![pick.wrap(), body].spacing(12).into()
 }
 
-pub fn view(app: &App) -> El<'_> {
+/// Settings › Compute: the limits profile, time windows, the temporary override, battery,
+/// concurrency, Colab and the Claude usage pacing (docs/ui-ia-plan.md §R.2 #6). The live side
+/// (workers, occupancy, tokens) is the Activity sheet ([`activity`]).
+pub fn config(app: &App) -> El<'_> {
     let tk = &app.tk;
     if app.vm.conn != crate::model::Conn::Connected {
-        return column_page(tk, column![heading(tk, "Compute"), super::screens::service_empty(app)].spacing(24));
+        return super::screens::service_empty(app);
     }
     let can = app.vm.can_write();
     let mut col = column![].spacing(16);
@@ -980,20 +983,13 @@ pub fn view(app: &App) -> El<'_> {
         }
         None => "Limits: not read yet".into(),
     };
-    col = col.push(column![heading(tk, "Compute"), small(tk, sub)].spacing(4));
+    col = col.push(small(tk, sub));
     if !can {
         col = col.push(
             callout(tk, tk.info, small(tk, format!("Changes are off: {}.", app.ro_reason())).color(tk.text)),
         );
     }
-    col = col.push(section(
-        tk,
-        "Live workers",
-        Some("Every running worker's cgroup, read every 2 s while this screen is open.".into()),
-        column![meters(app, false), test_row(app)]
-            .spacing(12)
-            .into(),
-    ));
+    col = col.push(section(tk, "Limits test", Some("Start a throwaway worker under the limits in force and read its cgroup back. The live meters are in the Activity sheet (the usage meters at the foot of the sidebar).".into()), test_row(app)));
     if let Some(l) = &app.vm.limits {
         let e = &app.r.limits_edit;
         col = col.push(section(
@@ -1141,18 +1137,51 @@ pub fn view(app: &App) -> El<'_> {
             bat.into(),
         ));
     }
-    col = col.push(section(tk, "Live occupancy", Some("Who holds each Claude slot, Kaggle session and Colab VM, over the last two hours. Read every 2 s while this screen is open; only changes come over the socket.".into()), super::occupancy_view::section_body(app)));
     col = col.push(section(tk, "Concurrency", Some("How many Claude workers and Kaggle sessions run at once, across every competition. Floors: 2 Claude slots and 2 Kaggle CPU sessions; raising asks to confirm. Applies at the next service start.".into()), concurrency(app)));
     col = col.push(section(tk, "Colab", Some("Extra GPUs and high-RAM machines on Google Colab, under a monthly compute-unit cap. Read from the service's files; the balance is not checked here.".into()), colab(app)));
     col = col.push(section(tk, "Claude usage pacing", Some("New Claude work waits while use is above the curve (the 7-day share spread over the week) or the 5-hour cap.".into()), usage(app)));
-    col = col.push(section(
-        tk,
-        "Tokens by role",
-        Some("Where the tokens went (hk tokens).".into()),
-        tokens(app),
-    ));
-    col = col.push(section(tk, "Research payoff", Some("Research versus the other idea sources, and the lane on versus off (`research.report`), for the competition picked above.".into()), research_payoff(app)));
-    column_page(tk, col)
+    // "Research payoff" lived here too; it is in Ideas & Plan › Research › Payoff only now.
+    col.into()
+}
+
+/// The Activity sheet (from the sidebar's usage meters): what runs now and what it costs.
+/// Read every 2 s while open (`App::r_subscription`), nothing while closed.
+pub fn activity(app: &App) -> El<'_> {
+    let tk = &app.tk;
+    if app.vm.conn != crate::model::Conn::Connected {
+        return super::screens::service_empty(app);
+    }
+    let mut col = column![].spacing(16);
+    if let Some(l) = &app.vm.limits {
+        let mut s = format!("In force: {} · {}", l.active_name, compute::limits_line(&l.active));
+        if l.on_battery {
+            s.push_str(" · on battery");
+        }
+        let mut c = column![small(tk, s).color(tk.text)].spacing(6);
+        if let Some(o) = &l.override_ {
+            if compute::override_live(o, app.now) {
+                c = c.push(row![word(tk, "Override", tk.warn), small(tk, compute::override_text(o, app.now, app.settings.general.clock == "12h")), spacer(), secondary_btn(tk, "End now", app.vm.can_write().then(|| r(RMsg::OverrideClear)))].spacing(8).align_y(Alignment::Center));
+            }
+        }
+        col = col.push(c);
+    }
+    if let Some(a) = adaptive_rows(app, true) {
+        col = col.push(a);
+    }
+    if let Some(u) = app.vm.usage.as_ref().and_then(|u| u.reading.as_ref().map(|r| (u, r))) {
+        let allowed = compute::pace_allowed(u.0.cfg.seven_day_share, u.1.seven_day_resets_at, app.now);
+        col = col.push(column![label(tk, "Claude usage"), small(tk, format!("5 h {:.0}% (cap {:.0}%) · {}", u.1.five_hour.unwrap_or(0.0) * 100.0, u.0.cfg.five_hour_cap * 100.0, compute::pace_text(u.1.seven_day, allowed))).color(tk.text)].spacing(4));
+    }
+    if let Some(q) = &app.vm.quota {
+        if let (used, Some(total)) = super::ledger_view::quota_hours(&q.quota) {
+            col = col.push(column![label(tk, "Kaggle GPU"), small(tk, format!("{} / {total:.0} h this week", used.map(|u| format!("{u:.1}")).unwrap_or_else(|| "?".into()))).color(tk.text)].spacing(4));
+        }
+    }
+    col = col.push(section(tk, "Live workers", Some("Every running worker's cgroup.".into()), meters(app, true)));
+    col = col.push(section(tk, "Occupancy", Some("Who holds each Claude slot, Kaggle session and Colab VM, over the last two hours.".into()), super::occupancy_view::section_body(app)));
+    col = col.push(section(tk, "Tokens by role", Some("Where the tokens went (hk tokens).".into()), tokens(app)));
+    col = col.push(row![spacer(), link(tk, "Limits and schedules: Settings › Compute ›", Some(Msg::Act("settings.compute".into())))]);
+    col.into()
 }
 
 pub fn conc_label(k: &str) -> &'static str {
@@ -1218,76 +1247,3 @@ fn colab(app: &App) -> El<'_> {
     col.push(list).into()
 }
 
-fn research_payoff(app: &App) -> El<'_> {
-    let tk = &app.tk;
-    let Some(slug) = crate::data::tokens_slug(app) else {
-        return small(tk, "No competitions.").into();
-    };
-    match app.sx.store.r_report(&slug) {
-        Some(rp) => crate::screens::ideas::payoff_view(app, rp),
-        None => crate::screens::read_line(app, &crate::screens::data::DKey::RReport(slug), "the payoff report", "Loading…"),
-    }
-}
-
-/// The Compute right pane: what is in force, live meters, the override.
-pub fn pane(app: &App) -> El<'_> {
-    let tk = &app.tk;
-    let mut col = column![].spacing(14);
-    if let Some(l) = &app.vm.limits {
-        col = col.push(
-            column![
-                label(tk, "In force"),
-                txt(
-                    tk,
-                    format!("{} · {}", l.active_name, compute::limits_line(&l.active))
-                )
-                .size(tk.size)
-            ]
-            .spacing(4),
-        );
-        if let Some(o) = &l.override_ {
-            col = col.push(
-                small(
-                    tk,
-                    format!(
-                        "Override {}",
-                        compute::override_text(o, app.now, app.settings.general.clock == "12h")
-                    ),
-                )
-                .color(tk.amber),
-            );
-        }
-    }
-    col = col.push(column![label(tk, "Live workers"), meters(app, true)].spacing(6));
-    if let Some(u) = app
-        .vm
-        .usage
-        .as_ref()
-        .and_then(|u| u.reading.as_ref().map(|r| (u, r)))
-    {
-        let allowed =
-            compute::pace_allowed(u.0.cfg.seven_day_share, u.1.seven_day_resets_at, app.now);
-        col = col.push(
-            column![
-                label(tk, "Claude usage"),
-                small(
-                    tk,
-                    format!(
-                        "5 h {:.0}% (cap {:.0}%) · {}",
-                        u.1.five_hour.unwrap_or(0.0) * 100.0,
-                        u.0.cfg.five_hour_cap * 100.0,
-                        compute::pace_text(u.1.seven_day, allowed)
-                    )
-                )
-                .color(tk.text)
-            ]
-            .spacing(4),
-        );
-    }
-    col = col.push(primary_btn(
-        tk,
-        "Open Compute",
-        Some(Msg::Nav(crate::app::Route::Compute)),
-    ));
-    col.into()
-}
