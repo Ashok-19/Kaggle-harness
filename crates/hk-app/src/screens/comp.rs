@@ -189,7 +189,7 @@ pub fn update(app: &mut App, msg: CMsg) -> Task<Msg> {
             app.menu = None;
             let Some(s) = slug else { return Task::none() };
             if id == "step" && arg.trim().is_empty() {
-                let top = app.sx.store.ideas(&s).and_then(|l| super::ideas_model::board(l, None).into_iter().next().and_then(|(_, v)| v.first().map(|i| i.draft.text.clone())));
+                let top = app.sx.store.ideas(&s).and_then(|l| super::ideas_model::top_queued(l).map(|i| i.draft.text.clone()));
                 let top = top.or_else(|| app.vm.ideas.get(&s).and_then(|l| l.iter().find(|i| i.status == "queued").map(|i| i.text.clone())));
                 app.sx.ask = Some(Ask { slug: s, action: "step".into(), title: "Run one experiment".into(), body: "The idea the worker implements now (the top queued idea by default). The service then asks to confirm: it spends Claude usage and Kaggle quota.".into(), input: top.unwrap_or_default() });
                 return iced::widget::operation::focus(ASK_ID);
