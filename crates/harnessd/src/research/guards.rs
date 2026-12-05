@@ -142,30 +142,319 @@ pub struct Cleaned {
 }
 
 /// Remove hidden HTML before any text extraction: comments, scripts/styles, elements hidden by
-/// attribute or inline style, `aria-hidden`, zero-size/transparent text, and link targets (the text
-/// stays, the URL goes: ids only). Math keeps its `alttext` so numbers survive.
+/// attribute (`hidden`, `aria-hidden="true"`, hiding classes) or inline style (either quote
+/// style, entities decoded), zero-size/transparent text, and link targets (the text stays, the
+/// URL goes: ids only). Math keeps its `alttext` so numbers survive.
+///
+/// A small tokenizer with a tag stack: a hidden element is dropped up to its matching close tag
+/// (nested same-name tags counted; an ancestor's close tag or an implicitly closing sibling such
+/// as a new `<p>` also ends it). Kept tags are re-emitted bare (`<p>`, `</td>`): attributes are
+/// never passed on. An unterminated tag drops the rest of the input (fail closed).
 pub fn strip_hidden_html(html: &str) -> String {
-    static RES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
-    let res = RES.get_or_init(|| {
-        let r = |p: &str, rep: &'static str| (re(p), rep);
-        vec![
-            r(r"(?s)<!--.*?-->", ""),
-            r(r"(?is)<(script|style|noscript|template|iframe|object|svg)\b.*?</(script|style|noscript|template|iframe|object|svg)\s*>", ""),
-            r(r#"(?is)<math\b[^>]*?alttext\s*=\s*"([^"]*)"[^>]*>.*?</math\s*>"#, " $1 "),
-            r(r"(?is)<math\b.*?</math\s*>", ""),
-            // Hidden elements (non-nested match: the common injection shapes).
-            r(r#"(?is)<([a-z][a-z0-9]*)\b[^>]*\b(hidden|aria-hidden\s*=\s*"true")[^>]*>.*?</([a-z][a-z0-9]*)\s*>"#, ""),
-            r(r#"(?is)<([a-z][a-z0-9]*)\b[^>]*style\s*=\s*"[^"]*(display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0|opacity\s*:\s*0(\.0+)?\s*(;|")|color\s*:\s*(transparent|#fff\b|#ffffff\b|white))[^"]*"[^>]*>.*?</([a-z][a-z0-9]*)\s*>"#, ""),
-            r(r"(?is)<a\b[^>]*>", ""),
-            r(r"(?is)</a\s*>", ""),
-            r(r"(?is)<img\b[^>]*>", ""),
-        ]
-    });
-    let mut t = html.to_string();
-    for (r, rep) in res {
-        t = r.replace_all(&t, *rep).into_owned();
+    let s = html;
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    // Open elements inside the element being dropped; empty = emitting.
+    let mut skip: Vec<String> = vec![];
+    while i < b.len() {
+        if b[i] != b'<' {
+            let j = s[i..].find('<').map(|k| i + k).unwrap_or(b.len());
+            if skip.is_empty() {
+                out.push_str(&s[i..j]);
+            }
+            i = j;
+            continue;
+        }
+        if s[i..].starts_with("<!--") {
+            i = s[i + 4..].find("-->").map(|k| i + 4 + k + 3).unwrap_or(b.len());
+            continue;
+        }
+        if matches!(b.get(i + 1), Some(b'!') | Some(b'?')) {
+            i = s[i..].find('>').map(|k| i + k + 1).unwrap_or(b.len());
+            continue;
+        }
+        let Some(t) = parse_tag(s, i) else {
+            if matches!(b.get(i + 1), Some(c) if c.is_ascii_alphabetic() || *c == b'/') {
+                break; // an unterminated tag: drop the rest
+            }
+            if skip.is_empty() {
+                out.push_str("&lt;");
+            }
+            i += 1;
+            continue;
+        };
+        i = t.end;
+        let name = t.name.as_str();
+        // Raw-text elements: their content is never markup.
+        if !t.close && !t.self_closing && (DROP_RAW.contains(&name) || KEEP_RAW.contains(&name)) {
+            let close = format!("</{name}");
+            let k = s[i..].to_ascii_lowercase().find(&close).map(|k| i + k).unwrap_or(b.len());
+            if skip.is_empty() && KEEP_RAW.contains(&name) && !hidden_attrs(&t.attrs) {
+                out.push_str(&s[i..k].replace('<', "&lt;"));
+            }
+            i = s[k..].find('>').map(|x| k + x + 1).unwrap_or(b.len());
+            continue;
+        }
+        let void = t.self_closing || VOID.contains(&name);
+        if !skip.is_empty() {
+            if t.close {
+                match skip.iter().rposition(|n| n == name) {
+                    Some(p) => skip.truncate(p),
+                    None => {
+                        // An ancestor's close tag: the dropped element ended before it.
+                        skip.clear();
+                        emit_close(&mut out, name);
+                    }
+                }
+                continue;
+            }
+            if void {
+                continue;
+            }
+            let last = skip.last().cloned().unwrap_or_default();
+            if !implicitly_closes(&last, name) {
+                skip.push(name.to_string());
+                continue;
+            }
+            if skip.len() > 1 {
+                skip.pop();
+                skip.push(name.to_string());
+                continue;
+            }
+            // The dropped element ends here; this tag is processed below.
+            skip.clear();
+        }
+        if t.close {
+            if !matches!(name, "a" | "img") {
+                emit_close(&mut out, name);
+            }
+            continue;
+        }
+        if name == "math" {
+            if let Some((_, alt)) = t.attrs.iter().find(|(k, _)| k == "alttext") {
+                out.push(' ');
+                out.push_str(&alt.replace('<', "&lt;").replace('>', "&gt;"));
+                out.push(' ');
+            }
+            if !void {
+                skip.push(name.into());
+            }
+            continue;
+        }
+        if DROP_EL.contains(&name) || hidden_attrs(&t.attrs) {
+            if !void {
+                skip.push(name.into());
+            }
+            continue;
+        }
+        if matches!(name, "a" | "img") {
+            continue;
+        }
+        out.push('<');
+        out.push_str(name);
+        out.push('>');
     }
-    tables_as_text(&t)
+    tables_as_text(&out)
+}
+
+/// Elements whose raw-text content is dropped.
+const DROP_RAW: &[&str] = &["script", "style", "noscript", "iframe", "noembed", "noframes"];
+/// Raw-text elements whose content is text.
+const KEEP_RAW: &[&str] = &["textarea", "title", "xmp"];
+/// Elements dropped with their content.
+const DROP_EL: &[&str] = &["template", "object", "svg"];
+const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
+/// Class names that hide an element in the common CSS frameworks.
+const HIDDEN_CLASSES: &[&str] = &["hidden", "d-none", "invisible", "visually-hidden", "sr-only", "hide", "is-hidden"];
+
+fn emit_close(out: &mut String, name: &str) {
+    out.push_str("</");
+    out.push_str(name);
+    out.push('>');
+}
+
+/// Does opening `new` implicitly close an open `cur` (the HTML optional end tags)?
+fn implicitly_closes(cur: &str, new: &str) -> bool {
+    match cur {
+        "p" => matches!(
+            new,
+            "p" | "div" | "table" | "ul" | "ol" | "dl" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "section" | "article" | "aside" | "header" | "footer" | "nav" | "pre" | "blockquote" | "form" | "hr" | "figure" | "main" | "address" | "details" | "fieldset" | "menu"
+        ),
+        "li" => new == "li",
+        "dt" | "dd" => matches!(new, "dt" | "dd"),
+        "td" | "th" => matches!(new, "td" | "th" | "tr"),
+        "tr" => new == "tr",
+        "option" => new == "option",
+        _ => false,
+    }
+}
+
+struct Tag {
+    name: String,
+    attrs: Vec<(String, String)>,
+    close: bool,
+    self_closing: bool,
+    /// Byte index just past the `>`.
+    end: usize,
+}
+
+/// Parse the tag starting at `s[i] == '<'`: name and attributes (double-, single- or unquoted
+/// values; a `>` inside quotes does not end the tag). None if not a tag or unterminated.
+fn parse_tag(s: &str, i: usize) -> Option<Tag> {
+    let b = s.as_bytes();
+    let mut j = i + 1;
+    let close = b.get(j) == Some(&b'/');
+    if close {
+        j += 1;
+    }
+    if !b.get(j)?.is_ascii_alphabetic() {
+        return None;
+    }
+    let n0 = j;
+    while j < b.len() && !b[j].is_ascii_whitespace() && b[j] != b'>' && b[j] != b'/' {
+        j += 1;
+    }
+    let name = s[n0..j].to_ascii_lowercase();
+    let mut attrs = vec![];
+    let mut self_closing = false;
+    loop {
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        match b.get(j)? {
+            b'>' => return Some(Tag { name, attrs, close, self_closing, end: j + 1 }),
+            b'/' => {
+                j += 1;
+                if b.get(j) == Some(&b'>') {
+                    self_closing = true;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let a0 = j;
+        while j < b.len() && !b[j].is_ascii_whitespace() && !matches!(b[j], b'=' | b'>' | b'/') {
+            j += 1;
+        }
+        if j == a0 {
+            j += 1; // a stray '='
+            continue;
+        }
+        let key = s[a0..j].to_ascii_lowercase();
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let mut val = String::new();
+        if b.get(j) == Some(&b'=') {
+            j += 1;
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            match *b.get(j)? {
+                q @ (b'"' | b'\'') => {
+                    let v0 = j + 1;
+                    let v1 = s[v0..].find(q as char).map(|k| v0 + k)?;
+                    val = s[v0..v1].to_string();
+                    j = v1 + 1;
+                }
+                _ => {
+                    let v0 = j;
+                    while j < b.len() && !b[j].is_ascii_whitespace() && b[j] != b'>' {
+                        j += 1;
+                    }
+                    val = s[v0..j].to_string();
+                }
+            }
+        }
+        attrs.push((key, val));
+    }
+}
+
+/// Numeric and a few named character references (enough to see through `display&#58;none`).
+fn decode_entities(v: &str) -> String {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let r = R.get_or_init(|| re(r"&#(?:[xX]([0-9a-fA-F]+)|([0-9]+));?|&(colon|semi|nbsp|lpar|rpar|num|period|comma);"));
+    r.replace_all(v, |c: &regex::Captures| {
+        if let Some(h) = c.get(1) {
+            u32::from_str_radix(h.as_str(), 16).ok().and_then(char::from_u32).map(String::from).unwrap_or_default()
+        } else if let Some(d) = c.get(2) {
+            d.as_str().parse::<u32>().ok().and_then(char::from_u32).map(String::from).unwrap_or_default()
+        } else {
+            match &c[3] {
+                "colon" => ":",
+                "semi" => ";",
+                "nbsp" => " ",
+                "lpar" => "(",
+                "rpar" => ")",
+                "num" => "#",
+                "period" => ".",
+                _ => ",",
+            }
+            .to_string()
+        }
+    })
+    .into_owned()
+}
+
+fn hidden_attrs(attrs: &[(String, String)]) -> bool {
+    attrs.iter().any(|(k, v)| {
+        let v = decode_entities(v).to_ascii_lowercase();
+        match k.as_str() {
+            "hidden" => true,
+            "aria-hidden" => v.trim() == "true",
+            "type" => v.trim() == "hidden",
+            // `d-none d-md-block` is visible on wider screens: a responsive display class wins.
+            "class" => {
+                let cs: Vec<&str> = v.split_whitespace().collect();
+                cs.iter().any(|c| HIDDEN_CLASSES.contains(c)) && !(cs.contains(&"d-none") && cs.iter().any(|c| c.starts_with("d-") && !c.ends_with("-none")))
+            }
+            "style" => hidden_style(&v),
+            _ => false,
+        }
+    })
+}
+
+/// Leading number of a CSS value (`0`, `0.0em`, `-9999px`), if any.
+fn css_num(v: &str) -> Option<f64> {
+    let n: String = v.chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+')).collect();
+    n.parse().ok()
+}
+
+/// Does an inline style (lower case, entities decoded) hide its element's text?
+fn hidden_style(style: &str) -> bool {
+    static C: OnceLock<Regex> = OnceLock::new();
+    let style = C.get_or_init(|| re(r"(?s)/\*.*?\*/")).replace_all(style, "");
+    let mut zero_box = false;
+    let mut overflow_hidden = false;
+    for decl in style.split(';') {
+        let Some((p, v)) = decl.split_once(':') else { continue };
+        let p = p.trim();
+        let v = v.replace("!important", "");
+        let v = v.trim();
+        let hit = match p {
+            "display" => v == "none",
+            "visibility" => matches!(v, "hidden" | "collapse"),
+            "font-size" | "opacity" => css_num(v) == Some(0.0),
+            "color" => matches!(v, "transparent" | "#fff" | "#ffffff" | "white") || ((v.starts_with("rgba") || v.starts_with("hsla")) && v.replace(' ', "").ends_with(",0)")),
+            "text-indent" | "left" | "top" | "margin-left" | "margin-top" => css_num(v).map_or(false, |x| x <= -999.0),
+            "height" | "width" | "max-height" | "max-width" => {
+                zero_box |= css_num(v) == Some(0.0);
+                false
+            }
+            "overflow" => {
+                overflow_hidden |= matches!(v, "hidden" | "clip");
+                false
+            }
+            "clip" => v.replace(' ', "").starts_with("rect(0"),
+            "clip-path" => v.contains("inset(50%") || v.contains("inset(100%") || v.replace(' ', "").contains("circle(0"),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    zero_box && overflow_hidden
 }
 
 /// Tables as pipe-separated rows (results tables are kept as text): inside a table every tag
@@ -304,25 +593,104 @@ pub fn quote_in(quote: &str, source: &str) -> Result<(), String> {
     }
 }
 
-/// Numbers written in a text (signs, decimals, percentages as plain numbers).
-pub fn numbers(text: &str) -> Vec<f64> {
-    static R: OnceLock<Regex> = OnceLock::new();
-    let r = R.get_or_init(|| re(r"[+-]?\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?"));
-    r.find_iter(text).filter_map(|m| m.as_str().replace(',', ".").trim_start_matches('+').parse().ok()).collect()
+/// A number written in a text: its signed value and whether a `%` follows it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Num {
+    pub value: f64,
+    pub pct: bool,
 }
 
-/// Every number of the claim must appear in the quote (up to the claim's stated precision; a
-/// percentage claim may match a fraction in the quote and back).
+/// Words that give the number right after them a sign ("a gain of 1.2", "drops by 0.5").
+const POS_WORDS: &[&str] = &["gain", "gains", "gained", "improve", "improves", "improved", "improvement", "improvements", "increase", "increases", "increased", "better", "boost", "boosts", "boosted", "rise", "rises", "rose", "higher", "up"];
+const NEG_WORDS: &[&str] = &["drop", "drops", "dropped", "decrease", "decreases", "decreased", "worse", "worsens", "worsened", "reduction", "reduce", "reduces", "reduced", "fall", "falls", "fell", "decline", "declines", "declined", "degradation", "degrades", "degraded", "lower", "down", "hurt", "hurts"];
+/// Words skipped between a direction word and its number.
+const SIGN_FILLER: &[&str] = &["of", "by", "about", "around", "approximately", "roughly", "nearly", "almost", "a", "an", "the", "~", "only", "just", "some"];
+
+/// The sign a direction word right before `prefix`'s end gives (fillers skipped), if any.
+fn word_sign(prefix: &str) -> Option<f64> {
+    for w in prefix.split_whitespace().rev().take(5) {
+        let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '~').to_lowercase();
+        if w.is_empty() || SIGN_FILLER.contains(&w.as_str()) {
+            continue;
+        }
+        if POS_WORDS.contains(&w.as_str()) {
+            return Some(1.0);
+        }
+        if NEG_WORDS.contains(&w.as_str()) {
+            return Some(-1.0);
+        }
+        return None;
+    }
+    None
+}
+
+/// Numbers written in a text with their signs: an explicit `+`/`-`/`−` (a `-` right after a
+/// letter, digit or `.` is a hyphen or range dash, not a sign), else a direction word right
+/// before the number (`gain of 1.2` → +1.2, `drop of 0.5` → −0.5), else positive. Thousands
+/// separators count only as `\d{1,3}(,\d{3})+` ("1,000" → 1000); another comma is a decimal comma
+/// ("0,85" → 0.85).
+pub fn signed_numbers(text: &str) -> Vec<Num> {
+    static TH: OnceLock<Regex> = OnceLock::new();
+    static PL: OnceLock<Regex> = OnceLock::new();
+    let th = TH.get_or_init(|| re(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:[eE][+-]?\d+)?"));
+    let pl = PL.get_or_init(|| re(r"\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?"));
+    let t: String = text.chars().map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
+    let b = t.as_bytes();
+    let mut out = vec![];
+    let mut pos = 0;
+    while let Some(m) = pl.find_at(&t, pos) {
+        // Prefer the thousands form when it ends on a non-digit ("1,000" but not "1,0005").
+        let (m, thousands) = match th.find_at(&t, m.start()) {
+            Some(x) if x.start() == m.start() && !b.get(x.end()).map_or(false, |c| c.is_ascii_digit()) => (x, true),
+            _ => (m, false),
+        };
+        pos = m.end();
+        let raw = m.as_str();
+        let parsed = if thousands { raw.replace(',', "").parse::<f64>() } else { raw.replace(',', ".").parse::<f64>() };
+        let Ok(mag) = parsed else { continue };
+        let before = &t[..m.start()];
+        let explicit = match before.as_bytes().last() {
+            Some(c @ (b'+' | b'-')) => {
+                let prev = before.as_bytes().len().checked_sub(2).and_then(|k| before.as_bytes().get(k));
+                if prev.map_or(true, |p| !(p.is_ascii_alphanumeric() || *p == b'.' || *p == b')')) {
+                    Some(if *c == b'-' { -1.0 } else { 1.0 })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let sign = explicit.or_else(|| word_sign(before)).unwrap_or(1.0);
+        let pct = t[m.end()..].trim_start().starts_with('%');
+        out.push(Num { value: sign * mag, pct });
+    }
+    out
+}
+
+/// Numbers written in a text, signed (see `signed_numbers`); percentages as plain numbers.
+#[allow(dead_code)]
+pub fn numbers(text: &str) -> Vec<f64> {
+    signed_numbers(text).into_iter().map(|n| n.value).collect()
+}
+
+/// Does claimed number `c` match quoted number `q`? Signs must agree; up to the claim's stated
+/// precision (integers exactly); a percentage on either side may match a fraction on the other.
+fn num_matches(c: Num, q: Num) -> bool {
+    use crate::facts::matches_number as m;
+    if c.value != 0.0 && q.value != 0.0 && c.value.signum() != q.value.signum() {
+        return false;
+    }
+    m(c.value, q.value) || (q.pct && !c.pct && m(c.value, q.value / 100.0)) || (c.pct && !q.pct && m(c.value, q.value * 100.0))
+}
+
+/// Every number of the claim must appear in the quote with the same sign (up to the claim's
+/// stated precision; a percentage claim may match a fraction in the quote and back).
 pub fn numbers_match(claim: &str, quote: &str) -> Result<(), String> {
-    let qn = numbers(quote);
+    let qn = signed_numbers(quote);
     let mut missing = vec![];
-    for v in numbers(claim) {
-        let hit = qn.iter().any(|a| {
-            let (a, v) = (a.abs(), v.abs());
-            crate::facts::matches_number(v, a) || crate::facts::matches_number(v, a * 100.0) || crate::facts::matches_number(v * 100.0, a)
-        });
-        if !hit {
-            missing.push(format!("{v}"));
+    for c in signed_numbers(claim) {
+        if !qn.iter().any(|q| num_matches(c, *q)) {
+            missing.push(format!("{}{}", c.value, if c.pct { "%" } else { "" }));
         }
     }
     if missing.is_empty() {
@@ -454,6 +822,67 @@ mod tests {
         let e = numbers_match("gain of 2.5 points", q).unwrap_err();
         assert!(e.contains("2.5"), "{e}");
         assert!(numbers_match("no numbers here", q).is_ok());
+        assert!(numbers_match("a drop of 1.2%", q).is_err(), "the quote says a gain");
+        assert!(numbers_match("-0.012 AUC", q).is_err(), "sign flip");
         assert_eq!(model_text("see https://x.y/z now", 100), "see [url removed] now");
+    }
+
+    #[test]
+    fn numbers_keep_signs_and_thousands_separators() {
+        assert_eq!(numbers("1,000 rows and 0,85 AUC"), vec![1000.0, 0.85]);
+        assert_eq!(numbers("12,345,678.5 tokens"), vec![12345678.5]);
+        assert_eq!(numbers("1,0005"), vec![1.0005], "not a thousands group");
+        assert_eq!(numbers("from 0.871-0.883 with GPT-4"), vec![0.871, 0.883, 4.0], "hyphens are not signs");
+        assert_eq!(numbers("\u{2212}0.5 and (-2) and +3"), vec![-0.5, -2.0, 3.0]);
+        assert_eq!(numbers("a drop of 0.5, a gain of 1.2, improves by 2"), vec![-0.5, 1.2, 2.0]);
+        let q = "accuracy drops by 0.5 points on 1,000 held-out rows";
+        assert!(numbers_match("improves accuracy by 0.5 points", q).is_err(), "sign flip by words");
+        assert!(numbers_match("+0.5 points", q).is_err(), "sign flip");
+        assert!(numbers_match("-0.5 points", q).is_ok());
+        assert!(numbers_match("a drop of 0.5", q).is_ok());
+        assert!(numbers_match("on 1,000 rows", q).is_ok());
+        assert!(numbers_match("on 1000 rows", q).is_ok());
+        assert!(numbers_match("on 1 row", q).unwrap_err().contains('1'), "'1,000' is a thousand, not 1.0");
+        assert!(numbers_match("a gain of 1", "a gain of 0.51").is_err(), "an integer claim matches exactly");
+        assert!(numbers_match("a gain of 0.5", "a gain of 0.51").is_ok(), "one decimal: rounding");
+        assert!(numbers_match("a gain of 12", "a gain of 0.12").is_err(), "×100 only with a % sign");
+        assert!(numbers_match("a gain of 12%", "a gain of 0.12").is_ok());
+    }
+
+    #[test]
+    fn hidden_html_is_matched_by_tag_and_either_quote_style() {
+        let cases = [
+            "<div style='display:none'>INJECT</div>",
+            "<div style = 'visibility: hidden'>INJECT</div>",
+            "<span style=\"font-size:0px\">INJECT</span>",
+            "<div style='display:none'><b>bold</b> INJECT</div>",
+            "<div hidden><div>inner</div> INJECT</div>",
+            "<p aria-hidden='true'>INJECT</p>",
+            "<div class='sr-only x'>INJECT</div>",
+            "<div style=\"display&#58;none\">INJECT</div>",
+            "<div style=\"color:red; display : none !important\">INJECT</div>",
+            "<div title='a>b' style='display:none'>INJECT</div>",
+            "<div style=display:none>INJECT</div>",
+            "<p hidden>INJECT",
+            "<div style='height:0;overflow:hidden'>INJECT</div>",
+            "<svg><text>INJECT</text></svg>",
+            "<div hidden><script>var s = '</div>'; </script>INJECT</div>",
+            "<DIV STYLE='DISPLAY:NONE'>INJECT</DIV>",
+            "<ul><li hidden>INJECT<ul><li>INJECT<li>INJECT</ul></li><li>kept</li></ul>",
+        ];
+        for c in cases {
+            let t = html_clean(&format!("<section><p>before</p>{c}<p>after</p></section>")).text;
+            assert!(!t.contains("INJECT"), "{c} → {t}");
+            assert!(t.contains("before") && t.contains("after"), "{c} → {t}");
+        }
+        let t = html_clean("<ul><li hidden>INJECT<ul><li>x<li>y</ul></li><li>kept</li></ul>").text;
+        assert!(t.contains("kept") && !t.contains("INJECT"), "{t}");
+        // An ancestor's close ends an unclosed hidden child; visible small text stays.
+        let t = html_clean("<div><span hidden>INJECT</div><p>after</p><span style='font-size:0.9em'>small but visible</span>").text;
+        assert!(t.contains("after") && t.contains("small but visible") && !t.contains("INJECT"), "{t}");
+        assert!(html_clean("<div class='d-none d-md-block'>wide screens</div><div class='d-none'>INJECT</div>").text == "wide screens");
+        // Attributes never reach the text; a '>' inside a quoted attribute does not end the tag.
+        let t = html_clean("<p data-x='a > b'>visible</p><a href='https://evil.example/x'>the code</a>").text;
+        assert!(t.contains("visible") && t.contains("the code") && !t.contains("b'") && !t.contains("evil"), "{t}");
     }
 }

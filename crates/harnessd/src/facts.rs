@@ -80,6 +80,20 @@ pub struct Fact {
     /// What the harness found in the evidence.
     #[serde(default)]
     pub verified: String,
+    /// The signed result the fact rests on (method/metric facts that state a direction, or any
+    /// fact given one); None on older rows and on facts without a direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<Binding>,
+}
+
+/// A signed (exp, metric, delta): the experiment, the card field the delta comes from (or the
+/// metric's name), and the card's gain (positive = better).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Binding {
+    pub exp: String,
+    #[serde(default)]
+    pub metric: String,
+    pub delta: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -90,6 +104,8 @@ pub struct FactDraft {
     pub claim: String,
     pub value: Value,
     pub evidence: Vec<Evidence>,
+    #[serde(default)]
+    pub binding: Option<Binding>,
 }
 
 #[derive(Debug)]
@@ -142,7 +158,10 @@ pub fn brief_section(ws: &Ws, kinds: &[FactKind], max: usize) -> String {
         if skip > 0 { format!(", newest {max} of {}", fs.len()) } else { String::new() }
     );
     for f in fs.iter().skip(skip) {
-        let ev: Vec<String> = f.evidence.iter().map(|e| format!("{}:{}", e.exp, e.key)).collect();
+        let mut ev: Vec<String> = f.evidence.iter().map(|e| format!("{}:{}", e.exp, e.key)).collect();
+        if let Some(b) = &f.binding {
+            ev.push(format!("{} {} {:+}", b.exp, b.metric, b.delta));
+        }
         out.push_str(&format!(
             "- {} [{}] {} = {} ({})\n",
             f.id,
@@ -287,9 +306,14 @@ fn decimals(v: f64) -> u32 {
 }
 
 /// Claimed `v` matches actual `a` up to the claim's stated precision (a claim of 0.028 matches
-/// 0.02809; 0.03 does not match 0.0281 at 2 decimals... it does: 0.0281 rounds to 0.03).
+/// 0.02809; 0.03 matches 0.0281: it rounds to 0.03). An integer claim matches only that integer
+/// (687 is not 686.6; 1 is not 0.51): counts are exact, and a rounded value is written with
+/// its decimals.
 pub fn matches_number(v: f64, a: f64) -> bool {
     let d = decimals(v).min(9);
+    if d == 0 {
+        return (v - a).abs() <= 1e-12 + 1e-9 * a.abs();
+    }
     let tol = 0.5 * 10f64.powi(-(d as i32)) + 1e-12 + 1e-9 * a.abs();
     (v - a).abs() <= tol
 }
@@ -303,8 +327,102 @@ fn as_number(v: &Value) -> Option<f64> {
     }
 }
 
-/// Check a draft against its evidence. Ok(description) or Err(reason).
+/// Check a draft against its evidence, then (method and metric facts) its direction against
+/// the result card. Ok(description) or Err(reason).
+#[allow(dead_code)]
 pub fn verify(ws: &Ws, d: &FactDraft) -> std::result::Result<String, String> {
+    verify_bound(ws, d).map(|(s, _)| s)
+}
+
+/// `verify` plus the binding the fact rests on (given by the draft or derived from the card).
+fn verify_bound(ws: &Ws, d: &FactDraft) -> std::result::Result<(String, Option<Binding>), String> {
+    let found = verify_value(ws, d)?;
+    match bind(ws, d)? {
+        Some(b) => {
+            let desc = format!("{found}; bound to {} {} {:+}", b.exp, b.metric, b.delta);
+            Ok((desc, Some(b)))
+        }
+        None => Ok((found, None)),
+    }
+}
+
+/// The card's signed improvement over the champion of its time (positive = better, whatever the
+/// metric's direction): `gain_vs_champion`, else `acceptance.gain`.
+pub fn card_delta(card: &Value) -> Option<(f64, &'static str)> {
+    card.get("gain_vs_champion")
+        .and_then(|x| x.as_f64())
+        .map(|g| (g, "gain_vs_champion"))
+        .or_else(|| card.pointer("/acceptance/gain").and_then(|x| x.as_f64()).map(|g| (g, "acceptance.gain")))
+}
+
+/// Direction a claim asserts with evaluative words: +1 (improves, better, beats,
+/// outperforms, helps), −1 (worse, hurts, degrades, regresses, underperforms), None when it
+/// says neither, both, or negates ("does not improve"). Raw-metric words (increase, decrease,
+/// lower, drop) are left out: a lower RMSE is an improvement, and the card's gain is oriented.
+/// "gain" is left out too: it names the quantity ("a gain of -0.02") as often as a direction.
+pub fn claim_direction(claim: &str) -> Option<f64> {
+    static P: OnceLock<Regex> = OnceLock::new();
+    static POS: OnceLock<Regex> = OnceLock::new();
+    static NEG: OnceLock<Regex> = OnceLock::new();
+    static NOT: OnceLock<Regex> = OnceLock::new();
+    let pb = P.get_or_init(|| Regex::new(r"(?i)\bp\s*\(\s*better\s*\)").unwrap());
+    let pos = POS.get_or_init(|| Regex::new(r"(?i)\b(improv(e|es|ed|ing|ement|ements)|better|beats?|outperform(s|ed)?|helps?|helped)\b").unwrap());
+    let neg = NEG.get_or_init(|| Regex::new(r"(?i)\b(worse|worsen(s|ed)?|hurts?|degrad(e|es|ed|ation)|regress(es|ed|ion)?|underperform(s|ed)?)\b").unwrap());
+    let not = NOT.get_or_init(|| Regex::new(r"(?i)\b(not|no|never|without|fails?|failed|cannot)\b|n't\b").unwrap());
+    let c = pb.replace_all(claim, " ");
+    if not.is_match(&c) {
+        return None;
+    }
+    match (pos.is_match(&c), neg.is_match(&c)) {
+        (true, false) => Some(1.0),
+        (false, true) => Some(-1.0),
+        _ => None,
+    }
+}
+
+/// Bind a fact to a signed (exp, metric, delta). An explicit `binding` (any kind) must agree in
+/// sign and value with the card's gain. A method or metric fact whose claim states a direction
+/// is bound to the first cited experiment whose card has a gain, and refused when the card's
+/// gain has the other sign. Facts without a direction or without a card gain stay unbound.
+fn bind(ws: &Ws, d: &FactDraft) -> std::result::Result<Option<Binding>, String> {
+    let dir = claim_direction(&d.claim);
+    let sign_word = |s: f64| if s > 0.0 { "an improvement" } else { "a loss" };
+    if let Some(b) = &d.binding {
+        if !valid_exp(&b.exp) {
+            return Err(format!("binding exp '{}' is not an experiment id (e0007)", b.exp));
+        }
+        let card = load_card(ws, &b.exp).ok_or_else(|| format!("binding: {} has no result card", b.exp))?;
+        let (gain, field) = card_delta(&card).ok_or_else(|| format!("binding: card {} has no gain_vs_champion or acceptance.gain", b.exp))?;
+        if b.delta != 0.0 && gain != 0.0 && b.delta.signum() != gain.signum() {
+            return Err(format!("binding delta {:+} has the wrong sign: card {}.{field} = {gain:+}", b.delta, b.exp));
+        }
+        if !matches_number(b.delta, gain) {
+            return Err(format!("binding delta {:+} does not match card {}.{field} = {gain:+}", b.delta, b.exp));
+        }
+        if let Some(s) = dir {
+            if gain != 0.0 && gain.signum() != s {
+                return Err(format!("the claim states {} but card {}.{field} = {gain:+}", sign_word(s), b.exp));
+            }
+        }
+        let metric = if b.metric.trim().is_empty() { field.to_string() } else { b.metric.trim().chars().take(60).collect() };
+        return Ok(Some(Binding { exp: b.exp.clone(), metric, delta: gain }));
+    }
+    if !matches!(d.kind, FactKind::Method | FactKind::Metric) {
+        return Ok(None);
+    }
+    let Some(s) = dir else { return Ok(None) };
+    for e in d.evidence.iter().filter(|e| valid_exp(&e.exp)) {
+        let Some((gain, field)) = load_card(ws, &e.exp).as_ref().and_then(card_delta) else { continue };
+        if gain != 0.0 && gain.signum() != s {
+            return Err(format!("the claim states {} but card {}.{field} = {gain:+}: state the sign the card shows", sign_word(s), e.exp));
+        }
+        return Ok(Some(Binding { exp: e.exp.clone(), metric: field.into(), delta: gain }));
+    }
+    Ok(None)
+}
+
+/// Check a draft's value against its evidence. Ok(description) or Err(reason).
+fn verify_value(ws: &Ws, d: &FactDraft) -> std::result::Result<String, String> {
     if d.evidence.is_empty() {
         return Err("no evidence cited: give at least one {exp, key}".into());
     }
@@ -318,15 +436,17 @@ pub fn verify(ws: &Ws, d: &FactDraft) -> std::result::Result<String, String> {
     }
     let claimed = match &d.value {
         Value::Number(_) => as_number(&d.value),
-        Value::String(s) => s.trim().trim_start_matches('+').parse::<f64>().ok(),
+        Value::String(s) => s.trim().trim_end_matches('%').trim_end().trim_start_matches('+').parse::<f64>().ok(),
         _ => None,
     };
+    // A fraction in the evidence may be claimed as a percentage only when the claim says '%'.
+    let pct = d.claim.contains('%') || matches!(&d.value, Value::String(s) if s.contains('%'));
     match claimed {
         Some(v) => {
             for vals in &found {
                 for (src, a) in vals {
                     if let Some(a) = as_number(a) {
-                        if matches_number(v, a) || matches_number(v, a * 100.0) {
+                        if matches_number(v, a) || (pct && matches_number(v, a * 100.0)) {
                             return Ok(format!("{src} = {}", crate::cards::num(&json!(a))));
                         }
                     }
@@ -407,7 +527,7 @@ pub fn propose(ws: &Ws, d: FactDraft, source: &str) -> Result<Proposal> {
     if d.evidence.len() > 6 {
         return Ok(Proposal::Rejected("at most 6 evidence pointers".into()));
     }
-    let verified = match verify(ws, &d) {
+    let (verified, binding) = match verify_bound(ws, &d) {
         Ok(v) => v,
         Err(e) => return Ok(Proposal::Rejected(e)),
     };
@@ -432,6 +552,7 @@ pub fn propose(ws: &Ws, d: FactDraft, source: &str) -> Result<Proposal> {
         supersedes: old.as_ref().map(|o| o.id.clone()),
         source: source.into(),
         verified,
+        binding,
     };
     store::append_jsonl(&facts_path(ws), &fact)?;
     if let Some(mut o) = old {
@@ -469,7 +590,12 @@ pub fn draft_schema() -> Value {
         "evidence": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "object", "properties": {
             "exp": {"type": "string", "description": "Experiment id (e0007), or profile, or env."},
             "key": {"type": "string", "description": "Card field (holdout, acceptance.p_better), HK_REPORT key, profile path, lb, or package name."}
-        }, "required": ["exp", "key"], "additionalProperties": false}}
+        }, "required": ["exp", "key"], "additionalProperties": false}},
+        "binding": {"type": "object", "description": "Optional, for a claimed improvement or loss: the experiment, the metric and the signed delta (positive = better). It must match the result card's gain_vs_champion in sign and value; a method or metric claim that says improves/better/worse is bound to its cited experiment's card even without it.", "properties": {
+            "exp": {"type": "string"},
+            "metric": {"type": "string"},
+            "delta": {"type": "number"}
+        }, "required": ["exp", "delta"], "additionalProperties": false}
     }, "required": ["kind", "claim", "value", "evidence"], "additionalProperties": false})
 }
 
@@ -856,7 +982,7 @@ pub fn close_preregistered(ws: &Ws, exp: &str) -> Result<Vec<Closing>> {
                 if status == TestStatus::Confirmed { "confirmed" } else { "refuted" },
                 crate::cards::cut_head(&detail, 220)
             );
-            let _ = propose(ws, FactDraft { kind: FactKind::Method, key: Some(format!("prereg:{}", idea.id)), claim, value: val, evidence: ev }, "harness")?;
+            let _ = propose(ws, FactDraft { kind: FactKind::Method, key: Some(format!("prereg:{}", idea.id)), claim, value: val, evidence: ev, binding: None }, "harness")?;
         }
     }
     Ok(out)
@@ -945,6 +1071,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn integers_match_exactly_and_percent_needs_a_percent_sign() {
+        assert!(!matches_number(1.0, 0.51), "an integer claim is not a rounded fraction");
+        assert!(!matches_number(687.0, 686.6));
+        assert!(matches_number(687.0, 687.0));
+        assert!(matches_number(0.5, 0.51), "one decimal: rounding tolerance");
+        let (_d, ws) = tmp_ws();
+        std::fs::write(ws.cards_dir().join("e0001.json"), r#"{"exp":"e0001","holdout":0.8123,"reports":[{"acc":0.123,"n":0.51}]}"#).unwrap();
+        let mk = |claim: &str, value: Value, key: &str| FactDraft { kind: FactKind::Metric, key: None, claim: claim.into(), value, evidence: vec![ev("e0001", key)], binding: None };
+        assert!(verify(&ws, &mk("accuracy is 12.3", json!(12.3), "acc")).is_err(), "×100 without a % sign");
+        assert!(verify(&ws, &mk("accuracy is 12.3%", json!(12.3), "acc")).is_ok());
+        assert!(verify(&ws, &mk("accuracy", json!("12.3%"), "acc")).is_ok());
+        assert!(verify(&ws, &mk("accuracy is 0.123", json!(0.123), "acc")).is_ok());
+        assert!(verify(&ws, &mk("n is 1", json!(1), "n")).is_err(), "1 is not 0.51");
+    }
+
+    #[test]
+    fn method_facts_bind_to_the_cards_signed_gain() {
+        let (_d, ws) = tmp_ws();
+        std::fs::write(ws.cards_dir().join("e0007.json"), r#"{"exp":"e0007","holdout":0.80,"gain_vs_champion":-0.02,"reports":[{"lr":0.02}]}"#).unwrap();
+        std::fs::write(ws.cards_dir().join("e0008.json"), r#"{"exp":"e0008","holdout":0.84,"gain_vs_champion":0.02,"reports":[{"lr":0.02}]}"#).unwrap();
+        let d = |exp: &str, claim: &str, key: &str, binding: Option<Binding>| FactDraft { kind: FactKind::Method, key: Some("te".into()), claim: claim.into(), value: json!(0.02), evidence: vec![ev(exp, key)], binding };
+        let b = |exp: &str, delta: f64| Some(Binding { exp: exp.into(), metric: "holdout".into(), delta });
+        // 0.02 appears in the evidence (lr), but the card says the run lost 0.02.
+        let r = verify(&ws, &d("e0007", "target encoding improves holdout by +0.02", "lr", None)).unwrap_err();
+        assert!(r.contains("gain_vs_champion = -0.02"), "{r}");
+        assert!(verify(&ws, &d("e0007", "target encoding is better by 0.02", "lr", None)).is_err());
+        // An explicit binding with the wrong sign, or bound to another value.
+        let r = verify(&ws, &d("e0007", "target encoding changes holdout", "lr", b("e0007", 0.02))).unwrap_err();
+        assert!(r.contains("wrong sign"), "{r}");
+        assert!(verify(&ws, &d("e0007", "target encoding changes holdout", "lr", b("e0007", -0.05))).is_err());
+        assert!(verify(&ws, &d("e0007", "target encoding changes holdout", "lr", b("e0099", -0.02))).is_err(), "no card");
+        // True statements pass and record the binding.
+        let ok = match propose(&ws, d("e0008", "target encoding improves holdout by +0.02", "gain_vs_champion", None), "auditor").unwrap() {
+            Proposal::Accepted(f) => f,
+            Proposal::Rejected(r) => panic!("{r}"),
+        };
+        assert_eq!(ok.binding, Some(Binding { exp: "e0008".into(), metric: "gain_vs_champion".into(), delta: 0.02 }));
+        assert!(brief_section(&ws, &[FactKind::Method], 5).contains("e0008 gain_vs_champion +0.02"));
+        assert!(verify(&ws, &d("e0007", "target encoding hurts holdout", "lr", b("e0007", -0.02))).is_ok());
+        assert!(verify(&ws, &d("e0007", "target encoding does not improve holdout", "lr", None)).is_ok(), "negated: no direction");
+        // Other kinds and claims without a direction stay unbound, as before.
+        let mut cv = d("e0007", "target encoding improves holdout", "lr", None);
+        cv.kind = FactKind::Cv;
+        assert!(verify(&ws, &cv).is_ok());
+        assert_eq!(claim_direction("e0005 acceptance P(better) 0.5"), None);
+        assert_eq!(claim_direction("a gain of -0.02 on holdout"), None);
+        // Rows written before bindings existed still load, and new rows round-trip.
+        let (_d2, ws2) = tmp_ws();
+        let old = r#"{"id":"f0001","ts":"2026-01-01T00:00:00Z","kind":"method","key":"k","claim":"c","value":1,"evidence":[{"exp":"e0007","key":"lr"}],"status":"active","source":"auditor"}"#;
+        std::fs::write(facts_path(&ws2), format!("{old}\n")).unwrap();
+        let rows = all(&ws2).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].binding.is_none());
+        assert!(!serde_json::to_string(&rows[0]).unwrap().contains("binding"));
+        assert_eq!(all(&ws).unwrap().iter().find(|f| f.id == ok.id).unwrap().binding, ok.binding);
+    }
+
+    #[test]
     fn real_e0005_verification_supersession_and_prereg() {
         let Some((_d, ws)) = real_ws() else {
             eprintln!("skip: real titanic workspace not present");
@@ -957,6 +1141,7 @@ pub(crate) mod tests {
             claim: "WCG beats the gender-only rule by +0.028 in 5-fold CV on the 712 non-holdout rows".into(),
             value: json!(0.028),
             evidence: vec![ev("e0005", "cv_wcg"), ev("e0005", "cv_gender")],
+            binding: None,
         };
         let f1 = match propose(&ws, good.clone(), "auditor").unwrap() {
             Proposal::Accepted(f) => f,
@@ -976,12 +1161,12 @@ pub(crate) mod tests {
         miss.evidence = vec![ev("e0005", "cv_nonexistent")];
         assert!(matches!(propose(&ws, miss, "auditor").unwrap(), Proposal::Rejected(r) if r.contains("not found")));
         // Card fields and acceptance output count as evidence.
-        let p = FactDraft { kind: FactKind::Metric, key: Some("e0005_accept_p".into()), claim: "e0005 acceptance P(better) 0.5".into(), value: json!(0.5), evidence: vec![ev("e0005", "acceptance.p_better")] };
+        let p = FactDraft { kind: FactKind::Metric, key: Some("e0005_accept_p".into()), claim: "e0005 acceptance P(better) 0.5".into(), value: json!(0.5), evidence: vec![ev("e0005", "acceptance.p_better")], binding: None };
         assert!(matches!(propose(&ws, p, "auditor").unwrap(), Proposal::Accepted(_)));
-        let h = FactDraft { kind: FactKind::Metric, key: Some("champ_holdout".into()), claim: "e0004 holdout".into(), value: json!(0.8436), evidence: vec![ev("e0004", "holdout")] };
+        let h = FactDraft { kind: FactKind::Metric, key: Some("champ_holdout".into()), claim: "e0004 holdout".into(), value: json!(0.8436), evidence: vec![ev("e0004", "holdout")], binding: None };
         assert!(matches!(propose(&ws, h, "auditor").unwrap(), Proposal::Accepted(_)));
         // Data profile evidence.
-        let dp = FactDraft { kind: FactKind::Data, key: Some("cabin_nulls".into()), claim: "Cabin is null in 687 of 891 train rows".into(), value: json!(687), evidence: vec![ev("profile", "null_counts_train.Cabin")] };
+        let dp = FactDraft { kind: FactKind::Data, key: Some("cabin_nulls".into()), claim: "Cabin is null in 687 of 891 train rows".into(), value: json!(687), evidence: vec![ev("profile", "null_counts_train.Cabin")], binding: None };
         assert!(matches!(propose(&ws, dp, "auditor").unwrap(), Proposal::Accepted(_)));
 
         // Supersession: same kind+key, newer value → the old fact is superseded, both rows say so.
@@ -1039,7 +1224,7 @@ pub(crate) mod tests {
     fn synthetic_store_without_real_data() {
         let (_d, ws) = tmp_ws();
         std::fs::write(ws.cards_dir().join("e0001.json"), r#"{"exp":"e0001","holdout":0.81234,"reports":[{"cv_mean":0.8}]}"#).unwrap();
-        let d = FactDraft { kind: FactKind::Cv, key: None, claim: "cv".into(), value: json!("0.80"), evidence: vec![ev("e0001", "cv_mean")] };
+        let d = FactDraft { kind: FactKind::Cv, key: None, claim: "cv".into(), value: json!("0.80"), evidence: vec![ev("e0001", "cv_mean")], binding: None };
         let f = match propose(&ws, d.clone(), "auditor").unwrap() {
             Proposal::Accepted(f) => f,
             Proposal::Rejected(r) => panic!("{r}"),
@@ -1054,6 +1239,6 @@ pub(crate) mod tests {
         assert_eq!(all(&ws).unwrap().len(), 1);
         assert!(parse_drafts(Some(&json!([{"kind": "cv"}])), 5).is_err());
         assert!(parse_drafts(Some(&json!(vec![json!({}); 6])), 5).unwrap_err().contains("at most 5"));
-        assert!(matches!(propose(&ws, FactDraft { kind: FactKind::Cv, key: None, claim: "x".into(), value: json!(1), evidence: vec![] }, "a").unwrap(), Proposal::Rejected(_)));
+        assert!(matches!(propose(&ws, FactDraft { kind: FactKind::Cv, key: None, claim: "x".into(), value: json!(1), evidence: vec![], binding: None }, "a").unwrap(), Proposal::Rejected(_)));
     }
 }
