@@ -5,7 +5,16 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::io::{BufRead, Write};
 use std::path::Path;
 
+/// Append one row under the file's lock (`<path>.lock`), so concurrent writers never interleave
+/// a row with another's torn-line guard. A caller that already holds that lock uses
+/// `append_jsonl_held` (flock does not nest: taking it again would block forever).
 pub fn append_jsonl<T: Serialize>(path: &Path, row: &T) -> Result<()> {
+    let l = lock_exclusive(path)?;
+    append_jsonl_held(&l, path, row)
+}
+
+/// `append_jsonl` for a caller that holds `lock_exclusive(path)`.
+pub fn append_jsonl_held<T: Serialize>(_held: &FileLock, path: &Path, row: &T) -> Result<()> {
     let mut line = serde_json::to_string(row)?;
     line.push('\n');
     let mut f = std::fs::OpenOptions::new()
@@ -79,7 +88,39 @@ pub fn lock_exclusive(path: &Path) -> Result<FileLock> {
     Ok(FileLock { _f: f })
 }
 
-/// Reads every row; malformed lines are skipped (and reported on stderr) rather than fatal.
+/// Files whose rows are the source of truth for decisions (experiments, gates, banked
+/// candidates): a malformed row there is a lost record, so it is also reported as an event.
+const CRITICAL: &[&str] = &["ledger.jsonl", "gates.jsonl", "bank.jsonl", "bank_tasks.jsonl"];
+
+/// Rows already reported as events (path, line): each is reported once per process.
+static REPORTED: std::sync::Mutex<Option<std::collections::BTreeSet<(std::path::PathBuf, usize)>>> = std::sync::Mutex::new(None);
+
+/// A malformed row: stderr always; for a critical file also a `malformed_row` event in the
+/// workspace's `events.jsonl` (once per row). The events lock is a leaf here: nothing reads a
+/// critical file while holding it.
+fn report_malformed(path: &Path, line_no: usize, err: &serde_json::Error) {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let critical = CRITICAL.contains(&name);
+    eprintln!("{}: {}:{line_no}: skipped malformed row: {err}", if critical { "ERROR" } else { "warning" }, path.display());
+    if !critical {
+        return;
+    }
+    let Some(root) = path.parent().filter(|d| d.join("comp.json").exists() || d.join("events.jsonl").exists()) else { return };
+    {
+        let mut g = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.get_or_insert_with(Default::default).insert((path.to_path_buf(), line_no)) {
+            return;
+        }
+    }
+    let slug = root.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ws = crate::paths::Ws { slug, root: root.to_path_buf() };
+    if let Err(e) = crate::ops::event(&ws, "malformed_row", serde_json::json!({"file": name, "line": line_no, "error": err.to_string()})) {
+        eprintln!("warning: could not record malformed_row for {}: {e:#}", path.display());
+    }
+}
+
+/// Reads every row; malformed lines are skipped rather than fatal (a crash can tear the last
+/// row). Each is reported on stderr, and for critical files also as an event.
 pub fn read_jsonl<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
     if !path.exists() {
         return Ok(vec![]);
@@ -93,7 +134,7 @@ pub fn read_jsonl<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
         }
         match serde_json::from_str(&line) {
             Ok(v) => out.push(v),
-            Err(e) => eprintln!("warning: {}:{}: skipped malformed row: {e}", path.display(), i + 1),
+            Err(e) => report_malformed(path, i + 1, &e),
         }
     }
     Ok(out)
@@ -106,19 +147,25 @@ pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 
 /// Write-then-rename so readers never see a half-written file; fsync on file and dir.
 pub fn save_json<T: Serialize>(path: &Path, v: &T) -> Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    write_synced(&tmp, (serde_json::to_string_pretty(v)? + "\n").as_bytes())?;
-    std::fs::rename(&tmp, path).with_context(|| format!("rename into {}", path.display()))?;
-    sync_dir(path);
-    Ok(())
+    write_atomic(path, (serde_json::to_string_pretty(v)? + "\n").as_bytes())
+}
+
+/// A temp name no other writer (thread or process) shares: `<path>.tmp.<pid>.<seq>`. With one
+/// fixed name, two writers truncated and renamed each other's half-written file.
+fn tmp_path(path: &Path) -> std::path::PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp.{}.{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    std::path::PathBuf::from(tmp)
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp);
-    write_synced(&tmp, bytes)?;
-    std::fs::rename(&tmp, path).with_context(|| format!("rename into {}", path.display()))?;
+    let tmp = tmp_path(path);
+    let r = write_synced(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path).with_context(|| format!("rename into {}", path.display())));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r?;
     sync_dir(path);
     Ok(())
 }
@@ -192,5 +239,89 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(load_json::<u64>(&p).unwrap(), 200);
+    }
+
+    /// B3: 16 threads append large rows and save JSON to one shared file at once. Every row
+    /// parses and is present exactly once, every saved file is whole, no temp file is left.
+    #[test]
+    fn concurrent_appends_and_saves_keep_rows_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let (jl, js) = (d.path().join("rows.jsonl"), d.path().join("doc.json"));
+        const THREADS: usize = 16;
+        const ROWS: usize = 50;
+        // Rows well over PIPE_BUF (4 KiB), so an unlocked append could interleave.
+        let pad = "x".repeat(16 * 1024);
+        let hs: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let (jl, js, pad) = (jl.clone(), js.clone(), pad.clone());
+                std::thread::spawn(move || {
+                    for i in 0..ROWS {
+                        append_jsonl(&jl, &serde_json::json!({"t": t, "i": i, "pad": pad})).unwrap();
+                        save_json(&js, &serde_json::json!({"t": t, "i": i, "pad": pad})).unwrap();
+                        let v: serde_json::Value = load_json(&js).unwrap();
+                        assert_eq!(v["pad"].as_str().map(str::len), Some(pad.len()), "a torn doc.json");
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let text = std::fs::read_to_string(&jl).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for line in text.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).expect("every line is one whole row");
+            assert_eq!(v["pad"].as_str().map(str::len), Some(pad.len()));
+            assert!(seen.insert((v["t"].as_u64().unwrap(), v["i"].as_u64().unwrap())), "a duplicated row");
+        }
+        assert_eq!(seen.len(), THREADS * ROWS, "a lost row");
+        assert_eq!(read_jsonl::<serde_json::Value>(&jl).unwrap().len(), THREADS * ROWS);
+        let left: Vec<_> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.contains(".tmp")).collect();
+        assert!(left.is_empty(), "temp files left: {left:?}");
+    }
+
+    /// B3: each writer gets its own temp name (a fixed `.tmp` was shared by every writer).
+    #[test]
+    fn temp_names_are_unique() {
+        let p = Path::new("/x/state.json");
+        let (a, b) = (tmp_path(p), tmp_path(p));
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().starts_with(&format!("/x/state.json.tmp.{}.", std::process::id())));
+    }
+
+    /// B3: a malformed row in a critical file is reported as an event (once), not only skipped.
+    #[test]
+    fn malformed_critical_row_is_an_event() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("comps").join("b3");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("comp.json"), "{}").unwrap();
+        let ledger = root.join("ledger.jsonl");
+        std::fs::write(&ledger, "{\"a\": 1}\nnot json\n{\"a\": 2}\n").unwrap();
+        for _ in 0..2 {
+            assert_eq!(read_jsonl::<serde_json::Value>(&ledger).unwrap().len(), 2, "good rows still read");
+        }
+        let ws = crate::paths::Ws { slug: "b3".into(), root: root.clone() };
+        let evs: Vec<_> = crate::events::read_all::<crate::model::Event>(&ws).into_iter().filter(|e| e.kind == "malformed_row").collect();
+        assert_eq!(evs.len(), 1, "reported once");
+        assert_eq!(evs[0].data["file"], "ledger.jsonl");
+        assert_eq!(evs[0].data["line"], 2);
+        // A non-critical file: stderr only.
+        let other = root.join("notes.jsonl");
+        std::fs::write(&other, "oops\n").unwrap();
+        assert!(read_jsonl::<serde_json::Value>(&other).unwrap().is_empty());
+        assert_eq!(crate::events::read_all::<crate::model::Event>(&ws).iter().filter(|e| e.kind == "malformed_row").count(), 1);
+    }
+
+    /// A caller holding the file lock appends with `append_jsonl_held` (no self-deadlock).
+    #[test]
+    fn held_append_does_not_relock() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("g.jsonl");
+        let l = lock_exclusive(&p).unwrap();
+        append_jsonl_held(&l, &p, &serde_json::json!({"a": 1})).unwrap();
+        drop(l);
+        append_jsonl(&p, &serde_json::json!({"a": 2})).unwrap();
+        assert_eq!(read_jsonl::<serde_json::Value>(&p).unwrap().len(), 2);
     }
 }

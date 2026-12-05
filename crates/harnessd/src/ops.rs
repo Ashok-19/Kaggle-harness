@@ -207,9 +207,10 @@ pub fn next_gate_id(existing: &BTreeMap<String, Gate>) -> String {
 pub fn open_gate(ws: &Ws, kind: &str, summary: &str, data: Value) -> Result<String> {
     // G12: id and row under the gates file lock, so the API and the loop never collide.
     let id = {
-        let _l = store::lock_exclusive(&ws.gates())?;
+        let l = store::lock_exclusive(&ws.gates())?;
         let id = next_gate_id(&gates(ws)?);
-        store::append_jsonl(
+        store::append_jsonl_held(
+            &l,
             &ws.gates(),
             &Gate { id: id.clone(), kind: kind.into(), status: GateStatus::Open, ts: now(), summary: summary.into(), data },
         )?;
@@ -224,7 +225,7 @@ pub fn open_gate(ws: &Ws, kind: &str, summary: &str, data: Value) -> Result<Stri
 /// summary and `via: auto` the data, so approving it later is a user submission (it does not
 /// count toward `max_probes_per_day`). The reason is kept in `data.auto_fallback`.
 pub fn hand_to_user(ws: &Ws, id: &str, why: &str) -> Result<()> {
-    let _l = store::lock_exclusive(&ws.gates())?;
+    let l = store::lock_exclusive(&ws.gates())?;
     let Some(g) = gates(ws)?.get(id).cloned() else { return Ok(()) };
     if g.status != GateStatus::Open {
         return Ok(());
@@ -235,7 +236,7 @@ pub fn hand_to_user(ws: &Ws, id: &str, why: &str) -> Result<()> {
         o.insert("auto_fallback".into(), json!(why));
     }
     let summary = g.summary.trim_end_matches(" [auto]").to_string();
-    store::append_jsonl(&ws.gates(), &Gate { summary, data, ts: now(), ..g })
+    store::append_jsonl_held(&l, &ws.gates(), &Gate { summary, data, ts: now(), ..g })
 }
 
 pub fn decide(ws: &Ws, g: &Gate, status: GateStatus, data: Value) -> Result<()> {
@@ -774,14 +775,12 @@ pub async fn submit_finals(ws: &Ws, g: &Gate, via: &str) -> Result<Value> {
 /// Entry check: reading our own submissions fails with 403 until the user has joined the
 /// competition and accepted its rules. Never tries to join automatically.
 pub async fn entry_check(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<()> {
-    let mut st = context::load_state(ws)?;
-    if st.entry_ok.is_some() {
+    if context::load_state(ws)?.entry_ok.is_some() {
         return Ok(());
     }
     match kg.submissions(&comp.competition).await {
         Ok(_) => {
-            st.entry_ok = Some(now());
-            crate::context::save_state(&ws, &st)?;
+            context::update_state(ws, |st| st.entry_ok = Some(now()))?;
             event(ws, "entry_ok", json!({}))
         }
         Err(e) if crate::kjobs::is_not_entered(&format!("{e:#}")) => {
@@ -801,16 +800,16 @@ pub async fn entry_check(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<()> {
 }
 
 pub fn record_lb(ws: &Ws, exp: &str, holdout: Option<f64>, lb: f64) -> Result<()> {
-    let mut st = context::load_state(ws)?;
-    if let Some(h) = holdout {
-        st.transfer.push(TransferPoint { exp: exp.into(), holdout: h, lb, ts: now() });
-    }
-    if let Some(c) = st.champion.as_mut() {
-        if c.exp == exp {
-            c.lb = Some(lb);
+    context::update_state(ws, |st| {
+        if let Some(h) = holdout {
+            st.transfer.push(TransferPoint { exp: exp.into(), holdout: h, lb, ts: now() });
         }
-    }
-    crate::context::save_state(&ws, &st)?;
+        if let Some(c) = st.champion.as_mut() {
+            if c.exp == exp {
+                c.lb = Some(lb);
+            }
+        }
+    })?;
     event(ws, "lb_score", json!({"exp": exp, "holdout": holdout, "lb": lb}))?;
     fire(ws, &Happening::LbScore { exp: exp.into(), holdout, lb });
     println!("{exp}: LB {lb:.5}{}", holdout.map(|h| format!(" (holdout {h:.5})")).unwrap_or_default());
@@ -847,10 +846,10 @@ pub async fn frontier(ws: &Ws) -> Result<()> {
     let comp = load_comp(ws)?;
     let kg = Kaggle::new()?;
     let top = kg.leaderboard_top(&comp.competition, 3).await?;
-    let mut st = context::load_state(ws)?;
-    st.frontier.top3_lb = top.get(2).or(top.last()).copied();
-    st.frontier.updated = Some(now());
-    crate::context::save_state(&ws, &st)?;
+    context::update_state(ws, |st| {
+        st.frontier.top3_lb = top.get(2).or(top.last()).copied();
+        st.frontier.updated = Some(now());
+    })?;
     event(ws, "frontier", json!({"top": top}))?;
     println!("frontier: top-3 LB {:?}", top);
     Ok(())

@@ -228,7 +228,7 @@ pub fn record(ws: &Ws, batch: &[u64], args: &Value) -> Result<std::result::Resul
     let Some(topics) = args.get("topics").and_then(|v| v.as_array()) else { return Ok(Err("`topics` must be a list".into())) };
     let st = load_state(ws);
     let existing: BTreeSet<String> = entries(ws).into_iter().map(|e| e.id).collect();
-    let _l = store::lock_exclusive(&entries_path(ws))?;
+    let l = store::lock_exclusive(&entries_path(ws))?;
     let mut n = store::read_jsonl::<Entry>(&entries_path(ws)).unwrap_or_default().len();
     let mut stored = 0;
     let mut refused = vec![];
@@ -265,7 +265,7 @@ pub fn record(ws: &Ws, batch: &[u64], args: &Value) -> Result<std::result::Resul
             let supersedes = e.get("supersedes").and_then(|v| v.as_str()).filter(|s| existing.contains(*s)).map(String::from);
             n += 1;
             let entry = Entry { id: format!("d{n:04}"), ts: Utc::now(), topic: id, kind: kind.into(), claim, numbers, pinned, importance, supersedes };
-            store::append_jsonl(&entries_path(ws), &entry)?;
+            store::append_jsonl_held(&l, &entries_path(ws), &entry)?;
             stored += 1;
         }
     }

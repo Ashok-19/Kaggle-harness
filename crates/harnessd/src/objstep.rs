@@ -1616,9 +1616,7 @@ fn finish_no_change(ws: &Ws, comp: &Comp, meta: &ExpMeta) -> Result<(LedgerRow, 
             json!({"id": format!("{}:{}", c.cand, c.task), "task": c.task, "sha256": c.sha256, "known_as": label, "level": "known"})
         })
         .collect();
-    let mut st = crate::context::load_state(ws)?;
-    st.stall += 1;
-    crate::context::save_state(ws, &st)?;
+    crate::context::update_state(ws, |st| st.stall += 1)?;
     let card = json!({
         "exp": exp, "idea": meta.idea, "idea_id": meta.idea_id, "parent": meta.parent, "task": ob.task,
         "status": "scored", "no_change": true, "overall_now": overall_now, "overall_with_best": overall_now,
@@ -1744,16 +1742,16 @@ fn finish(ws: &Ws, comp: &Comp, meta: &ExpMeta, docs: &[VerifyDoc]) -> Result<(L
     }
     let log_gain = best.map(|(c, _)| (before_cost / c).ln());
     // Harness state (the champion field is a cache for displays; the overall is computed on read).
-    let mut st = crate::context::load_state(ws)?;
-    if promoted {
-        st.prev_champion = st.champion.clone();
-        st.champion = Some(Champion { exp: exp.into(), holdout: overall_now, lb: None });
-        st.champion_changed = true;
-        st.stall = 0;
-    } else {
-        st.stall += 1;
-    }
-    crate::context::save_state(&ws, &st)?;
+    crate::context::update_state(ws, |st| {
+        if promoted {
+            st.prev_champion = st.champion.clone();
+            st.champion = Some(Champion { exp: exp.into(), holdout: overall_now, lb: None });
+            st.champion_changed = true;
+            st.stall = 0;
+        } else {
+            st.stall += 1;
+        }
+    })?;
     let card = json!({
         "exp": exp, "idea": meta.idea, "idea_id": meta.idea_id, "parent": meta.parent, "task": task,
         "status": "scored", "overall_with_best": score, "overall_now": overall_now,

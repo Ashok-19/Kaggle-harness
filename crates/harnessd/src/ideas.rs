@@ -267,7 +267,7 @@ pub fn gate_check(ws: &Ws, draft: &IdeaDraft, source: IdeaSource) -> Result<Opti
 pub fn add(ws: &Ws, draft: IdeaDraft, source: IdeaSource) -> Result<std::result::Result<Idea, Rejection>> {
     // The strategist, worker tools, Slack and the CLI add concurrently: the duplicate check and
     // the id are taken under the ideas lock (audit #10). Nothing below writes ideas again.
-    let _l = store::lock_exclusive(&ideas_path(ws))?;
+    let l = store::lock_exclusive(&ideas_path(ws))?;
     if let Some(r) = gate_check(ws, &draft, source)? {
         return Ok(Err(r));
     }
@@ -300,14 +300,14 @@ pub fn add(ws: &Ws, draft: IdeaDraft, source: IdeaSource) -> Result<std::result:
             }
         }
     }
-    store::append_jsonl(&ideas_path(ws), &idea)?;
+    store::append_jsonl_held(&l, &ideas_path(ws), &idea)?;
     Ok(Ok(idea))
 }
 
 /// Research lane: one retry of a research idea whose experiment ended `debug-failed` (no gate:
 /// the original already passed it; the duplicate check would refuse the copy).
 pub fn add_retry(ws: &Ws, from: &Idea) -> Result<Idea> {
-    let _l = store::lock_exclusive(&ideas_path(ws))?;
+    let l = store::lock_exclusive(&ideas_path(ws))?;
     let n = list(ws)?.len() + 1;
     let mut draft = from.draft.clone();
     draft.priority = Some(1);
@@ -324,7 +324,7 @@ pub fn add_retry(ws: &Ws, from: &Idea) -> Result<Idea> {
         exp: None,
         reason: Some(format!("retry of {} after debug-failed (one retry, then the tombstone \"infeasible in budget\")", from.id)),
     };
-    store::append_jsonl(&ideas_path(ws), &idea)?;
+    store::append_jsonl_held(&l, &ideas_path(ws), &idea)?;
     Ok(idea)
 }
 
@@ -334,7 +334,7 @@ pub fn set_status(ws: &Ws, id: &str, status: IdeaStatus, exp: Option<&str>, reas
 }
 
 /// `set_status` for a caller that already holds the ideas lock (taking it again would block).
-pub fn set_status_held(_held: &store::FileLock, ws: &Ws, id: &str, status: IdeaStatus, exp: Option<&str>, reason: Option<&str>) -> Result<()> {
+pub fn set_status_held(held: &store::FileLock, ws: &Ws, id: &str, status: IdeaStatus, exp: Option<&str>, reason: Option<&str>) -> Result<()> {
     let Some(mut i) = get(ws, id)? else { bail!("unknown idea '{id}'") };
     i.status = status;
     if let Some(e) = exp {
@@ -343,7 +343,7 @@ pub fn set_status_held(_held: &store::FileLock, ws: &Ws, id: &str, status: IdeaS
     if let Some(r) = reason {
         i.reason = Some(r.to_string());
     }
-    store::append_jsonl(&ideas_path(ws), &i)
+    store::append_jsonl_held(held, &ideas_path(ws), &i)
 }
 
 fn prio(i: &Idea) -> u8 {

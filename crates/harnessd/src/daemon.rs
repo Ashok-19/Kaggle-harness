@@ -90,8 +90,10 @@ fn claude_slots() -> usize {
     crate::concurrency::current().claude_slots as usize
 }
 
+/// Tests seed a whole state; live code changes state only through `context::update_state`.
+#[cfg(test)]
 fn save_state(ws: &Ws, st: &State) -> Result<()> {
-    crate::context::save_state(&ws, st)
+    context::update_state(ws, |s| *s = st.clone())
 }
 
 // ---------- global worker slots (cross-competition cap) ----------
@@ -426,9 +428,7 @@ async fn run_role(ws: &Ws, comp: &Comp, role: &str, exp: &str, prompt: String) -
     let _ = std::fs::remove_file(&socket);
     let outcome = res?;
     if let Some(rl) = &outcome.rate_limit {
-        let mut st = context::load_state(ws)?;
-        st.last_rate = Some(rl.clone());
-        save_state(ws, &st)?;
+        context::update_state(ws, |st| st.last_rate = Some(rl.clone()))?;
     }
     if let Some(v) = &outcome.init_violation {
         ops::event(ws, "init_violation", json!({"role": role, "violation": v}))?;
@@ -465,16 +465,16 @@ pub async fn run_strategist_mode(ws: &Ws, reason: &str, mode: &str) -> Result<u3
     let r = run_role(ws, &comp, "strategist", "", brief).await?;
     let proposed = r.ctx.proposed.lock().unwrap().clone();
     let diff = r.ctx.plan_diff.lock().unwrap().take();
-    let mut st = context::load_state(ws)?;
-    st.strategist_runs += 1;
-    st.last_strategist = Some(now());
-    st.last_proposals = proposed.len() as u32;
-    st.exps_since_strategist = 0;
-    st.champion_changed = false;
-    if reason.starts_with("stall") {
-        st.stall = 0;
-    }
-    save_state(ws, &st)?;
+    context::update_state(ws, |st| {
+        st.strategist_runs += 1;
+        st.last_strategist = Some(now());
+        st.last_proposals = proposed.len() as u32;
+        st.exps_since_strategist = 0;
+        st.champion_changed = false;
+        if reason.starts_with("stall") {
+            st.stall = 0;
+        }
+    })?;
     ops::event(
         ws,
         "strategist_done",
@@ -517,10 +517,10 @@ pub async fn run_fresh_eyes(ws: &Ws, reason: &str) -> Result<u32> {
     println!("fresh-eyes strategist: {reason}");
     let r = run_role(ws, &comp, "strategist_fresh", "", brief).await?;
     let proposed = r.ctx.proposed.lock().unwrap().clone();
-    let mut st = context::load_state(ws)?;
-    st.last_fresh_eyes = Some(now());
-    st.trap_fires_since_fresh = 0;
-    save_state(ws, &st)?;
+    context::update_state(ws, |st| {
+        st.last_fresh_eyes = Some(now());
+        st.trap_fires_since_fresh = 0;
+    })?;
     ops::event(ws, "fresh_eyes_done", json!({"reason": reason, "proposed": proposed, "subtype": r.outcome.subtype, "usage": r.outcome.usage}))?;
     println!("fresh-eyes strategist: {} ideas accepted", proposed.len());
     Ok(proposed.len() as u32)
@@ -552,12 +552,17 @@ pub fn apply_verdict(ws: &Ws, row: &LedgerRow, v: &Verdict) -> Result<()> {
         }
     }
     if unsound {
-        let mut st = context::load_state(ws)?;
-        if st.champion.as_ref().map(|c| c.exp == row.exp).unwrap_or(false) {
-            st.champion = st.prev_champion.take();
-            save_state(ws, &st)?;
-            ops::event(ws, "champion_revoked", json!({"exp": row.exp, "restored": st.champion.as_ref().map(|c| &c.exp)}))?;
-            ops::fire(ws, &ops::Happening::ChampionRevoked { exp: row.exp.clone(), restored: st.champion.as_ref().map(|c| c.exp.clone()) });
+        // Some(restored champion) when the revoked experiment was the champion.
+        let revoked = context::update_state(ws, |st| {
+            let is_champ = st.champion.as_ref().map(|c| c.exp == row.exp).unwrap_or(false);
+            is_champ.then(|| {
+                st.champion = st.prev_champion.take();
+                st.champion.as_ref().map(|c| c.exp.clone())
+            })
+        })?;
+        if let Some(restored) = revoked {
+            ops::event(ws, "champion_revoked", json!({"exp": row.exp, "restored": restored}))?;
+            ops::fire(ws, &ops::Happening::ChampionRevoked { exp: row.exp.clone(), restored });
             ops::notify(&format!("hk {}: champion {} revoked", ws.slug, row.exp), &v.notes.chars().take(200).collect::<String>());
         }
         ops::event(ws, "audit_failed", json!({"exp": row.exp, "leakage": v.leakage, "notes": v.notes}))?;
@@ -603,19 +608,19 @@ fn apply_due_plan_diffs(ws: &Ws) -> Result<()> {
 }
 
 fn escalate_overdue(ws: &Ws) -> Result<()> {
-    let mut st = context::load_state(ws)?;
-    let mut changed = false;
-    for i in ideas::overdue_user_ideas(ws, now())? {
-        if st.escalated.contains(&i.id) {
-            continue;
-        }
+    let overdue = ideas::overdue_user_ideas(ws, now())?;
+    if overdue.is_empty() {
+        return Ok(());
+    }
+    // Claimed under the lock first, so two ticks never escalate the same idea twice.
+    let fresh: Vec<_> = context::update_state(ws, |st| {
+        let fresh: Vec<_> = overdue.into_iter().filter(|i| !st.escalated.contains(&i.id)).collect();
+        st.escalated.extend(fresh.iter().map(|i| i.id.clone()));
+        fresh
+    })?;
+    for i in fresh {
         ops::event(ws, "user_idea_overdue", json!({"id": i.id, "text": i.draft.text}))?;
         ops::notify(&format!("hk {}: your idea {} is overdue", ws.slug, i.id), &i.draft.text);
-        st.escalated.push(i.id.clone());
-        changed = true;
-    }
-    if changed {
-        save_state(ws, &st)?;
     }
     Ok(())
 }
@@ -738,25 +743,36 @@ pub fn should_notify_idle(last: Option<chrono::DateTime<chrono::Utc>>, t: chrono
 /// Phase change, reminders, the final-pick gate and its default at T-24h. Returns the phase.
 async fn deadlines(ws: &Ws, comp: &Comp) -> Result<String> {
     let t = now();
-    let mut st = context::load_state(ws)?;
     let fd = final_deadline(comp);
     let phase = deadline_phase(fd, t).to_string();
-    if st.deadline_phase.as_deref() != Some(phase.as_str()) {
-        let from = st.deadline_phase.clone();
-        st.deadline_phase = Some(phase.clone());
-        if st.phase != "onboard" {
-            st.phase = phase.clone();
-        }
-        save_state(ws, &st)?;
+    // Some(previous phase) when this call moved it (decided under the lock: reported once).
+    let moved = context::update_state(ws, |st| {
+        (st.deadline_phase.as_deref() != Some(phase.as_str())).then(|| {
+            if st.phase != "onboard" {
+                st.phase = phase.clone();
+            }
+            st.deadline_phase.replace(phase.clone())
+        })
+    })?;
+    if let Some(from) = moved {
         ops::event(ws, "phase", json!({"from": from, "to": phase, "final_deadline": fd}))?;
         // Slack hears about it once, from the PhaseChanged happening (with the deadline).
         ops::fire(ws, &ops::Happening::PhaseChanged { from: from.clone(), to: phase.clone() });
     }
+    let reminded = context::load_state(ws)?.reminded;
     for (name, dl) in [("entry", comp.entry_deadline.as_deref()), ("merger", comp.merger_deadline.as_deref())] {
         let Some(d) = dl.and_then(parse_deadline) else { continue };
-        if d > t && d - t <= CDuration::hours(72) && !st.reminded.iter().any(|r| r == name) {
-            st.reminded.push(name.into());
-            save_state(ws, &st)?;
+        if d > t
+            && d - t <= CDuration::hours(72)
+            && !reminded.iter().any(|r| r == name)
+            && context::update_state(ws, |st| {
+                let first = !st.reminded.iter().any(|r| r == name);
+                if first {
+                    st.reminded.push(name.into());
+                }
+                first
+            })?
+        {
             ops::notify(&format!("hk {}: {name} deadline {}", ws.slug, d.format("%m-%d %H:%M UTC")), &format!("The {name} deadline is in {} h.", (d - t).num_hours()));
         }
     }
@@ -860,12 +876,12 @@ async fn after_row(ws: &Ws, comp: &Comp, idea: Option<&Idea>, c: &step::Committe
         return Ok(());
     }
     let row = &c.row;
-    let mut st = context::load_state(ws)?;
-    st.exps_since_strategist += 1;
-    if let Some(i) = idea {
-        st.since_user = if i.source == IdeaSource::User { 0 } else { st.since_user + 1 };
-    }
-    save_state(ws, &st)?;
+    context::update_state(ws, |st| {
+        st.exps_since_strategist += 1;
+        if let Some(i) = idea {
+            st.since_user = if i.source == IdeaSource::User { 0 } else { st.since_user + 1 };
+        }
+    })?;
     if crate::objective::is_objective(comp) {
         return after_row_objective(ws, row, audit).await;
     }
@@ -1114,9 +1130,7 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
         println!("queue empty; sleeping 10 min");
         ops::event(ws, "idle", json!({"why": "queue empty"}))?;
         if should_notify_idle(st.last_idle_notify, now()) {
-            let mut s2 = context::load_state(ws)?;
-            s2.last_idle_notify = Some(now());
-            save_state(ws, &s2)?;
+            context::update_state(ws, |s| s.last_idle_notify = Some(now()))?;
             ops::notify(&format!("hk {}: idle", ws.slug), "The idea queue is empty and the strategist found nothing new. Add an idea with `hk idea`.");
         }
         return Ok(600);
@@ -1220,10 +1234,14 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     let phase = deadlines(ws, &comp).await?;
     if phase == "closed" {
         finals_expired(ws)?;
-        let mut st = context::load_state(ws)?;
-        if !st.reminded.iter().any(|r| r == "closed") {
-            st.reminded.push("closed".into());
-            save_state(ws, &st)?;
+        let first = context::update_state(ws, |st| {
+            let first = !st.reminded.iter().any(|r| r == "closed");
+            if first {
+                st.reminded.push("closed".into());
+            }
+            first
+        })?;
+        if first {
             ops::event(ws, "competition_closed", json!({}))?;
             ops::notify(&format!("hk {}: competition over", ws.slug), "Past the final deadline: no new experiments are dispatched.");
         }
@@ -1246,9 +1264,7 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         match crate::corpus::refresh(ws, &comp).await {
             Ok(m) => {
                 println!("corpus: {} notebooks, {} public submissions; {}", m.notebooks, m.subs, m.floor_note);
-                let mut s2 = context::load_state(ws)?;
-                s2.frontier.best_public = m.public_floor;
-                save_state(ws, &s2)?;
+                context::update_state(ws, |s| s.frontier.best_public = m.public_floor)?;
             }
             Err(e) => {
                 println!("corpus refresh failed: {e:#}");
@@ -1280,9 +1296,7 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     package_step(ws, &comp).await;
     // Ensemble: at most one blend attempt a day from T-5d.
     if matches!(phase.as_str(), "ensemble" | "endgame") && st.last_blend.map(|t| now() - t > CDuration::hours(24)).unwrap_or(true) {
-        let mut s2 = context::load_state(ws)?;
-        s2.last_blend = Some(now());
-        save_state(ws, &s2)?;
+        context::update_state(ws, |s| s.last_blend = Some(now()))?;
         match bank::blend(ws, &comp) {
             Ok(bank::BlendOutcome::Scored(c)) => {
                 println!("blend {}: {}", c.row.exp, step::outcome_text(&c.row));
@@ -1302,9 +1316,7 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     let late = phase != "explore";
     if late && prev_phase.as_deref() != Some(phase.as_str()) && matches!(phase.as_str(), "exploit" | "converge") {
         // Recorded first so a busy Claude slot only delays the phase-change strategist.
-        let mut st = context::load_state(ws)?;
-        st.phase_strategist = Some(phase.clone());
-        save_state(ws, &st)?;
+        context::update_state(ws, |st| st.phase_strategist = Some(phase.clone()))?;
     }
     if context::load_state(ws)?.phase_strategist.is_some() {
         let r = run_strategist(ws, &format!("phase change{}", phase_guidance(&phase)), false).await;
@@ -1313,9 +1325,7 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         if matches!(&r, Err(e) if is_busy(e)) {
             return r.map(|_| 0);
         }
-        let mut st = context::load_state(ws)?;
-        st.phase_strategist = None;
-        save_state(ws, &st)?;
+        context::update_state(ws, |st| st.phase_strategist = None)?;
         r?;
         return Ok(0);
     }
@@ -1362,9 +1372,7 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
             if !slot_ready(&ws.slug) {
                 return Ok(POLL_BUSY_S);
             }
-            let mut s2 = context::load_state(ws)?;
-            s2.last_reserve_strategist = Some(now());
-            save_state(ws, &s2)?;
+            context::update_state(ws, |s| s.last_reserve_strategist = Some(now()))?;
             run_strategist(ws, &why, true).await?;
             return Ok(0);
         }
@@ -1391,9 +1399,7 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         println!("queue empty and the strategist proposed nothing recently; sleeping 10 min");
         ops::event(ws, "idle", json!({"why": "queue empty"}))?;
         if should_notify_idle(st.last_idle_notify, now()) {
-            let mut s2 = context::load_state(ws)?;
-            s2.last_idle_notify = Some(now());
-            save_state(ws, &s2)?;
+            context::update_state(ws, |s| s.last_idle_notify = Some(now()))?;
             ops::notify(&format!("hk {}: idle", ws.slug), "The idea queue is empty and the strategist found nothing new. Add an idea with `hk idea`.");
         }
         return Ok(600);
@@ -1630,7 +1636,7 @@ fn check_trap(ws: &Ws, comp: &Comp, phase: &str) -> Result<Option<String>> {
     if !matches!(phase, "explore" | "exploit") {
         return Ok(None);
     }
-    let mut st = context::load_state(ws)?;
+    let st = context::load_state(ws)?;
     if st.minor_gain_trap {
         return Ok(None);
     }
@@ -1640,8 +1646,15 @@ fn check_trap(ws: &Ws, comp: &Comp, phase: &str) -> Result<Option<String>> {
     if latest.is_none() || latest == st.trap_checked {
         return Ok(None);
     }
-    st.trap_checked = latest;
-    save_state(ws, &st)?;
+    // Claimed under the lock: each new experiment is checked once.
+    let claimed = context::update_state(ws, |s| {
+        let new = s.trap_checked != latest;
+        s.trap_checked = latest.clone();
+        new
+    })?;
+    if !claimed {
+        return Ok(None);
+    }
     let fam: Vec<&ExpAnalysis> = recs.iter().filter(|r| r.full_run && r.in_champion_family).collect();
     if fam.len() < 3 {
         return Ok(None);
@@ -1681,20 +1694,21 @@ fn check_trap(ws: &Ws, comp: &Comp, phase: &str) -> Result<Option<String>> {
         }
     }
     let Some(why) = why else { return Ok(None) };
-    let mut st = context::load_state(ws)?;
-    st.minor_gain_trap = true;
-    st.trap_fired_at = Some(now());
-    st.trap_fires += 1;
-    st.trap_fires_since_fresh += 1;
-    save_state(ws, &st)?;
-    ops::event(ws, "minor_gain_trap", json!({"why": why, "champion": champ.exp, "fires": st.trap_fires}))?;
+    let fires = context::update_state(ws, |s| {
+        s.minor_gain_trap = true;
+        s.trap_fired_at = Some(now());
+        s.trap_fires += 1;
+        s.trap_fires_since_fresh += 1;
+        s.trap_fires
+    })?;
+    ops::event(ws, "minor_gain_trap", json!({"why": why, "champion": champ.exp, "fires": fires}))?;
     ops::notify(&format!("hk {}: minor-gain trap", ws.slug), &why);
     Ok(Some(why))
 }
 
 /// Lift the trap's block once other families showed blend value, or after starvation.
 fn update_trap_block(ws: &Ws) -> Result<()> {
-    let mut st = context::load_state(ws)?;
+    let st = context::load_state(ws)?;
     if !st.minor_gain_trap {
         return Ok(());
     }
@@ -1704,8 +1718,7 @@ fn update_trap_block(ws: &Ws) -> Result<()> {
     match trap_decision(n, blend) {
         TrapDecision::Keep => {}
         d => {
-            st.minor_gain_trap = false;
-            save_state(ws, &st)?;
+            context::update_state(ws, |s| s.minor_gain_trap = false)?;
             ops::event(ws, "minor_gain_trap_lifted", json!({"decision": format!("{d:?}"), "other_family_runs": n, "blend_value": blend}))?;
             if d == TrapDecision::Starved {
                 ops::notify(
@@ -1720,14 +1733,15 @@ fn update_trap_block(ws: &Ws) -> Result<()> {
 
 /// Fresh eyes every 3 days, or when the trap fired twice since the last one.
 fn fresh_due(ws: &Ws, phase: &str) -> Result<bool> {
-    let mut st = context::load_state(ws)?;
+    let st = context::load_state(ws)?;
     if !matches!(phase, "explore" | "exploit") || st.champion.is_none() {
         return Ok(false);
     }
     let Some(last) = st.last_fresh_eyes else {
         // Start the clock at the first champion.
-        st.last_fresh_eyes = Some(now());
-        save_state(ws, &st)?;
+        context::update_state(ws, |s| {
+            s.last_fresh_eyes.get_or_insert_with(now);
+        })?;
         return Ok(st.trap_fires_since_fresh >= 2);
     };
     Ok(st.trap_fires_since_fresh >= 2 || now() - last >= CDuration::days(FRESH_EVERY_D))
@@ -1737,12 +1751,16 @@ fn fresh_due(ws: &Ws, phase: &str) -> Result<bool> {
 /// while no public notebook score is obtainable.
 fn gap_check(ws: &Ws, comp: &Comp) -> Result<Option<String>> {
     let m = crate::corpus::meta(ws)?;
-    let mut st = context::load_state(ws)?;
+    let st = context::load_state(ws)?;
     let Some(floor) = m.public_floor else {
         let today = now().date_naive().to_string();
-        if st.gap_dormant_logged.as_deref() != Some(today.as_str()) {
-            st.gap_dormant_logged = Some(today);
-            save_state(ws, &st)?;
+        let first = st.gap_dormant_logged.as_deref() != Some(today.as_str())
+            && context::update_state(ws, |s| {
+                let first = s.gap_dormant_logged.as_deref() != Some(today.as_str());
+                s.gap_dormant_logged = Some(today.clone());
+                first
+            })?;
+        if first {
             let why = if m.last_refresh.is_none() { "public corpus not fetched yet".to_string() } else { m.floor_note.clone() };
             ops::event(ws, "gap_mode_dormant", json!({"why": why}))?;
             println!("gap mode dormant: {why}");
@@ -1753,19 +1771,23 @@ fn gap_check(ws: &Ws, comp: &Comp) -> Result<Option<String>> {
     let noise = lb_noise(&st.transfer, lb);
     if comp.direction.gain(floor, lb) <= 2.0 * noise {
         if st.gap_since.is_some() {
-            st.gap_since = None;
-            save_state(ws, &st)?;
+            context::update_state(ws, |s| s.gap_since = None)?;
         }
         return Ok(None);
     }
-    let since = *st.gap_since.get_or_insert_with(now);
-    let recent = st.last_gap_strategist.map(|t| now() - t < CDuration::hours(GAP_HOLD_H)).unwrap_or(false);
-    if now() - since < CDuration::hours(GAP_HOLD_H) || recent {
-        save_state(ws, &st)?;
+    // Decided under the lock, so two ticks never both start the gap strategist.
+    let due = context::update_state(ws, |s| {
+        let since = *s.gap_since.get_or_insert_with(now);
+        let recent = s.last_gap_strategist.map(|t| now() - t < CDuration::hours(GAP_HOLD_H)).unwrap_or(false);
+        let due = now() - since >= CDuration::hours(GAP_HOLD_H) && !recent;
+        if due {
+            s.last_gap_strategist = Some(now());
+        }
+        due
+    })?;
+    if !due {
         return Ok(None);
     }
-    st.last_gap_strategist = Some(now());
-    save_state(ws, &st)?;
     let r = m.public_floor_ref.clone().unwrap_or_default();
     let why = format!("public gap: public notebook {r} scores {floor:.5} on the LB vs our {lb:.5} (> 2× LB noise {noise:.5}) for 24 h");
     ops::event(ws, "gap_mode", json!({"floor": floor, "ref": r, "lb": lb, "noise": noise}))?;
@@ -1776,7 +1798,7 @@ fn gap_check(ws: &Ws, comp: &Comp) -> Result<Option<String>> {
 /// Ablation first: each new family champion gets a high-priority leave-one-out ablation idea.
 /// A new family champion also ends a minor-gain trap.
 fn new_family_champion(ws: &Ws, exp: &str) -> Result<()> {
-    let mut st = context::load_state(ws)?;
+    let st = context::load_state(ws)?;
     if st.ablated.iter().any(|e| e == exp) {
         return Ok(());
     }
@@ -1791,12 +1813,15 @@ fn new_family_champion(ws: &Ws, exp: &str) -> Result<()> {
     }
     let label = a.family.clone().unwrap_or_else(|| info.label());
     let added = ideas::add(ws, crate::family::ablation_idea(exp, &label), IdeaSource::Harness)?;
-    st.ablated.push(exp.to_string());
-    if st.minor_gain_trap {
-        st.minor_gain_trap = false;
+    let lifted = context::update_state(ws, |s| {
+        if !s.ablated.iter().any(|e| e == exp) {
+            s.ablated.push(exp.to_string());
+        }
+        std::mem::replace(&mut s.minor_gain_trap, false)
+    })?;
+    if lifted {
         ops::event(ws, "minor_gain_trap_lifted", json!({"decision": "new family champion", "exp": exp}))?;
     }
-    save_state(ws, &st)?;
     if let Ok(i) = added {
         ops::event(ws, "ablation_enqueued", json!({"exp": exp, "idea": i.id, "family": label}))?;
         println!("ablation-first: {} queued for new family champion {exp} ({label})", i.id);

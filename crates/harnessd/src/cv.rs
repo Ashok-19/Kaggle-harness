@@ -433,11 +433,11 @@ pub fn maybe_start_epoch(ws: &Ws, in_flight: usize) -> Result<Option<Vec<String>
             std::fs::rename(sd.join(f), arch.join(f))?;
         }
     }
-    let mut st = crate::context::load_state(ws)?;
-    let old_champ = st.champion.take().map(|c| c.exp);
-    st.prev_champion = None;
-    st.split_sha = None;
-    crate::context::save_state(&ws, &st)?;
+    let old_champ = crate::context::update_state(ws, |st| {
+        st.prev_champion = None;
+        st.split_sha = None;
+        st.champion.take().map(|c| c.exp)
+    })?;
     // Champion and top 5 banked of the old epoch, rerun unchanged on CPU under the new split.
     let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
     let mut banked: Vec<(String, f64)> = crate::bank::latest(ws)?.into_values().filter(|b| b.status == BankStatus::Kept).map(|b| (b.exp, b.holdout)).collect();

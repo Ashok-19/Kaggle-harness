@@ -91,11 +91,11 @@ pub fn maybe_rotate(ws: &Ws, now: DateTime<Utc>) -> Result<bool> {
 
 /// Append one event (rotation and the day index included).
 pub fn append(ws: &Ws, e: &Event) -> Result<()> {
-    let _l = store::lock_exclusive(&ws.events())?;
+    let l = store::lock_exclusive(&ws.events())?;
     maybe_rotate(ws, e.ts)?;
     let p = ws.events();
     let off = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-    store::append_jsonl(&p, e)?;
+    store::append_jsonl_held(&l, &p, e)?;
     let day = e.ts.format("%Y-%m-%d").to_string();
     let mut idx: BTreeMap<String, u64> = store::load_json(&idx_path(ws)).unwrap_or_default();
     if !idx.contains_key(&day) {

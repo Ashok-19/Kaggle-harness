@@ -138,12 +138,12 @@ pub async fn split(ws: &Ws) -> Result<()> {
     ep.scheme = Some(crate::cv::spec_of(&comp));
     ep.started.get_or_insert_with(now);
     crate::cv::save_epoch(ws, &ep)?;
-    let mut st = context::load_state(ws)?;
-    st.split_sha = Some(sha.clone());
-    if st.phase == "onboard" {
-        st.phase = "explore".into();
-    }
-    crate::context::save_state(&ws, &st)?;
+    context::update_state(ws, |st| {
+        st.split_sha = Some(sha.clone());
+        if st.phase == "onboard" {
+            st.phase = "explore".into();
+        }
+    })?;
     ops::event(ws, "split_done", json!({"sha": sha, "holdout": split.holdout_ids.len(), "folds_rows": split.folds.len(), "scheme": split.scheme().as_str(), "epoch": ep.epoch}))?;
     println!(
         "split installed: {} holdout ids, {} fold rows, sha {}",
@@ -208,11 +208,10 @@ fn install_sample(ws: &Ws, comp: &Comp, split: &Split, out: &Path) -> Result<()>
 }
 
 pub fn next_exp_id(ws: &Ws) -> Result<String> {
-    let mut st = context::load_state(ws)?;
-    st.next_exp_seq += 1;
-    let id = format!("e{:04}", st.next_exp_seq);
-    crate::context::save_state(&ws, &st)?;
-    Ok(id)
+    context::update_state(ws, |st| {
+        st.next_exp_seq += 1;
+        format!("e{:04}", st.next_exp_seq)
+    })
 }
 
 pub fn worker_spec(ws: &Ws, comp: &Comp, exp: &str, prompt: String, socket: &Path, round: u32) -> Result<WorkerSpec> {
@@ -1273,7 +1272,9 @@ pub fn holdout_blocks(ws: &Ws) -> Option<std::collections::HashMap<String, Strin
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, res: kernel::HkResult, holdout: f64, ac: &ApplyCtx) -> Result<LedgerRow> {
     let exp = meta.exp.as_str();
-    let mut st = context::load_state(ws)?;
+    // A snapshot: the slow work below (re-score, bootstrap, analysis) runs without the state
+    // lock; the changes are applied by one `update_state` at the end.
+    let st = context::load_state(ws)?;
     let champ = st.champion.clone();
     let gain = champ.as_ref().map(|c| comp.direction.gain(holdout, c.holdout));
 
@@ -1367,7 +1368,7 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
             _ => accept::deterministic(holdout, c.holdout, comp.direction, MIN_REL_EFFECT),
         }),
     };
-    let is_champion = status == ExpStatus::Scored
+    let wants_champion = status == ExpStatus::Scored
         && spot_ok != Some(false)
         && !audit_failed
         && pa.twin_class() != Some("twin")
@@ -1375,23 +1376,35 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
             None => champ.is_none(),
             Some(a) => a.accept,
         };
-    if pa.analysis.relabelled {
-        st.mislabels += 1;
-        if st.mislabels >= crate::family::MISLABEL_LIMIT && !st.ignore_family_labels {
-            st.ignore_family_labels = true;
-            ops::event(ws, "family_labels_ignored", json!({"mislabels": st.mislabels}))?;
-        }
-    }
     crate::family::record(ws, &pa.analysis)?;
-    if is_champion {
-        st.prev_champion = st.champion.clone();
-        st.champion = Some(Champion { exp: exp.into(), holdout, lb: None });
-        st.champion_changed = true;
-        st.stall = 0;
-    } else if status == ExpStatus::Scored {
-        st.stall += 1;
+    // Promotion is decided against the champion it was compared with: if another writer moved
+    // the champion meanwhile, this acceptance is stale and the run is not promoted.
+    let (is_champion, labels_ignored) = context::update_state(ws, |s| {
+        let mut labels_ignored = None;
+        if pa.analysis.relabelled {
+            s.mislabels += 1;
+            if s.mislabels >= crate::family::MISLABEL_LIMIT && !s.ignore_family_labels {
+                s.ignore_family_labels = true;
+                labels_ignored = Some(s.mislabels);
+            }
+        }
+        let promote = wants_champion && s.champion.as_ref().map(|c| &c.exp) == champ.as_ref().map(|c| &c.exp);
+        if promote {
+            s.prev_champion = s.champion.clone();
+            s.champion = Some(Champion { exp: exp.into(), holdout, lb: None });
+            s.champion_changed = true;
+            s.stall = 0;
+        } else if status == ExpStatus::Scored {
+            s.stall += 1;
+        }
+        (promote, labels_ignored)
+    })?;
+    if let Some(n) = labels_ignored {
+        ops::event(ws, "family_labels_ignored", json!({"mislabels": n}))?;
     }
-    crate::context::save_state(&ws, &st)?;
+    if wants_champion && !is_champion {
+        ops::event(ws, "promotion_stale", json!({"exp": exp, "compared_with": champ.as_ref().map(|c| &c.exp)}))?;
+    }
 
     let card = json!({
         "exp": exp,

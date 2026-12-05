@@ -193,7 +193,7 @@ pub fn import(ws: &Ws, source: &str) -> Result<Meta> {
 /// Validate and store the reader's records. Ok(message) or Err(refusal).
 pub fn record(ws: &Ws, args: &Value) -> Result<std::result::Result<String, String>> {
     let Some(items) = args.get("records").and_then(|v| v.as_array()) else { return Ok(Err("`records` must be a list".into())) };
-    let _l = store::lock_exclusive(&records_path(ws))?;
+    let l = store::lock_exclusive(&records_path(ws))?;
     let mut have = records(ws).len();
     let src = std::fs::canonicalize(src_dir(ws)).unwrap_or_else(|_| src_dir(ws));
     let (mut ok, mut refused) = (0, vec![]);
@@ -267,7 +267,7 @@ pub fn record(ws: &Ws, args: &Value) -> Result<std::result::Result<String, Strin
             numbers,
             dated: it.get("dated").and_then(|v| v.as_str()).map(|s| s.chars().take(20).collect()),
         };
-        store::append_jsonl(&records_path(ws), &r)?;
+        store::append_jsonl_held(&l, &records_path(ws), &r)?;
         ok += 1;
     }
     let mut m = format!("recorded {ok}");

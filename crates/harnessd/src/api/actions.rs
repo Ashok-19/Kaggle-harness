@@ -237,7 +237,7 @@ fn idea_for_change(api: &Arc<Api>, slug: &str, id: &str, mu: &p::Mutation) -> R<
 }
 
 pub fn idea_edit(api: &Arc<Api>, ep: p::IdeaEditParams) -> R<p::IdeaResult> {
-    let _l = crate::ideas::lock(&api.ws_mut(&ep.slug)?).map_err(ApiErr::from)?;
+    let l = crate::ideas::lock(&api.ws_mut(&ep.slug)?).map_err(ApiErr::from)?;
     let (ws, mut i) = idea_for_change(api, &ep.slug, &ep.id, &ep.m)?;
     if i.source != IdeaSource::User {
         return Err(bad(format!("{} is a {:?} idea; only your own ideas can be edited (withdraw it instead)", ep.id, i.source).to_lowercase()));
@@ -254,7 +254,7 @@ pub fn idea_edit(api: &Arc<Api>, ep: p::IdeaEditParams) -> R<p::IdeaResult> {
     if let Some(par) = &ep.parent {
         i.draft.parent = (!par.is_empty()).then(|| par.clone());
     }
-    crate::store::append_jsonl(&crate::ideas::ideas_path(&ws), &i).map_err(ApiErr::from)?;
+    crate::store::append_jsonl_held(&l, &crate::ideas::ideas_path(&ws), &i).map_err(ApiErr::from)?;
     let _ = crate::ops::event(&ws, "idea_edited", json!({"id": i.id, "via": "app"}));
     api.publish(topics::IDEA, kinds::IDEA_CHANGED, Some(&ws.slug), json!({"edited": i.id}));
     Ok(p::IdeaResult { idea: super::views::idea_view(&i)? })
