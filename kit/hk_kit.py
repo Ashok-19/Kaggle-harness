@@ -289,6 +289,13 @@ def folds(df):
     return np.array([_FOLDS.get(i, -1) for i in ids], dtype=int)
 
 
+def classes(y):
+    """The class order the harness uses (`sorted(np.unique(y))`): the column order of a
+    multiclass `predict_proba` (n, n_classes); for a binary target the positive class is the
+    last one, so a binary `predict_proba` returns P(classes(y)[-1])."""
+    return sorted(np.unique(np.asarray(y)).tolist())
+
+
 # The CV scheme the split was built with (docs/mechanics.md §3).
 SCHEME = _SPLIT.get("scheme") or ("stratified" if TASK in ("binary", "multiclass") else "random")
 TIME_COL = _SPLIT.get("time_col")

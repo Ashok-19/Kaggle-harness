@@ -1168,6 +1168,13 @@ pub struct BankRec {
     pub status: BankStatus,
     #[serde(default)]
     pub note: Option<String>,
+    // wave2-B: the optional `predict_proba()` output (accuracy/F1 blends need it).
+    /// `hk_holdout_proba.csv`: P(positive) (binary) or one column per class, every holdout row.
+    #[serde(default)]
+    pub holdout_proba: Option<String>,
+    /// `hk_test_proba.csv`: the same for test.
+    #[serde(default)]
+    pub test_proba: Option<String>,
 }
 
 // ---------- public work and local optima (family.rs, twins.rs) ----------

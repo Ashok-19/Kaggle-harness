@@ -375,9 +375,16 @@ pub struct Member {
 pub struct PkgJob {
     pub exp: String,
     pub members: Vec<Member>,
-    /// Blend rule of a blend spec: "mean" | "rank".
+    /// Blend rule of a blend spec (wave-2 E1, `blend::BlendKind::rule`): "mean" | "rank" |
+    /// "logit" | "prob" | "threshold" | "argmax".
     #[serde(default)]
     pub blend: String,
+    /// "threshold": the harness threshold on the blended P(positive).
+    #[serde(default)]
+    pub threshold: Option<f64>,
+    /// "threshold" / "argmax": the class labels, in the kit's class order (negative, positive).
+    #[serde(default)]
+    pub classes: Vec<String>,
     /// "push" | "wheels" | "rehearse" | "submit" | "poll" | "done" | "failed"
     pub stage: String,
     #[serde(default)]
@@ -465,9 +472,11 @@ pub fn members_for(ws: &Ws, exp: &str) -> Vec<Member> {
     vec![Member { exp: exp.into(), weight: 1.0 }]
 }
 
-pub fn write_blend_spec(ws: &Ws, exp: &str, members: &[Member], rule: &str) -> Result<()> {
+/// With the label kinds' threshold and classes (wave-2 E1), the package cell blends the
+/// members' `predict_proba` output and applies them.
+pub fn write_blend_spec_with(ws: &Ws, exp: &str, members: &[Member], rule: &str, threshold: Option<f64>, classes: &[String]) -> Result<()> {
     paths::ensure_dir(&ws.jobs_dir().join(exp))?;
-    store::save_json(&ws.jobs_dir().join(exp).join("blend_spec.json"), &json!({"members": members, "rule": rule}))
+    store::save_json(&ws.jobs_dir().join(exp).join("blend_spec.json"), &json!({"members": members, "rule": rule, "threshold": threshold, "classes": classes}))
 }
 
 /// The training kernel ref of a member (its full run), from the ledger.
@@ -494,6 +503,7 @@ pub fn package_config(comp: &Comp, holdout_ids: &[String], job: &PkgJob, harsh: 
         "output_file": code.output_file, "code_mode": code.mode, "gateway_module": code.gateway_module,
         "gateway_class": code.gateway_class, "gateway_paths": code.gateway_paths,
         "hidden_rows": code.hidden_rows, "harsh": harsh, "members": job.members, "blend": if job.blend.is_empty() { "mean" } else { job.blend.as_str() },
+        "threshold": job.threshold, "classes": job.classes,
         "wheels": job.wheels, "holdout_b64": kernel::ids_b64(holdout_ids)?, "kit_sha": kernel::package_kit_sha(),
         "device": if code.uses_gpu() { "cuda" } else { "cpu" }, "time_budget_s": code.limit_s(),
     }))
@@ -538,8 +548,11 @@ pub fn start(ws: &Ws, comp: &Comp, exp: &str, via: &str) -> Result<PkgJob> {
     for m in &members {
         training_kref(ws, &m.exp)?;
     }
-    let blend = store::load_json::<Value>(&ws.jobs_dir().join(exp).join("blend_spec.json")).ok().and_then(|v| v["rule"].as_str().map(String::from)).unwrap_or_else(|| "mean".into());
-    let job = PkgJob { exp: exp.into(), members, blend, stage: "push".into(), via: via.into(), started: Some(now()), ..Default::default() };
+    let spec = store::load_json::<Value>(&ws.jobs_dir().join(exp).join("blend_spec.json")).ok();
+    let blend = spec.as_ref().and_then(|v| v["rule"].as_str().map(String::from)).unwrap_or_else(|| "mean".into());
+    let threshold = spec.as_ref().and_then(|v| v["threshold"].as_f64());
+    let classes: Vec<String> = spec.as_ref().and_then(|v| serde_json::from_value(v["classes"].clone()).ok()).unwrap_or_default();
+    let job = PkgJob { exp: exp.into(), members, blend, threshold, classes, stage: "push".into(), via: via.into(), started: Some(now()), ..Default::default() };
     save_job(ws, &job)?;
     ops::event(ws, "package_start", json!({"exp": exp, "via": via, "members": job.members}))?;
     Ok(job)

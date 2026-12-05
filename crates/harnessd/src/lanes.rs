@@ -657,7 +657,7 @@ pub(crate) async fn try_colab(ws: &Ws, comp: &Comp, split: &kernel::Split, lane:
         competition: if data.is_some() { None } else { Some(comp.competition.clone()) },
         datasets: vec![],
         kernels: data.into_iter().collect(),
-        allow: vec!["hk_holdout_preds.csv".into(), "submission.csv".into(), "hk_model/manifest.json".into()],
+        allow: crate::step::FULL_OUTPUTS.iter().map(|s| s.to_string()).collect(),
     };
     match crate::colab_job::reserve(req).await? {
         Err(reason) => Ok(ColabTry::NotNow(reason)),

@@ -178,6 +178,8 @@ def run_experiment(ad):
         p_test = sol.predict(model, tx)
         p_test = list(p_test) if not isinstance(p_test, list) else p_test
         ad.check_preds(p_test, list(map(str, tids)))
+        # The raw test predictions too: adapter blends (kit/adapter_blend.py) combine them.
+        ad.save_preds(p_test, list(map(str, tids)), os.path.join(WORK, "hk_test_preds.csv"))
         ad.to_submission(p_test, tids, d, WORK)
         res["n_test"] = len(tids)
     res["ok"] = True

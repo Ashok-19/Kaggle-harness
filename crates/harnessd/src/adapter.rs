@@ -299,6 +299,228 @@ pub fn author_brief(ws: &Ws, comp: &Comp, files: &str, pages: &str, note: &str) 
     )
 }
 
+
+// ---------- adapter blends (wave-2 E1) ----------
+
+pub const BLEND: &str = include_str!("../../../kit/adapter_blend.py");
+/// At most this many members in an adapter blend, chosen from at most `ADAPTER_BLEND_CANDS`
+/// banked candidates (the best by open holdout).
+pub const ADAPTER_BLEND_MAX: usize = 4;
+pub const ADAPTER_BLEND_CANDS: usize = 8;
+/// The members' predictions travel inside the kernel script (gzip + base64): above this the
+/// blend is skipped rather than pushing a huge script.
+pub const ADAPTER_BLEND_MAX_BYTES: usize = 20_000_000;
+const BLEND_TIMEOUT: Duration = Duration::from_secs(3 * 3600);
+/// The files an adapter blend kernel's output keeps.
+const BLEND_OUTPUTS: &[&str] = &["hk_holdout_preds.csv", "hk_test_preds.csv", "submission.csv"];
+
+/// Does the adapter define the optional `combine(preds_list, weights)`? Top-level only.
+pub fn has_combine(src: &str) -> bool {
+    src.lines().any(|l| l.starts_with("def combine("))
+}
+
+/// The adapter blend kernel's script (`kit/adapter_blend.py`).
+pub fn assemble_blend(src: &str, cfg: &Value) -> Result<String> {
+    Ok(format!(
+        "import json\nHK_CONFIG = json.loads({})\nADAPTER_SRC = {}\n# === hk adapter blend ===\n{}\n",
+        serde_json::to_string(&cfg.to_string())?,
+        serde_json::to_string(src)?,
+        BLEND
+    ))
+}
+
+fn gz_b64(bytes: &[u8]) -> Result<String> {
+    use base64::Engine;
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(bytes)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(enc.finish()?))
+}
+
+/// One adapter blend in flight (`adapter/blend_job.json`).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct BlendJob {
+    pub exp: String,
+    pub kref: String,
+    pub members: Vec<String>,
+    /// The best single member by open holdout: what the blend has to beat.
+    pub best_single: String,
+    pub pushed_at: Option<chrono::DateTime<Utc>>,
+    /// "pending" | "done" | "rejected" | "failed"
+    pub status: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+fn blend_job_path(ws: &Ws) -> std::path::PathBuf {
+    dir(ws).join("blend_job.json")
+}
+
+pub fn blend_job(ws: &Ws) -> Option<BlendJob> {
+    store::load_json(&blend_job_path(ws)).ok()
+}
+
+/// An adapter blend kernel is running.
+pub fn blend_in_flight(ws: &Ws) -> bool {
+    blend_job(ws).map(|j| j.status == "pending").unwrap_or(false)
+}
+
+/// Members for an adapter blend: kept, current epoch, not twins, not earlier harness blends,
+/// with raw test predictions (`hk_test_preds.csv`); the best `ADAPTER_BLEND_CANDS` by open
+/// holdout, best first. Pure over its inputs.
+pub fn blend_members(cands: &[(String, f64)], dir: crate::model::Direction) -> Vec<String> {
+    let mut v: Vec<&(String, f64)> = cands.iter().filter(|c| c.1.is_finite()).collect();
+    v.sort_by(|a, b| if dir.better(a.1, b.1) { std::cmp::Ordering::Less } else if dir.better(b.1, a.1) { std::cmp::Ordering::Greater } else { a.0.cmp(&b.0) });
+    v.into_iter().take(ADAPTER_BLEND_CANDS).map(|c| c.0.clone()).collect()
+}
+
+fn out_dir(ws: &Ws, exp: &str) -> std::path::PathBuf {
+    ws.jobs_dir().join(exp).join("full").join("out")
+}
+
+/// Start an adapter blend (the daily ensemble slot): a harness CPU kernel with the competition
+/// and the adapter data kernel attached, never a local run. Skipped (with the reason) when the
+/// adapter has no `combine`, fewer than 2 members qualify, the data kernel isn't ready, or no
+/// Kaggle session is free.
+pub async fn blend_start(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<crate::bank::BlendOutcome> {
+    use crate::bank::BlendOutcome::Skipped;
+    let src = pinned(ws, comp)?;
+    if !has_combine(&src) {
+        return Ok(Skipped("the adapter defines no combine(preds_list, weights): adapter blending is off".into()));
+    }
+    if blend_in_flight(ws) {
+        return Ok(Skipped("an adapter blend is already running".into()));
+    }
+    let blends = crate::bank::harness_blends(ws);
+    let cands: Vec<(String, f64)> = crate::bank::kept(ws)?
+        .into_iter()
+        .filter(|c| !crate::twins::is_twin(ws, &c.exp) && crate::cv::in_current_epoch(ws, &c.exp) && !blends.contains(&c.exp))
+        .filter(|c| out_dir(ws, &c.exp).join("hk_test_preds.csv").exists())
+        .map(|c| (c.exp, c.holdout))
+        .collect();
+    let members = blend_members(&cands, comp.direction);
+    if members.len() < 2 {
+        return Ok(Skipped(format!("{} banked candidates with raw test predictions (hk_test_preds.csv)", members.len())));
+    }
+    let Some(data) = crate::isolate::load(ws).filter(|d| d.status == "ready") else {
+        return Ok(Skipped("the adapter data kernel is not ready".into()));
+    };
+    let split = crate::step::load_split(ws)?;
+    let vault: std::collections::HashSet<String> = store::load_json::<Value>(&crate::vault::uids_path(ws))
+        .ok()
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v["uids"].clone()).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let open: Vec<&String> = split.holdout_ids.iter().filter(|u| !vault.contains(*u)).collect();
+    let vault_uids: Vec<&String> = split.holdout_ids.iter().filter(|u| vault.contains(*u)).collect();
+    let mut mjson = vec![];
+    let mut bytes = 0usize;
+    for e in &members {
+        let o = out_dir(ws, e);
+        let (h, t) = (gz_b64(&std::fs::read(o.join("hk_holdout_preds.csv"))?)?, gz_b64(&std::fs::read(o.join("hk_test_preds.csv"))?)?);
+        bytes += h.len() + t.len();
+        mjson.push(json!({"exp": e, "hold_b64": h, "test_b64": t}));
+    }
+    if bytes > ADAPTER_BLEND_MAX_BYTES {
+        return Ok(Skipped(format!("members' predictions are {:.1} MB compressed (cap {} MB)", bytes as f64 / 1e6, ADAPTER_BLEND_MAX_BYTES / 1_000_000)));
+    }
+    let exp = crate::step::next_exp_id(ws)?;
+    let cfg = json!({
+        "competition": comp.competition, "slug": comp.slug, "exp": exp, "seed": comp.seed,
+        "direction": if comp.direction == crate::model::Direction::Max { "max" } else { "min" },
+        "max_members": ADAPTER_BLEND_MAX, "open_uids": open, "vault_uids": vault_uids,
+        "groups": split.extra.get("holdout_groups").cloned().unwrap_or(json!({})), "members": mjson,
+    });
+    let code = assemble_blend(&src, &cfg)?;
+    let slug = crate::objective::kernel_slug(ws, &format!("adblend-{exp}"));
+    let spec = JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: vec![data.kref.clone()], accel: Accel::Cpu, internet: false, docker_image: None };
+    let push_dir = ws.jobs_dir().join(&exp).join("adapter_blend");
+    crate::paths::ensure_dir(&push_dir)?;
+    let Some(kref) = kg.try_push_timed(&spec, &push_dir, BLEND_TIMEOUT).await? else {
+        return Ok(Skipped("the adapter blend kernel waits for a free Kaggle session".into()));
+    };
+    crate::step::append_pending_kernel(ws, &exp, "adapter_blend", &kref, None, &Accel::Cpu, BLEND_TIMEOUT.as_secs())?;
+    let job = BlendJob { exp: exp.clone(), kref: kref.clone(), members: members.clone(), best_single: members[0].clone(), pushed_at: Some(Utc::now()), status: "pending".into(), note: None };
+    store::save_json(&blend_job_path(ws), &job)?;
+    crate::ops::event(ws, "adapter_blend_started", json!({"exp": exp, "kref": kref, "members": members}))?;
+    Ok(Skipped(format!("adapter blend {exp} pushed ({kref}): {} candidates, at most {ADAPTER_BLEND_MAX} members, cross-fitted on 2 halves of the holdout groups", members.len())))
+}
+
+fn end_job(ws: &Ws, job: &mut BlendJob, status: &str, note: String) -> Result<()> {
+    job.status = status.into();
+    job.note = Some(note.clone());
+    store::save_json(&blend_job_path(ws), job)?;
+    crate::step::resolve_pending_kernel(ws, &job.exp, "adapter_blend", &job.kref, status == "done")?;
+    crate::ops::event(ws, "adapter_blend_end", json!({"exp": job.exp, "status": status, "note": note}))
+}
+
+/// Poll a running adapter blend. None while it runs. When it ends: the cross-fitted holdout
+/// predictions are scored locally by the pinned metric and compared with the best single member
+/// by the adapter's paired rule (unit bootstrap, or fixed resamples); a blend that beats it goes
+/// through the normal acceptance path as a harness experiment.
+pub async fn blend_poll(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<crate::bank::BlendOutcome>> {
+    use crate::bank::BlendOutcome::{Rejected, Scored};
+    let Some(mut job) = blend_job(ws).filter(|j| j.status == "pending") else { return Ok(None) };
+    let s = match kg.status(&job.kref).await {
+        Ok(s) => s,
+        Err(e) if crate::kjobs::is_transient_err(&e) => return Ok(None),
+        Err(e) => {
+            end_job(ws, &mut job, "failed", format!("status: {e:#}"))?;
+            return Ok(Some(Rejected(format!("adapter blend {}: {e:#}", job.exp))));
+        }
+    };
+    if !s.is_terminal() {
+        let overdue = job.pushed_at.map(|t| (Utc::now() - t).num_seconds() > (BLEND_TIMEOUT.as_secs() + 2 * 3600) as i64).unwrap_or(true);
+        if overdue || (matches!(s, crate::kjobs::KStatus::Unknown(_)) && job.pushed_at.map(|t| Utc::now() - t > chrono::Duration::minutes(20)).unwrap_or(true)) {
+            let why = format!("kernel {} is {s:?} long after its push", job.kref);
+            end_job(ws, &mut job, "failed", why.clone())?;
+            return Ok(Some(Rejected(format!("adapter blend {}: {why}", job.exp))));
+        }
+        return Ok(None);
+    }
+    let out = out_dir(ws, &job.exp);
+    let _ = std::fs::remove_dir_all(&out);
+    crate::paths::ensure_dir(&out)?;
+    let jo = kg.collect(&job.kref, &out, BLEND_TIMEOUT, BLEND_OUTPUTS).await?;
+    std::fs::write(ws.jobs_dir().join(&job.exp).join("adapter_blend").join("log.txt"), store::tail(&jo.log_text, 200_000))?;
+    let res: Value = jo.log_text.lines().rev().find_map(|l| l.split_once("HK_RESULT ").and_then(|(_, j)| serde_json::from_str(j).ok())).unwrap_or(json!({"ok": false, "error": "no HK_RESULT line"}));
+    if res["ok"].as_bool() != Some(true) || !out.join("hk_holdout_preds.csv").exists() || !out.join("submission.csv").exists() {
+        let why = format!("kernel ended {:?}: {}", jo.status, res["error"].as_str().map(|e| store::tail(e, 600)).unwrap_or_else(|| "outputs missing".into()));
+        end_job(ws, &mut job, "failed", why.clone())?;
+        return Ok(Some(Rejected(format!("adapter blend {}: {why}", job.exp))));
+    }
+    // The blend against the best single member, by the same paired rule as acceptance.
+    let opts = crate::vault::resample_opts(ws, comp, "open");
+    let preds = out.join("hk_holdout_preds.csv");
+    let cand = crate::vault::adapter_metric(ws, comp, &preds, &opts)?;
+    let base = crate::vault::adapter_metric(ws, comp, &out_dir(ws, &job.best_single).join("hk_holdout_preds.csv"), &opts)?;
+    let check = crate::vault::adapter_paired(ws, comp, &cand, &base, 0.0, crate::accept::MIN_P_BETTER)?;
+    let score = cand["score"].as_f64().context("no blend score")?;
+    if !check.accept {
+        let why = format!("cross-fitted blend {score:.6} vs best single {} {:.6}: {}", job.best_single, base["score"].as_f64().unwrap_or(f64::NAN), check.detail);
+        end_job(ws, &mut job, "rejected", why.clone())?;
+        return Ok(Some(Rejected(format!("adapter blend {}: {why}", job.exp))));
+    }
+    if let Some(u) = cand["units"].as_object() {
+        let units: std::collections::BTreeMap<String, f64> = u.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect();
+        store::save_json(&out.join("hk_unit_scores.json"), &units)?;
+    }
+    let names = |k: &str| res[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" + ")).unwrap_or_default();
+    let meta = crate::model::ExpMeta {
+        exp: job.exp.clone(),
+        idea: format!("{} (adapter combine, equal weights): {}", crate::bank::BLEND_IDEA, names("final")),
+        started: job.pushed_at,
+        notes: format!("cross-fitted on 2 halves of the holdout groups (half A chose {}, half B chose {}); holdout {score:.6}; vs best single {}: {}", names("half_a"), names("half_b"), job.best_single, check.detail),
+        ..Default::default()
+    };
+    store::save_json(&ws.jobs_dir().join(&job.exp).join("meta.json"), &meta)?;
+    end_job(ws, &mut job, "done", format!("holdout {score:.6}"))?;
+    let c = crate::step::finish_external(ws, comp, &meta, score)?;
+    Ok(Some(Scored(c)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,6 +677,52 @@ def predict(m, x):
         let groups: std::collections::HashMap<String, String> = serde_json::from_value(split.extra["holdout_groups"].clone()).unwrap();
         let a = crate::accept::paired_bootstrap_units(&units, &champ, Some(&groups), crate::model::Direction::Max, 0.0, 0.8, 500, 1).unwrap();
         assert!(a.accept && a.detail.contains("10 groups") && a.detail.contains("raised"), "{}", a.detail);
+        // wave-2 E1: the raw test predictions are kept for adapter blends.
+        assert!(ew.join("hk_test_preds.csv").exists());
+        // The adapter blend kernel: a second, constant member; `combine` is a weighted vote.
+        let toy_c = format!("{TOY}\ndef combine(preds_list, weights):\n    out = []\n    for i in range(len(preds_list[0])):\n        v = {{}}\n        for w, p in zip(weights, preds_list):\n            v[p[i]] = v.get(p[i], 0) + w\n        out.append(max(sorted(v), key=lambda k: v[k]))\n    return out\n");
+        assert!(has_combine(&toy_c) && !has_combine(TOY));
+        let const_sol = "def fit(train, unlabeled):\n    return None\ndef predict(m, x):\n    return ['gpt' for _ in range(len(x))]\n";
+        let ew2 = d.path().join("exp_out2");
+        let r = result(&py(&assemble_job(&comp, TOY, "experiment", json!({"exp": "e0002", "mode": "full"}), Some(const_sol)).unwrap(), &d.path().join("data_input"), &ew2));
+        assert_eq!(r["ok"], true, "{r}");
+        // Both the competition and the data kernel's output are mounted.
+        let bin = d.path().join("blend_input");
+        for (from, to) in [(comp_in.clone(), bin.join("ntl")), (dw.clone(), bin.join("hk-data"))] {
+            std::fs::create_dir_all(&to).unwrap();
+            for e in std::fs::read_dir(&from).unwrap().flatten() {
+                if e.path().is_file() {
+                    std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+                }
+            }
+        }
+        let member = |e: &str, o: &std::path::Path| json!({"exp": e, "hold_b64": gz_b64(&std::fs::read(o.join("hk_holdout_preds.csv")).unwrap()).unwrap(), "test_b64": gz_b64(&std::fs::read(o.join("hk_test_preds.csv")).unwrap()).unwrap()});
+        let cfg = json!({"competition": "ntl", "exp": "e0003", "seed": 7, "direction": "max", "max_members": ADAPTER_BLEND_MAX,
+            "open_uids": split.holdout_ids, "vault_uids": [], "groups": split.extra["holdout_groups"], "members": [member("e0001", &ew), member("e0002", &ew2)]});
+        let bw = d.path().join("blend_out");
+        let log = py(&assemble_blend(&toy_c, &cfg).unwrap(), &bin, &bw);
+        let r = result(&log);
+        assert_eq!(r["ok"], true, "{log}");
+        // The perfect member wins on both halves; the constant one never helps.
+        assert_eq!(r["half_a"], json!(["e0001"]), "{r}");
+        assert_eq!(r["half_b"], json!(["e0001"]), "{r}");
+        assert_eq!(r["final"], json!(["e0001"]), "{r}");
+        assert!(bw.join("submission.csv").exists() && bw.join("hk_test_preds.csv").exists());
+        let o = std::process::Command::new("python3").arg(&ms).arg(sw.join("hk_holdout_labels.json")).arg(bw.join("hk_holdout_preds.csv")).output().unwrap();
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&o.stderr)));
+        assert_eq!(v["score"], 1.0, "the cross-fitted blend is the perfect member on every unit");
+        // An adapter without combine() is refused in the kernel too.
+        let r = result(&py(&assemble_blend(TOY, &cfg).unwrap(), &bin, &d.path().join("blend_out2")));
+        assert_eq!(r["ok"], false);
+    }
+
+    #[test]
+    fn adapter_blend_members_are_the_best_by_holdout() {
+        let c: Vec<(String, f64)> = (0..12).map(|i| (format!("e{i:04}"), i as f64)).chain([("nan".to_string(), f64::NAN)]).collect();
+        let m = blend_members(&c, crate::model::Direction::Max);
+        assert_eq!(m.len(), ADAPTER_BLEND_CANDS);
+        assert_eq!(m[0], "e0011");
+        assert_eq!(blend_members(&c, crate::model::Direction::Min)[0], "e0000");
     }
 
     #[test]

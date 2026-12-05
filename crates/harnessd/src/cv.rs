@@ -751,7 +751,7 @@ mod tests {
         std::fs::write(ws.split_dir().join("split.json"), "{}").unwrap();
         for (e, h) in [("e0001", 0.7), ("e0002", 0.8)] {
             store::append_jsonl(&ws.ledger(), &json!({"exp": e, "ts": now(), "idea": "i", "parent": null, "status": "scored", "holdout": h, "pred_hash": null, "runtime_s": null, "kernel_ref": null, "failure": null, "notes": "", "usage": Usage::default(), "debug_rounds": 0, "spot_check": null, "banked": true, "champion": false, "kit_sha": null})).unwrap();
-            store::append_jsonl(&crate::bank::bank_path(&ws), &BankRec { ts: now(), exp: e.into(), holdout: h, holdout_preds: String::new(), test_preds: String::new(), holdout_bytes: 0, test_bytes: 0, holdout_sha: String::new(), test_sha: String::new(), status: BankStatus::Kept, note: None }).unwrap();
+            store::append_jsonl(&crate::bank::bank_path(&ws), &BankRec { ts: now(), exp: e.into(), holdout: h, holdout_preds: String::new(), test_preds: String::new(), holdout_bytes: 0, test_bytes: 0, holdout_sha: String::new(), test_sha: String::new(), status: BankStatus::Kept, note: None, holdout_proba: None, test_proba: None }).unwrap();
             record_exp(&ws, e).unwrap();
         }
         assert!(propose_change(&ws, CvSpec::simple(Scheme::Time), "x", "auditor").is_err(), "a time scheme needs a column");

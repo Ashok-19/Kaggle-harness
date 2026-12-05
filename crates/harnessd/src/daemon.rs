@@ -1377,10 +1377,44 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     // Lanes first: every experiment in flight moves, finished runs are applied in order.
     lanes_progress(ws, &comp).await?;
     package_step(ws, &comp).await;
+    // Adapter blends run in a harness kernel (wave-2 E1): one in flight is polled every tick.
+    let adapter = comp.scorer == ScorerType::Adapter;
+    if adapter && crate::adapter::blend_in_flight(ws) {
+        let r = async {
+            let kg = crate::kjobs::Kaggle::new()?;
+            crate::adapter::blend_poll(ws, &comp, &kg).await
+        }
+        .await;
+        match r {
+            Ok(Some(bank::BlendOutcome::Scored(c))) => {
+                println!("adapter blend {}: {}", c.row.exp, step::outcome_text(&c.row));
+                after_row(ws, &comp, None, &c, false).await?;
+                return Ok(0);
+            }
+            Ok(Some(bank::BlendOutcome::Skipped(why))) | Ok(Some(bank::BlendOutcome::Rejected(why))) => {
+                println!("adapter blend: {why}");
+                ops::event(ws, "blend_skipped", json!({"why": why}))?;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                println!("adapter blend poll: {e:#}");
+                ops::event(ws, "blend_error", json!({"error": format!("{e:#}")}))?;
+            }
+        }
+    }
     // Ensemble: at most one blend attempt a day from T-5d.
     if matches!(phase.as_str(), "ensemble" | "endgame") && st.last_blend.map(|t| now() - t > CDuration::hours(24)).unwrap_or(true) {
         context::update_state(ws, |s| s.last_blend = Some(now()))?;
-        match bank::blend(ws, &comp) {
+        let r = if adapter {
+            async {
+                let kg = crate::kjobs::Kaggle::new()?;
+                crate::adapter::blend_start(ws, &comp, &kg).await
+            }
+            .await
+        } else {
+            bank::blend(ws, &comp)
+        };
+        match r {
             Ok(bank::BlendOutcome::Scored(c)) => {
                 println!("blend {}: {}", c.row.exp, step::outcome_text(&c.row));
                 after_row(ws, &comp, None, &c, false).await?;

@@ -118,9 +118,50 @@ class _Member:
             p = p.to_numpy()
         return np.asarray(p)
 
+    def predict_proba(self, x):
+        if not callable(getattr(self.sol, "predict_proba", None)):
+            raise ValueError("%s has no predict_proba(), which the %s blend needs" % (self.exp, _CFG.get("blend")))
+        t0 = time.time()
+        p = self.sol.predict_proba(self.model, x.copy())
+        self.predict_s += time.time() - t0
+        if isinstance(p, (pd.DataFrame, pd.Series)):
+            p = p.to_numpy()
+        p = np.asarray(p, dtype=float)
+        if not np.isfinite(p).all():
+            raise ValueError("%s predict_proba returned NaN or inf" % self.exp)
+        return p
+
 
 def _rank(p):
     return pd.Series(p).rank(pct=True).to_numpy() if p.ndim == 1 else np.column_stack([_rank(p[:, j]) for j in range(p.shape[1])])
+
+
+def _logit(p):
+    q = np.clip(np.asarray(p, dtype=float), 1e-6, 1 - 1e-6)
+    return np.log(q / (1 - q))
+
+
+def _pos_proba(p):
+    """P(positive) from a binary predict_proba: shape (n,) or (n, 2) (column 1)."""
+    p = np.asarray(p, dtype=float)
+    if p.ndim == 2 and p.shape[1] in (1, 2):
+        return p[:, -1]
+    if p.ndim != 1:
+        raise ValueError("binary predict_proba has shape %s, expected (n,) or (n, 2)" % (p.shape,))
+    return p
+
+
+def _cls(v):
+    """A class label from the blend spec (strings) as the value the submission wants."""
+    s = str(v)
+    if s in ("True", "False"):
+        return s == "True"
+    for t in (int, float):
+        try:
+            return t(s)
+        except ValueError:
+            pass
+    return s
 
 
 def _blend(members, x):
@@ -128,15 +169,38 @@ def _blend(members, x):
     # excluded columns never reach a solution (docs/ontology.md).
     if hasattr(x, "columns"):
         x = x.drop(columns=[c for c in _excluded() if c in x.columns])
+    rule = _CFG.get("blend") or "mean"
+    w = np.array([m.weight for m in members], dtype=float)
+    w = w / w.sum()
+    # Label kinds (wave-2 E1): the members' probabilities, blended in logit space with a harness
+    # threshold (binary), or averaged and argmaxed (multiclass). One member is allowed (a
+    # thresholded single model).
+    if rule == "threshold":
+        cls = [_cls(c) for c in (_CFG.get("classes") or ["0", "1"])]
+        z = sum(wi * _logit(_pos_proba(m.predict_proba(x))) for wi, m in zip(w, members))
+        q = 1.0 / (1.0 + np.exp(-z))
+        t = float(_CFG.get("threshold") if _CFG.get("threshold") is not None else 0.5)
+        return np.array([cls[1] if v >= t else cls[0] for v in q], dtype=object)
+    if rule == "argmax":
+        cls = [_cls(c) for c in _CFG.get("classes") or []]
+        p = sum(wi * m.predict_proba(x) for wi, m in zip(w, members))
+        if p.ndim != 2 or p.shape[1] != len(cls):
+            raise ValueError("predict_proba has shape %s, expected (n, %d)" % (p.shape, len(cls)))
+        return np.array(cls, dtype=object)[np.argmax(p, axis=1)]
     preds = [m.predict(x) for m in members]
     if len(preds) == 1:
         return preds[0]
     if all(p.dtype.kind in "biuf" for p in preds) and _CFG.get("metric") not in ("accuracy", "f1"):
-        w = np.array([m.weight for m in members], dtype=float)
-        w = w / w.sum()
-        if _CFG.get("blend") == "rank":
+        if rule == "rank":
             preds = [_rank(p.astype(float)) for p in preds]
-        return sum(wi * p.astype(float) for wi, p in zip(w, preds))
+        if rule == "logit":
+            z = sum(wi * _logit(p) for wi, p in zip(w, preds))
+            return 1.0 / (1.0 + np.exp(-z))
+        out = sum(wi * p.astype(float) for wi, p in zip(w, preds))
+        if rule == "prob" and out.ndim == 2:
+            out = np.clip(out, 1e-15, None)
+            out = out / out.sum(axis=1, keepdims=True)
+        return out
     # Labels: weighted vote.
     votes = {}
     for m, p in zip(members, preds):

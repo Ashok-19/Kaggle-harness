@@ -108,6 +108,15 @@ def to_submission(preds, ids, data_dir, out_dir):
     raise NotImplementedError
 
 
+# Optional: define `combine` to let the harness blend banked candidates (kit/adapter_blend.py,
+# a harness CPU kernel). Without it, blending stays off for this competition.
+#
+# def combine(preds_list, weights):
+#     """One prediction per unit from several members' predictions for the same units
+#     (`preds_list[j][i]`: member j, unit i), weighted (`weights` sum to 1)."""
+#     return [sum(w * p[i] for w, p in zip(weights, preds_list)) for i in range(len(preds_list[0]))]
+
+
 # ---------------------------------------------------------------- the metric (harness only)
 
 def unit_scores(lab, uids, preds):
