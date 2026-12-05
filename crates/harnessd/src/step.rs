@@ -648,12 +648,18 @@ pub(crate) fn score_locally(ws: &Ws, mode: Mode, out: &Path, result: Option<&mut
     Ok(())
 }
 
-/// Scored runs compared against a champion in the current split epoch (holdout reuse).
+/// Scored runs compared against a champion in the current split epoch (holdout reuse), plus
+/// the extra selection steps the bank records (the stacker-vs-blend choice, wave-2 E1).
 fn epoch_comparisons(ws: &Ws) -> usize {
     let since = crate::cv::load_epoch(ws).ok().and_then(|e| e.started);
     let rows: Vec<crate::model::LedgerRow> = store::read_jsonl(&ws.ledger()).unwrap_or_default();
-    rows.iter().filter(|r| r.status == ExpStatus::Scored && since.map(|t| r.ts >= t).unwrap_or(true)).count()
+    rows.iter().filter(|r| r.status == ExpStatus::Scored && since.map(|t| r.ts >= t).unwrap_or(true)).count() + crate::bank::extra_comparisons(ws, since)
 }
+
+/// The files a full experiment kernel's output keeps: the holdout and test predictions, the
+/// saved model's manifest, the optional `predict_proba()` files (wave-2 E1) and an adapter
+/// run's raw test predictions (adapter blends combine them).
+pub const FULL_OUTPUTS: &[&str] = &["hk_holdout_preds.csv", "submission.csv", "hk_model/manifest.json", "hk_holdout_proba.csv", "hk_test_proba.csv", "hk_test_preds.csv"];
 
 /// What a kernel poll found.
 pub(crate) enum Poll {
@@ -683,7 +689,7 @@ pub(crate) async fn poll_exp_kernel(ws: &Ws, kg: &Kaggle, exp: &str, mode: Mode,
         }
     }
     let allow: &[&str] = match mode {
-        Mode::Full => &["hk_holdout_preds.csv", "submission.csv", "hk_model/manifest.json"],
+        Mode::Full => FULL_OUTPUTS,
         _ => &["hk_holdout_preds.csv"],
     };
     let o = match kg.collect(kref, &out, Duration::from_secs(timeout_s), allow).await {
@@ -1713,7 +1719,7 @@ pub(crate) async fn reconcile_with(ws: &Ws, kg: &Kaggle) -> Result<Vec<Reconcile
         }
     }
     for p in &open {
-        if matches!(p.mode.as_str(), "build" | "verify" | "ingest" | "reverify" | "audit" | "analysis" | "package" | "wheels") {
+        if matches!(p.mode.as_str(), "build" | "verify" | "ingest" | "reverify" | "audit" | "analysis" | "package" | "wheels" | "adapter_blend") {
             continue;
         }
         // Lane experiments (the daemon's parallel lanes) recover through their own state.

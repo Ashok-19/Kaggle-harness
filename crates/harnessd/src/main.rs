@@ -12,6 +12,7 @@ mod events;
 #[cfg(test)]
 mod safety_tests;
 mod bank;
+mod blend;
 mod carrier;
 mod context;
 mod daemon;

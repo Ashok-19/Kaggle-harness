@@ -6,7 +6,8 @@ try:
     _s["done"] = _j.load(open(_o.path.join(_W, "hk.done")))
 except Exception:
     pass
-for _n in ("hk.log", "hk_env.json", "hk_holdout_preds.csv", "submission.csv", "hk_model/manifest.json"):
+for _n in ("hk.log", "hk_env.json", "hk_holdout_preds.csv", "submission.csv", "hk_model/manifest.json",
+           "hk_holdout_proba.csv", "hk_test_proba.csv", "hk_test_preds.csv"):
     _p = _o.path.join(_W, _n)
     if _o.path.exists(_p):
         _s["files"][_n] = _o.path.getsize(_p)

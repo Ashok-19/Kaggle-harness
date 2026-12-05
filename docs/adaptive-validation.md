@@ -99,7 +99,12 @@ Exact-objective competitions keep their evaluator and audit salts. That is the s
 - **A new scorer, not a migration.** `ScorerType::Adapter` is added and today's tabular path stays as it is.
 - **Test-side keys.** The adapter adds `test_units()`. The split matches test's novelty mix, as the unseen-group share does today, instead of grouping everything. In CASMI, test mixes known-with-spectra, known-without-spectra and novel structures.
 - **Dummy or tiny visible tests** (a visible test that is a dummy replaced on rerun, or tiny): shift and nearest-neighbour numbers are reported only when test is large enough, as `cv.rs` already does.
-- **Opaque predictions.** The adapter supplies `save_preds`/`load_preds`. Blending stays off unless the adapter supplies `combine()`. Bank and finals work on stored prediction files.
+- **Opaque predictions.** The adapter supplies `save_preds`/`load_preds`. Blending stays off unless the adapter supplies `combine(preds_list, weights)`. Bank and finals work on stored prediction files.
+  - Experiment kernels also keep their raw test predictions (`hk_test_preds.csv`, through `save_preds`).
+  - Adapter blends run in a harness CPU kernel (`kit/adapter_blend.py`), never locally: the competition and the adapter data kernel are attached, the members' holdout and test predictions travel in the script (at most 8 candidates, the best by open holdout; skipped above 20 MB compressed).
+  - Greedy equal-weight forward selection, at most 4 members, cross-fitted on 2 halves of the holdout groups: members chosen on half A predict half B and vice versa. The selection on all open units predicts the vault and test.
+  - The harness scores the cross-fitted file locally and compares it with the best single member by the adapter's paired rule (unit bootstrap, or fixed resamples); a blend that wins goes through normal acceptance.
+  - Final picks compare candidates on the open holdout units (the split minus the vault), not by holdout order: per-unit scores (`hk_unit_scores.json`) when every candidate has them, else the predictions themselves (numbers by Pearson, anything else by disagreement).
 - **The metric is `unit_scores()` plus `aggregate()`.** Acceptance bootstraps unit or group scores in Rust as a plain mean. A non-decomposable metric (`DECOMPOSABLE = False`) is scored by the metric step (`kit/adapter_metric.py`) on B = 500 fixed half-samples of the holdout groups, without replacement so no unit repeats; a half-sample's spread matches the bootstrap's. The draws depend only on a seed set per split epoch and the unit set, so candidate and champion are scored on the same sets, and P(better) is the share of paired resamples the candidate wins (ties count half), against the same reuse-adjusted bar and 30-group guard. No bootstrap kernel.
 - **The metric runs in the harness, never next to worker code.** It runs locally under the light limits when predictions are small, otherwise in a harness kernel. Workers never import the adapter's `labels()`.
 - **Gating a model-written metric:**
@@ -111,11 +116,41 @@ Exact-objective competitions keep their evaluator and audit salts. That is the s
   - The required P(better) grows with the number of comparisons in the epoch (best-of-K optimism), replacing the reuse counter.
   - The vault is a paired check for finals only. At a new split 20% of the holdout is sealed by whole block or group: tabular rows move to `vault_labels.csv`; adapter splits list the sealed uids in `vault_uids.json`, which the metric step leaves out of every score. At the final-pick gate each pick is compared on the vault with the runner-up (the best banked candidate that isn't a pick), by the same paired bootstrap: a pick ahead on the open holdout that loses on the vault with P >= 0.8 is flagged as holdout overfitting; a gain that only changes sign is flagged as a sign flip.
   - The bank's blend is judged out of fold: weights hill-climbed on 4 of 5 folds score the 5th (whole groups, or contiguous time blocks, when the split has blocks; label-stratified rows otherwise; repeated 5 times under 200 rows). The out-of-fold blend must beat the best single by paired bootstrap, and only its out-of-fold predictions go to acceptance. Test weights are refitted on the full holdout afterwards.
+  - Blending covers every metric (`blend.rs`, wave-2 E1). See "Blending by metric" below.
   - LB fidelity is a per-probe interval check sized by the public split, not a rank correlation.
   - Adversarial AUC and nearest-neighbour distances are reports, not gates. The `dedup` key is the hard check.
 - **Notebook-only competitions with no labels** declare it, and run as `LbOnly` under the probe budget.
 - **External data** sources are listed by the adapter, and their overlap with holdout and test is reported.
 - **Stress-slice scores go to the auditor only,** never to workers.
+
+## Blending by metric (wave-2 E1)
+
+`blend::blend_kind` picks the space from the metric:
+
+| Metric | Space | Members need | Output |
+|---|---|---|---|
+| rmse, mae, rmsle, mcrmse | linear; weights shared across targets | preds | values |
+| logloss, binary | logit (clamped at 1e-6) | preds | sigmoid |
+| logloss, multiclass | per-class probabilities, shared weights, rows renormalised | preds | probabilities |
+| auc | rank average (no logit option: AUC uses ranks only) | preds | ranks |
+| accuracy / F1, binary | logit of P(positive); weights fitted on logloss, then a harness threshold tuned on the metric | `predict_proba` | labels |
+| accuracy, multiclass | probabilities; weights fitted on multiclass logloss, then argmax | `predict_proba` | labels |
+
+- **`predict_proba(model, x)` is optional.** Old solutions keep working: `predict()` still produces the scored labels.
+  - Binary: shape (n,) or (n, 2), giving P(larger label); multiclass: (n, n_classes) in `hk.classes(y)` order.
+  - The score cell calls it only for accuracy/F1, checks the shape (binary and multiclass separately), and writes `hk_holdout_proba.csv` (every holdout row, vault included) and `hk_test_proba.csv`.
+  - A failure goes to `proba_error` in the result and never fails the run. The bank records both files (`BankRec.holdout_proba`, `test_proba`).
+- **The harness owns thresholds, and they are out of fold.** Inside each fold the weights are fitted on the other folds, then the threshold (a 200-point quantile grid plus 0.5) on the same rows; both are applied to the held-out fold.
+  - The best single member is thresholded out of fold the same way, so threshold tuning alone never counts as blend gain.
+  - When blending adds nothing, the best member with its out-of-fold threshold is still a candidate (a one-member output) if its out-of-fold score beats both its own labels and the champion's point score. Normal acceptance then decides.
+  - The test threshold, like the weights, is refitted on the full open holdout after acceptance.
+- **Stacker:** a non-negative L2 model with a free intercept (ridge on values; logistic on logits, or on ranks for AUC). λ comes from {0.1, 1, 10, 100} by an inner 3-fold split inside each outer fold, so its score is nested out of fold.
+  - It runs only with one output column, 3 to 20 members and at most 200,000 rows, and never in code competitions (the package applies weights only).
+  - It replaces the blend only if it beats the blend out of fold by paired bootstrap (P >= 0.8).
+  - Trying it is a second selection step: the blend-vs-best-single check then needs the bar of 2 comparisons (0.83), and the choice is recorded as an extra comparison for the epoch (`comparisons_extra.jsonl`, counted by `epoch_comparisons`).
+- **Members** exclude earlier harness blends by a blend-only predicate (`bank::is_harness_blend`: the idea starts with "harness blend"). Reruns and reseeds stay members.
+- The same recipe (members, weights, threshold) is never compared twice.
+- **Code competitions:** the blend spec gains the rule (`mean`, `rank`, `logit`, `prob`, `threshold`, `argmax`), the threshold and the classes. The package cell calls the members' `predict_proba` for the label rules.
 
 ## Build order (revised)
 

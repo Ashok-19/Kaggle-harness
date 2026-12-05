@@ -93,7 +93,7 @@ Every failure uses a daily submission. The governor counts them, deduplicates pa
 **How it fits the rest.**
 - An LB probe is a package submission.
 - Final picks must be submissions that scored. At T-72h, any unscored default finals are packaged and submitted, and 2 slots stay free on the last two days.
-- The bank's blend becomes a spec (members plus holdout-fitted weights). The package runs every member, and rehearsal sums their runtimes.
+- The bank's blend becomes a spec (members plus holdout-fitted weights, the blend rule, and for accuracy/F1 the harness threshold and the classes). The package runs every member (their `predict_proba` for the label rules), and rehearsal sums their runtimes. The stacker is not used in code competitions.
 - If the visible test has fewer than 1,000 rows, the probe's test-derived statistics are ignored and the CV scheme must be confirmed from the data page.
 
 **Not built.** Uploading models as datasets, retrying a failed submission unchanged, custom Docker images.

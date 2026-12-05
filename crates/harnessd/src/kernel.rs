@@ -121,6 +121,9 @@ pub struct HkResult {
     /// `hk.anytime` stats per candidate (child-reported, informational).
     #[serde(default)]
     pub anytime: Option<Value>,
+    /// wave-2 E1: why the optional `predict_proba()` failed (the run itself is unaffected).
+    #[serde(default)]
+    pub proba_error: Option<String>,
 }
 
 /// The split as stored in `split/split.json` (ids as strings).
@@ -814,6 +817,59 @@ def fit(train, unlabeled):
         assert!((r2.holdout_score.unwrap() - iso).abs() < 1e-9, "isolated {iso} vs plain {:?}", r2.holdout_score);
         // The submission is still written.
         assert_eq!(std::fs::read_to_string(iwork.join("submission.csv")).unwrap().lines().count(), 401);
+    }
+
+    /// wave-2 E1: `predict_proba()` is optional. An old solution writes no probability files and
+    /// no error; binary (n,) and (n, 2) both give P(positive) for every holdout and test row; a
+    /// wrong shape is recorded in `proba_error` and never fails the run or changes its score.
+    #[test]
+    fn e2e_predict_proba_optional_and_shapes() {
+        if Command::new("python3").arg("-c").arg("import sklearn, pandas").status().map(|s| !s.success()).unwrap_or(true) {
+            eprintln!("skipping: python3 with sklearn/pandas unavailable");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let (input, work) = (t.join("input"), t.join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        let gen = t.join("gen.py");
+        std::fs::write(&gen, GEN_DATA).unwrap();
+        run_py(&[gen.to_str().unwrap(), input.join("titanic").to_str().unwrap()], t, &input, &work);
+        let c = comp();
+        let sp = t.join("split_kernel.py");
+        std::fs::write(&sp, assemble_split(&c).unwrap()).unwrap();
+        run_py(&[sp.to_str().unwrap()], t, &input, &work);
+        let split: Split = serde_json::from_slice(&std::fs::read(work.join("hk_split.json")).unwrap()).unwrap();
+        let run = |name: &str, extra: &str| -> (HkResult, std::path::PathBuf) {
+            let w = t.join(name);
+            std::fs::create_dir_all(&w).unwrap();
+            let script = t.join(format!("{name}.py"));
+            std::fs::write(&script, assemble_experiment(&c, &split, name, Mode::Full, &format!("{SOLUTION}\n{extra}")).unwrap()).unwrap();
+            let log = run_py(&[script.to_str().unwrap()], t, &input, &w);
+            let r = parse_result(&log).unwrap_or_else(|| panic!("no result: {log}"));
+            assert!(r.ok, "{log}");
+            (r, w)
+        };
+        let (old, ow) = run("old", "");
+        assert!(old.proba_error.is_none());
+        assert!(!ow.join("hk_holdout_proba.csv").exists() && !ow.join("hk_test_proba.csv").exists());
+        let n_hold = split.holdout_ids.len();
+        for (name, body) in [("two", "return model.predict_proba(prep(features))"), ("one", "return model.predict_proba(prep(features))[:, 1]")] {
+            let (r, w) = run(name, &format!("def predict_proba(model, features):\n    {body}\n"));
+            assert!(r.proba_error.is_none(), "{name}: {:?}", r.proba_error);
+            assert_eq!(r.holdout_score, old.holdout_score, "predict() alone is scored");
+            let h = std::fs::read_to_string(w.join("hk_holdout_proba.csv")).unwrap();
+            assert_eq!(h.lines().next(), Some("PassengerId,Survived"));
+            assert_eq!(h.lines().count(), n_hold + 1);
+            assert!(h.lines().skip(1).all(|l| l.split(',').nth(1).and_then(|v| v.parse::<f64>().ok()).map(|v| (0.0..=1.0).contains(&v)).unwrap_or(false)));
+            assert_eq!(std::fs::read_to_string(w.join("hk_test_proba.csv")).unwrap().lines().count(), 401);
+        }
+        for (name, body) in [("three", "import numpy as np\n    return np.ones((len(features), 3)) / 3"), ("boom", "raise RuntimeError('no')")] {
+            let (r, w) = run(name, &format!("def predict_proba(model, features):\n    {body}\n"));
+            assert!(r.proba_error.is_some(), "{name}: a bad predict_proba must be recorded");
+            assert_eq!(r.holdout_score, old.holdout_score);
+            assert!(!w.join("hk_holdout_proba.csv").exists() && !w.join("hk_test_proba.csv").exists(), "{name}: no partial files");
+        }
     }
 
     /// The feature view (docs/ontology.md): excluded columns never reach the solution, and the

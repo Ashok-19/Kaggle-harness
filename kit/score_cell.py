@@ -232,6 +232,64 @@ def _validate(pred, n, name, classes, multi_proba):
     return pred
 
 
+def _validate_proba(p, n, name, classes, multi):
+    """predict_proba() output as floats: multiclass (n, n_classes) in the kit's class order;
+    binary (n,) or (n, 2), returned as (n,) P(positive), the positive class being the larger
+    label (classes[-1], as the binary metrics take it). Probabilities in [0, 1], finite."""
+    if isinstance(p, (pd.DataFrame, pd.Series)):
+        p = p.to_numpy()
+    p = np.asarray(p)
+    if p.dtype.kind not in "biuf":
+        raise ValueError("%s predict_proba is not numeric (dtype %s)" % (name, p.dtype))
+    p = p.astype(float)
+    if multi:
+        want = (n, len(classes))
+        if p.shape != want:
+            raise ValueError("%s predict_proba has shape %s, expected %s (one column per class, in hk.classes() order)" % (name, p.shape, want))
+    else:
+        if p.ndim == 2 and p.shape == (n, 2):
+            p = p[:, 1]
+        elif p.ndim == 2 and p.shape == (n, 1):
+            p = p[:, 0]
+        if p.shape != (n,):
+            raise ValueError("%s predict_proba has shape %s, expected (%d,) or (%d, 2) for a binary target" % (name, p.shape, n, n))
+    if not np.all(np.isfinite(p)):
+        raise ValueError("%s predict_proba contains NaN or inf" % name)
+    if p.min() < 0 or p.max() > 1:
+        raise ValueError("%s predict_proba outside [0, 1]" % name)
+    return p
+
+
+def _write_proba(sol, model, res, work, x_hold, hold, x_test, test, classes, batch, tkey, smoke):
+    """The optional predict_proba() (wave-2 E1): accuracy/F1 blends need probabilities, which
+    the harness blends and thresholds itself. Writes hk_holdout_proba.csv (every holdout row,
+    vault and canary included) and, in full runs, hk_test_proba.csv. A failure is recorded in
+    res["proba_error"] and never fails the run: predict() alone is scored."""
+    if _CFG["metric"] not in _LABEL_METRICS or not callable(getattr(sol, "predict_proba", None)):
+        return
+    idc, targets = _CFG["id_col"], _CFG["target_cols"]
+    outs = [os.path.join(work, "hk_holdout_proba.csv"), os.path.join(work, "hk_test_proba.csv")]
+    try:
+        if len(targets) != 1 or classes is None:
+            raise ValueError("predict_proba needs one classification target")
+        multi = _CFG["task"] == "multiclass"
+        if not multi and len(classes) != 2:
+            raise ValueError("binary predict_proba needs 2 classes, the data has %d" % len(classes))
+        cols = [str(c) for c in classes] if multi else [targets[0]]
+        t0 = time.time()
+        ph = _validate_proba(_predict_batched(sol, model, x_hold, batch, tkey, fn=sol.predict_proba), len(x_hold), "holdout", classes, multi)
+        _pred_frame(hold[idc].to_numpy(), ph, cols).to_csv(outs[0], index=False)
+        if not smoke:
+            pt = _validate_proba(sol.predict_proba(model, x_test.copy()), len(x_test), "test", classes, multi)
+            _pred_frame(test[idc].to_numpy(), pt, cols).to_csv(outs[1], index=False)
+        res["proba_s"] = round(time.time() - t0, 2)
+    except Exception:
+        res["proba_error"] = traceback.format_exc()[-1500:]
+        for o in outs:
+            if os.path.exists(o):
+                os.remove(o)
+
+
 def _pred_frame(ids, pred, cols):
     df = pd.DataFrame({_CFG["id_col"]: ids})
     pred = np.asarray(pred)
@@ -318,15 +376,16 @@ def _smoke_rows(df, n, seed, side):
     return df.sample(n=n, random_state=seed).reset_index(drop=True)
 
 
-def _predict_batched(sol, model, x, batch, order_key):
+def _predict_batched(sol, model, x, batch, order_key, fn=None):
     """Gateway competitions: predict in time order, in batches the size of the gateway's."""
+    fn = fn or sol.predict
     if not batch or batch <= 0:
-        return sol.predict(model, x.copy())
+        return fn(model, x.copy())
     order = np.argsort(order_key, kind="stable") if order_key is not None else np.arange(len(x))
     parts = []
     for s in range(0, len(order), int(batch)):
         ix = order[s:s + int(batch)]
-        p = sol.predict(model, x.iloc[ix].reset_index(drop=True).copy())
+        p = fn(model, x.iloc[ix].reset_index(drop=True).copy())
         if isinstance(p, (pd.DataFrame, pd.Series)):
             p = p.to_numpy()
         parts.append(np.asarray(p))
@@ -412,6 +471,7 @@ def _run(sol, res):
     p_test = _validate(sol.predict(model, x_test.copy()), len(x_test), "test", classes, multi_proba)
     res["predict_s"] = round(time.time() - t1, 2)
     res["predict_test_s"] = round(time.time() - t2, 2)
+    _write_proba(sol, model, res, work, x_hold, hold, x_test, test, classes, batch, tkey, smoke)
     if cfg.get("save_model") and not smoke:
         _save_model(sol, model, work, res)
 

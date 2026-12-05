@@ -400,6 +400,21 @@ pub fn paired_bootstrap_blocks(
     if ids.is_empty() {
         bail!("no holdout rows");
     }
+    let bl = blocks.map(|m| block_index(&ids, m)).filter(|b| b.len() >= 2);
+    // Multiclass logloss (wave-2 E1): one probability column per class and no target column.
+    // The per-row losses are paired and bootstrapped as a mean (`mae` against 0).
+    if metric == "logloss" && targets.len() == 1 && !read_csv(cand_preds).map(|(h, _)| h.iter().any(|c| c == &targets[0])).unwrap_or(true) {
+        let ylab: Vec<String> = lrows.iter().map(|r| id_key(r.get(ltc[0]).map(|s| s.as_str()).unwrap_or(""))).collect();
+        let cl = multiclass_losses(cand_preds, id_col, &ids, &ylab, "candidate")?;
+        let hl = multiclass_losses(champ_preds, id_col, &ids, &ylab, "champion")?;
+        let zeros = vec![0.0; ids.len()];
+        let c = [Col { y: zeros.clone(), p: cl }];
+        let h = [Col { y: zeros, p: hl }];
+        return bootstrap_cols("mae", Direction::Min, &c, &h, ids.len(), bl, min_effect, min_p, b, seed).map(|mut a| {
+            a.detail = a.detail.replacen("mae:", "multiclass logloss (per-row losses):", 1);
+            a
+        });
+    }
     let ylab: Vec<Vec<String>> = ltc.iter().map(|&c| lrows.iter().map(|r| r.get(c).cloned().unwrap_or_default()).collect()).collect();
     let cand = aligned(cand_preds, id_col, targets, &ids, "candidate")?;
     let champ = aligned(champ_preds, id_col, targets, &ids, "champion")?;
@@ -409,8 +424,79 @@ pub fn paired_bootstrap_blocks(
         ccols.push(build_col(metric, &ylab[k], &cand[k])?);
         hcols.push(build_col(metric, &ylab[k], &champ[k])?);
     }
-    let bl = blocks.map(|m| block_index(&ids, m)).filter(|b| b.len() >= 2);
     bootstrap_cols(metric, direction, &ccols, &hcols, ids.len(), bl, min_effect, min_p, b, seed)
+}
+
+/// Per-row multiclass logloss of a probability file (id + one column per class, rows
+/// renormalised, clipped at 1e-15 as in the score cell), aligned to `ids`; `ylab` holds each
+/// row's class (id_key form, matched against the column names).
+fn multiclass_losses(path: &Path, id_col: &str, ids: &[String], ylab: &[String], what: &str) -> Result<Vec<f64>> {
+    let (h, rows) = read_csv(path)?;
+    let idc = col(&h, id_col)?;
+    let classes: Vec<(usize, String)> = h.iter().enumerate().filter(|(i, _)| *i != idc).map(|(i, c)| (i, id_key(c))).collect();
+    let mut by_id: HashMap<String, &Vec<String>> = HashMap::new();
+    for r in &rows {
+        by_id.insert(id_key(r.get(idc).with_context(|| format!("{what}: short row"))?), r);
+    }
+    let eps = 1e-15;
+    ids.iter()
+        .zip(ylab)
+        .map(|(id, y)| {
+            let r = by_id.get(id).with_context(|| format!("{what}: missing id {id}"))?;
+            let q: Vec<f64> = classes.iter().map(|(i, _)| num(r.get(*i).map(|s| s.as_str()).unwrap_or("")).map(|v| v.clamp(eps, 1.0 - eps))).collect::<Result<_>>()?;
+            let j = classes.iter().position(|(_, c)| c == y).with_context(|| format!("{what}: label '{y}' has no probability column"))?;
+            Ok(-(q[j] / q.iter().sum::<f64>()).ln())
+        })
+        .collect()
+}
+
+/// A paired bootstrap over any score: `score(true, idx)` scores the candidate on the resampled
+/// row indices, `score(false, idx)` the reference. Rows, or whole blocks when given. The same
+/// decision as every bootstrap here (`decide`). Used by the bank's blend checks (wave-2 E1),
+/// whose outputs (class indices, thresholded labels, several columns) don't fit one `Col`. Pure.
+#[allow(clippy::too_many_arguments)]
+pub fn paired_bootstrap_fn(
+    label: &str,
+    direction: Direction,
+    n: usize,
+    blocks: Option<&[Vec<usize>]>,
+    min_effect: f64,
+    min_p: f64,
+    b: usize,
+    seed: u64,
+    score: &dyn Fn(bool, &[usize]) -> Result<f64>,
+) -> Result<Acceptance> {
+    if n == 0 {
+        bail!("no rows");
+    }
+    let full: Vec<usize> = (0..n).collect();
+    let gain = direction.gain(score(true, &full)?, score(false, &full)?);
+    let bl: Option<Vec<Vec<usize>>> = blocks.map(|b| b.to_vec()).filter(|b| b.len() >= 2);
+    let mut rng = Rng(seed);
+    let mut idx = Vec::with_capacity(n);
+    let mut gains = Vec::with_capacity(b);
+    for _ in 0..b {
+        resample(&mut rng, n, bl.as_deref(), &mut idx);
+        let (Ok(sc), Ok(sh)) = (score(true, &idx), score(false, &idx)) else { continue };
+        gains.push(direction.gain(sc, sh));
+    }
+    let units = bl.as_ref().map(|b| b.len()).unwrap_or(n);
+    let dc = decide(gain, gains, units, min_effect, min_p)?;
+    let unit = match &bl {
+        Some(b) => format!("{} blocks ({n} rows)", b.len()),
+        None => format!("{n} rows"),
+    };
+    let detail = format!(
+        "{label}: gain {gain:+.6} (90% CI {:+.6}..{:+.6}), P(better) {:.3} over {} resamples of {unit}; need P>={:.2}{} and gain>{min_effect}: {}",
+        dc.ci_low,
+        dc.ci_high,
+        dc.p_better,
+        dc.m,
+        dc.need,
+        raised(&dc, if bl.is_some() { "blocks" } else { "rows" }),
+        if dc.accept { "accept" } else { "reject" }
+    );
+    Ok(Acceptance { accept: dc.accept, gain, p_better: dc.p_better, ci_low: dc.ci_low, ci_high: dc.ci_high, detail })
 }
 
 /// The same paired bootstrap on in-memory numeric predictions (one target): `y` labels, `cand`
@@ -506,6 +592,34 @@ pub fn deterministic(cand: f64, champ: f64, direction: Direction, min_rel_effect
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Multiclass logloss files (one probability column per class, no target column) are
+    /// compared on paired per-row losses: a sharper correct model is accepted, the reverse not.
+    #[test]
+    fn multiclass_logloss_acceptance_on_class_columns() {
+        let d = tempfile::tempdir().unwrap();
+        let classes = ["a", "b", "c"];
+        let n = 300;
+        let mut lab = String::from("id,t\n");
+        let mut good = String::from("id,a,b,c\n");
+        let mut flat = String::from("id,a,b,c\n");
+        for i in 0..n {
+            let y = i % 3;
+            lab.push_str(&format!("{i},{}\n", classes[y]));
+            let p: Vec<f64> = (0..3).map(|c| if c == y { 0.6 } else { 0.2 }).collect();
+            good.push_str(&format!("{i},{},{},{}\n", p[0], p[1], p[2]));
+            flat.push_str(&format!("{i},0.34,0.33,0.33\n"));
+        }
+        let (l, g, f) = (d.path().join("l.csv"), d.path().join("g.csv"), d.path().join("f.csv"));
+        std::fs::write(&l, lab).unwrap();
+        std::fs::write(&g, good).unwrap();
+        std::fs::write(&f, flat).unwrap();
+        let t = vec!["t".to_string()];
+        let a = paired_bootstrap("logloss", "id", &t, &g, &f, &l, Direction::Min, 0.0, 0.8, 500, 1).unwrap();
+        assert!(a.accept && a.detail.starts_with("multiclass logloss"), "{}", a.detail);
+        let b = paired_bootstrap("logloss", "id", &t, &f, &g, &l, Direction::Min, 0.0, 0.8, 500, 1).unwrap();
+        assert!(!b.accept);
+    }
 
     #[test]
     fn the_bar_rises_with_holdout_reuse() {
