@@ -152,3 +152,56 @@ First real runs under the new design, on Titanic:
 e0006 cost a little more because it was the first spawn with the new, larger system prompt, so it paid for one cache write. Later runs read that prefix from cache.
 
 Found live and fixed: the idea-text provenance check normalised plain prose as if it were code and refused 2 legitimate strategist ideas. The shingle check now runs only on code-like parts of an idea (fenced blocks, backtick spans, lines with code syntax). The exact-line paste check still covers all lines.
+
+## Wave 2: tokens, routing and scheduling (group D)
+
+Design: [wave2-design.md](wave2-design.md) group D, with [wave2-critique.md](wave2-critique.md) binding where they differ.
+
+**Prompt contents per role**
+- **T1, the data dictionary.** The quoted column meanings are now only in the strategist's system prompt (the fresh-eyes strategist included) and in the no-parent restart brief (`context::dictionary_lines`). Every other role's data card keeps the excluded columns only. live_bench_schema measured no effect of the dictionary on the experimenter (arms A vs B), so no new benchmark was run.
+- **T2, directions.** The user's directions are now in the experimenter's system prompt too. They change only when the user edits them, so the cached prefix stays stable. `plan_text` stays in the brief: moving it into the system prompt was declined, because the plan changes about hourly under a stall and every change would rewrite the cached prefix of every role.
+- **T3, the strategist brief.**
+  - Tombstones: every live one as `id: claim` (claim at most 80 characters), the newest 80 of them. Older ones are rolled up as `key: n tombstones`, where the key is the claim's first three head words. The full text is one `tombstones_list` call away.
+  - Facts: at most 15, chosen by kind and then newest first. Data, CV and transfer facts come first, then metric, env and method facts (`facts::brief_section_ranked`).
+
+**Engine defaults (T5).** Every role runs on the own engine. Code mode is on for the strategist and the researcher only. The auditor's tools are `result_card`, `verdict_submit`, `cv_change_propose`, Read and Grep, with no code mode. An explicit `engine.json` setting always wins. See own-loop.md "Using it".
+
+**Warm-cache preference (T4).** The slot book records when each (competition, role) last released a Claude slot. The CLI caches the prompt prefix for 1 hour (`ephemeral_1h`, confirmed in own-loop.md's probes).
+- A cold background acquirer yields to a waiter whose (competition, role) cache is warm (released less than `WARM_S` = 50 min ago) and that is within its share.
+- It yields for at most `WARM_YIELD_S` = 20 s.
+- Priority order: ticks, then the fair share, then the daily floor, then warmth.
+- Saving: about 1.9 × 6–9k prefix tokens per warm hit.
+
+**Slot weighting (E3a).**
+- Each tick writes its competition's weight. It starts at 1, is ×2 in converge, ensemble or endgame or after a promotion in the last 24 h, and ×0.5 with no promotion in 72 h. It is clamped to [0.5, 2].
+- Shares over the competitions that want slots are `max(1, round(cap · w / Σw))`, trimmed until the total fits the cap.
+- Daily floor: a competition that wants a slot and has had none for 24 h takes the next free one ahead of other background work, but not ahead of a tick.
+
+**Tiered routing (T6a), built switched off.**
+- Tiers live in `hk_proto::models::TIERS`:
+
+  | Tier | Runs | Candidate model |
+  |---|---|---|
+  | `debug_fix` | a debug round in a fresh session | haiku |
+  | `tune_child` | champion-family tuning | sonnet low |
+  | `first_draft` | everything else | the role's own |
+  | `strategist_routine` | a queue-low wake | sonnet |
+  | `audit_routine` | a non-champion row without a flag | haiku |
+
+- `roles::resolve_tier` uses a tier's model only when all of these hold:
+  - `<hk_home>/tiers.json` is enabled;
+  - the tier has a passing benchmark record;
+  - the run is not a champion candidate, not flagged and not a resumed session;
+  - the tier's model is below the role's.
+- What counts as each exclusion:
+  - champion candidates: an auditor run on a promoted row, or an experimenter run whose smoke score beats the champion's smoke;
+  - flagged runs: a loop escalation or a near public twin;
+  - resumed sessions: another model would miss the prompt cache for the whole transcript.
+- Wired: experimenter debug rounds (`debug_fix`, which in practice means checkpoint restarts), auditor runs (`audit_routine`) and queue-low strategist wakes (`strategist_routine`). `tune_child` is in the catalogue but not wired.
+- `hk tiers status | enable | disable | record <tier> <file>`. `enable` refuses unless at least one tier has a passing record.
+- **Benchmark plan** (to run only when the 5-hour window is idle, `usage.rs`):
+  - For each tier with a candidate model, run at least 10 paired runs per arm (`TIER_MIN_PAIRS`) on `live_bench_kaggle` and `live_bench_schema` (leak and timeseries).
+  - Set `HK_AB_MODEL` per arm, with `HK_EXEC_COLAB=1`.
+  - Record the direction-adjusted differences (tier − base) with `hk tiers record`.
+  - The tier passes when the lower 90% bound of the mean difference is at or above −0.005 (`TIER_PASS_MARGIN`). The margin is fixed; it does not grow with the base arm's noise.
+  - Cost: about 1–2M subscription tokens per tier.

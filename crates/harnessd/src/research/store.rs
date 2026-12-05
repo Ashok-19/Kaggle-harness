@@ -78,7 +78,7 @@ pub struct PaperDoc {
     pub key: String,
     pub version: Option<u32>,
     pub title: String,
-    /// arxiv_html | grobid | pdftotext
+    /// arxiv_html | pdftotext (| grobid: docs cached before wave 2)
     pub source: String,
     pub abstract_text: String,
     /// (name, text), in document order. Names are what the worker passes to read one.

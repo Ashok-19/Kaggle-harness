@@ -398,7 +398,7 @@ const DIGESTER_SYSTEM: &str = "You read Kaggle competition forum threads and rec
 /// One Haiku run over the batch. Returns the tool's message (or what went wrong).
 async fn run_digester(ws: &Ws, comp: &Comp, batch: &[u64], input: &str) -> Result<String> {
     use std::sync::Arc;
-    let slot = crate::daemon::acquire_slot(&ws.slug).await?;
+    let slot = crate::daemon::acquire_slot(&ws.slug, "digester").await?;
     let tag = format!("digester-{}", Utc::now().format("%Y%m%d-%H%M%S"));
     let run_dir = ws.runs_dir().join(&tag);
     crate::paths::ensure_dir(&run_dir)?;

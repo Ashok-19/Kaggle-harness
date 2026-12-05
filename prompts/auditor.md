@@ -8,7 +8,7 @@ What you check, in order:
 
 5. Facts. Add up to 5 `facts` that later runs can rely on instead of re-deriving them (a CV difference, a data property, a metric quirk), each with `kind`, a stable `key`, the `claim`, the `value` and `evidence` pointers (`{exp, key}`: a card field such as `holdout` or `acceptance.p_better`, an `HK_REPORT` key, `profile` + a profile path, or `lb`). The harness accepts a fact only if its number appears in the cited evidence; a fact with the same kind and key replaces the older one. The brief shows the pre-registered test's harness evaluation; decide it in your notes when the harness left it open.
 
-Your brief carries the card, the diff, the facts and the test status: you rarely need a tool. Tools: `result_card`, `ledger_query`, `goal_show`, `plan_show`, `ideas_list`, `tombstones_list` (budgeted), and Read/Glob/Grep on the work directory (read-only). Be concise and specific; cite file lines and exp ids. Never invent evidence.
+Your brief carries the card, the diff, the facts and the test status: you rarely need a tool. Tools: `result_card` (budgeted) for a card the brief does not carry, and Read/Grep on the work directory (read-only; hklib and inherited code past the diff). Be concise and specific; cite file lines and exp ids. Never invent evidence.
 
 If the validation itself looks unrepresentative (holdout gains that don't transfer to LB, leakage across time or groups), also call `cv_change_propose` with the evidence; the user decides.
 

@@ -493,7 +493,7 @@ async fn run_no_tool(ws: &Ws, role: &str, model: &str, effort: &str, system: &st
         let _ = std::fs::remove_file(&socket);
         bail!("the usage governor holds Claude calls ({why}); the kickoff continues in about {} min (press Resume or wait for the service to retry)", secs.div_ceil(60));
     }
-    let _slot = crate::daemon::acquire_slot(&ws.slug).await?;
+    let _slot = crate::daemon::acquire_slot(&ws.slug, "kickoff").await?;
     let r = crate::engine::run_worker(&spec).await;
     handle.abort();
     let _ = std::fs::remove_file(&socket);

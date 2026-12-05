@@ -216,6 +216,161 @@ pub fn row(role: &str, r: &Resolved) -> cat::RoleRow {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Task-tiered model routing (wave 2, T6a): built switched off
+// ---------------------------------------------------------------------------------------------
+
+/// One tier's benchmark record (`hk tiers record`): paired runs of the tier arm against the
+/// base arm, as direction-adjusted differences (tier − base, positive = the tier is better).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TierBench {
+    #[serde(default)]
+    pub deltas: Vec<f64>,
+    /// Which benches the pairs come from (live_bench_kaggle, live_bench_schema leak/timeseries).
+    #[serde(default)]
+    pub benches: Vec<String>,
+    #[serde(default)]
+    pub base_model: String,
+    #[serde(default)]
+    pub tier_model: String,
+    #[serde(default)]
+    pub recorded: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// `<hk_home>/tiers.json`. Missing = routing off, no records.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Tiers {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bench: BTreeMap<String, TierBench>,
+}
+
+pub fn tiers_path_in(home: &std::path::Path) -> PathBuf {
+    home.join("tiers.json")
+}
+
+pub fn load_tiers_in(home: &std::path::Path) -> Tiers {
+    crate::store::load_json(&tiers_path_in(home)).unwrap_or_default()
+}
+
+/// Does a benchmark record pass? At least `TIER_MIN_PAIRS` pairs, and the lower 90% bound of
+/// the mean difference (mean − 1.645·sd/√n) at or above −`TIER_PASS_MARGIN` (a fixed margin).
+/// Returns (passes, why). Pure.
+pub fn bench_passes(b: &TierBench) -> (bool, String) {
+    let n = b.deltas.len();
+    if n < cat::TIER_MIN_PAIRS {
+        return (false, format!("{n} pairs, need at least {}", cat::TIER_MIN_PAIRS));
+    }
+    if b.deltas.iter().any(|d| !d.is_finite()) {
+        return (false, "a non-finite difference".into());
+    }
+    let mean = b.deltas.iter().sum::<f64>() / n as f64;
+    let var = b.deltas.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
+    let lo = mean - 1.645 * (var / n as f64).sqrt();
+    let ok = lo >= -cat::TIER_PASS_MARGIN;
+    (ok, format!("{n} pairs, mean {mean:+.4}, lower 90% bound {lo:+.4} {} −{}", if ok { "≥" } else { "<" }, cat::TIER_PASS_MARGIN))
+}
+
+/// What the harness knows about a run before it picks its model (T6a). Decided in code before
+/// tier resolution: a champion candidate or a flagged run always gets the role's own (strong)
+/// model, and a resumed session keeps its model (another model misses the cache for the whole
+/// transcript).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TierCtx {
+    pub resumed: bool,
+    /// An auditor run on a row that wants the champion, or an experimenter run whose smoke
+    /// score beats the champion's smoke.
+    pub champion_candidate: bool,
+    /// A loop escalation, a failed audit, a near public twin, or a leakage or direction flag.
+    pub flagged: bool,
+}
+
+/// The role in force for a run of `tier`: the tier's model only when routing is enabled, the
+/// tier has a passing benchmark record, the run is not a champion candidate, flagged or
+/// resumed, and the tier's model is below the role's. Otherwise the role as [`resolve_with`]
+/// gives it. Pure over its inputs.
+pub fn resolve_tier_with(role: &str, tier: &str, comp: Option<&Roles>, g: &Global, t: &Tiers, cx: &TierCtx) -> Resolved {
+    let base = resolve_with(role, comp, g);
+    if cx.champion_candidate || cx.flagged || cx.resumed || !t.enabled {
+        return base;
+    }
+    let Some(d) = cat::task_tier(tier).filter(|d| d.role == role) else { return base };
+    let Some(model) = d.model else { return base };
+    if !t.bench.get(tier).is_some_and(|b| bench_passes(b).0) {
+        return base;
+    }
+    if cat::tier(model) >= cat::tier(&base.cfg.model) {
+        return base;
+    }
+    let effort = d.effort.filter(|e| cat::effort_rank(e) < cat::effort_rank(&base.cfg.effort)).unwrap_or(&base.cfg.effort);
+    let mut source = base.source.clone();
+    source.insert("model".into(), format!("tier:{tier}"));
+    source.insert("effort".into(), format!("tier:{tier}"));
+    Resolved { cfg: RoleCfg { effort: cat::clamp_effort(model, effort), model: model.to_string(), max_turns: base.cfg.max_turns }, source }
+}
+
+/// [`resolve_tier_with`] from the files (`roles.json`, `tiers.json`).
+pub fn resolve_tier(role: &str, tier: &str, comp: Option<&Comp>, cx: &TierCtx) -> Resolved {
+    let home = paths::hk_home();
+    resolve_tier_with(role, tier, comp.map(|c| &c.roles), &load_global_in(&home), &load_tiers_in(&home), cx)
+}
+
+/// `hk tiers enable`: refused unless at least one tier has a passing benchmark record.
+pub fn tiers_enable_in(home: &std::path::Path) -> anyhow::Result<String> {
+    let p = tiers_path_in(home);
+    let _l = crate::store::lock_exclusive(&p)?;
+    let mut t = load_tiers_in(home);
+    let passing: Vec<String> = t.bench.iter().filter(|(_, b)| bench_passes(b).0).map(|(k, _)| k.clone()).collect();
+    if passing.is_empty() {
+        let why: Vec<String> = cat::TIERS.iter().filter(|d| d.model.is_some()).map(|d| format!("{}: {}", d.name, t.bench.get(d.name).map(|b| bench_passes(b).1).unwrap_or_else(|| "no benchmark record".into()))).collect();
+        anyhow::bail!("tiered routing stays off: no tier has a passing benchmark record ({})", why.join("; "));
+    }
+    t.enabled = true;
+    crate::store::save_json(&p, &t)?;
+    Ok(format!("tiered routing on for {}; tiers without a passing record keep the role's model", passing.join(", ")))
+}
+
+pub fn tiers_disable_in(home: &std::path::Path) -> anyhow::Result<()> {
+    let p = tiers_path_in(home);
+    let _l = crate::store::lock_exclusive(&p)?;
+    let mut t = load_tiers_in(home);
+    t.enabled = false;
+    crate::store::save_json(&p, &t)
+}
+
+/// `hk tiers record <tier> <file>`: store a benchmark record (a JSON [`TierBench`]).
+pub fn tiers_record_in(home: &std::path::Path, tier: &str, b: TierBench) -> anyhow::Result<String> {
+    let d = cat::task_tier(tier).ok_or_else(|| anyhow::anyhow!("unknown tier {tier}"))?;
+    anyhow::ensure!(d.model.is_some(), "{tier} uses the role's own model: nothing to benchmark");
+    let p = tiers_path_in(home);
+    let _l = crate::store::lock_exclusive(&p)?;
+    let mut t = load_tiers_in(home);
+    let why = bench_passes(&b).1;
+    let ok = bench_passes(&b).0;
+    t.bench.insert(tier.to_string(), TierBench { recorded: Some(chrono::Utc::now()), ..b });
+    crate::store::save_json(&p, &t)?;
+    Ok(format!("{tier}: {} ({why})", if ok { "passes" } else { "does not pass" }))
+}
+
+/// `hk tiers status`.
+pub fn tiers_status_in(home: &std::path::Path) -> String {
+    let t = load_tiers_in(home);
+    let mut s = format!("tiered routing: {}\n", if t.enabled { "ON" } else { "off" });
+    for d in cat::TIERS {
+        let rec = match (d.model, t.bench.get(d.name)) {
+            (None, _) => "role's own model".to_string(),
+            (Some(_), None) => "no benchmark record".to_string(),
+            (Some(_), Some(b)) => {
+                let (ok, why) = bench_passes(b);
+                format!("{} ({why})", if ok { "passes" } else { "fails" })
+            }
+        };
+        s.push_str(&format!("- {} [{}] {} → {}: {rec}\n", d.name, d.role, d.runs, d.model.unwrap_or("-")));
+    }
+    s.trim_end().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,6 +464,77 @@ mod tests {
         assert!(m.is_empty(), "inherit clears the override");
         assert!(raises(&RoleCfg { model: "sonnet".into(), effort: "low".into(), max_turns: 5 }, &RoleCfg { model: "claude-fable-5-2".into(), effort: "low".into(), max_turns: 5 }));
         assert!(!raises(&RoleCfg { model: "opus".into(), effort: "high".into(), max_turns: 40 }, &RoleCfg { model: "claude-opus-4-6".into(), effort: "medium".into(), max_turns: 40 }));
+    }
+
+    fn passing_bench() -> TierBench {
+        TierBench { deltas: vec![0.001, -0.002, 0.0, 0.003, -0.001, 0.002, 0.0, -0.001, 0.001, 0.0], ..Default::default() }
+    }
+
+    /// T6a: routing is off without tiers.json; enabling it needs a passing record.
+    #[test]
+    fn tier_off_by_default() {
+        let d = tempfile::tempdir().unwrap();
+        let g = Global::default();
+        let t = load_tiers_in(d.path());
+        assert!(!t.enabled);
+        for x in cat::TIERS {
+            let r = resolve_tier_with(x.role, x.name, None, &g, &t, &TierCtx::default());
+            assert_eq!(r, resolve_with(x.role, None, &g), "{}", x.name);
+        }
+        // A record alone does not turn it on.
+        let t = Tiers { enabled: false, bench: [("audit_routine".to_string(), passing_bench())].into() };
+        assert_eq!(resolve_tier_with("auditor", "audit_routine", None, &g, &t, &TierCtx::default()).cfg.model, "sonnet");
+    }
+
+    #[test]
+    fn enable_refused_without_bench() {
+        let d = tempfile::tempdir().unwrap();
+        let e = tiers_enable_in(d.path()).unwrap_err().to_string();
+        assert!(e.contains("no tier has a passing benchmark record") && e.contains("audit_routine: no benchmark record"), "{e}");
+        assert!(!load_tiers_in(d.path()).enabled);
+        // Too few pairs: still refused (at least 10).
+        let few = TierBench { deltas: vec![0.01; 9], ..Default::default() };
+        assert!(tiers_record_in(d.path(), "audit_routine", few).unwrap().contains("does not pass"));
+        assert!(tiers_enable_in(d.path()).unwrap_err().to_string().contains("9 pairs, need at least 10"));
+        // A clear loss beyond the fixed margin: refused.
+        let worse = TierBench { deltas: vec![-0.02, -0.03, -0.01, -0.02, -0.025, -0.02, -0.015, -0.02, -0.03, -0.02], ..Default::default() };
+        assert!(!bench_passes(&worse).0);
+        tiers_record_in(d.path(), "audit_routine", worse).unwrap();
+        assert!(tiers_enable_in(d.path()).is_err());
+        assert!(tiers_record_in(d.path(), "first_draft", passing_bench()).is_err(), "nothing to benchmark");
+        assert!(tiers_record_in(d.path(), "nope", passing_bench()).is_err());
+        // A passing record: enabled, and only that tier routes.
+        assert!(tiers_record_in(d.path(), "audit_routine", passing_bench()).unwrap().contains("passes"));
+        assert!(tiers_enable_in(d.path()).unwrap().contains("audit_routine"));
+        let t = load_tiers_in(d.path());
+        let g = Global::default();
+        let r = resolve_tier_with("auditor", "audit_routine", None, &g, &t, &TierCtx::default());
+        assert_eq!((r.cfg.model.as_str(), r.source["model"].as_str()), ("haiku", "tier:audit_routine"));
+        assert_eq!(resolve_tier_with("strategist", "strategist_routine", None, &g, &t, &TierCtx::default()).cfg.model, "opus", "no record for it");
+        assert_eq!(resolve_tier_with("experimenter", "audit_routine", None, &g, &t, &TierCtx::default()).cfg.model, "sonnet", "a tier of another role");
+        assert!(tiers_status_in(d.path()).starts_with("tiered routing: ON"));
+        tiers_disable_in(d.path()).unwrap();
+        assert_eq!(resolve_tier_with("auditor", "audit_routine", None, &g, &load_tiers_in(d.path()), &TierCtx::default()).cfg.model, "sonnet");
+    }
+
+    /// Champion candidates, flagged runs and resumed sessions keep the strong model, and a
+    /// tier never routes up.
+    #[test]
+    fn champion_candidate_forces_strong() {
+        let g = Global::default();
+        let t = Tiers { enabled: true, bench: [("audit_routine".to_string(), passing_bench()), ("debug_fix".to_string(), passing_bench())].into() };
+        let routed = |role: &str, tier: &str, cx: TierCtx| resolve_tier_with(role, tier, None, &g, &t, &cx).cfg.model;
+        assert_eq!(routed("auditor", "audit_routine", TierCtx::default()), "haiku");
+        assert_eq!(routed("auditor", "audit_routine", TierCtx { champion_candidate: true, ..Default::default() }), "sonnet");
+        assert_eq!(routed("auditor", "audit_routine", TierCtx { flagged: true, ..Default::default() }), "sonnet");
+        assert_eq!(routed("experimenter", "debug_fix", TierCtx::default()), "haiku");
+        assert_eq!(routed("experimenter", "debug_fix", TierCtx { resumed: true, ..Default::default() }), "sonnet", "no model switch on a resumed session");
+        assert_eq!(routed("experimenter", "debug_fix", TierCtx { champion_candidate: true, ..Default::default() }), "sonnet");
+        // The user set the auditor to haiku already: the tier changes nothing.
+        let mut c = Roles::default();
+        c.0.insert("auditor".into(), ov(Some("haiku"), Some("low"), None));
+        let r = resolve_tier_with("auditor", "audit_routine", Some(&c), &g, &t, &TierCtx::default());
+        assert_eq!((r.cfg.model.as_str(), r.source["model"].as_str()), ("haiku", "comp"));
     }
 
     /// Every model call site goes through `resolve`: no model name may be written in non-test

@@ -258,6 +258,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: UsageCmd,
     },
+    /// Task-tiered model routing (off by default; docs/token-efficiency.md "Tiered routing").
+    Tiers {
+        #[command(subcommand)]
+        cmd: TiersCmd,
+    },
     /// The Colab compute lane (docs/colab.md): status, on/off, rates, sweep.
     Colab {
         #[command(subcommand)]
@@ -653,6 +658,20 @@ enum ColabCmd {
     Unblock,
     /// Run a 20-second job on a standard CPU VM through every phase (about 0.01 CU).
     Selftest,
+}
+
+#[derive(Subcommand)]
+enum TiersCmd {
+    /// Whether routing is on, and each tier's benchmark record.
+    Status,
+    /// Turn routing on. Refused unless at least one tier has a passing benchmark record
+    /// (at least 10 pairs; lower 90% bound of tier − base at or above −0.005).
+    Enable,
+    /// Turn routing off (every run uses its role's model).
+    Disable,
+    /// Store a tier's benchmark record from a JSON file:
+    /// `{"deltas": [tier − base per pair, direction-adjusted], "benches": [...], "base_model": "...", "tier_model": "..."}`.
+    Record { tier: String, file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -1326,6 +1345,21 @@ async fn run(cli: Cli) -> Result<()> {
                 ColabCmd::Unblock => {
                     let _ = std::fs::remove_file(colab_job::blocked_path());
                     println!("Colab lane unblocked");
+                }
+            }
+        }
+        Cmd::Tiers { cmd } => {
+            let home = paths::hk_home();
+            match cmd {
+                TiersCmd::Status => println!("{}", roles::tiers_status_in(&home)),
+                TiersCmd::Enable => println!("{}", roles::tiers_enable_in(&home)?),
+                TiersCmd::Disable => {
+                    roles::tiers_disable_in(&home)?;
+                    println!("tiered routing off: every run uses its role's model");
+                }
+                TiersCmd::Record { tier, file } => {
+                    let b: roles::TierBench = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+                    println!("{}", roles::tiers_record_in(&home, &tier, b)?);
                 }
             }
         }

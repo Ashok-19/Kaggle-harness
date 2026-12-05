@@ -1017,6 +1017,18 @@ impl WorkerCtx {
     }
 }
 
+/// Does this run's smoke score beat (or tie) the champion's smoke score? T6a: a champion
+/// candidate keeps the strong model. A run with a smoke score but no champion smoke to compare
+/// with counts as a candidate.
+fn smoke_beats_champion(ws: &Ws, comp: &Comp, meta: &ExpMeta) -> bool {
+    let Some(mine) = meta.smoke_score else { return false };
+    let Some(ch) = context::load_state(ws).ok().and_then(|s| s.champion) else { return true };
+    match load_meta(ws, &ch.exp).ok().and_then(|m| m.smoke_score) {
+        Some(theirs) => !comp.direction.better(theirs, mine),
+        None => true,
+    }
+}
+
 /// Save a worker's rate-limit report into state.json (feeds usage pacing).
 pub(crate) fn save_rate(ws: &Ws, wc: &mut WorkerCtx) -> Result<()> {
     if let Some(rl) = wc.rate.take() {
@@ -1087,11 +1099,19 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, wc: &mut WorkerCt
             let e = crate::roles::escalate(&base, comp);
             spec.model = e.model;
             spec.effort = e.effort;
+        } else if wc.round > 0 {
+            // T6a (off unless `hk tiers enable`): a debug round in a fresh session is the
+            // debug_fix tier; a resumed session keeps its model, and a run whose smoke beats
+            // the champion's smoke keeps the strong one.
+            let cx = crate::roles::TierCtx { resumed: spec.resume.is_some(), champion_candidate: smoke_beats_champion(ws, comp, meta), flagged: false };
+            let t = crate::roles::resolve_tier("experimenter", "debug_fix", Some(comp), &cx).cfg;
+            spec.model = t.model;
+            spec.effort = t.effort;
         }
         println!("  {exp}: experimenter round {} ({} / {})", wc.round, spec.model, spec.effort);
         let wo = {
             // Hold a global claude slot only while the worker runs, never across Kaggle kernels.
-            let _slot = crate::daemon::acquire_slot(&ws.slug).await?;
+            let _slot = crate::daemon::acquire_slot(&ws.slug, "experimenter").await?;
             engine::run_worker(&spec).await?
         };
         meta.usage.add(&wo.usage);

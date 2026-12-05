@@ -329,34 +329,49 @@ pub fn data_card(ws: &Ws, comp: &Comp) -> String {
     out.trim_end().to_string()
 }
 
-/// Cap on the data dictionary in the data card (characters, about 800 tokens).
+/// Cap on the data dictionary in the strategist's prompt (characters, about 800 tokens).
 pub const DICTIONARY_CAP: usize = 3200;
 
-/// The competition schema lines of the data card (docs/ontology.md): excluded columns, then
-/// the column meanings quoted from the competition pages (kickoff facts), capped.
-pub fn schema_lines(ws: &Ws, comp: &Comp) -> String {
+/// The competition schema line of every role's data card (docs/ontology.md): the excluded
+/// columns. Wave 2 (T1): the quoted data dictionary is no longer here; it goes only to the
+/// strategist ([`dictionary_lines`] in its system prompt) and the restart brief.
+pub fn schema_lines(_ws: &Ws, comp: &Comp) -> String {
     let mut out = String::new();
     if !comp.exclude_features.is_empty() {
         let parts: Vec<String> = comp.exclude_features.iter().map(|e| format!("`{}` ({})", e.column, e.reason)).collect();
         out.push_str(&format!("- Excluded columns (removed before your code runs, everywhere): {}\n", parts.join("; ")));
     }
-    let dict: Vec<serde_json::Value> = crate::onboard::load_facts(ws).ok().flatten().and_then(|f| f.get("data_dictionary").and_then(|x| x.value.as_array().cloned())).unwrap_or_default();
-    if !dict.is_empty() {
-        let mut s = String::from("- Column meanings (quoted from the competition pages):");
-        let mut shown = 0;
-        for e in &dict {
-            let item = format!(" `{}`: {};", e["name"].as_str().unwrap_or("?"), e["meaning"].as_str().unwrap_or(""));
-            if s.len() + item.len() > DICTIONARY_CAP {
-                s.push_str(&format!(" … {} more (`kaggle_read` the data page)", dict.len() - shown));
-                break;
-            }
-            s.push_str(&item);
-            shown += 1;
-        }
-        out.push_str(s.trim_end_matches(';'));
-        out.push('\n');
-    }
     out
+}
+
+/// The column meanings quoted from the competition pages (kickoff facts), capped: for the
+/// strategist (system prompt) and the no-parent restart brief only (T1; live_bench_schema
+/// measured no effect of the dictionary on the experimenter, arms A vs B).
+pub fn dictionary_lines(ws: &Ws) -> String {
+    let dict: Vec<serde_json::Value> = crate::onboard::load_facts(ws).ok().flatten().and_then(|f| f.get("data_dictionary").and_then(|x| x.value.as_array().cloned())).unwrap_or_default();
+    if dict.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("- Column meanings (quoted from the competition pages):");
+    let mut shown = 0;
+    for e in &dict {
+        let item = format!(" `{}`: {};", e["name"].as_str().unwrap_or("?"), e["meaning"].as_str().unwrap_or(""));
+        if s.len() + item.len() > DICTIONARY_CAP {
+            s.push_str(&format!(" … {} more (`kaggle_read` the data page)", dict.len() - shown));
+            break;
+        }
+        s.push_str(&item);
+        shown += 1;
+    }
+    let mut out = s.trim_end_matches(';').to_string();
+    out.push('\n');
+    out
+}
+
+/// Roles whose system prompt carries the data dictionary (T1): the strategist and the
+/// fresh-eyes strategist (which `run_role` builds as "strategist").
+fn gets_dictionary(role: &str) -> bool {
+    matches!(role, "strategist" | "strategist_fresh")
 }
 
 /// Competition-stable context for a role's system-prompt file: contract digest + data card
@@ -365,6 +380,13 @@ pub fn schema_lines(ws: &Ws, comp: &Comp) -> String {
 #[allow(dead_code)] // integration: engine/step
 pub fn stable_system_suffix(ws: &Ws, comp: &Comp, role: &str) -> String {
     let mut s = format!("\n\n---\nCOMPETITION CONTEXT (stable for this competition)\n\n{}\n\n{}", contract_digest(comp), data_card(ws, comp));
+    if gets_dictionary(role) {
+        let d = dictionary_lines(ws);
+        if !d.is_empty() {
+            s.push('\n');
+            s.push_str(d.trim_end());
+        }
+    }
     if comp.scorer == crate::model::ScorerType::ExactObjective {
         let extra = match role {
             "experimenter" => include_str!("../../../prompts/objective_experimenter.md"),
@@ -377,14 +399,13 @@ pub fn stable_system_suffix(ws: &Ws, comp: &Comp, role: &str) -> String {
     if role == "experimenter" {
         s.push_str("\n\n");
         s.push_str(&env_line());
-    } else {
-        // The user's directions (kickoff, `hk directions`): strategist, fresh-eyes strategist
-        // (role "strategist" here) and auditor. Changes only when the user edits them.
-        let d = crate::directions::prompt_block(ws, role);
-        if !d.is_empty() {
-            s.push_str("\n\n");
-            s.push_str(&d);
-        }
+    }
+    // The user's directions (kickoff, `hk directions`): every role, the experimenter included
+    // (T2). Changes only when the user edits them, so the cached prefix stays stable.
+    let d = crate::directions::prompt_block(ws, role);
+    if !d.is_empty() {
+        s.push_str("\n\n");
+        s.push_str(&d);
     }
     s
 }
@@ -671,6 +692,66 @@ fn tombstones_text(ws: &Ws, max: usize) -> Result<String> {
 /// The experimenter's first message (volatile parts only; the contract, data card and
 /// environment are in the system prompt): plan → goal → brief → parent → facts → ledger.
 /// Workers' line about imported prior work: its rules, and where its copy is (read-only).
+/// Strategist tombstones (T3): this many newest as one-liners, older ones rolled up per key.
+pub const TOMB_LINES_MAX: usize = 80;
+/// The claim part of a tombstone one-liner, in characters.
+pub const TOMB_CLAIM_CHARS: usize = 80;
+/// Roll-up keys shown for tombstones past [`TOMB_LINES_MAX`].
+const TOMB_ROLLUP_KEYS: usize = 20;
+
+/// A claim cut to at most `max` characters (whitespace collapsed; `…` marks a cut). Pure.
+fn one_line(s: &str, max: usize) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() <= max {
+        return s;
+    }
+    let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+    t.push('…');
+    t
+}
+
+/// The roll-up key of an old tombstone: the first three head words of its claim (bracketed
+/// parts and stop words out, as `famkey::head_words`). Pure.
+pub fn tomb_key(claim: &str) -> String {
+    let w = crate::famkey::head_words(claim);
+    if w.is_empty() {
+        "unlabelled".into()
+    } else {
+        w.into_iter().take(3).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// Every live tombstone for the strategist (T3): the newest [`TOMB_LINES_MAX`] as
+/// `id: claim≤80`, older ones as `key: n tombstones`. Pure over the list.
+pub fn tombstone_lines(ts: &[crate::model::Tombstone]) -> String {
+    if ts.is_empty() {
+        return "TOMBSTONES: none.".into();
+    }
+    let mut v: Vec<&crate::model::Tombstone> = ts.iter().collect();
+    v.sort_by(|a, b| b.ts.cmp(&a.ts).then(b.id.cmp(&a.id)));
+    let mut out = format!("TOMBSTONES (falsified; matching proposals are refused; full text: tombstones_list) {}:\n", ts.len());
+    for t in v.iter().take(TOMB_LINES_MAX) {
+        out.push_str(&format!("- {}: {}\n", t.id, one_line(&t.claim, TOMB_CLAIM_CHARS)));
+    }
+    if v.len() > TOMB_LINES_MAX {
+        let mut keys: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for t in &v[TOMB_LINES_MAX..] {
+            *keys.entry(tomb_key(&t.claim)).or_insert(0) += 1;
+        }
+        let mut kv: Vec<(String, usize)> = keys.into_iter().collect();
+        kv.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        out.push_str(&format!("Older ({}), by key:\n", v.len() - TOMB_LINES_MAX));
+        for (k, n) in kv.iter().take(TOMB_ROLLUP_KEYS) {
+            out.push_str(&format!("- {k}: {n} tombstone{}\n", if *n == 1 { "" } else { "s" }));
+        }
+        if kv.len() > TOMB_ROLLUP_KEYS {
+            let rest: usize = kv[TOMB_ROLLUP_KEYS..].iter().map(|(_, n)| n).sum();
+            out.push_str(&format!("- … {rest} more under {} other keys\n", kv.len() - TOMB_ROLLUP_KEYS));
+        }
+    }
+    out.trim_end().to_string()
+}
+
 fn prior_work_line(ws: &Ws) -> String {
     if !crate::prior_work::enabled(ws) {
         return String::new();
@@ -787,9 +868,9 @@ pub fn strategist_brief_mode(ws: &Ws, comp: &Comp, reason: &str, mode: &str) -> 
         ledger = recent_ledger(ws, 8)?,
         cards = if cards_txt.is_empty() { "CARDS: none yet.".to_string() } else { cards_txt.join("\n\n") },
         queued = queued_ideas(ws, 15)?,
-        tombs = tombstones_text(ws, 10)?,
+        tombs = tombstone_lines(&crate::ideas::tombstones(ws)?),
         prereg = if prereg.is_empty() { String::new() } else { format!("{prereg}\n\n") },
-        facts = crate::facts::brief_section(ws, &[], 15),
+        facts = crate::facts::brief_section_ranked(ws, 15),
         reads = format!("{}{}{}", crate::reads::brief_section(ws, 12), crate::discussions::brief_section(ws, 12), crate::prior_work::brief_section(ws, "strategist", 12)),
         research = research_section(ws, &st),
     ))
@@ -1003,11 +1084,14 @@ mod tests {
         ok
     }
 
+    /// T1: every role's data card keeps the exclusions; the quoted dictionary goes to the
+    /// strategist (and the fresh-eyes strategist) only, capped.
     #[test]
-    fn data_card_shows_exclusions_and_a_capped_dictionary() {
+    fn data_card_has_exclusions_not_dictionary() {
         let (_d, ws) = crate::facts::tests::tmp_ws();
         let mut c = comp();
         assert_eq!(schema_lines(&ws, &c), "", "nothing to show: nothing added to the cached prompt");
+        assert_eq!(dictionary_lines(&ws), "");
         c.exclude_features = vec![crate::model::Exclusion { column: "exit_code".into(), reason: "your answer: not known when predicting".into(), tag: "answer".into(), quote: String::new() }];
         let mut f = crate::onboard::Facts { competition: "titanic".into(), ..Default::default() };
         let dict: Vec<serde_json::Value> = (0..200).map(|i| serde_json::json!({"name": format!("col{i}"), "meaning": "a fairly long description of what this column measures", "page": "data"})).collect();
@@ -1015,9 +1099,101 @@ mod tests {
         crate::onboard::save_facts(&ws, &f).unwrap();
         let l = schema_lines(&ws, &c);
         assert!(l.contains("Excluded columns (removed before your code runs, everywhere): `exit_code`"), "{l}");
-        assert!(l.contains("`col0`: a fairly long description") && l.contains("more (`kaggle_read` the data page)"), "{l}");
-        assert!(l.len() < DICTIONARY_CAP + 400, "capped: {}", l.len());
-        assert!(data_card(&ws, &c).contains("Column meanings (quoted from the competition pages)"));
+        assert!(!l.contains("Column meanings"), "{l}");
+        let card = data_card(&ws, &c);
+        assert!(card.contains("`exit_code`") && !card.contains("Column meanings"), "{card}");
+        let dl = dictionary_lines(&ws);
+        assert!(dl.contains("`col0`: a fairly long description") && dl.contains("more (`kaggle_read` the data page)"), "{dl}");
+        assert!(dl.len() < DICTIONARY_CAP + 400, "capped: {}", dl.len());
+        for role in ["experimenter", "auditor", "researcher"] {
+            let p = system_prompt(&ws, &c, role);
+            assert!(p.contains("`exit_code`"), "{role}: exclusions everywhere");
+            assert!(!p.contains("Column meanings") && !p.contains("`col0`"), "{role}: no dictionary");
+        }
+        for role in ["strategist", "strategist_fresh"] {
+            let p = system_prompt(&ws, &c, role);
+            assert!(p.contains("`exit_code`") && p.contains("Column meanings (quoted from the competition pages)"), "{role}");
+        }
+    }
+
+    /// T2: the user's directions are in the experimenter's system prompt too, byte-stable
+    /// across spawns until the user edits them.
+    #[test]
+    fn directions_in_experimenter_prompt() {
+        let (_d, ws) = crate::facts::tests::tmp_ws();
+        let c = comp();
+        assert!(!system_prompt(&ws, &c, "experimenter").contains("USER DIRECTIONS"));
+        crate::directions::add(&ws, "Prefer simple, explainable features.", crate::model::DirClass::Preference, serde_json::json!({}), "kickoff").unwrap();
+        for role in ["experimenter", "strategist", "auditor"] {
+            let p = system_prompt(&ws, &c, role);
+            assert!(p.contains("USER DIRECTIONS") && p.contains("Prefer simple, explainable features."), "{role}");
+        }
+        let e = system_prompt(&ws, &c, "experimenter");
+        assert!(!e.contains("In verdict_submit add `directions`"), "the auditor's check line is the auditor's only");
+        store::save_json(&ws.state_json(), &crate::model::State { champion: Some(crate::model::Champion { exp: "e0042".into(), holdout: 0.9, lb: None }), ..Default::default() }).unwrap();
+        assert_eq!(e, system_prompt(&ws, &c, "experimenter"), "stable across spawns");
+    }
+
+    /// T3: every tombstone as a one-liner with its claim at most 80 characters; past 80 lines
+    /// the older ones roll up by key.
+    #[test]
+    fn tombstones_one_line_capped() {
+        let t0 = chrono::Utc::now();
+        let mk = |i: usize, claim: &str| crate::model::Tombstone {
+            id: format!("t{i:04}"),
+            ts: t0 + chrono::Duration::seconds(i as i64),
+            claim: claim.into(),
+            reason: "a long reason that must not be shown in the one-liner at all".into(),
+            evidence: vec![],
+            source: "auditor".into(),
+            retired: false,
+            scope: None,
+        };
+        assert_eq!(tombstone_lines(&[]), "TOMBSTONES: none.");
+        let long = "target encoding of the ticket prefix with five folds and smoothing of twenty helps the gradient boosted trees a lot\nacross seeds";
+        let few: Vec<_> = (1..=3).map(|i| mk(i, long)).collect();
+        let s = tombstone_lines(&few);
+        let lines: Vec<&str> = s.lines().skip(1).collect();
+        assert_eq!(lines.len(), 3, "{s}");
+        assert!(lines[0].starts_with("- t0003: "), "newest first: {s}");
+        for l in &lines {
+            let claim = l.split_once(": ").unwrap().1;
+            assert!(claim.chars().count() <= TOMB_CLAIM_CHARS && claim.ends_with('…'), "{l}");
+            assert!(!l.contains("reason"), "{l}");
+        }
+        // 100 tombstones: 80 lines, the 20 oldest rolled up by key.
+        let many: Vec<_> = (1..=100).map(|i| mk(i, if i <= 15 { "ticket prefix encoding helps" } else if i <= 20 { "[x] cabin deck feature" } else { "other claim" })).collect();
+        let s = tombstone_lines(&many);
+        assert!(s.starts_with("TOMBSTONES (") && s.contains(") 100:"), "{s}");
+        assert_eq!(s.lines().filter(|l| l.starts_with("- t0")).count(), TOMB_LINES_MAX, "{s}");
+        assert!(s.contains("- t0100: other claim") && !s.contains("- t0020:"), "{s}");
+        assert!(s.contains("Older (20), by key:\n- ticket prefix encoding: 15 tombstones\n- cabin deck feature: 5 tombstones"), "{s}");
+    }
+
+    /// T3: data, CV and transfer facts are kept before method facts when the brief is full.
+    #[test]
+    fn facts_ranked_data_before_method() {
+        use crate::facts::{Fact, FactKind, FactStatus};
+        let t0 = chrono::Utc::now();
+        let mk = |i: i64, kind: FactKind| Fact {
+            id: format!("f{i:03}"),
+            ts: t0 + chrono::Duration::seconds(i),
+            kind,
+            key: format!("k{i}"),
+            claim: format!("claim {i}"),
+            value: serde_json::json!(1),
+            evidence: vec![],
+            status: FactStatus::Active,
+            superseded_by: None,
+            supersedes: None,
+            source: "harness".into(),
+            verified: String::new(),
+        };
+        let fs = vec![mk(1, FactKind::Method), mk(2, FactKind::Method), mk(3, FactKind::Data), mk(4, FactKind::Transfer), mk(5, FactKind::Method), mk(6, FactKind::Cv)];
+        let s = crate::facts::ranked_section(fs, 4);
+        let ids: Vec<&str> = s.lines().skip(1).map(|l| l.split_whitespace().nth(1).unwrap()).collect();
+        assert_eq!(ids, ["f003", "f006", "f004", "f005"], "{s}");
+        assert!(s.contains(", 4 of 6"), "{s}");
     }
 
     #[test]
