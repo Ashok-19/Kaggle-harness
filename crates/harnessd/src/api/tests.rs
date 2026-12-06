@@ -857,6 +857,32 @@ fn tline(v: Value) -> String {
 }
 
 #[tokio::test]
+async fn transcript_line_returns_the_full_call_and_result() {
+    let t = setup(&["tl"]);
+    let w = ws(&t, "tl");
+    let dir = w.runs_dir().join("strategist-20261206-090000");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("transcript.jsonl");
+    let script: String = (1..=80).map(|i| format!("print({i})\n")).collect();
+    let out: String = (1..=500).map(|i| format!("{i}\n")).collect();
+    let l1 = tline(json!({"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": [{"type": "tool_use", "id": "tu1", "name": "mcp__hk__hk_script", "input": {"code": script}}], "usage": {"input_tokens": 5}}}));
+    let l2 = tline(json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": out}]}}));
+    std::fs::write(&path, format!("{l1}{l2}")).unwrap();
+    let pg: p::TranscriptPage = serde_json::from_value(ok(&t, "transcript.read", json!({"slug": "tl", "run": "strategist-20261206-090000"})).await).unwrap();
+    let p::ItemBody::ToolCall { input, input_more: true, name, .. } = &pg.items[0].body else { panic!("{:?}", pg.items[0]) };
+    assert_eq!((name.as_str(), input.lines().count()), ("hk_script", 30));
+    let st = pg.stats.expect("a read carries the run's stats");
+    assert_eq!((st.tool_calls, st.input_tokens, st.role.as_str()), (1, 5, "strategist"));
+    let full: p::TranscriptLine = serde_json::from_value(ok(&t, "transcript.line", json!({"slug": "tl", "run": "strategist-20261206-090000", "offset": 0, "tool_use_id": "tu1"})).await).unwrap();
+    assert_eq!((full.text.lines().count(), full.truncated), (80, false));
+    let res: p::TranscriptLine = serde_json::from_value(ok(&t, "transcript.line", json!({"slug": "tl", "run": "strategist-20261206-090000", "offset": l1.len(), "tool_use_id": "tu1"})).await).unwrap();
+    assert_eq!(res.text.lines().count(), 500);
+    // Not a line start, or another id: refused.
+    assert!(call(&t, "transcript.line", json!({"slug": "tl", "run": "strategist-20261206-090000", "offset": 3, "tool_use_id": "tu1"})).await.is_err());
+    assert!(call(&t, "transcript.line", json!({"slug": "tl", "run": "strategist-20261206-090000", "offset": 0, "tool_use_id": "zz"})).await.is_err());
+}
+
+#[tokio::test]
 async fn transcript_read_offsets_and_live_tail() {
     let t = setup(&["tr"]);
     let w = ws(&t, "tr");
@@ -874,17 +900,19 @@ async fn transcript_read_offsets_and_live_tail() {
     assert!(matches!(&pg.items[0].body, p::ItemBody::Init { tools: 2, .. }));
     assert!(matches!(&pg.items[1].body, p::ItemBody::Text { text, .. } if text == "Let me look."));
     match &pg.items[2].body {
-        p::ItemBody::ToolCall { name, summary, tool_use_id } => {
+        p::ItemBody::ToolCall { name, summary, tool_use_id, input, input_more } => {
             assert_eq!(name, "Bash");
             assert_eq!(tool_use_id, "tu1");
             assert!(summary.contains("python3 x.py ⏎ echo done"), "{summary}");
+            assert_eq!((input.as_str(), *input_more), ("python3 x.py\necho done", false));
         }
         b => panic!("{b:?}"),
     }
     match &pg.items[3].body {
-        p::ItemBody::ToolResult { summary, bytes, .. } => {
+        p::ItemBody::ToolResult { summary, bytes, text, more, .. } => {
             assert_eq!(summary, "line1\nline2\nline3\nline4");
             assert_eq!(*bytes, 29);
+            assert_eq!((text.as_str(), *more), ("line1\nline2\nline3\nline4\nline5", false));
         }
         b => panic!("{b:?}"),
     }

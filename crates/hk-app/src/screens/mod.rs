@@ -421,6 +421,8 @@ pub enum Got {
     Decided(String, String, String),
     /// `gate.choose` on a final-pick gate: (slug, gate, toast text).
     Chose(String, String, String),
+    /// `transcript.line` for a "Show more" link: (slug, run, tool_use_id, the result or the input).
+    ToolFull { slug: String, run: String, id: String, out: bool },
 }
 
 // ---------- data ----------
@@ -583,6 +585,15 @@ pub fn got(app: &mut App, g: Got, label: String, method: String, params: Value, 
     }
     match g {
         Got::Data(_) => {}
+        Got::ToolFull { slug, run, id, out } => {
+            if let Ok(l) = serde_json::from_value::<hk_proto::TranscriptLine>(v) {
+                let mut text = l.text;
+                if l.truncated {
+                    text.push_str("\n… (cut at 1 MB: the rest is in the run's transcript.jsonl)");
+                }
+                app.tool_full(&slug, &run, id, out, text);
+            }
+        }
         Got::KickStarted => {
             app.sx.kick.busy = None;
             if let Some(slug) = v.get("slug").and_then(|s| s.as_str()).map(String::from) {

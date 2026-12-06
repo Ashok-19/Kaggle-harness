@@ -36,6 +36,26 @@ pub struct Card {
     pub fields: Vec<Field>,
 }
 
+/// One tool call (or a thinking block) as a chat line: the tool's name in bold, a one-line
+/// summary, an optional note ("failed", "running 45s") in its tone. Expanded: labelled sections
+/// (Input, Result, Error, Thinking) in fixed-width boxes, each optionally cut with a "Show more"
+/// link ([`Link::Action`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Call {
+    pub name: String,
+    pub summary: String,
+    pub note: Option<(String, Tone)>,
+    pub sections: Vec<Section>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Section {
+    pub label: String,
+    pub text: String,
+    /// (link label, action key): "Show 470 more lines", "more:out:1234:toolu_1".
+    pub more: Option<(String, String)>,
+}
+
 /// What a transcript item shows.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ItemContent {
@@ -45,6 +65,8 @@ pub enum ItemContent {
     User(String),
     /// One muted line that expands to `detail` (fixed-width) on click.
     Tool { summary: String, detail: String },
+    /// A tool call with its input and result (expands on click).
+    Call(Call),
     Card(Card),
     /// A labelled hairline, e.g. "since you last looked · 3 runs · 1 gate waiting".
     Divider(String),
@@ -56,7 +78,7 @@ impl ItemContent {
         match self {
             ItemContent::Markdown(_) => Role::Assistant,
             ItemContent::User(_) => Role::User,
-            ItemContent::Tool { .. } => Role::Tool,
+            ItemContent::Tool { .. } | ItemContent::Call(_) => Role::Tool,
             ItemContent::Card(_) => Role::Card,
             ItemContent::Divider(_) => Role::Divider,
         }
@@ -112,6 +134,8 @@ pub enum Link {
     Url(String),
     /// An id found in text (`exp-0042`), turned into a link.
     Id(String),
+    /// An app action ("Show more" on a tool call): the key the app handles.
+    Action(String),
 }
 
 /// How a block is laid out and painted.
@@ -127,6 +151,10 @@ pub enum BlockKind {
     UserText,
     ToolSummary { expanded: bool },
     ToolDetail,
+    /// A small caption over a tool section ("Input", "Result").
+    ToolLabel,
+    /// A link line under a tool section ("Show 470 more lines").
+    ToolMore,
     /// The one-line summary of a result card.
     CardTitle { expandable: bool, expanded: bool },
     CardLabel,
@@ -207,6 +235,32 @@ pub fn parse_item(content: &ItemContent, expanded: bool, opts: &ParseOptions) ->
             let mut v = vec![Block::plain(BlockKind::ToolSummary { expanded }, summary.as_str())];
             if expanded && !detail.is_empty() {
                 v.push(Block::plain(BlockKind::ToolDetail, detail.trim_end()));
+            }
+            v
+        }
+        ItemContent::Call(c) => {
+            let kind = if c.sections.is_empty() { BlockKind::CardTitle { expandable: false, expanded: false } } else { BlockKind::ToolSummary { expanded } };
+            let mut line = Block { kind, text: String::new(), runs: Vec::new(), links: Vec::new() };
+            line.push(&c.name, Inline { bold: true, ..Default::default() });
+            if !c.summary.is_empty() {
+                line.push("  ", Inline::default());
+                line.push(&c.summary, Inline::default());
+            }
+            if let Some((n, t)) = &c.note {
+                line.push(" · ", Inline::default());
+                line.push(n, Inline { tone: Some(*t), ..Default::default() });
+            }
+            let mut v = vec![line];
+            if expanded {
+                for sec in &c.sections {
+                    v.push(Block::plain(BlockKind::ToolLabel, sec.label.as_str()));
+                    v.push(Block::plain(BlockKind::ToolDetail, if sec.text.trim().is_empty() { "(empty)" } else { sec.text.trim_end() }));
+                    if let Some((label, key)) = &sec.more {
+                        let mut m = Block { kind: BlockKind::ToolMore, text: String::new(), runs: Vec::new(), links: vec![Link::Action(key.clone())] };
+                        m.push(label, Inline { link: Some(0), ..Default::default() });
+                        v.push(m);
+                    }
+                }
             }
             v
         }
@@ -473,6 +527,8 @@ pub fn block_separator(a: &BlockKind, b: &BlockKind) -> &'static str {
         (BlockKind::CardValue(_), BlockKind::CardLabel) => "\n",
         (BlockKind::CardTitle { .. }, BlockKind::CardLabel) => "\n",
         (BlockKind::ToolSummary { .. }, BlockKind::ToolDetail) => "\n",
+        (BlockKind::ToolSummary { .. } | BlockKind::ToolDetail | BlockKind::ToolMore, BlockKind::ToolLabel) => "\n",
+        (BlockKind::ToolLabel, BlockKind::ToolDetail) | (BlockKind::ToolDetail, BlockKind::ToolMore) => "\n",
         _ => "\n\n",
     }
 }
@@ -658,6 +714,24 @@ mod tests {
         assert_eq!(parse_item(&t, false, &ParseOptions::default()).len(), 1);
         let e = parse_item(&t, true, &ParseOptions::default());
         assert_eq!(e[1].text, "ls");
+        // A call: bold name, summary, a failed note; open: caption, box, "Show more" link.
+        let call = ItemContent::Call(Call {
+            name: "Bash".into(),
+            summary: "pytest -x".into(),
+            note: Some(("failed".into(), Tone::Bad)),
+            sections: vec![Section { label: "Input".into(), text: "pytest -x".into(), more: None }, Section { label: "Error".into(), text: "E  assert 1 == 2\n".into(), more: Some(("Show 12 more lines".into(), "more:out:7:t1".into())) }],
+        });
+        let b = parse_item(&call, false, &ParseOptions::default());
+        assert_eq!((b.len(), b[0].text.as_str()), (1, "Bash  pytest -x · failed"));
+        assert!(b[0].runs[0].style.bold && b[0].runs.last().unwrap().style.tone == Some(Tone::Bad));
+        let e = parse_item(&call, true, &ParseOptions::default());
+        let kinds: Vec<&BlockKind> = e.iter().map(|x| &x.kind).collect();
+        assert_eq!(kinds, [&BlockKind::ToolSummary { expanded: true }, &BlockKind::ToolLabel, &BlockKind::ToolDetail, &BlockKind::ToolLabel, &BlockKind::ToolDetail, &BlockKind::ToolMore]);
+        assert_eq!(e[5].link_at(0), Some(&Link::Action("more:out:7:t1".into())));
+        assert_eq!(call.role(), Role::Tool);
+        // Nothing to open (hidden thinking): one line without a chevron.
+        let th = ItemContent::Call(Call { name: "Thought".into(), summary: "for 41s".into(), ..Default::default() });
+        assert!(matches!(parse_item(&th, true, &ParseOptions::default())[0].kind, BlockKind::CardTitle { expandable: false, .. }));
     }
 
     #[test]

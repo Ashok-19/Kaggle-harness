@@ -454,6 +454,45 @@ fn ideas_and_directions_writes() {
     assert!(t.toast_has("D1 retired"));
 }
 
+/// The Live tab's run panel and chat: stats from the backend land in the panel (and the pulse
+/// under the chat), a failed call opens, and "Show more" fetches the full result.
+#[test]
+fn live_chat_panel_and_show_more() {
+    let mut t = T::new();
+    t.set_vm(|vm| vm.comps = vec![comp("titanic")]);
+    t.app.go(Route::Comp("titanic".into()), true);
+    t.app.set_tab(crate::app::CompTab::Live);
+    t.calls();
+    use crate::tmap::TOp;
+    let st = p::RunStats { model: "claude-opus-5-5".into(), role: "adapter_author".into(), engine: Some("claude".into()), context_tokens: 27_000, context_ceiling: 150_000, context_window: 1_000_000, tool_calls: 2, tool_errors: 1, pulse: Some(p::Pulse { kind: "thinking".into(), tokens: Some(9000), ..Default::default() }), ..Default::default() };
+    let ops = vec![
+        TOp::Call { id: "t1".into(), name: "Bash".into(), summary: "pytest -x".into(), input: "pytest -x".into(), input_more: false, offset: 400 },
+        TOp::CallResult { id: "t1".into(), text: "E assert".into(), more: true, bytes: 9000, is_error: true, offset: 800 },
+    ];
+    let _ = t.app.update(Msg::Backend(Update::Transcript(crate::backend::TUpdate { slug: "titanic".into(), run: "adapter_author-20261206-090715".into(), reset: true, ops, stats: Some(st) })));
+    assert_eq!(t.app.tstats.as_ref().map(|s| s.tool_errors), Some(1));
+    assert_eq!(super::comp_model::pulse_line(t.app.tstats.as_ref().unwrap()).as_deref(), Some("Thinking · ~9k tokens"));
+    assert!(t.app.sx.comp.rail, "the run panel is open by default");
+    let _ = t.app.view();
+    // A later update without stats keeps them; one with stats replaces them.
+    let _ = t.app.update(Msg::Backend(Update::Transcript(crate::backend::TUpdate { slug: "titanic".into(), run: "adapter_author-20261206-090715".into(), reset: false, ops: vec![], stats: None })));
+    assert!(t.app.tstats.is_some());
+    // "Show more" on the failed result: transcript.line for that line and call.
+    let n = t.app.transcript.len();
+    let idx = (0..n).find(|i| matches!(t.app.transcript.content(*i).as_deref(), Some(hk_ui::ItemContent::Call(_)))).expect("the call");
+    t.calls();
+    let _ = t.app.update(Msg::Link(hk_ui::Link::Action(crate::tmap::more_key(true, 800, "t1"))));
+    let (req, prm) = t.only(m::TRANSCRIPT_LINE);
+    assert_eq!((prm["run"].as_str(), prm["offset"].as_u64(), prm["tool_use_id"].as_str()), (Some("adapter_author-20261206-090715"), Some(800), Some("t1")));
+    t.answer(req, m::TRANSCRIPT_LINE, Ok(json!({"tool_use_id": "t1", "text": "E assert\nfull trace", "truncated": false})));
+    let Some(hk_ui::ItemContent::Call(c)) = t.app.transcript.content(idx).as_deref().cloned() else { panic!() };
+    assert_eq!(c.sections[1].text, "E assert\nfull trace");
+    assert!(c.sections[1].more.is_none());
+    // Closing the panel is remembered per competition.
+    t.s(SMsg::C(CMsg::Rail));
+    assert!(t.app.layout.comps["titanic"].panel_closed);
+}
+
 #[test]
 fn transcript_divider_scroll_and_cards() {
     let mut t = T::new();
@@ -469,7 +508,7 @@ fn transcript_divider_scroll_and_cards() {
     use crate::tmap::TOp;
     let md = |s: &str| TOp::Push(hk_ui::ItemContent::Markdown(s.into()));
     let ops = vec![TOp::Push(hk_ui::ItemContent::Divider("run e0006/r0".into())), TOp::Ts("2026-11-28T09:00:00Z".into()), md("a"), md("a2"), TOp::Ts("2026-11-28T11:00:00Z".into()), md("b"), md("c")];
-    let _ = t.app.update(Msg::Backend(Update::Transcript(crate::backend::TUpdate { slug: "titanic".into(), run: "e0006/r0".into(), reset: true, ops })));
+    let _ = t.app.update(Msg::Backend(Update::Transcript(crate::backend::TUpdate { slug: "titanic".into(), run: "e0006/r0".into(), reset: true, ops, stats: None })));
     assert_eq!(t.app.sx.comp.run.as_deref(), Some("e0006/r0"));
     // The divider sits before the first item written after you last looked (by time).
     assert!(matches!(t.app.transcript.content(3).as_deref(), Some(hk_ui::ItemContent::Divider(d)) if d.contains("since you last looked")), "{:?}", (0..t.app.transcript.len()).map(|i| t.app.transcript.content(i)).collect::<Vec<_>>());
@@ -643,12 +682,13 @@ fn transcript_run_picker() {
         {"run": "strategist-20261128-090000", "role": "strategist", "bytes": 100, "modified": "2026-11-28T09:10:00Z", "live": false, "started": "2026-11-28T09:00:00Z"}
     ]});
     t.answer(runs_req.expect("runs.list for the worker strip"), m::RUNS_LIST, Ok(runs));
-    t.s(SMsg::C(CMsg::PickRun("Strategist · latest run".into())));
-    assert_eq!(t.app.sx.comp.pick, RunPick::Role("strategist".into()));
+    let at = crate::fmt::parse_ts("2026-11-28T09:00:00Z").unwrap().with_timezone(&chrono::Local).format("%-d %b %H:%M").to_string();
+    t.s(SMsg::C(CMsg::PickRun(format!("Strategist · {at}"))));
+    assert_eq!(t.app.sx.comp.pick, RunPick::Run("strategist-20261128-090000".into()));
     t.s(SMsg::C(CMsg::PickRun("e0004 · worker".into())));
     t.s(SMsg::C(CMsg::PickRun("not an option".into())));
     let picks: Vec<RunPick> = std::iter::from_fn(|| t.rx.try_recv().ok()).filter_map(|c| if let Cmd::WatchRun(p) = c { Some(p) } else { None }).collect();
-    assert_eq!(picks, [RunPick::Role("strategist".into()), RunPick::Exp("e0004".into())]);
+    assert_eq!(picks, [RunPick::Run("strategist-20261128-090000".into()), RunPick::Exp("e0004".into())]);
     t.app.go(Route::Comp("quantum".into()), true);
     assert_eq!(t.app.sx.comp.pick, RunPick::Live);
 }

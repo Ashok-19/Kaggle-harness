@@ -881,6 +881,13 @@ async fn drive<'a, R: tokio::io::AsyncRead + Unpin + Send>(
                 if ev["type"] == "stream_event" {
                     match ev["event"]["type"].as_str() {
                         Some("message_start") => streaming = ev["event"]["message"]["id"].as_str().unwrap_or("").to_string(),
+                        // The message's final output tokens (the logged assistant lines carry
+                        // only its start), for the app's usage panel.
+                        Some("message_delta") => {
+                            if let Some(o) = ev["event"]["usage"]["output_tokens"].as_u64() {
+                                log_line(tfile, &json!({"type": "system", "subtype": "usage", "message_id": streaming, "output_tokens": o}));
+                            }
+                        }
                         Some("message_stop") => {
                             ended.insert(std::mem::take(&mut streaming), Instant::now());
                         }

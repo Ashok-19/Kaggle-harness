@@ -436,7 +436,7 @@ impl Transcript {
     pub fn set_all_tools_expanded(&mut self, expanded: bool) {
         let inner = self.inner.get_mut();
         for i in 0..inner.items.len() {
-            if matches!(*inner.items[i].content, ItemContent::Tool { .. }) && inner.items[i].expanded != expanded {
+            if matches!(*inner.items[i].content, ItemContent::Tool { .. } | ItemContent::Call(_)) && inner.items[i].expanded != expanded {
                 inner.set_expanded(i, expanded);
             }
         }

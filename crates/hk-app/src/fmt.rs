@@ -65,6 +65,17 @@ pub fn utc(ts: &str) -> String {
     parse_ts(ts).map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default()
 }
 
+/// At most `n` characters of `s`, with "…" when cut.
+pub fn clip(s: &str, n: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(n.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 /// Sentence case for an internal word: "plan_diff" → "Plan diff", "explore" → "Explore".
 pub fn cap(s: &str) -> String {
     let s = s.replace('_', " ");

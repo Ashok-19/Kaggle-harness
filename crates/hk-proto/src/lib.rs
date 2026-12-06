@@ -2792,15 +2792,39 @@ pub enum ItemBody {
     Init { model: String, #[serde(default)] tools: u32 },
     /// The worker's prose (markdown).
     Text { role: String, text: String },
-    Thinking { text: String },
-    /// A tool call, collapsed to one line.
-    ToolCall { tool_use_id: String, name: String, summary: String },
-    /// Its result, collapsed (first lines), with the full size.
-    ToolResult { tool_use_id: String, is_error: bool, summary: String, bytes: u64 },
+    /// Thinking. `text` is empty when the model's thinking is not shown (Opus 5.5 under Claude
+    /// Code); `ms` is how long it thought, when the line says.
+    Thinking { text: String, #[serde(default, skip_serializing_if = "Option::is_none")] ms: Option<u64> },
+    /// A tool call: one line (`summary`) and its input, capped (`input`, ≤ 30 lines / 2 KB;
+    /// `input_more`: there is more, see `transcript.line`).
+    ToolCall {
+        tool_use_id: String,
+        name: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        input: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        input_more: bool,
+    },
+    /// Its result: first lines (`summary`), the text capped like the input (`text`, `more`) and
+    /// the full size.
+    ToolResult {
+        tool_use_id: String,
+        is_error: bool,
+        summary: String,
+        bytes: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+    },
     /// The run's end.
     Result { subtype: String, is_error: bool, #[serde(default)] turns: Option<u32>, #[serde(default)] cost_usd: Option<f64>, #[serde(default)] duration_ms: Option<u64>, #[serde(default)] text: String },
     /// Anything else worth a line (errors, compaction, rate limit rejections).
     Note { text: String },
+    /// A kind this client does not know (a newer service): skipped.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Default for ItemBody {
@@ -2823,6 +2847,108 @@ pub struct TranscriptPage {
     /// Current file size.
     pub size: u64,
     pub eof: bool,
+    /// The run's usage and status (None from older services).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<RunStats>,
+}
+
+/// What the run is doing between items: thinking (Claude Code's running estimate of the
+/// thinking tokens), or waiting on a tool (its heartbeat).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Pulse {
+    /// "thinking" | "tool"
+    pub kind: String,
+    /// Thinking: estimated tokens so far in this message, rounded to 1,000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    /// Tool: its name and seconds running (from the heartbeat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secs: Option<u64>,
+}
+
+/// A run's model, engine, context and token usage, from its transcript (and `run.json`,
+/// `limits.txt` in the run directory). Live figures are the latest message's; once the run's
+/// `result` line is written, totals are the result's (`final_totals`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunStats {
+    #[serde(default)]
+    pub model: String,
+    /// low | medium | high ... (None for runs started before run.json existed)
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// "own" | "claude"
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub role: String,
+    /// The model's context window (the result's, else run.json's, else 1M).
+    #[serde(default)]
+    pub context_window: u64,
+    /// The harness's session ceiling for the role (a fresh session starts past it).
+    #[serde(default)]
+    pub context_ceiling: u64,
+    /// Input + cache tokens of the newest request: the context in use.
+    #[serde(default)]
+    pub context_tokens: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// `output_tokens` is an estimate (a running run: thinking estimates + message starts).
+    #[serde(default)]
+    pub output_estimated: bool,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+    /// Model requests (assistant messages), or the result's `num_turns`.
+    #[serde(default)]
+    pub turns: u32,
+    #[serde(default)]
+    pub tool_calls: u32,
+    #[serde(default)]
+    pub tool_errors: u32,
+    #[serde(default)]
+    pub started: Option<String>,
+    /// When the result line was written (None while running or if it died without one).
+    #[serde(default)]
+    pub ended: Option<String>,
+    #[serde(default)]
+    pub final_totals: bool,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    /// The run's duration from its result line.
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    /// `limits.txt`, as written (the jail's limits; the own engine's closing line).
+    #[serde(default)]
+    pub limits: String,
+    /// What it is doing now (None: an item came last, or the run ended).
+    #[serde(default)]
+    pub pulse: Option<Pulse>,
+}
+
+/// `transcript.line`: the full input or result of one tool call ("Show more").
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptLineParams {
+    pub slug: String,
+    pub run: String,
+    /// The item's line offset (`TranscriptItem.offset`).
+    pub offset: u64,
+    /// The tool_use_id of the call or result on that line.
+    pub tool_use_id: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptLine {
+    pub tool_use_id: String,
+    /// The call's input (formatted) or the result's text, up to 1 MB.
+    pub text: String,
+    /// Cut at 1 MB.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// `data` of a `transcript.item` event.
@@ -2831,6 +2957,9 @@ pub struct TranscriptEvent {
     pub run: String,
     pub next_offset: u64,
     pub items: Vec<TranscriptItem>,
+    /// The run's stats after these lines (sent when they changed; items may then be empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<RunStats>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

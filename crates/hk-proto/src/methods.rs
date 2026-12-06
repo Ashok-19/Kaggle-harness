@@ -181,6 +181,7 @@ methods! {
     // Transcripts and events.
     RUNS_LIST = "runs.list": Read,
     TRANSCRIPT_READ = "transcript.read": Read,
+    TRANSCRIPT_LINE = "transcript.line": Read,
     EVENTS_QUERY = "events.query": Read,
     EVENTS_SUBSCRIBE = "events.subscribe": Stream,
     // Misc (Inspect prompt drawer, Python).

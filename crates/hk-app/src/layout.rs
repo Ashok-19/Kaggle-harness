@@ -35,8 +35,11 @@ pub struct CompView {
     pub tab: Option<String>,
     /// The Progress tab's mode (`ledger`, `tree`, `objective`), leniently like `tab`.
     pub progress: Option<String>,
-    /// Live's "Recent results" rail is open.
+    /// Live's "Recent results" rail was open (before 0.1.30; read for nothing now).
     pub rail: bool,
+    /// Live's run panel (usage, recent results) was closed: it is open by default.
+    #[serde(default)]
+    pub panel_closed: bool,
     /// The gap to the top 3 (or the target) when you last left it: the Overview's arrow.
     pub gap_seen: Option<f64>,
     /// Ideas & Plan's list filter (`queued`, `running`, `done`, `rejected`, `dead_ends`),

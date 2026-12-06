@@ -27,6 +27,8 @@ sed -n '/^python3 - "\$FX" <<.EOF.$/,/^EOF$/p' "$ROOT/crates/hk-app/scripts/shot
 python3 "$TMP/fx.py" "$FX"
 # TREE_FX=1: add the 150-experiment "forest" competition (trajectory tree shots).
 [ -n "${TREE_FX:-}" ] && python3 "$ROOT/crates/hk-app/scripts/tree_fixture.py" "$FX"
+# LIVE_FX=1: add an adapter-author run (Claude Code) and an own-engine strategist run (Live shots).
+[ -n "${LIVE_FX:-}" ] && python3 "$ROOT/crates/hk-app/scripts/live_fixture.py" "$FX"
 Xvfb "$DISP" -screen 0 "${SCREEN:-1920x1080}x24" -nolisten tcp >/dev/null 2>&1 & PIDS+=($!)
 "$HK" mock-serve --fixture "$TMP/demo" --socket "$RUN/demo.sock" --speed 2 --loop >"$TMP/mock1.log" 2>&1 & PIDS+=($!)
 "$HK" mock-serve --fixture "$FX" --socket "$RUN/res.sock" --speed 50 >"$TMP/mock2.log" 2>&1 & PIDS+=($!)

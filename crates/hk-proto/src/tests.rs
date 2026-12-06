@@ -80,7 +80,8 @@ fn events_and_stream_round_trip() {
     rt(SubscribeParams::default());
     rt(Subscribed { subscribed: true, seq: 9, replayed: 2, queue: 512 });
     rt(Resync { reason: "queue overflow".into(), last_seq: 77 });
-    rt(TranscriptEvent { run: "e0002/r0".into(), next_offset: 900, items: vec![TranscriptItem { id: "0:0".into(), offset: 0, ts: None, body: ItemBody::Text { role: "assistant".into(), text: "hi".into() } }] });
+    rt(TranscriptEvent { run: "e0002/r0".into(), next_offset: 900, items: vec![TranscriptItem { id: "0:0".into(), offset: 0, ts: None, body: ItemBody::Text { role: "assistant".into(), text: "hi".into() } }], stats: None });
+    rt(TranscriptEvent { run: "r".into(), next_offset: 9, items: vec![], stats: Some(RunStats { model: "claude-opus-5-5".into(), pulse: Some(Pulse { kind: "thinking".into(), tokens: Some(21000), ..Default::default() }), ..Default::default() }) });
     assert!(topics::ALL.contains(&topics::STREAM));
 }
 
@@ -247,9 +248,12 @@ fn transcript_and_log_types_round_trip() {
     let bodies = vec![
         ItemBody::Init { model: "sonnet".into(), tools: 12 },
         ItemBody::Text { role: "assistant".into(), text: "**hi**".into() },
-        ItemBody::Thinking { text: "hmm".into() },
-        ItemBody::ToolCall { tool_use_id: "tu1".into(), name: "Bash".into(), summary: "python3 x.py".into() },
-        ItemBody::ToolResult { tool_use_id: "tu1".into(), is_error: false, summary: "ok".into(), bytes: 2 },
+        ItemBody::Thinking { text: "hmm".into(), ms: None },
+        ItemBody::ToolCall { tool_use_id: "tu1".into(), name: "Bash".into(), summary: "python3 x.py".into(), input: String::new(), input_more: false },
+        ItemBody::ToolResult { tool_use_id: "tu1".into(), is_error: false, summary: "ok".into(), bytes: 2, text: String::new(), more: false },
+        ItemBody::Thinking { text: String::new(), ms: Some(41_000) },
+        ItemBody::ToolCall { tool_use_id: "tu2".into(), name: "Edit".into(), summary: "a.py".into(), input: "a.py\n- x\n+ y".into(), input_more: true },
+        ItemBody::ToolResult { tool_use_id: "tu2".into(), is_error: true, summary: "no".into(), bytes: 9000, text: "no match".into(), more: true },
         ItemBody::Result { subtype: "success".into(), is_error: false, turns: Some(5), cost_usd: Some(0.08), duration_ms: Some(30000), text: "done".into() },
         ItemBody::Note { text: "compacted".into() },
     ];
@@ -259,7 +263,17 @@ fn transcript_and_log_types_round_trip() {
     }
     let v = serde_json::to_value(&items[3]).unwrap();
     assert_eq!(v["type"], "tool_call", "flattened tag: {v}");
-    rt(TranscriptPage { slug: "t".into(), run: "r".into(), items, next_offset: 100, prev_offset: Some(0), size: 100, eof: true });
+    rt(TranscriptPage { slug: "t".into(), run: "r".into(), items, next_offset: 100, prev_offset: Some(0), size: 100, eof: true, stats: Some(RunStats { tool_calls: 3, final_totals: true, ..Default::default() }) });
+    rt(TranscriptLineParams { slug: "t".into(), run: "r".into(), offset: 7, tool_use_id: "tu1".into() });
+    rt(TranscriptLine { tool_use_id: "tu1".into(), text: "x".into(), truncated: false });
+    // Older services: no new fields. Newer services: an unknown kind is skipped, not an error.
+    let old: TranscriptItem = serde_json::from_value(json!({"id": "1:0", "offset": 1, "type": "tool_call", "tool_use_id": "a", "name": "Bash", "summary": "ls"})).unwrap();
+    assert!(matches!(old.body, ItemBody::ToolCall { ref input, input_more: false, .. } if input.is_empty()));
+    let old: TranscriptPage = serde_json::from_value(json!({"slug": "t", "run": "r", "items": [], "next_offset": 0, "size": 0, "eof": true})).unwrap();
+    assert!(old.stats.is_none());
+    let new: TranscriptEvent = serde_json::from_value(json!({"run": "r", "next_offset": 5, "items": [{"id": "1:0", "offset": 1, "type": "some_future_kind", "x": 1}, {"id": "2:0", "offset": 2, "type": "note", "text": "hi"}]})).unwrap();
+    assert_eq!(new.items[0].body, ItemBody::Unknown);
+    assert!(matches!(new.items[1].body, ItemBody::Note { .. }));
     rt(EventsQueryParams { slug: Some("t".into()), kinds: vec!["paused".into()], text: Some("x".into()), since: None, until: None, cursor: None, limit: Some(100) });
     rt(EventsPage { events: vec![LogEvent { slug: "t".into(), ts: "t".into(), kind: "paused".into(), data: json!({}) }], total: 1, next_cursor: Some("o:1".into()) });
 }

@@ -429,26 +429,34 @@ pub fn compose(slug: &str, mode: Mode, text: &str) -> Result<Call, String> {
 
 // ---------- the transcript's run picker ----------
 
-/// The run picker's options: "Live", then the roles that have runs (newest run of each, via
-/// the `role` selector), then experiments newest first (their worker run, via the `exp`
-/// selector) from the runs list and the ledger's recent results. (label, pick).
+/// The run picker's options: Live; each running run; then every role run newest first (adapter
+/// author, prior reader, strategist, auditor, researcher …, by start time); then experiment
+/// workers. Labels are unique (a picked label maps back to its run). At most ~60.
 pub fn run_options(runs: &[p::RunInfo], ledger_exps: &[String]) -> Vec<(String, crate::backend::RunPick)> {
     use crate::backend::RunPick;
     let mut v = vec![("Live".to_string(), RunPick::Live)];
     let start = |r: &p::RunInfo| r.started.clone().unwrap_or_else(|| r.modified.clone());
     let mut sorted: Vec<&p::RunInfo> = runs.iter().collect();
     sorted.sort_by_key(|r| std::cmp::Reverse(start(r)));
-    let mut roles: Vec<String> = vec![];
-    for r in &sorted {
-        if r.role != "experimenter" && r.exp.is_none() && !r.role.is_empty() && !roles.contains(&r.role) {
-            roles.push(r.role.clone());
+    let when = |r: &p::RunInfo| {
+        crate::fmt::parse_ts(&start(r)).map(|t| t.with_timezone(&chrono::Local).format("%-d %b %H:%M").to_string()).unwrap_or_else(|| r.run.clone())
+    };
+    let who = |r: &p::RunInfo| match &r.exp {
+        Some(e) => format!("{e} · worker"),
+        None => crate::fmt::cap(&r.role),
+    };
+    let push = |label: String, pick: RunPick, v: &mut Vec<(String, RunPick)>| {
+        // Two runs in the same minute: the second shows its name.
+        let label = if v.iter().any(|o| o.0 == label) { format!("{label} ({})", match &pick { RunPick::Run(r) => r.as_str(), _ => "" }) } else { label };
+        if !v.iter().any(|o| o.1 == pick) {
+            v.push((label, pick));
         }
+    };
+    for r in sorted.iter().filter(|r| r.live && r.ended.is_none()) {
+        push(format!("{} · running since {}", who(r), when(r)), RunPick::Run(r.run.clone()), &mut v);
     }
-    // The usual role runs first, in a fixed order, then any other role.
-    let order = |r: &String| ["strategist", "auditor", "researcher"].iter().position(|x| x == r).unwrap_or(9);
-    roles.sort_by_key(order);
-    for r in roles {
-        v.push((format!("{} · latest run", crate::fmt::cap(&r)), RunPick::Role(r)));
+    for r in sorted.iter().filter(|r| r.exp.is_none() && r.role != "experimenter" && !r.role.is_empty()).take(40) {
+        push(format!("{} · {}", who(r), when(r)), RunPick::Run(r.run.clone()), &mut v);
     }
     let mut exps: Vec<String> = vec![];
     for e in sorted.iter().filter_map(|r| r.exp.clone()).chain(ledger_exps.iter().cloned()) {
@@ -458,10 +466,113 @@ pub fn run_options(runs: &[p::RunInfo], ledger_exps: &[String]) -> Vec<(String, 
     }
     // Newest first by id (e0012 before e0004) where the runs list did not order them.
     exps.sort_by(|a, b| b.cmp(a));
-    for e in exps.into_iter().take(40) {
-        v.push((format!("{e} · worker"), RunPick::Exp(e)));
+    for e in exps.into_iter().take(20) {
+        push(format!("{e} · worker"), RunPick::Exp(e), &mut v);
     }
     v
+}
+
+// ---------- the run panel (Live) ----------
+
+/// "claude-opus-5-5" → "Opus 5.5", "claude-sonnet-5-5[1m]" → "Sonnet 5.5 (1M)", "haiku" → "Haiku".
+pub fn pretty_model(m: &str) -> String {
+    let (base, big) = match m.strip_suffix("[1m]") {
+        Some(b) => (b, true),
+        None => (m, false),
+    };
+    let base = base.strip_prefix("claude-").unwrap_or(base);
+    let mut words: Vec<String> = vec![];
+    let mut nums: Vec<&str> = vec![];
+    for part in base.split('-') {
+        if part.chars().all(|c| c.is_ascii_digit()) && part.len() <= 2 {
+            nums.push(part);
+        } else if part.chars().all(|c| c.is_ascii_digit()) {
+            // a date suffix (20250929): not shown
+        } else {
+            words.push(crate::fmt::cap(part));
+        }
+    }
+    let mut out = words.join(" ");
+    if !nums.is_empty() {
+        out = format!("{out} {}", nums.join("."));
+    }
+    if big {
+        out.push_str(" (1M)");
+    }
+    out.trim().to_string()
+}
+
+/// Token counts the way Claude desktop shows them: 812, 21.5k, 312k, 1M.
+pub fn tok(n: u64) -> String {
+    let trim = |s: String| s.strip_suffix(".0").map(String::from).unwrap_or(s);
+    match n {
+        0..=999 => n.to_string(),
+        1000..=99_999 => format!("{}k", trim(format!("{:.1}", n as f64 / 1e3))),
+        100_000..=999_499 => format!("{}k", (n as f64 / 1e3).round()),
+        _ => format!("{}M", trim(format!("{:.1}", n as f64 / 1e6))),
+    }
+}
+
+/// "Adapter author" for `adapter_author-20261206-090715`, "e0004 worker" for `e0004/r1`.
+pub fn run_who(run: &str, role: &str) -> String {
+    match run.split_once('/') {
+        Some((exp, _)) if exp.starts_with('e') => format!("{exp} worker"),
+        _ if !role.is_empty() => crate::fmt::cap(role),
+        _ => run.to_string(),
+    }
+}
+
+pub fn engine_label(e: Option<&str>) -> String {
+    match e {
+        Some("own") => "own engine".into(),
+        Some("claude") => "Claude Code".into(),
+        Some(x) => x.replace('-', " "),
+        None => "engine unknown".into(),
+    }
+}
+
+/// What the run is doing between items: "Thinking · ~21k tokens", "Running Bash · 40s".
+pub fn pulse_line(st: &p::RunStats) -> Option<String> {
+    let pl = st.pulse.as_ref()?;
+    match pl.kind.as_str() {
+        "thinking" => Some(match pl.tokens {
+            Some(t) if t >= 1000 => format!("Thinking · ~{}k tokens", t / 1000),
+            _ => "Thinking…".into(),
+        }),
+        "tool" => {
+            let mut s = format!("Running {}", pl.tool.as_deref().unwrap_or("a tool"));
+            if let Some(x) = pl.secs.filter(|x| *x > 0) {
+                s.push_str(&format!(" · {}", crate::fmt::span(x as i64)));
+            }
+            Some(s)
+        }
+        _ => None,
+    }
+}
+
+/// The context in use against the session limit (a fresh session starts past it), else
+/// against the model's window: (fraction, "27k of 150k session limit").
+pub fn context_line(st: &p::RunStats) -> (f64, String) {
+    let k = tok;
+    if st.context_ceiling > 0 && st.context_ceiling < st.context_window.max(1) {
+        (st.context_tokens as f64 / st.context_ceiling as f64, format!("{} of {} session limit", k(st.context_tokens), k(st.context_ceiling)))
+    } else {
+        let w = st.context_window.max(1);
+        (st.context_tokens as f64 / w as f64, format!("{} of {} window", k(st.context_tokens), k(w)))
+    }
+}
+
+/// The token rows: (label, value, tooltip).
+pub fn token_rows(st: &p::RunStats) -> Vec<(&'static str, String, String)> {
+    let k = tok;
+    let out = if st.output_estimated { format!("≈{}", k(st.output_tokens)) } else { k(st.output_tokens) };
+    let out_tip = if st.output_estimated { "Estimated while the run is going (thinking estimates; the exact figure comes with the run's result)".to_string() } else { "Output tokens".to_string() };
+    vec![
+        ("In", k(st.input_tokens), "Uncached input tokens".into()),
+        ("Out", out, out_tip),
+        ("Cache read", k(st.cache_read), "Input read from the prompt cache".into()),
+        ("Cache write", k(st.cache_write), "Input written to the prompt cache".into()),
+    ]
 }
 
 /// The option label for the current pick ("Live" when the pick is not in the list).
@@ -581,6 +692,30 @@ mod tests {
         assert_eq!(action_call("t", "step", "WCG rules on the residual males").unwrap().params["idea"], "WCG rules on the residual males");
     }
     #[test]
+    fn run_panel_lines() {
+        assert_eq!(pretty_model("claude-opus-5-5"), "Opus 5.5");
+        assert_eq!(pretty_model("claude-sonnet-5-5[1m]"), "Sonnet 5.5 (1M)");
+        assert_eq!(pretty_model("claude-haiku-4-5-20251001"), "Haiku 4.5");
+        assert_eq!(pretty_model("haiku"), "Haiku");
+        assert_eq!((engine_label(Some("own")).as_str(), engine_label(Some("claude")).as_str()), ("own engine", "Claude Code"));
+        let mut st = p::RunStats { context_tokens: 27_000, context_ceiling: 150_000, context_window: 1_000_000, output_tokens: 21_500, output_estimated: true, ..Default::default() };
+        let (f, l) = context_line(&st);
+        assert!((f - 0.18).abs() < 1e-9);
+        assert_eq!(l, "27k of 150k session limit");
+        assert_eq!([tok(812), tok(21_540), tok(312_400), tok(1_000_000), tok(1_260_000)], ["812", "21.5k", "312k", "1M", "1.3M"]);
+        assert_eq!(token_rows(&st)[1].1, "≈21.5k");
+        assert_eq!(pulse_line(&st), None);
+        st.pulse = Some(p::Pulse { kind: "thinking".into(), tokens: Some(21_000), ..Default::default() });
+        assert_eq!(pulse_line(&st).as_deref(), Some("Thinking · ~21k tokens"));
+        st.pulse = Some(p::Pulse { kind: "thinking".into(), tokens: Some(0), ..Default::default() });
+        assert_eq!(pulse_line(&st).as_deref(), Some("Thinking…"));
+        st.pulse = Some(p::Pulse { kind: "tool".into(), tool: Some("Bash".into()), secs: Some(40), ..Default::default() });
+        assert_eq!(pulse_line(&st).as_deref(), Some("Running Bash · 40s"));
+        st.context_ceiling = 0;
+        assert_eq!(context_line(&st).1, "27k of 1M window");
+    }
+
+    #[test]
     fn run_picker_options() {
         use crate::backend::RunPick;
         let run = |run: &str, role: &str, exp: Option<&str>, started: &str| p::RunInfo { run: run.into(), role: role.into(), exp: exp.map(String::from), bytes: 10, modified: started.into(), live: false, started: Some(started.into()), ended: None };
@@ -591,12 +726,33 @@ mod tests {
             run("strategist-20261128-090000", "strategist", None, "2026-11-28T09:00:00Z"),
             run("e0006/r1", "experimenter", Some("e0006"), "2026-11-28T08:00:00Z"),
         ];
+        let mut runs = runs;
+        runs.push(p::RunInfo { live: true, ..run("adapter_author-20261128-100000", "adapter_author", None, "2026-11-28T10:00:00Z") });
+        runs.push(run("prior_reader-20261128-095900", "prior_reader", None, "2026-11-28T09:59:00Z"));
+        runs.push(run("prior_reader-20261128-095930", "prior_reader", None, "2026-11-28T09:59:30Z"));
         let o = run_options(&runs, &["e0005".into(), "e0006".into()]);
-        let labels: Vec<&str> = o.iter().map(|x| x.0.as_str()).collect();
-        assert_eq!(labels, ["Live", "Strategist · latest run", "Auditor · latest run", "e0006 · worker", "e0005 · worker", "e0004 · worker"]);
-        assert_eq!(o[1].1, RunPick::Role("strategist".into()));
-        assert_eq!(o[3].1, RunPick::Exp("e0006".into()));
+        let at = |ts: &str| crate::fmt::parse_ts(ts).unwrap().with_timezone(&chrono::Local).format("%-d %b %H:%M").to_string();
+        let labels: Vec<String> = o.iter().map(|x| x.0.clone()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Live".to_string(),
+                format!("Adapter author · running since {}", at("2026-11-28T10:00:00Z")),
+                format!("Prior reader · {}", at("2026-11-28T09:59:30Z")),
+                format!("Prior reader · {} (prior_reader-20261128-095900)", at("2026-11-28T09:59:00Z")),
+                format!("Strategist · {}", at("2026-11-28T09:00:00Z")),
+                format!("Auditor · {}", at("2026-11-28T07:00:00Z")),
+                format!("Strategist · {}", at("2026-11-28T06:08:12Z")),
+                "e0006 · worker".into(),
+                "e0005 · worker".into(),
+                "e0004 · worker".into(),
+            ]
+        );
+        assert_eq!(o[1].1, RunPick::Run("adapter_author-20261128-100000".into()));
+        assert_eq!(o[7].1, RunPick::Exp("e0006".into()));
         assert_eq!(run_label(&o, &RunPick::Exp("e0005".into())), "e0005 · worker");
+        let p = RunPick::Run("strategist-20261128-090000".into()).read_params("titanic").unwrap();
+        assert_eq!((p["run"].as_str(), p.get("role")), (Some("strategist-20261128-090000"), None));
         assert_eq!(run_label(&o, &RunPick::Exp("e9999".into())), "Live");
         // The selector params: a backward read from the end of the newest matching run.
         let p = RunPick::Role("auditor".into()).read_params("titanic").unwrap();

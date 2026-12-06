@@ -175,6 +175,12 @@ pub fn record(from_home: &Path, slug: &str, out: &Path) -> Result<String> {
     let mut largest: Option<(u64, String, PathBuf)> = None;
     for (run, path) in crate::tokens::transcripts(&ws) {
         n += copy_text(&path, &dst.join("runs").join(&run).join("transcript.jsonl"), &home_s)? as usize;
+        // What the Live tab's run panel reads beside it.
+        for f in ["run.json", "limits.txt"] {
+            if let Some(dir) = path.parent() {
+                n += copy_text(&dir.join(f), &dst.join("runs").join(&run).join(f), &home_s)? as usize;
+            }
+        }
         let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if run.starts_with('e') && largest.as_ref().map(|l| len > l.0).unwrap_or(true) {
             largest = Some((len, run, path));
@@ -243,7 +249,7 @@ pub fn record(from_home: &Path, slug: &str, out: &Path) -> Result<String> {
                 continue;
             }
             at += 400;
-            out_lines.push(ReplayLine { at_ms: at, topic: topics::TRANSCRIPT.into(), kind: kinds::TRANSCRIPT_ITEM.into(), slug: Some(slug.into()), data: serde_json::to_value(hk_proto::TranscriptEvent { run: run.clone(), next_offset: off, items })? });
+            out_lines.push(ReplayLine { at_ms: at, topic: topics::TRANSCRIPT.into(), kind: kinds::TRANSCRIPT_ITEM.into(), slug: Some(slug.into()), data: serde_json::to_value(hk_proto::TranscriptEvent { run: run.clone(), next_offset: off, items, stats: None })? });
         }
     }
     let mut f = String::new();

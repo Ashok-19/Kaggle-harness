@@ -66,6 +66,8 @@ pub enum RunPick {
     Exp(String),
     /// The newest run of this role: strategist, auditor, researcher … (`role` selector).
     Role(String),
+    /// One run by name (`adapter_author-20261206-090715`, `e0004/r1`).
+    Run(String),
 }
 
 impl RunPick {
@@ -77,6 +79,7 @@ impl RunPick {
             RunPick::Live => None,
             RunPick::Exp(e) => Some(json!({"slug": slug, "run": "", "exp": e, "before": end, "limit": 400})),
             RunPick::Role(r) => Some(json!({"slug": slug, "run": "", "role": r, "before": end, "limit": 400})),
+            RunPick::Run(r) => Some(json!({"slug": slug, "run": r, "before": end, "limit": 400})),
         }
     }
 }
@@ -89,6 +92,8 @@ pub struct TUpdate {
     /// Replace everything (a new competition or run).
     pub reset: bool,
     pub ops: Vec<TOp>,
+    /// The run's usage and what it is doing (sent when it changed).
+    pub stats: Option<p::RunStats>,
 }
 
 /// Deliveries to the UI.
@@ -177,6 +182,25 @@ struct Watch {
     batch: hk_ui::StreamBatcher,
     queue: Vec<TOp>,
     reset_pending: bool,
+    /// The run's stats, to send with the next flush.
+    stats: Option<p::RunStats>,
+    /// Live: when the shown run last wrote, and whether it has ended (its result line), to
+    /// move to another live run only once this one is done or quiet (no flip-flop between two
+    /// live runs).
+    last_line: Option<Instant>,
+    ended: bool,
+}
+
+/// Live follows another run only when the shown one has ended or been quiet this long.
+pub const LIVE_QUIET: Duration = Duration::from_secs(120);
+
+/// Whether Live moves from the shown run to `other`, which just wrote.
+pub fn live_switch(shown: Option<&str>, other: &str, ended: bool, quiet: Option<Duration>) -> bool {
+    match shown {
+        None => true,
+        Some(r) if r == other => false,
+        Some(_) => ended || quiet.is_none_or(|q| q >= LIVE_QUIET),
+    }
 }
 
 struct Backend {
@@ -597,9 +621,11 @@ impl Backend {
                             if let Some(ts) = &it.ts {
                                 ops.push(TOp::Ts(ts.clone()));
                             }
-                            ops.extend(tmap::ops(&it.body));
+                            ops.extend(tmap::item_ops(it));
                         }
                         ops.push(TOp::EndStream);
+                        w.ended = pg.stats.as_ref().is_some_and(|s| s.ended.is_some()) || pg.items.iter().any(|i| matches!(i.body, p::ItemBody::Result { .. }));
+                        w.stats = pg.stats;
                     }
                     Err(e) => {
                         if run.is_empty() {
@@ -609,6 +635,7 @@ impl Backend {
                     }
                 }
                 w.run = Some(run.clone());
+                w.last_line = Some(Instant::now());
                 w.queue = ops;
                 w.reset_pending = true;
                 w.batch = hk_ui::StreamBatcher::new(STREAM_EVERY);
@@ -718,7 +745,7 @@ impl Backend {
                     Some(s) => {
                         self.model.watched.insert(s.clone());
                         if self.watch.as_ref().map(|w| w.slug != s).unwrap_or(true) {
-                            self.watch = Some(Watch { slug: s.clone(), run: None, pick: RunPick::Live, gen: 0, batch: hk_ui::StreamBatcher::new(STREAM_EVERY), queue: vec![], reset_pending: false });
+                            self.watch = Some(Watch { slug: s.clone(), run: None, pick: RunPick::Live, gen: 0, batch: hk_ui::StreamBatcher::new(STREAM_EVERY), queue: vec![], reset_pending: false, stats: None, last_line: None, ended: false });
                             self.load_runs(&s);
                         }
                         self.fetch(Fetch::Exps(s.clone()));
@@ -734,6 +761,8 @@ impl Backend {
                 w.pick = pick;
                 w.gen += 1;
                 w.run = None;
+                w.ended = false;
+                w.last_line = None;
                 w.queue.clear();
                 w.batch = hk_ui::StreamBatcher::new(STREAM_EVERY);
                 let s = w.slug.clone();
@@ -850,16 +879,35 @@ impl Backend {
         }
         let now = Instant::now();
         if w.run.as_deref() != Some(te.run.as_str()) {
-            // A new run: start over with it.
-            if let Some(t) = w.batch.flush(now) {
-                w.queue.push(TOp::Stream(t));
+            // Another live run: follow it only once the shown one is done or quiet; then read
+            // it from its start of the page (which also brings its stats).
+            if !live_switch(w.run.as_deref(), &te.run, w.ended, w.last_line.map(|t| now - t)) {
+                return;
             }
-            w.queue = vec![TOp::Push(hk_ui::ItemContent::Divider(format!("run {}", te.run)))];
-            w.reset_pending = true;
+            w.gen += 1;
             w.run = Some(te.run.clone());
+            w.ended = false;
+            w.last_line = Some(now);
+            w.queue.clear();
+            w.stats = None;
+            let (slug, gen, run) = (w.slug.clone(), w.gen, te.run.clone());
+            let Some(rpc) = self.rpc.clone() else { return };
+            let tx = self.int_tx.clone();
+            tokio::spawn(async move {
+                let res = rpc.call(m::TRANSCRIPT_READ, json!({"slug": slug, "run": run, "before": 9_007_199_254_740_991u64, "limit": 400})).await;
+                let _ = tx.send(Int::TranscriptPage(slug, run, gen, res));
+            });
+            return;
+        }
+        w.last_line = Some(now);
+        if te.items.iter().any(|i| matches!(i.body, p::ItemBody::Result { .. })) {
+            w.ended = true;
+        }
+        if let Some(st) = te.stats {
+            w.stats = Some(st);
         }
         for it in &te.items {
-            for op in tmap::ops(&it.body) {
+            for op in tmap::item_ops(it) {
                 match op {
                     TOp::Stream(t) => {
                         if let Some(out) = w.batch.push(&t, now) {
@@ -889,8 +937,8 @@ impl Backend {
                     w.queue.push(TOp::Stream(t));
                 }
             }
-            if !w.queue.is_empty() || w.reset_pending {
-                let _ = self.ui.send(Update::Transcript(TUpdate { slug: w.slug.clone(), run: w.run.clone().unwrap_or_default(), reset: w.reset_pending, ops: std::mem::take(&mut w.queue) }));
+            if !w.queue.is_empty() || w.reset_pending || w.stats.is_some() {
+                let _ = self.ui.send(Update::Transcript(TUpdate { slug: w.slug.clone(), run: w.run.clone().unwrap_or_default(), reset: w.reset_pending, ops: std::mem::take(&mut w.queue), stats: w.stats.take() }));
                 w.reset_pending = false;
             }
         }
@@ -924,6 +972,18 @@ async fn import_kaggle(rpc: Option<Rpc>) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// Live keeps the shown run while it is going; another live run takes over once it has
+    /// ended or been quiet for two minutes (no flip-flop between two live runs).
+    #[test]
+    fn live_switches_only_when_the_shown_run_is_done() {
+        let s = Some("strategist-1");
+        assert!(live_switch(None, "adapter_author-1", false, None));
+        assert!(!live_switch(s, "strategist-1", true, None), "its own lines");
+        assert!(!live_switch(s, "adapter_author-1", false, Some(Duration::from_secs(5))));
+        assert!(live_switch(s, "adapter_author-1", true, Some(Duration::from_secs(5))), "ended");
+        assert!(live_switch(s, "adapter_author-1", false, Some(LIVE_QUIET)), "quiet");
+    }
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     /// A fake service: answers the reads, streams two gate events, then (on the first

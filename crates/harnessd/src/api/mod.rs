@@ -482,6 +482,7 @@ impl Api {
             m::SECRETS_STATUS => Ok(to_v(config::secrets_status(api))?),
             m::RUNS_LIST => sync!(p::Slug, views::runs_list),
             m::TRANSCRIPT_READ => sync!(p::TranscriptParams, transcript::read),
+            m::TRANSCRIPT_LINE => sync!(p::TranscriptLineParams, transcript::line),
             m::EVENTS_QUERY => sync!(p::EventsQueryParams, views::events_query),
             m::EVENTS_SUBSCRIBE => Err(bad("events.subscribe is a stream: send it on its own connection")),
             m::DEBUG_CONTEXT => sync!(p::DebugContextParams, views::debug_context),

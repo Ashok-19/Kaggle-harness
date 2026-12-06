@@ -23,7 +23,8 @@ USAGE: hk-app [--instance NAME] [--socket PATH] [--instance-socket PATH] [--open
                           sources | cv), or a settings page (general | notifications | ...)
   --show WHAT             once data arrives: palette | cheatsheet | actions | slash | service |
                           comp-menu | view | find:TEXT | search:TEXT | cursor:N | exp:ID |
-                          diff:ID | prompt | columns | ledger-menu:filter|more|display
+                          diff:ID | prompt | columns | ledger-menu:filter|more|display |
+                          run:NAME (the Live tab on that run)
                           (for screenshots; no input is sent)
   --bench MODE            startup: time to the first frame; idle: frames and CPU while idle;
                           scroll: frame CPU while the ledger pane scrolls HK_BENCH_ROWS (10000) rows

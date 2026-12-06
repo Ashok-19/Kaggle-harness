@@ -69,7 +69,7 @@ GPUI wins only if it passes every row. Otherwise it's iced.
 - **Limits:** `limits.get|set|window.upsert|window.rm|override|test`.
 - **Usage:** `usage.get|set`, `tokens.report`.
 - **Slack and secrets:** `slack.test|manifest`, `secrets.set|status`.
-- **Transcripts and events:** `runs.list`, `transcript.read`, `events.query`, `events.subscribe{topics, since_seq}`.
+- **Transcripts and events:** `runs.list`, `transcript.read` (with the run's usage stats), `transcript.line` (a tool call's full input or result), `events.query`, `events.subscribe{topics, since_seq}`.
 
 **Events.** Each event is `{seq, ts, topic, kind, data}`. The service sends `resync_required` when a client's queue overflows. Transcript items are pushed from a server-side tail of `transcript.jsonl` (worker text, a collapsed tool summary, result), and byte offsets serve as resume cursors.
 
