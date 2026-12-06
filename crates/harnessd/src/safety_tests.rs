@@ -522,3 +522,37 @@ fn the_kaggle_cli_always_runs_under_rlimit_fsize() {
     let once = &once[..once.find("\n    }\n").unwrap()];
     assert!(once.contains("Command::new(\"prlimit\")") && once.contains("--fsize="), "exec_once must wrap the CLI in prlimit --fsize");
 }
+
+// ---------- autonomy: "leave it stopped" answers pause with a reason; help gates act ----------
+
+#[tokio::test]
+async fn rejecting_a_help_gate_pauses_with_its_reason() {
+    let d = tempfile::tempdir().unwrap();
+    for (kind, reason) in [("adapter_help", "adapter_rejected"), ("loop_error", "loop_error"), ("data_kernel_help", "data_kernel_rejected"), ("kernel_private", "kernel_private")] {
+        let ws = ws_in(d.path(), &kind.replace('_', "-"));
+        let id = ops::open_gate(&ws, kind, "s", json!({"round": "r"})).unwrap();
+        ops::gate_decide(&ws, &id, false).await.unwrap();
+        let st = context::load_state(&ws).unwrap();
+        assert!(st.paused, "{kind}");
+        assert_eq!(st.pause_reason.as_deref(), Some(reason));
+    }
+    assert_eq!(ops::reject_pause_reason("submit"), None, "an ordinary rejection pauses nothing");
+}
+
+#[tokio::test]
+async fn approving_help_gates_does_what_they_say() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = ws_in(d.path(), "help");
+    // The data kernel: a new round of tries.
+    let rec = crate::isolate::DataKernel { status: "failed".into(), failures: 2, rounds: 2, failed_at: Some(now()), ..Default::default() };
+    store::save_json(&ws.split_dir().join("data_kernel.json"), &rec).unwrap();
+    let id = ops::open_gate(&ws, "data_kernel_help", "s", json!({})).unwrap();
+    ops::gate_decide(&ws, &id, true).await.unwrap();
+    let rec = crate::isolate::load(&ws).unwrap();
+    assert_eq!((rec.rounds, rec.failures, rec.status.as_str()), (0, 0, ""));
+    // A colab_run gate is approvable (it used to be an unknown kind).
+    let id = ops::open_gate(&ws, "colab_run", "s", json!({"exp": "e0001"})).unwrap();
+    ops::gate_decide(&ws, &id, true).await.unwrap();
+    assert_eq!(ops::gates(&ws).unwrap()[&id].status, GateStatus::Approved);
+    assert!(!context::load_state(&ws).unwrap().paused);
+}

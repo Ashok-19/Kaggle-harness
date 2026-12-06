@@ -422,7 +422,64 @@ pub async fn as_tick<F: std::future::Future>(f: F) -> F::Output {
 pub const BUSY: &str = "busy (shared resource in use; retried next tick)";
 
 pub fn is_busy(e: &anyhow::Error) -> bool {
-    format!("{e:#}").contains(BUSY) || crate::kjobs::is_no_slot(e)
+    let t = format!("{e:#}");
+    t.contains(BUSY) || is_preempted(&t) || crate::kjobs::is_no_slot(e)
+}
+
+/// A Claude call stopped because the user needed the memory (adaptive.rs evicts it): a busy
+/// wait that runs again later, never an error. Pure.
+pub fn is_preempted(text: &str) -> bool {
+    text.contains("you needed the memory")
+}
+
+// ---------- the strategist's failure streak ----------
+
+/// Strategist failures in a row before it is skipped for `STRATEGIST_COOL_MIN`: a strategist
+/// that keeps failing must not hold dispatch (queued ideas still run meanwhile).
+pub const STRATEGIST_FAIL_MAX: u32 = 3;
+pub const STRATEGIST_COOL_MIN: i64 = 60;
+
+/// (failures in a row, skipped until) after one more strategist result. Pure.
+pub fn strategist_after(fails: u32, ok: bool, now: chrono::DateTime<chrono::Utc>) -> (u32, Option<chrono::DateTime<chrono::Utc>>) {
+    if ok {
+        return (0, None);
+    }
+    let n = fails + 1;
+    if n >= STRATEGIST_FAIL_MAX {
+        (0, Some(now + CDuration::minutes(STRATEGIST_COOL_MIN)))
+    } else {
+        (n, None)
+    }
+}
+
+fn strategist_book() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u32, Option<chrono::DateTime<chrono::Utc>>)>> {
+    static B: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (u32, Option<chrono::DateTime<chrono::Utc>>)>>> = std::sync::OnceLock::new();
+    B.get_or_init(Default::default)
+}
+
+/// The strategist is skipped until this time (it failed `STRATEGIST_FAIL_MAX` times in a row).
+pub fn strategist_cooling(slug: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    strategist_book().lock().unwrap_or_else(|e| e.into_inner()).get(slug).and_then(|(_, u)| *u).filter(|u| *u > now())
+}
+
+/// Record a strategist (or fresh-eyes) result; a busy slot or a memory preemption is neither.
+fn note_strategist<T>(ws: &Ws, r: &Result<T>) {
+    if matches!(r, Err(e) if is_busy(e)) {
+        return;
+    }
+    let mut b = strategist_book().lock().unwrap_or_else(|e| e.into_inner());
+    let (fails, _) = b.get(&ws.slug).cloned().unwrap_or_default();
+    let (n, until) = strategist_after(fails, r.is_ok(), now());
+    b.insert(ws.slug.clone(), (n, until));
+    drop(b);
+    if let (Some(u), Err(e)) = (until, r) {
+        let text = format!("{e:#}");
+        let _ = ops::event(ws, "strategist_cooldown", json!({"until": u, "error": crate::kickoff::clip(&text, 400)}));
+        ops::notify(
+            &format!("hk {}: strategist failing", ws.slug),
+            &format!("The strategist failed {STRATEGIST_FAIL_MAX} times in a row; it is skipped for {STRATEGIST_COOL_MIN} min while queued ideas keep running. Last error: {}", crate::kickoff::clip(&text, 300)),
+        );
+    }
 }
 
 /// Take one of claude_slots() lock files (O_EXCL create; stale locks of dead pids are reclaimed)
@@ -623,8 +680,14 @@ pub async fn run_strategist(ws: &Ws, reason: &str, diverge: bool) -> Result<u32>
     run_strategist_mode(ws, reason, if diverge { "diverge" } else { "normal" }).await
 }
 
-/// Strategist by mode: "normal", "diverge" or "gap".
+/// Strategist by mode: "normal", "diverge" or "gap". Failures count toward its cooldown.
 pub async fn run_strategist_mode(ws: &Ws, reason: &str, mode: &str) -> Result<u32> {
+    let r = strategist_mode_inner(ws, reason, mode).await;
+    note_strategist(ws, &r);
+    r
+}
+
+async fn strategist_mode_inner(ws: &Ws, reason: &str, mode: &str) -> Result<u32> {
     let comp = ops::load_comp(ws)?;
     // `on_strategist` counts diverge runs before any slot is taken: in a tick, only once one is
     // free (a busy retry must not count again).
@@ -690,6 +753,12 @@ pub async fn run_strategist_mode(ws: &Ws, reason: &str, mode: &str) -> Result<u3
 /// The fresh-eyes strategist (docs/m1-s3.md): mission, data profile, CV scheme, tombstone claims
 /// and the champion's score only; proposes 2 complete-pipeline bets.
 pub async fn run_fresh_eyes(ws: &Ws, reason: &str) -> Result<u32> {
+    let r = fresh_eyes_inner(ws, reason).await;
+    note_strategist(ws, &r);
+    r
+}
+
+async fn fresh_eyes_inner(ws: &Ws, reason: &str) -> Result<u32> {
     let comp = ops::load_comp(ws)?;
     let brief = context::fresh_eyes_brief(ws, &comp, reason)?;
     println!("fresh-eyes strategist: {reason}");
@@ -828,6 +897,10 @@ fn governor_pause(st: &State) -> Option<(u64, String)> {
 }
 
 fn strategist_trigger(ws: &Ws, st: &State) -> Result<Option<(String, bool)>> {
+    // Failing in a row: skipped for a while, so the queue keeps dispatching.
+    if strategist_cooling(&ws.slug).is_some() {
+        return Ok(None);
+    }
     if st.strategist_runs == 0 {
         return Ok(Some(("onboarding: first look at the competition".into(), false)));
     }
@@ -1323,6 +1396,13 @@ fn should_ping_wait(why: &str, for_s: i64, pinged: bool) -> bool {
 /// is waiting for one, wait while a gate is open, otherwise draft the adapter in the background
 /// (a few automatic tries, two hours apart). Nothing here needs the user until the gate opens.
 fn adapter_pending(ws: &Ws, comp: &Comp) {
+    // An open gate for an older adapter.py can never be approved: close it as superseded, so a
+    // self-test of the current version (or the next draft) opens the gate that can.
+    match crate::adapter::supersede_stale_gates(ws) {
+        Ok(ids) if !ids.is_empty() => println!("adapter: gate(s) {} superseded (adapter.py changed)", ids.join(", ")),
+        Ok(_) => {}
+        Err(e) => println!("adapter gate supersede: {e:#}"),
+    }
     match crate::adapter::gate_if_ready(ws, comp) {
         Ok(Some(id)) => return waiting(ws, &format!("waiting for your approval of the adapter (gate {id})")),
         Err(e) => println!("adapter gate: {e:#}"),
@@ -1384,9 +1464,16 @@ fn adapter_pending(ws: &Ws, comp: &Comp) {
 /// another round of tries; the gate shows the last self-test.
 fn adapter_help_gate(ws: &Ws, rec: Option<&Value>) {
     let round = rec.and_then(|r| r["ts"].as_str()).unwrap_or("").to_string();
-    let asked = ops::gates(ws).map(|gs| gs.values().any(|g| g.kind == "adapter_help" && g.data["round"].as_str() == Some(round.as_str()))).unwrap_or(false);
-    if asked {
-        return waiting(ws, "the adapter drafts failed: waiting for your answer (adapter help gate)");
+    let asked = ops::gates(ws).ok().and_then(|gs| gs.into_values().filter(|g| g.kind == "adapter_help" && g.data["round"].as_str() == Some(round.as_str())).max_by_key(|g| g.ts));
+    match asked.map(|g| (g.id, g.status)) {
+        Some((id, GateStatus::Open)) => return waiting(ws, &format!("the adapter drafts failed: waiting for your answer (gate {id})")),
+        // Rejected (which paused the competition), then resumed by the user: a "try again".
+        Some((id, _)) => {
+            let _ = std::fs::remove_file(crate::adapter::auto_author_path(ws));
+            let _ = ops::event(ws, "adapter_help_resumed", json!({"gate": id}));
+            return waiting(ws, "the adapter author gets a new round of tries");
+        }
+        None => {}
     }
     let last = crate::store::load_json::<Value>(&crate::adapter::dir(ws).join("selftest.json")).map(|st| crate::adapter::report_text(&st["result"])).unwrap_or_else(|_| "no self-test ran".into());
     let summary = format!(
@@ -1409,7 +1496,7 @@ const IDEA_ERROR_MAX: u64 = 3;
 
 /// Requeue an idea after a harness error, or retire it (with one notice) once the error repeated
 /// `IDEA_ERROR_MAX` times.
-fn requeue_or_retire(ws: &Ws, id: &str, err: &str) -> Result<()> {
+pub(crate) fn requeue_or_retire(ws: &Ws, id: &str, err: &str) -> Result<()> {
     let path = ws.root.join("idea_errors.json");
     let mut m: serde_json::Map<String, Value> = store::load_json(&path).unwrap_or_default();
     let n = m.get(id).and_then(|v| v.as_u64()).unwrap_or(0) + 1;
@@ -1459,10 +1546,33 @@ fn spawn_planner(ws: Ws, comp: Comp, phase: String) {
             Ok(())
         }
         .await;
-        if let Err(e) = r {
-            println!("background planner: {e:#}");
-        }
+        planner_result(&ws, &r);
     });
+}
+
+/// Competitions whose background planner is in a failure streak (notified once per streak).
+fn planner_failing() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// A background planner's result: an error is an event every time and one notice per streak
+/// (a busy slot or a memory preemption is not an error); success ends the streak.
+fn planner_result(ws: &Ws, r: &Result<()>) {
+    match r {
+        Err(e) if is_busy(e) => {}
+        Err(e) => {
+            let text = format!("{e:#}");
+            println!("background planner: {text}");
+            let _ = ops::event(ws, "planner_error", json!({"error": crate::kickoff::clip(&text, 600)}));
+            if planner_failing().lock().unwrap_or_else(|e| e.into_inner()).insert(ws.slug.clone()) {
+                ops::notify(&format!("hk {}: planning failed", ws.slug), &format!("Research or the strategist failed in the background; queued ideas keep running and it tries again. {}", crate::kickoff::clip(&text, 300)));
+            }
+        }
+        Ok(()) => {
+            planner_failing().lock().unwrap_or_else(|e| e.into_inner()).remove(&ws.slug);
+        }
+    }
 }
 
 /// Poll interval while every lane is busy: a 1 s build can come back in about 30 s, and a 120 s
@@ -1535,6 +1645,10 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
         println!("{flying} build(s) in flight (lanes {lanes}); polling");
         return Ok(POLL_BUSY_S);
     }
+    if let Some(why) = dispatch_hold(ws, comp) {
+        waiting(ws, &why);
+        return Ok(600);
+    }
     let Some(idea) = ideas::pick_next(ws, st.since_user, now())? else {
         let busy = !crate::objstep::in_flight(ws)?.is_empty();
         if busy {
@@ -1584,6 +1698,20 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
     Ok(0)
 }
 
+/// Why no new experiment may start now, or None: an open `kernel_private` gate (a kernel came
+/// back public), or the stopped label-isolation data kernel of a holdout or adapter
+/// competition (its `data_kernel_help` gate asks once every automatic round is used).
+fn dispatch_hold(ws: &Ws, comp: &Comp) -> Option<String> {
+    if let Some(g) = crate::streaks::open_gate_of(ws, "kernel_private") {
+        return Some(format!("a kernel came back public: waiting for your answer (gate {}); nothing new is pushed", g.id));
+    }
+    if matches!(comp.scorer, ScorerType::Holdout | ScorerType::Adapter) {
+        let split = step::load_split(ws).ok()?;
+        return crate::isolate::blocked(ws, &split);
+    }
+    None
+}
+
 /// Finish experiments interrupted by a restart, then run the usual follow-up on new rows.
 pub async fn reconcile(ws: &Ws) -> Result<Vec<step::Reconciled>> {
     let comp = ops::load_comp(ws)?;
@@ -1616,7 +1744,11 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         return Ok(300);
     }
     if context::load_state(ws)?.entry_ok.is_none() {
-        ops::entry_check(ws, &comp, &crate::kjobs::Kaggle::new()?).await?;
+        // Not entered: one ping per wait (entry_wait), then the loop checks every 30 min.
+        if let Some(why) = ops::entry_wait(ws, &comp, &crate::kjobs::Kaggle::new()?).await? {
+            waiting(ws, &why);
+            return Ok(1800);
+        }
     }
     if !ws.split_dir().join("split.json").exists() && comp.scorer == ScorerType::Holdout {
         step::split(ws).await?;
@@ -1787,8 +1919,12 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     update_trap_block(ws)?;
     // The trap and gap checks save their state (and notify) before the strategist runs, so in
     // a tick they run only when a Claude slot is free; otherwise they wait for a later tick.
-    let can_plan = slot_ready(&ws.slug);
-    if !can_plan {
+    let cooling = strategist_cooling(&ws.slug);
+    if let Some(u) = cooling {
+        println!("strategist skipped until {} (it kept failing); dispatching queued ideas", u.format("%H:%M UTC"));
+    }
+    let can_plan = slot_ready(&ws.slug) && cooling.is_none();
+    if !can_plan && cooling.is_none() {
         println!("Claude slots busy: planning checks wait for a later tick");
     }
     if let Some(why) = if can_plan { check_trap(ws, &comp, &phase)? } else { None } {
@@ -1805,7 +1941,7 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         r?;
         return Ok(0);
     }
-    if fresh_due(ws, &phase)? {
+    if cooling.is_none() && fresh_due(ws, &phase)? {
         let st = context::load_state(ws)?;
         let why = if st.trap_fires_since_fresh >= 2 { "the minor-gain trap fired twice" } else { "3 days since the last fresh look" };
         run_fresh_eyes(ws, why).await?;
@@ -1828,6 +1964,12 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         run_strategist(ws, &format!("{reason}{}", phase_guidance(&phase)), diverge && !late).await?;
         return Ok(0);
     }
+    // No new worker while a kernel came back public or the data kernel is stopped: it could
+    // not push, so it would only spend Claude and fail.
+    if let Some(why) = dispatch_hold(ws, &comp) {
+        waiting(ws, &why);
+        return Ok(600);
+    }
     // Parallel lanes (docs/mechanics.md §4): dispatch into a free lane; the experiment's worker
     // runs as a task and its kernels are advanced by `lanes_progress` every tick.
     if let Err((secs, why)) = crate::lanes::room(ws, &comp)? {
@@ -1849,6 +1991,8 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     }
     let idea = match crate::lanes::select(ws, &comp, &st, &phase)? {
         Selection::Run(i) => Some(i),
+        // The strategist keeps failing: the quota is a target, not a block.
+        Selection::Strategist(_) if cooling.is_some() => ideas::pick_next(ws, st.since_user, now())?,
         Selection::Strategist(why) => {
             if !slot_ready(&ws.slug) {
                 return Ok(POLL_BUSY_S);
@@ -2533,8 +2677,13 @@ pub async fn run_with(ws: &Ws, once: bool, ctl: LoopCtl) -> Result<()> {
         Ok(_) => {}
         Err(e) => println!("session governor rebuild: {e:#}"),
     }
-    // Loop errors go to the daily thread; repeated ones (3 in a row) ping.
+    // Loop errors go to the daily thread once per distinct error; the same error 3 times in a
+    // row opens a `loop_error` gate (app + Slack) instead of a message every 5 min.
     let mut errors_in_a_row = 0u32;
+    let mut last_err: Option<String> = None;
+    let mut since_gate = 0u32;
+    // A loop_error gate left open by an earlier run is settled by the first good tick.
+    let mut gate_maybe_open = true;
     loop {
         if ctl.stopped() {
             ops::event(ws, "daemon_stop", json!({"pid": std::process::id()}))?;
@@ -2544,6 +2693,17 @@ pub async fn run_with(ws: &Ws, once: bool, ctl: LoopCtl) -> Result<()> {
         let sleep = match as_tick(tick(ws)).await {
             Ok(s) => {
                 errors_in_a_row = 0;
+                last_err = None;
+                since_gate = 0;
+                if gate_maybe_open {
+                    gate_maybe_open = false;
+                    if let Some(g) = crate::streaks::open_gate_of(ws, "loop_error") {
+                        let mut data = g.data.clone();
+                        data["superseded"] = json!("resolved: the loop ran again");
+                        data["by"] = json!("harness");
+                        ops::decide(ws, &g, GateStatus::Rejected, data)?;
+                    }
+                }
                 s
             }
             // A shared resource (Claude slot, Kaggle session, admission) was busy: not an
@@ -2564,8 +2724,27 @@ pub async fn run_with(ws: &Ws, once: bool, ctl: LoopCtl) -> Result<()> {
                     }
                 }
                 errors_in_a_row += 1;
-                let level = if errors_in_a_row == 3 { crate::slackfmt::Level::Ping } else { crate::slackfmt::Level::Thread };
-                ops::notify_level(level, &format!("hk {}: loop error", ws.slug), &text);
+                let key = crate::streaks::err_key(&text);
+                let gate_open = crate::streaks::open_gate_of(ws, "loop_error").is_some();
+                let (since, open_now) = loop_error_step(last_err.as_deref(), since_gate, &key, gate_open);
+                if last_err.as_deref() != Some(key.as_str()) {
+                    ops::notify_level(crate::slackfmt::Level::Thread, &format!("hk {}: loop error", ws.slug), &text);
+                }
+                since_gate = since;
+                last_err = Some(key);
+                if open_now && !once {
+                    let summary = format!(
+                        "The loop of {} hit the same error {} times in a row and keeps retrying every 5 min: {}. Approve to retry now; reject to pause the competition.",
+                        ws.slug,
+                        crate::streaks::STREAK_MAX,
+                        crate::kickoff::clip(&text, 500)
+                    );
+                    match ops::open_gate(ws, "loop_error", &summary, json!({"error": crate::kickoff::clip(&text, 1500)})) {
+                        Ok(id) => println!("loop error repeated: asked you in gate {id}"),
+                        Err(e2) => println!("loop_error gate: {e2:#}"),
+                    }
+                    gate_maybe_open = true;
+                }
                 if once {
                     return Err(e);
                 }
@@ -2584,6 +2763,49 @@ pub async fn run_with(ws: &Ws, once: bool, ctl: LoopCtl) -> Result<()> {
         if sleep > 0 && !ctl.stopped() {
             ctl.sleep(&ws.slug, sleep).await;
         }
+    }
+}
+
+/// One more tick error with key `key` after `last` (the previous error's key) and `since`
+/// (identical errors since the last loop_error gate). Returns the new count and whether to
+/// open the gate now: the same error `STREAK_MAX` times in a row, and no gate open. Pure.
+pub fn loop_error_step(last: Option<&str>, since: u32, key: &str, gate_open: bool) -> (u32, bool) {
+    if gate_open {
+        return (0, false);
+    }
+    let n = if last == Some(key) { since + 1 } else { 1 };
+    if n >= crate::streaks::STREAK_MAX {
+        (0, true)
+    } else {
+        (n, false)
+    }
+}
+
+#[cfg(test)]
+mod autonomy_tests {
+    use super::*;
+
+    #[test]
+    fn the_same_tick_error_three_times_opens_one_gate() {
+        let (n, open) = loop_error_step(None, 0, "boom", false);
+        assert_eq!((n, open), (1, false));
+        let (n, open) = loop_error_step(Some("boom"), n, "boom", false);
+        assert_eq!((n, open), (2, false));
+        let (n, open) = loop_error_step(Some("boom"), n, "boom", false);
+        assert!(open, "third in a row");
+        assert_eq!(loop_error_step(Some("boom"), n, "boom", true), (0, false), "while the gate is open");
+        assert_eq!(loop_error_step(Some("boom"), 2, "other", false), (1, false), "a new error starts over");
+    }
+
+    #[test]
+    fn a_failing_strategist_cools_down_after_three_and_success_resets() {
+        let t = chrono::Utc::now();
+        assert_eq!(strategist_after(0, false, t), (1, None));
+        assert_eq!(strategist_after(1, false, t), (2, None));
+        assert_eq!(strategist_after(2, false, t), (0, Some(t + CDuration::minutes(STRATEGIST_COOL_MIN))));
+        assert_eq!(strategist_after(2, true, t), (0, None));
+        assert!(is_preempted("strategist was paused (you needed the memory (3.1 GB free, emergency))"));
+        assert!(is_busy(&anyhow::anyhow!("worker: paused: you needed the memory (x)")), "a preemption is a busy wait");
     }
 }
 

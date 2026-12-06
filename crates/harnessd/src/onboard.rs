@@ -999,7 +999,7 @@ pub async fn run(ws: &Ws, comp: &str, progress: &(dyn Fn(&str, &str) + Send + Sy
                 }
             }
             Err(e) => {
-                progress("probe", &format!("probe kernel failed: {e:#} (id/target/task become questions; `hk new` again retries it)"));
+                progress("probe", &format!("probe kernel failed: {e:#} (id/target/task become interview questions you answer in the app)"));
                 for k in ["id_col", "target_cols", "task"] {
                     f.fill(k, Field::new(Value::Null, Tag::Ask, "probe kernel failed"));
                 }

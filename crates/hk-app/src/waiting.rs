@@ -33,8 +33,12 @@ impl Waiting {
 pub fn pause_text(reason: Option<&str>) -> (String, bool) {
     match reason {
         Some("user") | None => ("Paused by you: nothing new starts until you resume".into(), true),
-        Some("auth") => ("Paused: Claude needs you to sign in again (run `claude` in a terminal and log in), then resume".into(), true),
+        Some("auth") => ("Paused: a login expired (Claude or Kaggle): sign in again, or import a fresh kaggle.json, in Settings › Setup; it resumes by itself once the login works".into(), true),
         Some("overage") => ("Paused: extra usage was billed on your Claude plan; check your usage, then resume".into(), true),
+        Some("adapter_rejected") => ("Paused: you chose to leave the adapter stopped after its drafts failed; resume to let the harness draft it again".into(), true),
+        Some("data_kernel_rejected") => ("Paused: you chose to leave the label-isolation data kernel stopped; resume to give it a new round of tries".into(), true),
+        Some("loop_error") => ("Paused: you paused it after the same loop error kept coming back; resume to try again".into(), true),
+        Some("kernel_private") => ("Paused: a kernel came back public on Kaggle; make it private on kaggle.com, then resume (the next push checks again)".into(), true),
         Some(r) => (format!("Paused: {}", crate::fmt::plain(r)), true),
     }
 }
@@ -186,7 +190,10 @@ mod tests {
         assert!(w.you);
         assert_eq!(w.gate, Some(("t".into(), "g1".into())));
         assert_eq!(w.lines[0], "Waiting for you: LB probe");
-        assert!(w.lines[1].starts_with("Paused: Claude needs you to sign in again"));
+        assert!(w.lines[1].starts_with("Paused: a login expired"));
+        assert!(!w.lines[1].contains('`'), "no command to type");
+        assert!(pause_text(Some("adapter_rejected")).0.contains("resume to let the harness draft it again"));
+        assert!(pause_text(Some("loop_error")).0.contains("resume"));
         assert_eq!(pause_text(Some("user")).0, "Paused by you: nothing new starts until you resume");
         assert!(pause_text(Some("overage")).0.contains("extra usage"));
         assert_eq!(pause_text(Some("disk_full")).0, "Paused: disk full");

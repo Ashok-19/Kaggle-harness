@@ -93,7 +93,7 @@ pub async fn ensure(ws: &Ws, comp: &crate::model::Comp, kg: &Kaggle, split: &cra
             crate::ops::event(ws, "data_kernel_retry", serde_json::json!({"round": rec.rounds + 1}))?;
         }
         "failed" if rec.failures >= MAX_FAILURES => {
-            let when = if rec.rounds + 1 < MAX_ROUNDS { format!("it tries again {COOLDOWN_H} h after the last failure") } else { "every automatic retry is used; a new split or a fixed adapter starts it again".into() };
+            let when = if rec.rounds + 1 < MAX_ROUNDS { format!("it tries again {COOLDOWN_H} h after the last failure") } else { "every automatic retry is used; the app and Slack ask you whether to try again (data kernel help gate)".into() };
             bail!("the label-isolation data kernel failed {} times ({}); experiments wait: {when}", rec.failures, rec.error.clone().unwrap_or_default())
         }
         "pending" => {
@@ -153,6 +153,83 @@ pub async fn ensure(ws: &Ws, comp: &crate::model::Comp, kg: &Kaggle, split: &cra
     save(ws, &rec)?;
     println!("label isolation: data kernel {k} pushed");
     Ok(Data::Building(format!("data kernel {k} pushed")))
+}
+
+/// Is this error the stopped data kernel (experiments wait for it; never the idea's fault)? Pure.
+pub fn is_data_kernel_err(text: &str) -> bool {
+    text.contains("label-isolation data kernel failed")
+}
+
+/// What dispatch does about the data kernel of the current split. Pure.
+#[derive(Debug, PartialEq)]
+pub enum Hold {
+    /// Ready, building, or a new round is due (dispatch lets `ensure` start it).
+    Go,
+    /// Cooling down between automatic rounds.
+    Cooling,
+    /// Every automatic round is used: the user decides (the `data_kernel_help` gate).
+    Ask,
+}
+
+pub fn hold_of(rec: Option<&DataKernel>, now: DateTime<Utc>) -> Hold {
+    let Some(rec) = rec else { return Hold::Go };
+    if rec.status != "failed" || rec.failures < MAX_FAILURES || retry_round_due(rec, now) {
+        return Hold::Go;
+    }
+    if rec.rounds + 1 < MAX_ROUNDS {
+        Hold::Cooling
+    } else {
+        Hold::Ask
+    }
+}
+
+/// Why dispatch must not start a worker now (the data kernel of this split is stopped), or
+/// None. Once every automatic round is used it asks the user once (`data_kernel_help`, app +
+/// Slack): approving gives a new round of tries (`new_round`); rejecting pauses the
+/// competition, and resuming it is taken as "try again".
+pub fn blocked(ws: &Ws, split: &crate::kernel::Split) -> Option<String> {
+    let rec = load(ws).filter(|d| d.split_sha == split_sha(split));
+    match hold_of(rec.as_ref(), Utc::now()) {
+        Hold::Go => None,
+        Hold::Cooling => Some(format!("the label-isolation data kernel failed ({}); experiments wait, it tries again {COOLDOWN_H} h after the last failure", store::tail(rec.as_ref()?.error.as_deref().unwrap_or(""), 200))),
+        Hold::Ask => {
+            let rec = rec?;
+            let round = rec.failed_at.map(|t| t.to_rfc3339()).unwrap_or_default();
+            let gates = crate::ops::gates(ws).ok()?;
+            let mine = gates.values().filter(|g| g.kind == "data_kernel_help" && g.data["round"].as_str() == Some(round.as_str())).max_by_key(|g| g.ts);
+            match mine.map(|g| (g.id.clone(), g.status.clone())) {
+                Some((id, crate::model::GateStatus::Open)) => Some(format!("the label-isolation data kernel is stopped: waiting for your answer (gate {id})")),
+                // Rejected, then resumed by the user: that is a "try again".
+                Some((_, crate::model::GateStatus::Rejected)) | Some((_, crate::model::GateStatus::Approved)) => {
+                    let _ = new_round(ws);
+                    Some("the label-isolation data kernel starts a new round of tries".into())
+                }
+                None => {
+                    let summary = format!(
+                        "The label-isolation data kernel of {} failed {} rounds of tries; no experiment runs without it. Last error: {}. Approve to give it a new round of tries; reject to pause the competition.",
+                        ws.slug,
+                        MAX_ROUNDS,
+                        store::tail(rec.error.as_deref().unwrap_or("?"), 400)
+                    );
+                    match crate::ops::open_gate(ws, "data_kernel_help", &summary, serde_json::json!({"round": round, "kref": rec.kref, "error": rec.error})) {
+                        Ok(id) => Some(format!("the label-isolation data kernel is stopped: waiting for your answer (gate {id})")),
+                        Err(e) => Some(format!("the label-isolation data kernel is stopped (gate not opened: {e:#})")),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A new round of data kernel tries (the `data_kernel_help` gate was approved).
+pub fn new_round(ws: &Ws) -> Result<()> {
+    let Some(mut rec) = load(ws) else { return Ok(()) };
+    rec.rounds = 0;
+    rec.failures = 0;
+    rec.status = String::new();
+    rec.failed_at = None;
+    save(ws, &rec)?;
+    crate::ops::event(ws, "data_kernel_retry", serde_json::json!({"round": 1, "via": "user"}))
 }
 
 /// The last `HK_RESULT {json}` line of a data job's log, as JSON. Pure.
@@ -235,5 +312,18 @@ mod retry_tests {
         assert!(retry_round_due(&rec(0, COOLDOWN_H), now));
         assert!(retry_round_due(&rec(MAX_ROUNDS - 2, COOLDOWN_H), now));
         assert!(!retry_round_due(&rec(MAX_ROUNDS - 1, 10 * COOLDOWN_H), now), "every round used");
+    }
+
+    #[test]
+    fn dispatch_waits_while_cooling_and_asks_once_every_round_is_used() {
+        let now = Utc::now();
+        let rec = |rounds: u32, ago_h: i64| DataKernel { status: "failed".into(), failures: MAX_FAILURES, rounds, failed_at: Some(now - chrono::Duration::hours(ago_h)), ..Default::default() };
+        assert_eq!(hold_of(None, now), Hold::Go);
+        assert_eq!(hold_of(Some(&DataKernel { status: "ready".into(), ..Default::default() }), now), Hold::Go);
+        assert_eq!(hold_of(Some(&DataKernel { status: "failed".into(), failures: 1, ..Default::default() }), now), Hold::Go, "one failure rebuilds");
+        assert_eq!(hold_of(Some(&rec(0, 1)), now), Hold::Cooling);
+        assert_eq!(hold_of(Some(&rec(0, COOLDOWN_H)), now), Hold::Go, "the next round is due: ensure starts it");
+        assert_eq!(hold_of(Some(&rec(MAX_ROUNDS - 1, 100)), now), Hold::Ask);
+        assert!(is_data_kernel_err("e0004: the label-isolation data kernel failed 2 times (boom); experiments wait"));
     }
 }

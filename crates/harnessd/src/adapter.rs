@@ -234,6 +234,33 @@ pub fn selftest_covers(st: &Value, sha: &str) -> bool {
     st["sha"].as_str() == Some(sha) && st["result"]["ok"].as_bool().unwrap_or(false)
 }
 
+/// Close an adapter gate as superseded (the app no longer shows it as open).
+fn supersede(ws: &Ws, g: &crate::model::Gate, why: &str) -> Result<()> {
+    let mut data = g.data.clone();
+    data["superseded"] = json!(why);
+    data["by"] = json!("harness");
+    crate::ops::decide(ws, g, crate::model::GateStatus::Rejected, data)
+}
+
+/// An open gate is stale when its sha is not the current adapter.py's. Pure.
+pub fn gate_stale(gate_sha: Option<&str>, current_sha: Option<&str>) -> bool {
+    gate_sha != current_sha
+}
+
+/// Close every open adapter gate whose sha no longer matches adapter.py (it could never be
+/// approved: `approve` refuses a changed file). Returns the ids closed.
+pub fn supersede_stale_gates(ws: &Ws) -> Result<Vec<String>> {
+    let cur = current(ws).map(|(_, sha)| sha);
+    let mut out = vec![];
+    for g in crate::ops::gates(ws)?.into_values().filter(|g| g.kind == "adapter" && g.status == crate::model::GateStatus::Open) {
+        if gate_stale(g.data["sha"].as_str(), cur.as_deref()) {
+            supersede(ws, &g, "adapter.py changed after this gate opened")?;
+            out.push(g.id.clone());
+        }
+    }
+    Ok(out)
+}
+
 /// The open adapter gate, if any.
 pub fn open_adapter_gate(ws: &Ws) -> Option<String> {
     crate::ops::gates(ws).ok()?.values().find(|g| g.kind == "adapter" && g.status == crate::model::GateStatus::Open).map(|g| g.id.clone())
@@ -266,7 +293,11 @@ pub fn approve(ws: &Ws, g: &crate::model::Gate) -> Result<()> {
     let sha = g.data["sha"].as_str().context("gate without sha")?.to_string();
     let (src, cur) = current(ws).context("adapter.py is missing")?;
     if cur != sha {
-        bail!("adapter.py changed after the gate opened; run the self-test and open a new gate");
+        // This gate can never be approved: close it, the loop opens one for the new version.
+        if g.status == crate::model::GateStatus::Open {
+            supersede(ws, g, "adapter.py changed after this gate opened")?;
+        }
+        bail!("adapter.py changed after this gate opened, so this gate is closed; the harness self-tests the new version and opens a new gate by itself");
     }
     let mut c = crate::ops::load_comp(ws)?;
     // The adapter defines the metric and its direction.
@@ -568,6 +599,14 @@ pub async fn blend_poll(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<crat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gate_for_another_version_of_adapter_py_is_stale() {
+        assert!(!gate_stale(Some("abc"), Some("abc")));
+        assert!(gate_stale(Some("abc"), Some("def")), "adapter.py changed");
+        assert!(gate_stale(Some("abc"), None), "adapter.py is gone");
+        assert!(gate_stale(None, Some("abc")), "a gate without a sha can never be approved");
+    }
 
     #[test]
     fn gate_opens_only_on_a_passing_selftest_of_this_source_and_drafts_are_capped() {

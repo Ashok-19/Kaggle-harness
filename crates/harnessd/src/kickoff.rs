@@ -991,7 +991,7 @@ pub fn build_contract(facts: &Facts, st: &KState) -> BTreeMap<String, Field> {
     }
     let ext_default = match facts.s("external_data_rules").as_str() {
         "not_allowed" => Field::new(json!("none"), Tag::Fact, facts.get("external_data_rules").map(|f| f.evidence.clone()).unwrap_or_default()),
-        _ => d(json!("none"), "no external data or models until you allow a source (`hk comp allow`)"),
+        _ => d(json!("none"), "no external data or models until you allow a source (the competition's Sources tab in the app)"),
     };
     c.insert("external_data".into(), ext_default);
     c.insert("risk".into(), d(json!("balanced"), "harness default"));
@@ -1675,6 +1675,29 @@ pub fn is_running(slug: &str) -> bool {
 /// until questions are open, then the draft. Idempotent; resumes from the saved state.
 pub async fn advance(ws: &Ws) -> Result<KState> {
     let _guard = try_run(&ws.slug).context("this kickoff is already running")?;
+    // Any stage's error is recorded, so the kickoff shows it and retries by itself
+    // (`auto_step`); a step that works clears it.
+    match advance_inner(ws).await {
+        Ok(mut st) => {
+            if st.error.is_some() {
+                st.error = None;
+                save_state(ws, &mut st)?;
+            }
+            Ok(st)
+        }
+        Err(e) => {
+            if let Ok(Some(mut st)) = load_state(ws) {
+                if st.error.is_none() && !matches!(st.stage, Stage::Approved | Stage::Rejected) {
+                    st.error = Some(format!("{e:#}"));
+                    let _ = save_state(ws, &mut st);
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn advance_inner(ws: &Ws) -> Result<KState> {
     let mut st = load_state(ws)?.context("no kickoff state")?;
     loop {
         match st.stage {
@@ -2138,6 +2161,116 @@ pub fn resume_kind(st: &KState) -> Option<&'static str> {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Automatic retries (the supervisor's upkeep): a kickoff never waits on a Retry press
+// ---------------------------------------------------------------------------------------------
+
+/// Minutes after the error before each automatic retry; after the last, the `kickoff_help` gate.
+pub const AUTO_RETRY_MIN: [i64; 3] = [10, 30, 120];
+/// A kickoff waiting on Kaggle entry re-checks it this often.
+pub const ENTRY_POLL_MIN: i64 = 60;
+
+#[derive(Debug, PartialEq)]
+pub enum AutoRetry {
+    Wait,
+    Retry,
+    Ask,
+}
+
+/// What to do about a kickoff stopped by an error at `since`, after `n` automatic retries. Pure.
+pub fn auto_retry(n: u32, since: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> AutoRetry {
+    match AUTO_RETRY_MIN.get(n as usize) {
+        None => AutoRetry::Ask,
+        Some(m) if now - since >= chrono::Duration::minutes(*m) => AutoRetry::Retry,
+        Some(_) => AutoRetry::Wait,
+    }
+}
+
+fn auto_path(ws: &Ws) -> PathBuf {
+    dir(ws).join("auto_retry.json")
+}
+
+fn spawn_advance(ws: &Ws) {
+    let w = ws.clone();
+    tokio::spawn(async move {
+        if let Err(e) = advance(&w).await {
+            push(&w, "kickoff.progress", json!({"key": "error", "line": format!("{e:#}")}));
+        }
+    });
+}
+
+/// One upkeep step for this kickoff (the supervisor calls it every minute; `resume` is false
+/// while the supervisor is held): retry a kickoff stopped by an error after 10 min, 30 min and
+/// 2 h, then ask once (`kickoff_help` gate, app + Slack); re-check entry hourly for a kickoff
+/// waiting on Kaggle entry. Returns what it did.
+pub fn auto_step(ws: &Ws, resume: bool) -> Result<Option<String>> {
+    let Some(st) = load_state(ws)? else { return Ok(None) };
+    let running = is_running(&ws.slug);
+    let path = auto_path(ws);
+    let mut rec: Value = store::load_json(&path).unwrap_or_else(|_| json!({}));
+    let t = |k: &str, r: &Value| r[k].as_str().and_then(|x| chrono::DateTime::parse_from_rfc3339(x).ok()).map(|x| x.with_timezone(&chrono::Utc));
+    match waiting_for(&st, running) {
+        Some("error") => {
+            let n = rec["n"].as_u64().unwrap_or(0) as u32;
+            match auto_retry(n, st.updated, now()) {
+                AutoRetry::Wait => Ok(None),
+                AutoRetry::Retry if resume => {
+                    rec["n"] = json!(n + 1);
+                    store::save_json(&path, &rec)?;
+                    crate::ops::event(ws, "kickoff_auto_retry", json!({"try": n + 1, "error": st.error}))?;
+                    spawn_advance(ws);
+                    Ok(Some(format!("automatic retry {} of {}", n + 1, AUTO_RETRY_MIN.len())))
+                }
+                AutoRetry::Retry => Ok(None),
+                AutoRetry::Ask => {
+                    let stamp = st.updated.to_rfc3339();
+                    if rec["asked"].as_str() == Some(stamp.as_str()) || crate::streaks::open_gate_of(ws, "kickoff_help").is_some() {
+                        return Ok(None);
+                    }
+                    let summary = format!(
+                        "The kickoff of {} failed {} automatic retries (10 min, 30 min, 2 h apart). Last error: {}. Approve to retry it again; reject to leave it stopped.",
+                        ws.slug,
+                        AUTO_RETRY_MIN.len(),
+                        clip(st.error.as_deref().unwrap_or("?"), 500)
+                    );
+                    let id = crate::ops::open_gate(ws, "kickoff_help", &summary, json!({"error": st.error, "since": stamp}))?;
+                    rec["asked"] = json!(stamp);
+                    store::save_json(&path, &rec)?;
+                    Ok(Some(format!("retries used up: asked you in gate {id}")))
+                }
+            }
+        }
+        Some("entry") => {
+            if let Some(o) = rec.as_object_mut() {
+                o.remove("n");
+                o.remove("asked");
+            }
+            let last = t("entry_poll", &rec).unwrap_or(st.updated).max(st.updated);
+            if !resume || now() - last < chrono::Duration::minutes(ENTRY_POLL_MIN) {
+                return Ok(None);
+            }
+            rec["entry_poll"] = json!(now());
+            store::save_json(&path, &rec)?;
+            spawn_advance(ws);
+            Ok(Some("re-checking Kaggle entry".into()))
+        }
+        _ if !running && path.exists() => {
+            let _ = std::fs::remove_file(&path);
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The `kickoff_help` gate was approved: a new series of automatic retries, the first now.
+pub fn retry_now(ws: &Ws) -> Result<()> {
+    let _ = std::fs::remove_file(auto_path(ws));
+    if !is_running(&ws.slug) {
+        spawn_advance(ws);
+    }
+    Ok(())
+}
+
 /// GPU hours a week the user gave this competition at kickoff (None = no kickoff).
 #[allow(dead_code)] // for the supervisor's shared Kaggle client (GPU session cap)
 pub fn gpu_hours_week(ws: &Ws) -> Option<f64> {
@@ -2464,6 +2597,19 @@ pub async fn cli_new(target: &str, slug: Option<String>, text: Option<String>, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_kickoff_retries_with_backoff_then_asks() {
+        let t0 = chrono::Utc::now();
+        let at = |m: i64| t0 + chrono::Duration::minutes(m);
+        assert_eq!(auto_retry(0, t0, at(5)), AutoRetry::Wait);
+        assert_eq!(auto_retry(0, t0, at(10)), AutoRetry::Retry);
+        assert_eq!(auto_retry(1, t0, at(29)), AutoRetry::Wait);
+        assert_eq!(auto_retry(1, t0, at(30)), AutoRetry::Retry);
+        assert_eq!(auto_retry(2, t0, at(119)), AutoRetry::Wait);
+        assert_eq!(auto_retry(2, t0, at(120)), AutoRetry::Retry);
+        assert_eq!(auto_retry(3, t0, at(0)), AutoRetry::Ask, "every retry used");
+    }
 
     fn facts() -> Facts {
         let mut f = Facts { competition: "titanic".into(), ..Default::default() };

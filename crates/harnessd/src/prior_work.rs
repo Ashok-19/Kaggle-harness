@@ -423,9 +423,27 @@ pub fn uncovered(ws: &Ws) -> Vec<String> {
 
 const ROUNDS: usize = 4;
 const ENOUGH: usize = 50;
+/// The longest the reader waits for the usage window to reset before it stops with what it has.
+const USAGE_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+/// Wait until the usage governor lets Claude run again (true), or `max` passed (false).
+async fn wait_for_usage(max: std::time::Duration) -> bool {
+    let t0 = std::time::Instant::now();
+    // The limit that stopped the round may not be in the governor's reading yet.
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    while let Some((secs, why)) = crate::usage::claude_wait() {
+        if t0.elapsed() >= max {
+            return false;
+        }
+        println!("prior work: waiting for Claude usage ({why}); resuming by itself");
+        tokio::time::sleep(std::time::Duration::from_secs(secs.clamp(60, 1800))).await;
+    }
+    true
+}
 
 /// Run the reader (`hk prior-work import`): rounds until every key file is cited (coverage
-/// enforced in code), 50 records, 4 rounds, or the usage limit (then it says so: re-run later).
+/// enforced in code), 50 records or 4 rounds. A usage limit pauses it: it resumes by itself once
+/// the window resets (up to 6 h; past that it keeps what it has).
 pub async fn run_reader(ws: &Ws) -> Result<String> {
     // Before the kickoff is approved there is no comp.json yet: the kickoff's facts name it.
     let comp = match crate::ops::load_comp(ws) {
@@ -459,8 +477,13 @@ pub async fn run_reader(ws: &Ws) -> Result<String> {
         let (r, limited) = crate::daemon::run_prior_reader(ws, &comp, brief).await?;
         log.push(format!("round {round}: {r}"));
         if limited {
-            log.push("stopped by the Claude usage limit: run `hk prior-work import` again after it resets".into());
-            break;
+            // Resume by itself once the usage window allows Claude again (records so far are
+            // kept; the next round reads what is still uncited).
+            if round == ROUNDS || !wait_for_usage(USAGE_WAIT_MAX).await {
+                log.push("stopped by the Claude usage limit: the import keeps what it has; the records so far are used".into());
+                break;
+            }
+            log.push(format!("round {round} paused by the Claude usage limit; resumed after it reset"));
         }
     }
     let left = uncovered(ws);

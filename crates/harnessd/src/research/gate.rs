@@ -118,7 +118,7 @@ pub fn check(ws: &Ws, d: &IdeaDraft) -> Result<(), (String, Vec<String>)> {
         let bad: Vec<&String> = m.external.iter().filter(|e| !allowed.contains(e)).collect();
         if !bad.is_empty() {
             return Err((
-                format!("external source(s) {} are not on this competition's allowed_sources: the user adds them with `hk comp allow` (for internet-off reruns weights are attached as a dataset)", bad.iter().map(|b| guards::cut(b, 60)).collect::<Vec<_>>().join(", ")),
+                format!("external source(s) {} are not on this competition's allowed sources: only the user adds them, in the app (the competition's Sources tab); for internet-off reruns weights are attached as a dataset", bad.iter().map(|b| guards::cut(b, 60)).collect::<Vec<_>>().join(", ")),
                 vec![],
             ));
         }

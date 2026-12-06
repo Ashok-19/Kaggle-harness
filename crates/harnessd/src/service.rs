@@ -608,7 +608,7 @@ pub async fn alert_failed() -> Result<()> {
         r => format!("result {r}, exit status {}", g("ExecMainStatus")),
     };
     let tail = tokio::process::Command::new("journalctl").args(["--user-unit", &unit(), "-n", "8", "-o", "cat", "--no-pager"]).output().await.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-    crate::ops::notify_level(crate::slackfmt::Level::Ping, "hk: supervisor failed", &format!("{why}. Nothing runs until you fix it and `hk start`.\n{}", crate::store::tail(tail.trim(), 900)));
+    crate::ops::notify_level(crate::slackfmt::Level::Ping, "hk: supervisor failed", &format!("{why}. Nothing runs until it is started again: the app shows it as failed, with Logs and Start under Settings › Service.\n{}", crate::store::tail(tail.trim(), 900)));
     Ok(())
 }
 
@@ -616,7 +616,7 @@ pub async fn alert_failed() -> Result<()> {
 pub async fn alert_stop_post() -> Result<()> {
     let result = std::env::var("SERVICE_RESULT").unwrap_or_default();
     if result == "watchdog" {
-        crate::ops::notify_level(crate::slackfmt::Level::Ping, "hk: supervisor killed by the watchdog", "The runtime stopped pinging for 120 s; systemd restarts it. `hk service logs` shows the last lines.");
+        crate::ops::notify_level(crate::slackfmt::Level::Ping, "hk: supervisor killed by the watchdog", "The runtime stopped pinging for 120 s; systemd restarts it by itself. The app's Settings › Service › Logs shows the last lines.");
     }
     Ok(())
 }
