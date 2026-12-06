@@ -1,10 +1,10 @@
 //! Claude usage pacing.
 //!
-//! The harness shares the user's Claude subscription with the user. Instead of burning through
-//! the window and then sleeping, it follows a pacing curve for the seven-day window: at the start
-//! it may use only a small floor, rising linearly to `seven_day_share` at the reset. If current
-//! utilization is above the curve it waits until the curve catches up (or the window resets).
-//! The five-hour window is simply used up to a cap, then the harness waits for its reset.
+//! The harness shares the user's Claude subscription with the user. It uses whatever is left,
+//! and waits only at a real limit: the seven-day window reaching `seven_day_share` (the rest of
+//! the week is the user's), or the five-hour window reaching its cap; then it waits for that
+//! window's reset. (An earlier version spread the share evenly over the week and held work that
+//! was merely "ahead of schedule" while most of the allowance was unused; that is gone.)
 //!
 //! Everything that decides is pure (`decide_at`); only config load/save touch the disk. The raw
 //! numbers come from the CLI's `rate_limit_event` (`parse_windows`).
@@ -105,7 +105,7 @@ pub struct UsageCfg {
     /// The harness stops when the five-hour window reaches this utilization.
     #[serde(default = "d_cap")]
     pub five_hour_cap: f64,
-    /// Utilization always allowed at the start of the seven-day window, so a run can begin.
+    /// Unused (kept so older usage.json files still load): pacing no longer follows a curve.
     #[serde(default = "d_floor")]
     pub floor: f64,
     /// First matching window wins; else the numbers above.
@@ -218,31 +218,10 @@ pub enum Decision {
     Wait { seconds: u64, why: String },
 }
 
-/// Utilization the harness may have reached at `now` on the seven-day curve: `floor` at the
-/// start of the window, `share` at the reset, linear in between.
-pub fn allowed(share: f64, floor: f64, start: i64, reset: i64, now: i64) -> f64 {
-    let floor = floor.min(share);
-    let len = (reset - start).max(1) as f64;
-    let f = ((now - start) as f64 / len).clamp(0.0, 1.0);
-    floor + (share - floor) * f
-}
-
-/// Seconds from `now` until the curve reaches `util`; None if it never does before the reset.
-fn seconds_until_allowed(util: f64, share: f64, floor: f64, start: i64, reset: i64, now: i64) -> i64 {
-    let floor = floor.min(share);
-    let span = share - floor;
-    if span <= 0.0 || util >= share {
-        return reset - now;
-    }
-    let f = ((util - floor) / span).clamp(0.0, 1.0);
-    let t = start as f64 + f * (reset - start) as f64;
-    ((t - now as f64).ceil() as i64).min(reset - now)
-}
-
 const MIN_WAIT: i64 = 30;
 
 /// Pure pacing decision with explicit numbers.
-pub fn decide_at(w: &Windows, now: DateTime<Utc>, share: f64, cap: f64, floor: f64) -> Decision {
+pub fn decide_at(w: &Windows, now: DateTime<Utc>, share: f64, cap: f64) -> Decision {
     let now_s = now.timestamp();
     let mut worst: Option<(i64, String)> = None;
     let mut consider = |secs: i64, why: String| {
@@ -261,29 +240,10 @@ pub fn decide_at(w: &Windows, now: DateTime<Utc>, share: f64, cap: f64, floor: f
         }
     }
     if let Some(s) = &w.seven_day {
-        match s.resets_at {
-            Some(reset) if reset > now_s => {
-                let start = reset - SEVEN_DAY_SECS;
-                let a = allowed(share, floor, start, reset, now_s);
-                if s.utilization > a + 1e-6 {
-                    let secs = seconds_until_allowed(s.utilization, share, floor, start, reset, now_s);
-                    consider(
-                        secs,
-                        format!(
-                            "seven-day usage {:.0}% is above the pacing curve ({:.0}% allowed now, {:.0}% share)",
-                            s.utilization * 100.0,
-                            a * 100.0,
-                            share * 100.0
-                        ),
-                    );
-                }
-            }
-            Some(_) => {} // stale
-            None => {
-                if s.utilization >= share {
-                    consider(3600, format!("seven-day usage {:.0}% >= share {:.0}%", s.utilization * 100.0, share * 100.0));
-                }
-            }
+        let live = s.resets_at.map_or(true, |r| r > now_s);
+        if live && s.utilization >= share {
+            let secs = s.resets_at.map_or(3600, |r| r - now_s);
+            consider(secs, format!("seven-day usage {:.0}% reached the harness's share {:.0}% (the rest of the week is yours)", s.utilization * 100.0, share * 100.0));
         }
     }
     match worst {
@@ -297,20 +257,15 @@ pub fn decide_at(w: &Windows, now: DateTime<Utc>, share: f64, cap: f64, floor: f
 /// config or fresh reading takes effect.
 pub fn decide(w: &Windows, now: DateTime<Utc>, cfg: &UsageCfg) -> Decision {
     let (_, share, cap) = effective_local(cfg, now);
-    decide_at(w, now, share, cap, cfg.floor)
+    decide_at(w, now, share, cap)
 }
 
 /// One-line description for status output.
 pub fn describe(w: &Windows, cfg: &UsageCfg, now: DateTime<Utc>) -> String {
     let (name, share, cap) = effective_local(cfg, now);
     let f = |x: &Option<Win>| x.map(|w| format!("{:.0}%", w.utilization * 100.0)).unwrap_or_else(|| "?".into());
-    let allowed_now = w
-        .seven_day
-        .and_then(|s| s.resets_at)
-        .map(|r| format!(", curve allows {:.0}%", allowed(share, cfg.floor, r - SEVEN_DAY_SECS, r, now.timestamp()) * 100.0))
-        .unwrap_or_default();
     format!(
-        "usage [{name}]: 5h {} (cap {:.0}%), 7d {} (share {:.0}%{allowed_now})",
+        "usage [{name}]: 5h {} (cap {:.0}%), 7d {} (share {:.0}%)",
         f(&w.five_hour),
         cap * 100.0,
         f(&w.seven_day),
@@ -318,11 +273,10 @@ pub fn describe(w: &Windows, cfg: &UsageCfg, now: DateTime<Utc>) -> String {
     )
 }
 
-/// Seven-day utilization and what the pacing curve allows right now (for Slack).
-pub fn pace(rl: &crate::model::RateLimit, cfg: &UsageCfg, now: DateTime<Utc>) -> (Option<f64>, Option<f64>, f64) {
+/// Seven-day utilization and the harness's share in force now (for Slack).
+pub fn pace(rl: &crate::model::RateLimit, cfg: &UsageCfg, now: DateTime<Utc>) -> (Option<f64>, f64) {
     let (_, share, _) = effective_local(cfg, now);
-    let allowed_now = rl.seven_day_resets_at.map(|r| allowed(share, cfg.floor, r - SEVEN_DAY_SECS, r, now.timestamp()));
-    (rl.seven_day, allowed_now, share)
+    (rl.seven_day, share)
 }
 
 /// Change the default seven-day share (`/hk usage share X`). Returns the share before.
@@ -741,7 +695,7 @@ mod tests {
         }
     }
     fn d(w: &Windows, now: i64) -> Decision {
-        decide_at(w, ts(now), 0.65, 0.80, 0.03)
+        decide_at(w, ts(now), 0.65, 0.80)
     }
     fn secs(d: Decision) -> u64 {
         match d {
@@ -772,28 +726,12 @@ mod tests {
     }
 
     #[test]
-    fn start_of_window_floor_lets_a_run_start() {
-        let w = wins(None, Some((0.02, RESET)));
-        assert_eq!(d(&w, START + 60), Decision::Go);
-        // Brand new window, nothing used: Go.
+    fn uses_everything_below_the_share() {
+        // No curve: early in the week, mid-week, anything under the share goes.
         assert_eq!(d(&wins(None, Some((0.0, RESET))), START), Decision::Go);
-        // Above the floor right at the start: wait.
-        assert!(matches!(d(&wins(None, Some((0.10, RESET))), START), Decision::Wait { .. }));
-    }
-
-    #[test]
-    fn mid_window_ahead_and_behind_the_curve() {
-        let mid = START + SEVEN_DAY_SECS / 2;
-        // allowed at mid = 0.03 + 0.62*0.5 = 0.34
-        assert!((allowed(0.65, 0.03, START, RESET, mid) - 0.34).abs() < 1e-9);
-        assert_eq!(d(&wins(None, Some((0.30, RESET))), mid), Decision::Go);
-        assert_eq!(d(&wins(None, Some((0.34, RESET))), mid), Decision::Go);
-        // 0.40 is ahead: curve reaches 0.40 at f=(0.37/0.62), i.e. 0.0968*week after mid.
-        let s = secs(d(&wins(None, Some((0.40, RESET))), mid)) as i64;
-        let want = ((0.37 / 0.62 - 0.5) * SEVEN_DAY_SECS as f64).ceil() as i64;
-        assert!((s - want).abs() <= 1, "{s} vs {want}");
-        // After waiting that long it is a Go.
-        assert_eq!(d(&wins(None, Some((0.40, RESET))), mid + s), Decision::Go);
+        assert_eq!(d(&wins(None, Some((0.40, RESET))), START + 60), Decision::Go);
+        assert_eq!(d(&wins(None, Some((0.55, RESET))), START + SEVEN_DAY_SECS / 2), Decision::Go);
+        assert_eq!(d(&wins(None, Some((0.64, RESET))), START + SEVEN_DAY_SECS / 4), Decision::Go);
     }
 
     #[test]
@@ -806,12 +744,10 @@ mod tests {
     }
 
     #[test]
-    fn near_reset_allows_nearly_the_full_share() {
+    fn near_reset_and_stale() {
         let now = RESET - HOUR;
         assert_eq!(d(&wins(None, Some((0.64, RESET))), now), Decision::Go);
-        // Slightly above: only a short wait, never past the reset.
-        let s = secs(d(&wins(None, Some((0.66, RESET))), now)) as i64;
-        assert!(s <= HOUR);
+        assert_eq!(secs(d(&wins(None, Some((0.66, RESET))), now)) as i64, HOUR);
         // Reset already passed: stale reading, go.
         assert_eq!(d(&wins(None, Some((0.99, RESET))), RESET + 5), Decision::Go);
     }
@@ -840,10 +776,9 @@ mod tests {
 
     #[test]
     fn minimum_wait_and_unknown_reset() {
-        // Barely above the curve: wait is clamped to the minimum, not 0.
-        let now = START + SEVEN_DAY_SECS / 2;
-        let a = allowed(0.65, 0.03, START, RESET, now);
-        assert_eq!(secs(d(&wins(None, Some((a + 1e-5, RESET))), now)) as i64, MIN_WAIT);
+        // At the share seconds before the reset: wait is clamped to the minimum, not 0.
+        let now = RESET - 5;
+        assert_eq!(secs(d(&wins(None, Some((0.65, RESET))), now)) as i64, MIN_WAIT);
         // Legacy RateLimit: seven-day without a reset only has the absolute rule.
         let rl = crate::model::RateLimit { status: "allowed".into(), five_hour: Some(0.1), seven_day: Some(0.7), resets_at: None, seven_day_resets_at: None };
         assert!(matches!(d(&Windows::from_rate_limit(&rl), now), Decision::Wait { seconds: 3600, .. }));
@@ -879,9 +814,9 @@ mod tests {
         assert_eq!(effective_at(&c, 2, hm(18, 0)), ("default".into(), 0.65, 0.80)); // end exclusive
         // A stricter share changes the decision.
         let now = START + SEVEN_DAY_SECS / 2;
-        let w = wins(None, Some((0.30, RESET)));
-        assert_eq!(decide_at(&w, ts(now), 0.65, 0.8, 0.03), Decision::Go);
-        assert!(matches!(decide_at(&w, ts(now), 0.40, 0.8, 0.03), Decision::Wait { .. }));
+        let w = wins(None, Some((0.45, RESET)));
+        assert_eq!(decide_at(&w, ts(now), 0.65, 0.8), Decision::Go);
+        assert!(matches!(decide_at(&w, ts(now), 0.40, 0.8), Decision::Wait { .. }));
     }
 
     #[test]

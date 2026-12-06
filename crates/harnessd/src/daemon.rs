@@ -2961,9 +2961,9 @@ mod tests {
 
     #[test]
     fn long_waits_ping_once_unless_they_wait_on_the_user() {
-        assert!(should_ping_wait("the adapter draft waits for Claude usage: over the curve", WAIT_PING_S, false));
-        assert!(!should_ping_wait("the adapter draft waits for Claude usage: over the curve", WAIT_PING_S - 1, false));
-        assert!(!should_ping_wait("the adapter draft waits for Claude usage: over the curve", WAIT_PING_S, true));
+        assert!(should_ping_wait("the adapter draft waits for Claude usage: the share is reached", WAIT_PING_S, false));
+        assert!(!should_ping_wait("the adapter draft waits for Claude usage: the share is reached", WAIT_PING_S - 1, false));
+        assert!(!should_ping_wait("the adapter draft waits for Claude usage: the share is reached", WAIT_PING_S, true));
         assert!(!should_ping_wait("waiting for your approval of the adapter (gate g002)", 10 * WAIT_PING_S, false));
     }
 

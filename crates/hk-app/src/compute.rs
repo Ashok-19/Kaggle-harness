@@ -1,7 +1,7 @@
 //! Compute and usage view models (docs/serve-kickoff.md limits profiles, docs/m1-s3.md usage
 //! pacing): the week grid of time windows, a drag-to-select brush that becomes a
 //! `limits.window.upsert`, the temporary override's expiry text, live meters from two
-//! `limits.status` readings, and the usage pacing curve. Pure and tested.
+//! `limits.status` readings, and the usage pacing limits. Pure and tested.
 
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
 use hk_proto::{Limits, LimitsOverride, LimitsWindow, ScopeUsage};
@@ -245,23 +245,6 @@ pub fn unit_label(unit: &str) -> String {
     u.replacen('-', " ", 1)
 }
 
-/// The pacing curve (m1-s3 "Usage pacing"), as the service computes it (harnessd usage.rs
-/// `allowed`): the share of the seven-day window the harness may have used by `now`, `floor`
-/// at the start of the window, rising linearly to `share` at the reset.
-pub fn pace_allowed(
-    share: f64,
-    floor: f64,
-    seven_day_resets_at: Option<i64>,
-    now: DateTime<Utc>,
-) -> Option<f64> {
-    let reset = seven_day_resets_at?;
-    let floor = floor.min(share);
-    let left = (reset - now.timestamp()) as f64;
-    let week = 7.0 * 86400.0;
-    let elapsed = (1.0 - left / week).clamp(0.0, 1.0);
-    Some(floor + (share - floor) * elapsed)
-}
-
 /// The usage numbers in force at `now` (local time): the first schedule window of the usage
 /// config covering it, else the defaults. (profile name, seven-day share, five-hour cap), as
 /// the service's `effective_local`.
@@ -351,25 +334,10 @@ pub fn pace(u: &hk_proto::UsageView, now: DateTime<Utc>) -> Pace {
         }
     }
     if let Some(sv) = rd.seven_day {
-        match rd.seven_day_resets_at {
-            Some(reset) if reset > now_s => {
-                let a = pace_allowed(share, u.cfg.floor, Some(reset), now).unwrap_or(share);
-                if sv > a + 1e-6 {
-                    let floor = u.cfg.floor.min(share);
-                    let span = share - floor;
-                    let start = reset - 7 * 86400;
-                    let secs = if span <= 0.0 || sv >= share {
-                        reset - now_s
-                    } else {
-                        let f = ((sv - floor) / span).clamp(0.0, 1.0);
-                        ((start as f64 + f * (reset - start) as f64 - now_s as f64).ceil() as i64).min(reset - now_s)
-                    };
-                    consider(secs, format!("Claude's 7-day use ({:.0}%) is ahead of the pacing curve ({:.0}% allowed by now)", sv * 100.0, a * 100.0));
-                }
-            }
-            Some(_) => {}
-            None if sv >= share => consider(3600, format!("Claude's 7-day use ({:.0}%) reached its share ({:.0}%)", sv * 100.0, share * 100.0)),
-            None => {}
+        // As the service: no curve, only the share is a limit; then wait for the weekly reset.
+        let live = rd.seven_day_resets_at.map_or(true, |r| r > now_s);
+        if live && sv >= share {
+            consider(rd.seven_day_resets_at.map_or(3600, |r| r - now_s), format!("Claude's 7-day use ({:.0}%) reached the harness's share ({:.0}%); the rest of the week is yours", sv * 100.0, share * 100.0));
         }
     }
     match worst {
@@ -397,18 +365,12 @@ pub fn week_elapsed(seven_day_resets_at: Option<i64>, now: DateTime<Utc>) -> Opt
     Some((1.0 - (reset - now.timestamp()) as f64 / (7.0 * 86400.0)).clamp(0.0, 1.0))
 }
 
-/// "ahead of pace by 16%" / "under pace" for the usage screen.
-pub fn pace_text(used: Option<f64>, allowed: Option<f64>) -> String {
-    match (used, allowed) {
-        (Some(u), Some(a)) if u > a + 0.005 => format!(
-            "{:.0}% over the curve ({:.0}% used, curve allows {:.0}%): new work waits",
-            (u - a) * 100.0,
-            u * 100.0,
-            a * 100.0
-        ),
-        (Some(u), Some(a)) => format!("{:.0}% used, curve allows {:.0}%", u * 100.0, a * 100.0),
-        (Some(u), None) => format!("{:.0}% used", u * 100.0),
-        _ => "no reading yet".into(),
+/// "55% used of the 80% share" / "share reached" for the usage screen.
+pub fn pace_text(used: Option<f64>, share: f64) -> String {
+    match used {
+        Some(u) if u >= share => format!("{:.0}% used: the {:.0}% share is reached, new work waits for the weekly reset", u * 100.0, share * 100.0),
+        Some(u) => format!("{:.0}% used of the {:.0}% share", u * 100.0, share * 100.0),
+        None => "no reading yet".into(),
     }
 }
 
@@ -713,21 +675,10 @@ mod tests {
     }
 
     #[test]
-    fn pacing_curve() {
-        let now = crate::fmt::parse_ts("2026-11-29T00:00:00Z").unwrap();
-        // Resets in 3.5 days: half the week gone, share 0.8 → 0.4 allowed.
-        let reset = now.timestamp() + (3.5 * 86400.0) as i64;
-        assert!((pace_allowed(0.8, 0.0, Some(reset), now).unwrap() - 0.4).abs() < 1e-9);
-        // The floor: allowed at the start of the window, rising to the share at the reset.
-        assert!((pace_allowed(0.8, 0.2, Some(reset), now).unwrap() - 0.5).abs() < 1e-9);
-        assert!((pace_allowed(0.8, 0.2, Some(now.timestamp() + 7 * 86400), now).unwrap() - 0.2).abs() < 1e-9);
-        assert!((pace_allowed(0.1, 0.2, Some(now.timestamp() + 7 * 86400), now).unwrap() - 0.1).abs() < 1e-9, "the floor never exceeds the share");
-        assert_eq!(pace_allowed(0.8, 0.0, None, now), None);
-        assert!(pace_text(Some(0.61), Some(0.45)).starts_with("16% over the curve"));
-        assert_eq!(
-            pace_text(Some(0.30), Some(0.45)),
-            "30% used, curve allows 45%"
-        );
+    fn pacing_text() {
+        assert_eq!(pace_text(Some(0.55), 0.8), "55% used of the 80% share");
+        assert!(pace_text(Some(0.8), 0.8).contains("share is reached"));
+        assert_eq!(pace_text(None, 0.8), "no reading yet");
     }
 
     #[test]
@@ -738,7 +689,7 @@ mod tests {
         assert_eq!(pace(&u, now), Pace::NoReading);
         assert!(pace_line(&u, now).starts_with("Pacing: no usage reading yet"));
         u.reading = Some(hk_proto::UsageReading { five_hour: Some(0.3), seven_day: Some(0.45), resets_at: Some(now.timestamp() + 3600), seven_day_resets_at: Some(reset), ..Default::default() });
-        // The curve allows 50% with the floor counted: 45% goes.
+        // Anything under the share goes, however early in the week.
         assert_eq!(pace(&u, now), Pace::Go);
         assert_eq!(pace_line(&u, now), "Pacing: new Claude work may start.");
         u.reading.as_mut().unwrap().five_hour = Some(0.95);

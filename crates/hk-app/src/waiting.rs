@@ -157,7 +157,7 @@ mod tests {
         // The loop is up but held: that is waiting, not working.
         let mut v = vm();
         v.comps.iter_mut().for_each(|c| c.running = true);
-        v.idle.insert("t".into(), "usage pacing: seven-day usage 55% is above the pacing curve".into());
+        v.idle.insert("t".into(), "usage pacing: seven-day usage 80% reached the harness's share 80%".into());
         assert!(why_waiting(&v, None, "t", now()).is_some(), "a held loop says why");
     }
 

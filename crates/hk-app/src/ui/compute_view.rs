@@ -1,7 +1,7 @@
 //! Compute and usage (docs/app-plan.md "Compute and usage"): the limits profile editor, the
 //! week-grid window editor, the temporary override, the battery profile, live per-worker
 //! meters (`limits.status`, polled every 2 s while on screen), the limits test, usage pacing
-//! with the 5 h and 7 d meters and the pacing curve, and the tokens report per role.
+//! with the 5 h and 7 d meters and the seven-day chart, and the tokens report per role.
 //!
 //! Raising spend asks for confirmation (the service answers NEEDS_CONFIRMATION with before and
 //! after, and the shell shows it); lowering it is one click.
@@ -578,14 +578,13 @@ fn window_editor<'a>(app: &'a App) -> El<'a> {
     small(tk, "Drag across the grid to add a window (days × hours); click a coloured cell to edit its window.").into()
 }
 
-// ---------- pacing curve ----------
+// ---------- seven-day chart ----------
 
-/// The seven-day pacing curve: allowed share over the week (dotted line up to `share` at the
-/// reset), where we are now, and the reading.
+/// The seven-day window: the harness's share (dotted line; new work waits only once use reaches
+/// it), where we are in the week, and the reading.
 struct Curve {
     tk: Tokens,
     share: f64,
-    floor: f64,
     elapsed: Option<f64>,
     used: Option<f64>,
 }
@@ -647,42 +646,24 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Curve {
             },
             0.0,
         );
-        // The allowed curve: a straight line from the floor to `share`, dotted (the service's).
-        let fl = self.floor.min(self.share);
+        // The share: a flat dotted line (the only seven-day limit the service applies).
         let blue = Color::from_rgb8(0x56, 0xb4, 0xe9);
         let mut f = 0.0;
         while f <= 1.0 {
-            q(
-                r,
-                px(f) - 1.0,
-                py(fl + (self.share - fl) * f) - 1.0,
-                2.5,
-                2.5,
-                blue,
-                1.0,
-            );
+            q(r, px(f) - 1.0, py(self.share) - 1.0, 2.5, 2.5, blue, 1.0);
             f += 0.012;
         }
         if let Some(e) = self.elapsed {
             q(r, px(e), y0, 1.0, h, tk.muted, 0.0);
             if let Some(u) = self.used {
-                let over = u > fl + (self.share - fl) * e + 0.005;
-                let c = if over {
+                let c = if u >= self.share {
                     Color::from_rgb8(0xe6, 0x9f, 0x00)
                 } else {
                     Color::from_rgb8(0x00, 0x9e, 0x73)
                 };
-                // From the curve to the reading.
-                let (a, z) = (py(self.share * e), py(u));
-                q(
-                    r,
-                    px(e) - 3.0,
-                    a.min(z),
-                    6.0,
-                    (a - z).abs().max(1.0),
-                    Color { a: 0.3, ..c },
-                    2.0,
-                );
+                // From the floor of the chart to the reading.
+                let (a, z) = (py(0.0), py(u));
+                q(r, px(e) - 3.0, z, 6.0, (a - z).max(1.0), Color { a: 0.3, ..c }, 2.0);
                 q(r, px(e) - 5.0, py(u) - 5.0, 10.0, 10.0, c, 2.0);
             }
         }
@@ -697,15 +678,9 @@ fn usage<'a>(app: &'a App) -> El<'a> {
     let rd = u.reading.as_ref();
     let five = rd.and_then(|x| x.five_hour);
     let seven = rd.and_then(|x| x.seven_day);
-    // The numbers in force now (a schedule window may override the defaults), with the floor,
-    // as the service paces.
+    // The numbers in force now (a schedule window may override the defaults), as the service
+    // paces.
     let (_, share_now, cap_now) = compute::usage_effective(&u.cfg, app.now);
-    let allowed = compute::pace_allowed(
-        share_now,
-        u.cfg.floor,
-        rd.and_then(|x| x.seven_day_resets_at),
-        app.now,
-    );
     let elapsed = compute::week_elapsed(rd.and_then(|x| x.seven_day_resets_at), app.now);
     // A reset in the past means the reading is out of date: say so, never "resets in 0s".
     let reset = |at: Option<i64>| {
@@ -782,9 +757,9 @@ fn usage<'a>(app: &'a App) -> El<'a> {
             bar(
                 tk,
                 seven.unwrap_or(0.0),
-                allowed.unwrap_or(1.0) + 0.005,
+                share_now,
                 260.0,
-                allowed
+                Some(share_now)
             ),
             num(
                 tk,
@@ -804,7 +779,7 @@ fn usage<'a>(app: &'a App) -> El<'a> {
         ]
         .spacing(10)
         .align_y(Alignment::Center),
-        small(tk, compute::pace_text(seven, allowed)).color(tk.text),
+        small(tk, compute::pace_text(seven, share_now)).color(tk.text),
         small(tk, compute::pace_line(u, app.now)).color(tk.text2),
         row![
             column![
@@ -854,13 +829,12 @@ fn usage<'a>(app: &'a App) -> El<'a> {
         iced::Element::new(Curve {
             tk: *tk,
             share: share_now,
-            floor: u.cfg.floor,
             elapsed,
             used: seven
         }),
         small(
             tk,
-            "the week → · dotted: what the curve allows · square: use now"
+            "the week → · dotted: the harness's share · square: use now"
         )
         .color(tk.faint)
     ]
@@ -1192,7 +1166,7 @@ pub fn config(app: &App) -> El<'_> {
     }
     col = col.push(section(tk, "Concurrency", Some("How many Claude workers and Kaggle sessions run at once, across every competition. Floors: 2 Claude slots and 2 Kaggle CPU sessions; raising asks to confirm. Applies at the next service start.".into()), concurrency(app)));
     col = col.push(section(tk, "Colab", Some("Extra GPUs and high-RAM machines on Google Colab, under a monthly compute-unit cap. Read from the service's files; the balance is not checked here.".into()), colab(app)));
-    col = col.push(section(tk, "Claude usage pacing", Some("New Claude work waits while use is above the curve (the 7-day share spread over the week) or the 5-hour cap.".into()), usage(app)));
+    col = col.push(section(tk, "Claude usage pacing", Some("New Claude work uses whatever is left, and waits only once the 7-day share or the 5-hour cap is reached.".into()), usage(app)));
     // "Research payoff" lived here too; it is in Ideas & Plan › Research › Payoff only now.
     col.into()
 }
@@ -1226,9 +1200,8 @@ pub fn activity(app: &App) -> El<'_> {
         // never 0 %.
         let rd = u.reading.clone().unwrap_or_default();
         let (_, share_now, cap_now) = compute::usage_effective(&u.cfg, app.now);
-        let allowed = compute::pace_allowed(share_now, u.cfg.floor, rd.seven_day_resets_at, app.now);
         let five = rd.five_hour.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "—".into());
-        let mut c = column![label(tk, "Claude usage"), small(tk, format!("5 h {five} (cap {:.0}%) · {}", cap_now * 100.0, compute::pace_text(rd.seven_day, allowed))).color(tk.text), small(tk, compute::usage_asof(u, app.now)).color(if u.stale { tk.warn } else { tk.muted })].spacing(4);
+        let mut c = column![label(tk, "Claude usage"), small(tk, format!("5 h {five} (cap {:.0}%) · {}", cap_now * 100.0, compute::pace_text(rd.seven_day, share_now))).color(tk.text), small(tk, compute::usage_asof(u, app.now)).color(if u.stale { tk.warn } else { tk.muted })].spacing(4);
         if u.stale {
             c = c.push(small(tk, compute::USAGE_STALE_NOTE).color(tk.warn));
         }

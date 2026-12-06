@@ -156,9 +156,9 @@ pub fn build_msg(ws: &Ws, now: DateTime<Utc>) -> Result<Msg> {
     let mut l4 = vec![];
     if let Some(rl) = &st.last_rate {
         let cfg = usage::load_cfg_or_default();
-        let (seven, pace, share) = usage::pace(rl, &cfg, now);
+        let (seven, share) = usage::pace(rl, &cfg, now);
         let pct = |x: Option<f64>| x.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "?".into());
-        l4.push(format!("Claude 7d {} vs pace {} (share {:.0}%) · 5h {}", pct(seven), pct(pace), share * 100.0, pct(rl.five_hour)));
+        l4.push(format!("Claude 7d {} of the {:.0}% share · 5h {}", pct(seven), share * 100.0, pct(rl.five_hour)));
     } else {
         l4.push("Claude usage: no reading yet".into());
     }
