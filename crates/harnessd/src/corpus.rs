@@ -608,9 +608,13 @@ pub async fn refresh_with(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<CorpusMet
         let _ = std::fs::remove_dir_all(&tmp);
     }
     // Claimed scores: the LB score a title claims near our own (public_track::parse_claim).
+    // Claims are read near our own score and near the leaderboard's top 3 (a title claiming a
+    // score close to the top of the board is plausible; one claiming ours is too).
     let ours = our_reference(ws, comp);
+    let top3 = crate::context::load_state(ws).ok().and_then(|s| s.frontier.top3_lb).filter(|v| v.is_finite() && *v > 0.0);
+    let refs: Vec<f64> = [ours, top3].into_iter().flatten().collect();
     for e in idx.iter_mut() {
-        e.claimed_score = ours.and_then(|o| crate::public_track::parse_claim(&e.title, o, comp.direction));
+        e.claimed_score = refs.iter().filter_map(|o| crate::public_track::parse_claim(&e.title, *o, comp.direction)).reduce(|a, b| if comp.direction.better(a, b) { a } else { b });
     }
     save_index(ws, &idx)?;
     let (floor, floor_kind) = match public_floor(&idx, comp.direction) {

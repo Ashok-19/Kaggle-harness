@@ -479,6 +479,10 @@ pub struct State {
     /// A promotion happened since the strategist last ran.
     #[serde(default)]
     pub champion_changed: bool,
+    /// You decided a data-source card (notebook inputs, external data, earlier work) since the
+    /// strategist last ran: it re-plans with what is now allowed.
+    #[serde(default)]
+    pub sources_changed: bool,
     /// Experiments dispatched since the last user idea ran.
     #[serde(default)]
     pub since_user: u32,

@@ -284,11 +284,15 @@ pub fn set_final_choice(ws: &Ws, id: &str, exp: &str, choice: &str) -> Result<()
 }
 
 pub fn decide(ws: &Ws, g: &Gate, status: GateStatus, data: Value) -> Result<()> {
+    let by_harness = data.get("by").and_then(|b| b.as_str()) == Some("harness") || data.get("superseded").is_some();
     store::append_jsonl(
         &ws.gates(),
         &Gate { id: g.id.clone(), kind: g.kind.clone(), status, ts: now(), summary: g.summary.clone(), data },
     )?;
     event(ws, "gate_decided", json!({"id": g.id, "kind": g.kind, "status": status}))?;
+    if matches!(g.kind.as_str(), "notebook_inputs" | "external_data" | "prior_work") && status != GateStatus::Open && !by_harness && ws.root.join("state.json").exists() {
+        let _ = context::update_state(ws, |st| st.sources_changed = true);
+    }
     fire(ws, &Happening::GateDecided { id: g.id.clone(), kind: g.kind.clone(), status });
     Ok(())
 }

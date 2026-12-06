@@ -712,6 +712,7 @@ async fn strategist_mode_inner(ws: &Ws, reason: &str, mode: &str) -> Result<u32>
         st.last_proposals = proposed.len() as u32;
         st.exps_since_strategist = 0;
         st.champion_changed = false;
+        st.sources_changed = false;
         if reason.starts_with("stall") {
             st.stall = 0;
         }
@@ -912,6 +913,9 @@ fn strategist_trigger(ws: &Ws, st: &State) -> Result<Option<(String, bool)>> {
     }
     if st.champion_changed {
         return Ok(Some(("new champion: re-plan around it".into(), false)));
+    }
+    if st.sources_changed {
+        return Ok(Some(("you decided a data-source card: re-plan with the inputs now allowed (and drop ideas that needed what was declined)".into(), false)));
     }
     if st.stall >= STALL_TRIGGER {
         return Ok(Some((format!("stall: {} scored experiments without a promotion", st.stall), true)));
