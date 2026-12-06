@@ -26,6 +26,8 @@ pub struct History {
     pub lanes: BTreeMap<(String, u32), Vec<Seg>>,
     /// The last full answer (labels, caps, who waits).
     pub last: Occupancy,
+    /// When the last answer (changed or not) came (unix seconds; 0: never).
+    pub read_at: f64,
 }
 
 fn parse(s: &str) -> Option<f64> {
@@ -36,6 +38,7 @@ impl History {
     /// Apply an answer received at `now` (unix seconds).
     pub fn apply(&mut self, o: &Occupancy, now: f64) {
         self.rev = o.rev.clone();
+        self.read_at = now;
         if o.unchanged {
             return;
         }

@@ -55,6 +55,7 @@ pub fn status_line<'a>(tk: &Tokens, st: Status<'_>, what: &str) -> Option<El<'a>
     match st {
         Status::Ready(_) => None,
         Status::Loading | Status::Missing => Some(tip(tk, skeleton(tk), format!("Loading {what}…"), iced::widget::tooltip::Position::Top)),
+        Status::Offline => Some(small(tk, format!("Not connected: {what} has not been read yet. It loads when the service is back.")).color(tk.muted).into()),
         Status::Failed(e, k) => Some(error_line(tk, format!("Could not read {what}: {e}"), Some(r(RMsg::Refresh(k))))),
     }
 }
@@ -620,7 +621,7 @@ fn detail<'a>(app: &'a App, slug: &'a str, exp: &'a str) -> El<'a> {
                             tk,
                             d.runs
                                 .iter()
-                                .map(|r| format!("{} ({})", r.run, r.role))
+                                .map(|r| crate::screens::comp_model::run_who(&r.run, &r.role))
                                 .collect::<Vec<_>>()
                                 .join(" · ")
                         )
@@ -912,14 +913,9 @@ pub fn jobs_pane(app: &App) -> El<'_> {
                         Some(Got::Gpu(g)) => g.share_elapsed,
                         _ => None,
                     };
-                    let week = ledger_week.or_else(|| crate::compute::week_elapsed(
-                        app.vm
-                            .usage
-                            .as_ref()
-                            .and_then(|u| u.reading.as_ref())
-                            .and_then(|r| r.seven_day_resets_at),
-                        app.now,
-                    ));
+                    // Kaggle's week, from the GPU ledger only (Claude's usage week is another
+                    // clock).
+                    let week = ledger_week;
                     q = q.push(
                         row![
                             meter_bar(tk, u / t, 0.9, 220.0),
@@ -937,18 +933,27 @@ pub fn jobs_pane(app: &App) -> El<'_> {
                                 w * 100.0
                             ),
                         ));
+                    } else {
+                        q = q.push(small(tk, "Pacing: the GPU ledger has not said where Kaggle's week is yet.").color(tk.muted));
                     }
                 }
-                _ => q = q.push(small(tk, crate::ledger::one_line(&qq.quota.to_string(), 160)).color(tk.text)),
+                _ => q = q.push(small(tk, "Kaggle answered, but its reply has no GPU hours this app can read.").color(tk.text2)),
             }
         }
         None => {
             let why = match app.r.status(&Key::Quota) {
-                Status::Failed(e, _) => e.clone(),
-                _ => "Not read yet.".into(),
+                Status::Failed(e, _) => format!("Could not read the quota: {}", fmt::first_line(e)),
+                Status::Offline => "Not connected: the quota has not been read yet.".into(),
+                Status::Loading => "Reading the quota…".into(),
+                _ => "Not read yet: Read quota asks Kaggle.".into(),
             };
             q = q.push(small(tk, why));
         }
+    }
+    // A failed refresh while older numbers are on screen (either copy).
+    let stale = app.r.err.get(&Key::Quota).filter(|_| app.r.got.contains_key(&Key::Quota)).or_else(|| app.vm.fetch_err.get(&crate::model::Fetch::Quota));
+    if let Some(e) = stale {
+        q = q.push(error_line(tk, format!("Could not refresh the Kaggle quota: {} · the numbers above are older", fmt::first_line(e)), (app.vm.conn == crate::model::Conn::Connected).then(|| r(RMsg::QuotaRead))));
     }
     col = col.push(q);
     // Sessions and slots (the governors).

@@ -245,18 +245,150 @@ pub fn unit_label(unit: &str) -> String {
     u.replacen('-', " ", 1)
 }
 
-/// The pacing curve (m1-s3 "Usage pacing"): the share of the seven-day window the harness may
-/// have used by `now`, spread evenly up to `share` at the reset.
+/// The pacing curve (m1-s3 "Usage pacing"), as the service computes it (harnessd usage.rs
+/// `allowed`): the share of the seven-day window the harness may have used by `now`, `floor`
+/// at the start of the window, rising linearly to `share` at the reset.
 pub fn pace_allowed(
     share: f64,
+    floor: f64,
     seven_day_resets_at: Option<i64>,
     now: DateTime<Utc>,
 ) -> Option<f64> {
     let reset = seven_day_resets_at?;
+    let floor = floor.min(share);
     let left = (reset - now.timestamp()) as f64;
     let week = 7.0 * 86400.0;
     let elapsed = (1.0 - left / week).clamp(0.0, 1.0);
-    Some(share * elapsed)
+    Some(floor + (share - floor) * elapsed)
+}
+
+/// The usage numbers in force at `now` (local time): the first schedule window of the usage
+/// config covering it, else the defaults. (profile name, seven-day share, five-hour cap), as
+/// the service's `effective_local`.
+pub fn usage_effective(cfg: &hk_proto::UsageCfg, now: DateTime<Utc>) -> (String, f64, f64) {
+    let l = now.with_timezone(&Local);
+    let day = l.weekday().num_days_from_monday() as usize;
+    let minute = l.hour() * 60 + l.minute();
+    for w in &cfg.windows {
+        let lw = LimitsWindow {
+            name: w.get("name").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+            days: w.get("days").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|d| d.as_str().map(String::from)).collect()).unwrap_or_default(),
+            start: w.get("start").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+            end: w.get("end").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+            limits: Limits::default(),
+        };
+        if covers_minute(&lw, day, minute) {
+            let share = w.get("seven_day_share").and_then(|x| x.as_f64()).unwrap_or(cfg.seven_day_share);
+            let cap = w.get("five_hour_cap").and_then(|x| x.as_f64()).unwrap_or(cfg.five_hour_cap);
+            return (lw.name, share, cap);
+        }
+    }
+    ("default".into(), cfg.seven_day_share, cfg.five_hour_cap)
+}
+
+/// Does window `w` cover minute `minute` of `day` (0 = Monday)? As the service's
+/// `window_covers`: [start, end), crossing midnight onto the next day.
+pub fn covers_minute(w: &LimitsWindow, day: usize, minute: u32) -> bool {
+    let (Some(s), Some(e)) = (hm(&w.start), hm(&w.end)) else {
+        return false;
+    };
+    let days = days_of(w);
+    if s <= e {
+        days[day] && minute >= s && minute < e
+    } else {
+        (days[day] && minute >= s) || (days[(day + 6) % 7] && minute < e)
+    }
+}
+
+pub const USAGE_STALE_NOTE: &str = "Out of date: a usage window has reset since this reading. Reload for the current numbers.";
+
+/// When and where the usage reading was taken: "as of 4m ago · live check", "as of 1h ago ·
+/// from the last strategist run", "no reading yet".
+pub fn usage_asof(u: &hk_proto::UsageView, now: DateTime<Utc>) -> String {
+    match (&u.reading_ts, u.source.as_deref()) {
+        (Some(ts), src) => format!(
+            "as of {}{}",
+            crate::fmt::ago(ts, now),
+            match src {
+                Some("get_usage") => " · live check".to_string(),
+                Some(r) if !r.is_empty() => format!(" · from the last {} run", crate::fmt::plain(r)),
+                _ => String::new(),
+            }
+        ),
+        (None, _) => "no reading yet".into(),
+    }
+}
+
+/// The pacing decision the app works out from a usage view (the service's `decide`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pace {
+    /// No reading to pace on yet.
+    NoReading,
+    /// New Claude work may start.
+    Go,
+    /// New Claude work waits about `secs` seconds, for the reason in words.
+    Wait { secs: i64, why: String },
+}
+
+pub fn pace(u: &hk_proto::UsageView, now: DateTime<Utc>) -> Pace {
+    let Some(rd) = &u.reading else { return Pace::NoReading };
+    if rd.five_hour.is_none() && rd.seven_day.is_none() {
+        return Pace::NoReading;
+    }
+    let (_, share, cap) = usage_effective(&u.cfg, now);
+    let now_s = now.timestamp();
+    let mut worst: Option<(i64, String)> = None;
+    let mut consider = |secs: i64, why: String| {
+        let secs = secs.max(30);
+        if worst.as_ref().map_or(true, |(s, _)| secs > *s) {
+            worst = Some((secs, why));
+        }
+    };
+    if let Some(f) = rd.five_hour {
+        let live = rd.resets_at.map_or(true, |r| r > now_s);
+        if live && f >= cap {
+            consider(rd.resets_at.map_or(1800, |r| r - now_s), format!("Claude's 5-hour use ({:.0}%) reached the cap you set ({:.0}%)", f * 100.0, cap * 100.0));
+        }
+    }
+    if let Some(sv) = rd.seven_day {
+        match rd.seven_day_resets_at {
+            Some(reset) if reset > now_s => {
+                let a = pace_allowed(share, u.cfg.floor, Some(reset), now).unwrap_or(share);
+                if sv > a + 1e-6 {
+                    let floor = u.cfg.floor.min(share);
+                    let span = share - floor;
+                    let start = reset - 7 * 86400;
+                    let secs = if span <= 0.0 || sv >= share {
+                        reset - now_s
+                    } else {
+                        let f = ((sv - floor) / span).clamp(0.0, 1.0);
+                        ((start as f64 + f * (reset - start) as f64 - now_s as f64).ceil() as i64).min(reset - now_s)
+                    };
+                    consider(secs, format!("Claude's 7-day use ({:.0}%) is ahead of the pacing curve ({:.0}% allowed by now)", sv * 100.0, a * 100.0));
+                }
+            }
+            Some(_) => {}
+            None if sv >= share => consider(3600, format!("Claude's 7-day use ({:.0}%) reached its share ({:.0}%)", sv * 100.0, share * 100.0)),
+            None => {}
+        }
+    }
+    match worst {
+        Some((secs, why)) => Pace::Wait { secs, why },
+        None => Pace::Go,
+    }
+}
+
+/// The pacing decision as one plain sentence (replaces the service's raw "usage [default]: …"
+/// line), naming the schedule window in force when it is not the default.
+pub fn pace_line(u: &hk_proto::UsageView, now: DateTime<Utc>) -> String {
+    let (name, share, cap) = usage_effective(&u.cfg, now);
+    let sched = if name == "default" { String::new() } else { format!(" Schedule \"{name}\" is in force: 7-day share {:.0}%, 5-hour cap {:.0}%.", share * 100.0, cap * 100.0) };
+    let stale = if u.stale { " (the reading is out of date)" } else { "" };
+    match pace(u, now) {
+        Pace::NoReading => format!("Pacing: no usage reading yet, so nothing is held back.{sched}"),
+        Pace::Go => format!("Pacing: new Claude work may start{stale}.{sched}"),
+        Pace::Wait { secs, why } => format!("Pacing: new Claude work waits about {}{stale}: {why}.{sched}", crate::fmt::span(secs)),
+    }
 }
 
 /// The fraction of the seven-day window elapsed at `now`.
@@ -283,10 +415,12 @@ pub fn pace_text(used: Option<f64>, allowed: Option<f64>) -> String {
 /// A limits field edited as text, parsed and validated.
 pub fn parse_field(key: &str, v: &str) -> Result<serde_json::Value, String> {
     let v = v.trim();
+    // Errors name the field as the form shows it ("CPU", not "cpus").
+    let name = LIMIT_FIELDS.iter().find(|f| f.0 == key).map(|f| f.1).unwrap_or(key);
     let num = |lo: f64, hi: f64| -> Result<f64, String> {
-        let x: f64 = v.parse().map_err(|_| format!("{key}: not a number"))?;
+        let x: f64 = v.parse().map_err(|_| format!("{name}: not a number"))?;
         if !(lo..=hi).contains(&x) {
-            return Err(format!("{key}: must be between {lo} and {hi}"));
+            return Err(format!("{name}: must be between {lo} and {hi}"));
         }
         Ok(x)
     };
@@ -583,8 +717,12 @@ mod tests {
         let now = crate::fmt::parse_ts("2026-11-29T00:00:00Z").unwrap();
         // Resets in 3.5 days: half the week gone, share 0.8 → 0.4 allowed.
         let reset = now.timestamp() + (3.5 * 86400.0) as i64;
-        assert!((pace_allowed(0.8, Some(reset), now).unwrap() - 0.4).abs() < 1e-9);
-        assert_eq!(pace_allowed(0.8, None, now), None);
+        assert!((pace_allowed(0.8, 0.0, Some(reset), now).unwrap() - 0.4).abs() < 1e-9);
+        // The floor: allowed at the start of the window, rising to the share at the reset.
+        assert!((pace_allowed(0.8, 0.2, Some(reset), now).unwrap() - 0.5).abs() < 1e-9);
+        assert!((pace_allowed(0.8, 0.2, Some(now.timestamp() + 7 * 86400), now).unwrap() - 0.2).abs() < 1e-9);
+        assert!((pace_allowed(0.1, 0.2, Some(now.timestamp() + 7 * 86400), now).unwrap() - 0.1).abs() < 1e-9, "the floor never exceeds the share");
+        assert_eq!(pace_allowed(0.8, 0.0, None, now), None);
         assert!(pace_text(Some(0.61), Some(0.45)).starts_with("16% over the curve"));
         assert_eq!(
             pace_text(Some(0.30), Some(0.45)),
@@ -593,9 +731,41 @@ mod tests {
     }
 
     #[test]
+    fn pacing_decision_matches_the_service() {
+        let now = crate::fmt::parse_ts("2026-11-29T00:00:00Z").unwrap();
+        let reset = now.timestamp() + (3.5 * 86400.0) as i64;
+        let mut u = hk_proto::UsageView { cfg: hk_proto::UsageCfg { seven_day_share: 0.8, five_hour_cap: 0.9, floor: 0.2, windows: vec![] }, ..Default::default() };
+        assert_eq!(pace(&u, now), Pace::NoReading);
+        assert!(pace_line(&u, now).starts_with("Pacing: no usage reading yet"));
+        u.reading = Some(hk_proto::UsageReading { five_hour: Some(0.3), seven_day: Some(0.45), resets_at: Some(now.timestamp() + 3600), seven_day_resets_at: Some(reset), ..Default::default() });
+        // The curve allows 50% with the floor counted: 45% goes.
+        assert_eq!(pace(&u, now), Pace::Go);
+        assert_eq!(pace_line(&u, now), "Pacing: new Claude work may start.");
+        u.reading.as_mut().unwrap().five_hour = Some(0.95);
+        match pace(&u, now) {
+            Pace::Wait { secs, why } => {
+                assert_eq!(secs, 3600);
+                assert!(why.contains("5-hour use (95%)"), "{why}");
+            }
+            p => panic!("{p:?}"),
+        }
+        assert!(pace_line(&u, now).starts_with("Pacing: new Claude work waits about 1h: Claude's 5-hour"));
+        u.reading.as_mut().unwrap().five_hour = Some(0.1);
+        // start == end covers nothing (as the service), so the defaults stay.
+        u.cfg.windows = vec![serde_json::json!({"name": "never", "days": [], "start": "00:00", "end": "00:00", "seven_day_share": 0.3})];
+        assert_eq!(usage_effective(&u.cfg, now).0, "default");
+        // A window covering the whole day overrides the share.
+        u.cfg.windows = vec![serde_json::json!({"name": "night", "start": "00:00", "end": "23:59", "seven_day_share": 0.3})];
+        assert_eq!(usage_effective(&u.cfg, now), ("night".into(), 0.3, 0.9));
+        assert!(matches!(pace(&u, now), Pace::Wait { .. }));
+        assert!(pace_line(&u, now).contains("Schedule \"night\" is in force"));
+    }
+
+    #[test]
     fn limit_fields_validate() {
         assert_eq!(parse_field("cpus", "4").unwrap(), serde_json::json!(4.0));
-        assert!(parse_field("cpus", "0").is_err());
+        assert_eq!(parse_field("cpus", "0").unwrap_err(), "CPU: must be between 0.1 and 512");
+        assert_eq!(parse_field("work_disk_gb", "x").unwrap_err(), "work/ disk: not a number");
         assert!(parse_field("memory_gb", "x").is_err());
         assert_eq!(
             parse_field("gpu_mem_mb", "").unwrap(),

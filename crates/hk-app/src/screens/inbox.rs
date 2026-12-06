@@ -119,7 +119,8 @@ pub fn view(app: &App) -> El<'_> {
     if !kicks.is_empty() {
         let mut a = column![label(tk, "Kickoffs waiting on you")].spacing(6);
         for k in kicks {
-            let r = row![txt(tk, k.slug.clone()).width(Length::Fill), small(tk, fmt::cap(&k.stage)), secondary_btn(tk, "Open", Some(Msg::Nav(Route::Comp(k.slug.clone()))))].spacing(10).align_y(Alignment::Center);
+            let name = app.vm.comp(&k.slug).map(|c| c.name.clone()).unwrap_or_else(|| k.slug.clone());
+            let r = row![column![txt(tk, name), small(tk, super::needs::kickoff_todo(k))].spacing(2).width(Length::Fill), secondary_btn(tk, "Open", Some(Msg::Nav(Route::Comp(k.slug.clone()))))].spacing(10).align_y(Alignment::Center);
             a = a.push(container(r).padding([10, 14]).width(Length::Fill).style(theme::panel(Color::TRANSPARENT, tk.hairline, theme::radius::CARD)));
         }
         col = col.push(a);
@@ -264,8 +265,7 @@ pub fn gate_card(app: &App, v: &GateVm, cursor: bool, idx: Option<usize>, show_s
     let busy = app.sx.deciding.contains(&(v.slug.clone(), v.id.clone()));
     if let Some((dec, until, deferred)) = &v.pending {
         let secs = fmt::secs_until(until, app.now).unwrap_or(0).max(0);
-        let word = if dec == "approve" { "Approved" } else { "Rejected" };
-        let line = if *deferred { format!("{word}: happens in {secs} s unless you undo") } else { format!("{word}: undo for {secs} s") };
+        let line = super::gates_model::pending_text(dec, *deferred, secs);
         col = col.push(row![icon_c(Icon::Clock, 14.0, tk.muted), small(tk, line).color(tk.text), spacer(), tip(tk, secondary_btn(tk, "Undo", Some(Msg::Act("undo".into()))), "Undo · Ctrl+Z".into(), iced::widget::tooltip::Position::Top)].spacing(8).align_y(Alignment::Center));
     } else {
         let (approve, reject) = if v.kind == "plan_diff" { (g(GMsg::Plan(v.slug.clone(), v.id.clone(), true)), g(GMsg::Plan(v.slug.clone(), v.id.clone(), false))) } else { (g(GMsg::Decide(v.slug.clone(), v.id.clone(), true)), g(GMsg::Decide(v.slug.clone(), v.id.clone(), false))) };

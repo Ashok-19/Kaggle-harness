@@ -168,6 +168,9 @@ pub struct Vm {
     pub secrets: Option<p::SecretsStatus>,
     pub ops: BTreeMap<String, p::OpInfo>,
     pub activity: BTreeMap<String, Activity>,
+    /// Why the loop last said it waits, per competition (`idle` and `governor_pause` events),
+    /// in plain words; cleared when work starts again.
+    pub idle: BTreeMap<String, String>,
     /// Palette data, per competition (fetched when a competition is opened).
     pub exps: BTreeMap<String, Vec<ExpRef>>,
     pub ideas: BTreeMap<String, Vec<IdeaRef>>,
@@ -359,6 +362,24 @@ fn service_detail(mock: bool, held: bool, version: &str) -> String {
         (false, true) => format!("hk {version} · held: nothing is dispatched"),
         (false, false) => format!("hk {version}"),
     }
+}
+
+/// The activity line of an `idle` event.
+pub fn idle_text(why: &str) -> String {
+    format!("waiting: {}", idle_why(why))
+}
+
+/// An `idle` reason in plain words ("queue empty" → what that means for the user).
+pub fn idle_why(why: &str) -> String {
+    match why.trim() {
+        "" => "nothing to run right now".into(),
+        "queue empty" => "no ideas queued; the strategist adds more on its next turn".into(),
+        w => crate::fmt::plain(w),
+    }
+}
+
+fn first_line(s: &str) -> String {
+    crate::fmt::first_line(s)
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -586,9 +607,15 @@ impl Model {
             if let Some(v) = inner.get("resets_at").and_then(|x| x.as_i64()) {
                 rd.resets_at = Some(v);
             }
+            if let Some(v) = inner.get("seven_day_resets_at").and_then(|x| x.as_i64()) {
+                rd.seven_day_resets_at = Some(v);
+            }
             if let Some(v) = inner.get("status").and_then(|x| x.as_str()) {
                 rd.status = v.into();
             }
+            // A fresh reading: dated now, and no longer out of date.
+            u.reading_ts = Some(ts);
+            u.stale = false;
             return;
         }
         let exp = s(inner, "exp");
@@ -606,11 +633,36 @@ impl Model {
             "paused" => ("paused".into(), false),
             "resumed" => ("resumed".into(), false),
             "governor_pause" => ("waiting: usage pacing".into(), false),
-            "gate_open" => (format!("gate opened ({})", s(inner, "kind")), false),
+            "gate_open" if s(inner, "kind") == "adapter" => ("waiting for your approval of the adapter".into(), false),
+            "gate_open" => (format!("waiting for you: {} gate opened", crate::fmt::plain(&s(inner, "kind"))), false),
             "gate_decided" => (format!("gate {} {}", s(inner, "kind"), s(inner, "status")), false),
             "daemon_start" => ("loop started".into(), false),
-            other => (other.replace('_', " "), false),
+            "idle" => (idle_text(&s(inner, "why")), false),
+            "not_entered" => ("not entered on Kaggle: join and accept the rules".into(), false),
+            "tick_error" => (format!("loop error: {}", first_line(&s(inner, "error"))), false),
+            "adapter_selftest" => (if inner.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) { "adapter self-test passed".into() } else { "adapter self-test failed".into() }, false),
+            "adapter_author_error" => (format!("adapter draft failed: {}", first_line(&s(inner, "error"))), false),
+            other => match inner.get("error").and_then(|x| x.as_str()) {
+                Some(err) if !err.is_empty() => (format!("{}: {}", crate::fmt::plain(other), first_line(err)), false),
+                _ => (crate::fmt::plain(other), false),
+            },
         };
+        match kind {
+            "idle" => {
+                self.vm.idle.insert(slug.to_string(), idle_why(&s(inner, "why")));
+            }
+            "governor_pause" => {
+                let why = s(inner, "why");
+                self.vm.idle.insert(slug.to_string(), if why.is_empty() { "usage pacing: Claude usage is near its limit".into() } else { format!("usage pacing: {}", crate::fmt::plain(&why)) });
+            }
+            "not_entered" => {
+                self.vm.idle.insert(slug.to_string(), "not entered on Kaggle: join the competition and accept its rules on kaggle.com".into());
+            }
+            _ if live || kind == "resumed" || kind == "daemon_start" => {
+                self.vm.idle.remove(slug);
+            }
+            _ => {}
+        }
         self.vm.activity.insert(slug.to_string(), Activity { text, ts, live });
         if kind == "paused" || kind == "resumed" {
             if let Some(c) = self.vm.comps.iter_mut().find(|c| c.slug == slug) {
@@ -918,5 +970,37 @@ mod tests {
         m.apply_event(&ev(kinds::RELEASE));
         assert!(!m.vm.service.held);
         assert_eq!(m.vm.service.detail, "hk 0.1.0");
+    }
+
+    #[test]
+    fn log_events_read_in_plain_words() {
+        let mut m = Model::new();
+        m.vm.comps = vec![titanic()];
+        let mut seq = 0;
+        let mut log = |m: &mut Model, kind: &str, data: Value| {
+            seq += 1;
+            let e = p::Event { seq, ts: "2026-11-29T00:00:00Z".into(), topic: topics::LOG.into(), kind: kind.into(), slug: Some("titanic".into()), data: json!({"ts": "2026-11-29T00:00:00Z", "data": data}) };
+            m.apply_event(&e);
+            m.vm.activity["titanic"].text.clone()
+        };
+        assert_eq!(log(&mut m, "idle", json!({"why": "queue empty"})), "waiting: no ideas queued; the strategist adds more on its next turn");
+        assert!(m.vm.idle.contains_key("titanic"));
+        assert_eq!(log(&mut m, "not_entered", json!({"error": "403"})), "not entered on Kaggle: join and accept the rules");
+        assert_eq!(log(&mut m, "tick_error", json!({"error": "boom\ntrace"})), "loop error: boom");
+        assert_eq!(log(&mut m, "adapter_selftest", json!({"ok": true})), "adapter self-test passed");
+        assert_eq!(log(&mut m, "adapter_selftest", json!({"ok": false})), "adapter self-test failed");
+        assert_eq!(log(&mut m, "adapter_author_error", json!({"error": "no files"})), "adapter draft failed: no files");
+        assert_eq!(log(&mut m, "gate_open", json!({"kind": "adapter", "id": "g1"})), "waiting for your approval of the adapter");
+        assert_eq!(log(&mut m, "corpus_error", json!({"error": "disk full"})), "corpus error: disk full");
+        assert_eq!(log(&mut m, "some_new_kind", json!({})), "some new kind");
+        log(&mut m, "step_start", json!({"exp": "e0001", "idea": "x"}));
+        assert!(!m.vm.idle.contains_key("titanic"), "work started: no longer waiting");
+        // rate_limit dates the reading and clears the out-of-date flag.
+        m.vm.usage = Some(p::UsageView { stale: true, ..Default::default() });
+        log(&mut m, "rate_limit", json!({"status": "allowed", "five_hour": 0.2, "seven_day": 0.4, "resets_at": 10, "seven_day_resets_at": 20}));
+        let u = m.vm.usage.as_ref().unwrap();
+        assert!(!u.stale);
+        assert_eq!(u.reading_ts.as_deref(), Some("2026-11-29T00:00:00Z"));
+        assert_eq!(u.reading.as_ref().unwrap().seven_day_resets_at, Some(20));
     }
 }
