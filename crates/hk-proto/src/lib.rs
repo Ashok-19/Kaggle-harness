@@ -632,6 +632,9 @@ pub struct CompSummary {
     /// Why it is paused: "user" | "auth" | "overage" (None when running or an old pause).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
+    /// An "auth" pause: which login failed ("claude" | "kaggle"; None when unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_which: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

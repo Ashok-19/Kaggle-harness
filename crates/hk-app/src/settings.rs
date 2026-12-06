@@ -12,19 +12,17 @@ use serde_json::Value;
 pub struct General {
     /// last | overview
     pub on_launch: String,
-    /// transcript | overview | ledger
+    /// The competition tab a first visit opens: progress | ideas | live | more (`CompTab`).
     pub default_view: String,
     pub follow_tail: bool,
     pub collapse_tools: bool,
-    /// relative | absolute
-    pub time_format: String,
     /// 24h | 12h
     pub clock: String,
 }
 
 impl Default for General {
     fn default() -> Self {
-        General { on_launch: "last".into(), default_view: "transcript".into(), follow_tail: true, collapse_tools: true, time_format: "relative".into(), clock: "24h".into() }
+        General { on_launch: "last".into(), default_view: "progress".into(), follow_tail: true, collapse_tools: true, clock: "24h".into() }
     }
 }
 
@@ -204,10 +202,9 @@ const fn r(page: &'static str, key: &'static str, label: &'static str, help: &'s
 /// Every settings row (the palette and the settings search share this index).
 pub const SCHEMA: &[Row] = &[
     r("General", "general.on_launch", "On launch", "Open the last place you were, or the overview", Kind::Choice(&["last", "overview"])),
-    r("General", "general.default_view", "Default competition view", "What opens when you pick a competition", Kind::Choice(&["transcript", "overview", "ledger"])),
+    r("General", "general.default_view", "Default competition tab", "The tab a competition opens on the first time (after that, the tab you left it on)", Kind::Choice(&["progress", "ideas", "live", "more"])),
     r("General", "general.follow_tail", "Follow new output", "The transcript follows new output until you scroll up", Kind::Bool),
     r("General", "general.collapse_tools", "Collapse tool lines", "Tool calls show as one muted line", Kind::Bool),
-    r("General", "general.time_format", "Timestamps", "Relative (3m ago) or absolute", Kind::Choice(&["relative", "absolute"])),
     r("General", "general.clock", "Clock", "24-hour or 12-hour times", Kind::Choice(&["24h", "12h"])),
     r("Appearance", "appearance.theme", "Theme", "Dark, light, or follow the system", Kind::Choice(&["dark", "light", "system"])),
     r("Appearance", "appearance.accent", "Accent colour", "Used only for live activity and focus", Kind::Color),
@@ -284,6 +281,10 @@ impl Settings {
         a.zoom = a.zoom.clamp(80, 200);
         a.ui_size = a.ui_size.clamp(12, 24);
         a.mono_size = a.mono_size.clamp(10, 22);
+        // Old views (transcript | overview | ledger) from before the competition tabs.
+        if crate::app::CompTab::parse(&self.general.default_view).is_none() {
+            self.general.default_view = "progress".into();
+        }
         if self.unfocused_hz == 0 {
             self.unfocused_hz = 1;
         }
@@ -390,6 +391,16 @@ mod tests {
         let t = s.to_toml();
         assert_eq!(Settings::parse(&t).unwrap(), s);
         assert!(t.contains("[appearance]"));
+    }
+
+    #[test]
+    fn old_general_keys_still_load() {
+        // time_format is gone (it did nothing); the old views map to the Progress tab.
+        let s = Settings::parse("[general]\ntime_format = \"absolute\"\ndefault_view = \"transcript\"\nclock = \"12h\"\n").unwrap();
+        assert_eq!((s.general.default_view.as_str(), s.general.clock.as_str()), ("progress", "12h"));
+        let s = Settings::parse("[general]\ndefault_view = \"live\"\n").unwrap();
+        assert_eq!(crate::app::CompTab::parse(&s.general.default_view), Some(crate::app::CompTab::Live));
+        assert!(row("general.time_format").is_none());
     }
 
     #[test]

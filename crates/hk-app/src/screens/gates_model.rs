@@ -16,6 +16,7 @@ pub struct GateVm {
     pub recap: Vec<String>,
     pub evidence: Vec<String>,
     pub approve: &'static str,
+    /// Empty: no reject button (an acknowledgement, see [`acknowledgement`]).
     pub reject: &'static str,
     /// Approving cannot be taken back once applied (held 60 s by the service).
     pub irreversible: bool,
@@ -27,6 +28,9 @@ pub struct GateVm {
     pub auto_apply: bool,
     /// A decision is waiting out its undo window: (decision, until, deferred).
     pub pending: Option<(String, String, bool)>,
+    /// The held decision's undo token (empty when only an event announced it: then the
+    /// newest undo toast is used).
+    pub undo_token: String,
     pub decided_via: Option<String>,
     /// Final picks: the experiment ids, side by side.
     pub picks: Vec<Pick>,
@@ -90,7 +94,26 @@ fn strs(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect()).unwrap_or_default()
 }
 
+/// Gate kinds that are only acknowledged: approving and rejecting do the same (nothing is
+/// undone either way), so the card has one button, "Acknowledge".
+pub fn acknowledgement(kind: &str) -> bool {
+    matches!(kind, "direction_drift" | "audit_review" | "local_only_drift")
+}
+
+/// Approve cannot be pressed: final picks past their deadline (the service closes the gate at
+/// the deadline; Kaggle picks by its own rule). The reason, for the button's tooltip.
+pub fn approve_blocked(v: &GateVm, now: chrono::DateTime<chrono::Utc>) -> Option<&'static str> {
+    let past = v.due.as_deref().and_then(|d| crate::fmt::secs_until(d, now)).is_some_and(|s| s <= 0);
+    (v.kind == "final_pick" && past).then_some("The deadline has passed: final picks can no longer be submitted")
+}
+
+/// [`gate_vm_prec`] with the metric's own precision.
 pub fn gate_vm(g: &p::GateView) -> GateVm {
+    gate_vm_prec(g, "auto")
+}
+
+/// The card for a gate; scores at `prec` digits (the score-precision setting).
+pub fn gate_vm_prec(g: &p::GateView, prec: &str) -> GateVm {
     let d = &g.data;
     let mut recap = vec![];
     let mut evidence = vec![];
@@ -101,7 +124,7 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
         "submit" => {
             let e = s(d, "exp");
             if let Some(h) = d.get("holdout").and_then(|h| h.as_f64()) {
-                recap.push(format!("Submits {e} (holdout {h:.5}) to Kaggle: one of today's submissions."));
+                recap.push(format!("Submits {e} (holdout {}) to Kaggle: one of today's submissions.", crate::fmt::score(h, prec)));
             }
             if !s(d, "sha256").is_empty() {
                 evidence.push(format!("submission.csv sha256 {}", &s(d, "sha256")[..12.min(s(d, "sha256").len())]));
@@ -148,7 +171,7 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
                     let why = s(r, "why");
                     recap.push(match s(r, "status").as_str() {
                         "done" => {
-                            let v = |k: &str| r.get(k).and_then(|x| x.as_f64()).map(|x| crate::fmt::score(x, "auto")).unwrap_or_else(|| "—".into());
+                            let v = |k: &str| r.get(k).and_then(|x| x.as_f64()).map(|x| crate::fmt::score(x, prec)).unwrap_or_else(|| "—".into());
                             format!("{e}: refit vault {} vs as-is {}, recommends {} ({why}); submitting {choice}", v("refit_vault"), v("asis_vault"), if s(r, "recommend") == "refit" { "the refit" } else { "the original" })
                         }
                         st => format!("{e}: refit {}{}; submitting {choice}", crate::fmt::plain(st), if why.is_empty() { String::new() } else { format!(" ({why})") }),
@@ -168,13 +191,13 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
         "direction_drift" => {
             let e = s(d, "exp");
             recap.push(format!("The auditor says {e} violates {}: \"{}\".", s(d, "direction"), s(d, "text")));
-            recap.push("Approve keeps the experiment (you accept the drift); Reject treats it as a violation.".into());
+            recap.push("The experiment stays in the ledger; acknowledging closes this notice.".into());
             let ev = s(d, "evidence");
             if !ev.is_empty() {
                 evidence.push(ev);
             }
             exps.push(e);
-            ("Direction violated", "Approve", "Reject")
+            ("Direction violated", "Acknowledge", "")
         }
         "research_licence" => {
             recap.push(format!("{} is under {}: allow the research idea {} to use it?", s(d, "repo"), s(d, "licence"), s(d, "idea")));
@@ -199,7 +222,35 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
         "audit_review" => {
             recap.push(format!("Claim: {}", s(d, "claim")));
             recap.push(format!("Reason: {}", s(d, "reason")));
-            ("Audit review", "Approve", "Reject")
+            recap.push("The revocation already happened; acknowledging closes this notice.".into());
+            ("Audit review", "Acknowledge", "")
+        }
+        // lanes.rs try_colab: a Colab run past the auto-approve rule waits for you.
+        "colab_run" => {
+            let hours = d.get("hours").and_then(|x| x.as_f64());
+            let cu = d.get("cu").and_then(|x| x.as_f64());
+            let machine = d.get("machine").map(|m| m.as_str().map(String::from).unwrap_or_else(|| s(m, "accel"))).map(|a| if a == "NONE" { "CPU".to_string() } else { a }).unwrap_or_default();
+            let mut line = format!("Run {} on Colab", s(d, "exp"));
+            if !machine.is_empty() {
+                line.push_str(&format!(" ({machine})"));
+            }
+            if let (Some(h), Some(c)) = (hours, cu) {
+                line.push_str(&format!(": about {h:.1} h, up to {c:.1} compute units"));
+            }
+            recap.push(line);
+            let why = s(d, "why");
+            if !why.is_empty() {
+                recap.push(format!("Why: {why}"));
+            }
+            recap.push("Rejecting keeps it on Kaggle.".into());
+            exps.push(s(d, "exp"));
+            ("Colab run", "Run on Colab", "Not on Colab")
+        }
+        // objective.rs: banked rows held only on this machine after a data change.
+        "local_only_drift" => {
+            let n = d.get("shas").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+            recap.push(format!("{}: {} held only on this machine cannot be re-verified on Kaggle after the data change, so they stay void.", s(d, "task"), crate::ui::plural(n, "banked artifact", "banked artifacts")));
+            ("Local-only results void", "Acknowledge", "")
         }
         _ => ("Gate", "Approve", "Reject"),
     };
@@ -213,11 +264,13 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
         "final_pick" => "Submit these as your final picks?".into(),
         "mission" => "Approve this objective contract?".into(),
         "kickoff" => "Approve the kickoff draft and start the loop?".into(),
-        "direction_drift" => format!("Keep {} despite the drift?", if e0.is_empty() { "the experiment" } else { e0.as_str() }),
+        "direction_drift" => format!("Acknowledge the drift in {}?", if e0.is_empty() { "the experiment" } else { e0.as_str() }),
         "research_licence" => "Allow the idea to use it?".into(),
         "priors_diff" => "Write these rows to the priors library?".into(),
         "cv_change" => "Change the CV scheme?".into(),
         "audit_review" => "Acknowledge the audit finding?".into(),
+        "colab_run" => "Spend Colab compute units on this run?".into(),
+        "local_only_drift" => "Acknowledge that these results stay void?".into(),
         "adapter" => "Approve this adapter (data loading, holdout units and the metric) and start experimenting?".into(),
         "adapter_help" => "Let the harness draft the adapter again?".into(),
         _ => "Approve?".into(),
@@ -236,6 +289,7 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
         due: g.due.clone(),
         auto_apply: auto_applies(&g.kind),
         pending: g.pending.as_ref().map(|pu| (pu.decision.clone(), pu.until.clone(), pu.deferred)),
+        undo_token: g.pending.as_ref().map(|pu| pu.token.clone()).unwrap_or_default(),
         decided_via: g.decided_via.clone(),
         picks,
         exps: exps.into_iter().filter(|e| !e.is_empty()).collect(),
@@ -331,10 +385,46 @@ mod tests {
         assert!(v.recap[0].contains("WCG"));
         let v = gate_vm(&g("cv_change", json!({"from": {"scheme": "stratified"}, "to": {"scheme": "time"}, "by": "auditor", "why": "transfer break"})));
         assert!(v.never_auto && v.recap[0].contains("stratified → time"));
-        for k in ["kickoff", "direction_drift", "research_licence", "priors_diff", "submit", "mission", "audit_review", "whatever"] {
+        for k in ["kickoff", "direction_drift", "research_licence", "priors_diff", "submit", "mission", "audit_review", "colab_run", "local_only_drift", "whatever"] {
             let v = gate_vm(&g(k, json!({})));
             assert!(!v.recap.is_empty(), "{k}");
         }
+    }
+
+    #[test]
+    fn colab_drift_and_acknowledgements() {
+        let v = gate_vm(&g("colab_run", json!({"exp": "e0007", "machine": "A100", "hours": 2.0, "cu": 26.0, "why": "GPU-bound"})));
+        assert_eq!((v.head.as_str(), v.approve, v.reject), ("Colab run", "Run on Colab", "Not on Colab"));
+        assert!(v.recap[0].contains("e0007") && v.recap[0].contains("A100") && v.recap[0].contains("26.0 compute units"), "{:?}", v.recap);
+        assert_eq!(v.exps, vec!["e0007"]);
+        let v = gate_vm(&g("local_only_drift", json!({"task": "t1", "shas": ["a", "b"]})));
+        assert!(v.recap[0].contains("2 banked artifacts"), "{:?}", v.recap);
+        for k in ["direction_drift", "audit_review", "local_only_drift"] {
+            let v = gate_vm(&g(k, json!({})));
+            assert!(acknowledgement(k));
+            assert_eq!((v.approve, v.reject), ("Acknowledge", ""), "{k}: one button, no reject promise");
+            assert!(!v.recap.iter().any(|r| r.contains("Reject")), "{k}");
+        }
+        assert!(!acknowledgement("submit") && !acknowledgement("colab_run"));
+    }
+
+    #[test]
+    fn scores_follow_precision_and_late_picks_block() {
+        let v = gate_vm_prec(&g("submit", json!({"exp": "e1", "holdout": 0.8312345})), "3");
+        assert!(v.recap[0].contains("holdout 0.831)"), "{}", v.recap[0]);
+        let now = crate::fmt::parse_ts("2026-11-29T00:00:00Z").unwrap();
+        let mut f = g("final_pick", json!({"picks": ["e1"]}));
+        assert!(approve_blocked(&gate_vm(&f), now).is_none(), "no deadline");
+        f.due = Some("2026-11-30T00:00:00Z".into());
+        assert!(approve_blocked(&gate_vm(&f), now).is_none());
+        f.due = Some("2026-11-28T00:00:00Z".into());
+        assert!(approve_blocked(&gate_vm(&f), now).is_some());
+        let mut c = g("cv_change", json!({}));
+        c.due = Some("2026-11-28T00:00:00Z".into());
+        assert!(approve_blocked(&gate_vm(&c), now).is_none(), "only final picks");
+        let mut h = g("submit", json!({}));
+        h.pending = Some(p::PendingUndo { token: "u-1".into(), until: "x".into(), decision: "approve".into(), deferred: true });
+        assert_eq!(gate_vm(&h).undo_token, "u-1");
     }
 
     #[test]

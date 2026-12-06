@@ -134,6 +134,7 @@ fn comp_types_round_trip() {
         rev: "r".into(),
         oldest_gate: Some("2026-11-28T00:00:00Z".into()),
         pause_reason: Some("user".into()),
+        auth_which: None,
     };
     rt(s.clone());
     rt(CompListParams { include_archived: true });

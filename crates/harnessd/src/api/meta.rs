@@ -180,7 +180,9 @@ pub fn apply(api: &Api, method: &str, pp: p::MetaParams) -> R<p::MetaView> {
         m::COMP_ARCHIVE => {
             let v = on()?;
             // Archiving stops the loop (a reduction: one click). Unarchiving leaves it paused.
-            if v && api.mode == super::Mode::Live {
+            // Already paused (by the user, or for a login): left as it is.
+            let paused = crate::context::load_state(&ws).is_ok_and(|st| st.paused);
+            if v && !paused && api.mode == super::Mode::Live {
                 crate::ops::set_paused(&ws, true).map_err(ApiErr::from)?;
                 api.sup.poke();
             }

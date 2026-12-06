@@ -137,7 +137,7 @@ pub fn view(app: &App) -> El<'_> {
         let mut d = column![label(tk, "Decisions")].spacing(12);
         let cur = app.cursor.map(|c| c.min(gates.len() - 1));
         for (i, gv) in gates.iter().enumerate() {
-            d = d.push(gate_card(app, &gm::gate_vm(gv), cur == Some(i), Some(i), filter.is_none()));
+            d = d.push(gate_card(app, &gm::gate_vm_prec(gv, &app.settings.data.score_precision), cur == Some(i), Some(i), filter.is_none()));
         }
         col = col.push(d);
     }
@@ -191,6 +191,16 @@ fn refit_block(app: &App, v: &GateVm, p: &gm::Pick, prec: &str) -> El<'static> {
     let why = if refit_ok { "What approving submits for this pick" } else { "Refit is available once the refit has finished and passed the vault check" };
     c = c.push(row![small(tk, "Submit".to_string()).width(96), tip(tk, crate::ui::shell::segmented(tk, opts), why.into(), iced::widget::tooltip::Position::Top)].spacing(6).align_y(Alignment::Center));
     c.into()
+}
+
+/// A held decision's Undo: that gate's own token; without one (only an event announced the
+/// hold so far) the newest undo toast.
+pub fn undo_msg(v: &GateVm) -> Msg {
+    if v.undo_token.is_empty() {
+        Msg::Act("undo".into())
+    } else {
+        Msg::GateUndo(v.slug.clone(), v.id.clone(), v.undo_token.clone())
+    }
 }
 
 pub fn gate_card(app: &App, v: &GateVm, cursor: bool, idx: Option<usize>, show_slug: bool) -> El<'static> {
@@ -266,16 +276,17 @@ pub fn gate_card(app: &App, v: &GateVm, cursor: bool, idx: Option<usize>, show_s
     if let Some((dec, until, deferred)) = &v.pending {
         let secs = fmt::secs_until(until, app.now).unwrap_or(0).max(0);
         let line = super::gates_model::pending_text(dec, *deferred, secs);
-        col = col.push(row![icon_c(Icon::Clock, 14.0, tk.muted), small(tk, line).color(tk.text), spacer(), tip(tk, secondary_btn(tk, "Undo", Some(Msg::Act("undo".into()))), "Undo · Ctrl+Z".into(), iced::widget::tooltip::Position::Top)].spacing(8).align_y(Alignment::Center));
+        col = col.push(row![icon_c(Icon::Clock, 14.0, tk.muted), small(tk, line).color(tk.text), spacer(), tip(tk, secondary_btn(tk, "Undo", Some(undo_msg(v))), "Undo this decision".into(), iced::widget::tooltip::Position::Top)].spacing(8).align_y(Alignment::Center));
     } else {
         let (approve, reject) = if v.kind == "plan_diff" { (g(GMsg::Plan(v.slug.clone(), v.id.clone(), true)), g(GMsg::Plan(v.slug.clone(), v.id.clone(), false))) } else { (g(GMsg::Decide(v.slug.clone(), v.id.clone(), true)), g(GMsg::Decide(v.slug.clone(), v.id.clone(), false))) };
         let top = iced::widget::tooltip::Position::Top;
-        let mut actions = row![
-            tip(tk, primary_btn(tk, if busy { "Sending…".to_string() } else { v.approve.to_string() }, (can && !busy).then_some(approve)), format!("{} · A or Enter", v.approve), top),
-            tip(tk, secondary_btn(tk, v.reject, (can && !busy).then_some(reject)), format!("{} · R", v.reject), top),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        let blocked = gm::approve_blocked(v, app.now);
+        let approve_tip = blocked.map(String::from).unwrap_or_else(|| format!("{} · A or Enter", v.approve));
+        let mut actions = row![tip(tk, primary_btn(tk, if busy { "Sending…".to_string() } else { v.approve.to_string() }, (can && !busy && blocked.is_none()).then_some(approve)), approve_tip, top)].spacing(8).align_y(Alignment::Center);
+        // Acknowledgements have no reject (it would do the same as acknowledging).
+        if !v.reject.is_empty() {
+            actions = actions.push(tip(tk, secondary_btn(tk, v.reject, (can && !busy).then_some(reject)), format!("{} · R", v.reject), top));
+        }
         if v.kind == "plan_diff" {
             actions = actions.push(text_btn(tk, "Open the plan ›", Some(g(GMsg::Open(v.slug.clone(), CompTab::Ideas)))));
         }

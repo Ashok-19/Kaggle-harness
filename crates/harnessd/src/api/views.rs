@@ -177,7 +177,8 @@ pub fn comp_summary(api: &Api, slug: &str, acts: &BTreeMap<String, crate::serve:
     let meta = api.meta.get(slug);
     let (act, broken) = activity_s(acts.get(slug));
     let day_ago = chrono::Utc::now() - chrono::Duration::hours(24);
-    let errors_24h = tail_values(&ws.events(), 256 * 1024).iter().filter(|e| e["kind"].as_str().map(is_error_kind).unwrap_or(false) && e["ts"].as_str().and_then(parse_t).map(|t| t > day_ago).unwrap_or(false)).count() as u32;
+    let tail = tail_values(&ws.events(), 256 * 1024);
+    let errors_24h = tail.iter().filter(|e| e["kind"].as_str().map(is_error_kind).unwrap_or(false) && e["ts"].as_str().and_then(parse_t).map(|t| t > day_ago).unwrap_or(false)).count() as u32;
     let kickoff_stage = crate::kickoff::load_state(&ws).ok().flatten().map(|k| snake(&k.stage));
     let rev = super::rev_bytes(format!("{}{}{}{}{}", super::rev_file(&ws.comp_json()), super::rev_file(&ws.state_json()), super::rev_file(&ws.plan_json()), super::rev_file(&ws.gates()), api.meta.rev(slug)).as_bytes());
     Ok(p::CompSummary {
@@ -203,6 +204,8 @@ pub fn comp_summary(api: &Api, slug: &str, acts: &BTreeMap<String, crate::serve:
         since: since(&ws, &c, &rows, open.len() as u32, &meta),
         oldest_gate: open.iter().map(|g| g.ts).min().map(|t| super::ts_s(&t)),
         pause_reason: st.paused.then(|| st.pause_reason.clone()).flatten(),
+        // Which login an auth pause waits for: the last `auth_paused` event (serve::auth_pause).
+        auth_which: (st.paused && st.pause_reason.as_deref() == Some("auth")).then(|| tail.iter().rev().find(|e| e["kind"] == "auth_paused").and_then(|e| e["data"]["which"].as_str().map(String::from))).flatten(),
         meta,
         rev,
     })

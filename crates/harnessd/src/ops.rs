@@ -412,6 +412,8 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
             decide(ws, &g, GateStatus::Approved, g.data.clone())?;
             println!("the adapter author gets {} more tries", crate::adapter::AUTO_AUTHOR_MAX);
         }
+        // A Colab run the user must approve (lanes.rs try_colab reads the Approved status).
+        "colab_run" => decide(ws, &g, GateStatus::Approved, g.data.clone())?,
         // A user direction the auditor says was violated: acknowledged by the user.
         "direction_drift" => decide(ws, &g, GateStatus::Approved, g.data.clone())?,
         // Research lane: L3 priors diff after the post-close sweep; licence user gate.
