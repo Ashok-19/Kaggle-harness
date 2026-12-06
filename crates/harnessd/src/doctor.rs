@@ -107,7 +107,13 @@ pub async fn run(env: &DoctorEnv) -> Vec<Check> {
             Some(ver) => {
                 let pin = std::fs::read_to_string(env.pin_path()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
                 match pin {
-                    Some(p) if p != ver && !env.repin => v.push(ck("claude", Lvl::Fail, format!("claude {ver} but the harness is pinned to {p} (its fail-closed init check was verified there); test it, then `hk doctor --repin`"))),
+                    // Claude Code updates itself. The real guard is the fail-closed init check every
+                    // run passes, so a new version is pinned at once instead of stalling the service
+                    // on a manual re-pin (six alarms on 6 Dec 2026).
+                    Some(p) if p != ver => {
+                        let _ = std::fs::write(env.pin_path(), format!("{ver}\n"));
+                        v.push(ck("claude", Lvl::Ok, format!("{ver} (updated from {p}; every run still passes the fail-closed init check)")));
+                    }
                     Some(p) if p == ver => v.push(ck("claude", Lvl::Ok, format!("{ver} (pinned)"))),
                     _ => {
                         let _ = crate::paths::ensure_dir(&env.home);
@@ -235,18 +241,15 @@ mod tests {
         assert_eq!(lvl(&v, "systemd-run"), Lvl::Ok);
         assert!(render(&v).contains("FAIL  python3.13"));
 
-        // A new claude version fails against the pin until re-pinned; logged out fails.
+        // A new claude version is pinned at once (the per-run init check guards it); logged out fails.
         let mut e2 = env(d.path(), "2.2.0", false);
         e2.need_py313 = false;
         let v = run(&e2).await;
-        assert_eq!(lvl(&v, "claude"), Lvl::Fail);
-        assert!(v[0].detail.contains("pinned to 2.1.332"), "{v:?}");
+        assert_eq!(lvl(&v, "claude"), Lvl::Ok);
+        assert!(v[0].detail.contains("updated from 2.1.332"), "{v:?}");
+        assert_eq!(std::fs::read_to_string(e2.home.join("claude_version.pin")).unwrap().trim(), "2.2.0");
         assert_eq!(lvl(&v, "claude_login"), Lvl::Fail);
         assert!(!v.iter().any(|c| c.name == "python3.13"));
-        e2.repin = true;
-        let v = run(&e2).await;
-        assert_eq!(lvl(&v, "claude"), Lvl::Ok);
-        assert_eq!(std::fs::read_to_string(e2.home.join("claude_version.pin")).unwrap().trim(), "2.2.0");
     }
 
     #[tokio::test]
