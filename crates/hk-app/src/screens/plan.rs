@@ -33,7 +33,7 @@ pub fn pane(app: &App, slug: &str) -> El<'static> {
         if let Some(due) = d.due.as_deref() {
             if let Some(cd) = fmt::countdown(due, app.now) {
                 head = head.push(ring(tk, gm::window_left(&opened, due, app.now).unwrap_or(0.0), 16.0));
-                head = head.push(tip(tk, num(tk, if cd == "due" { "Applies now".to_string() } else { format!("Applies in {cd}") }).size(tk.small).color(tk.muted), format!("Applies by itself at {} unless vetoed", fmt::utc(due)), iced::widget::tooltip::Position::Left));
+                head = head.push(tip(tk, num(tk, if cd == "due" { "Overdue: applies when the loop runs".to_string() } else { format!("Applies in {cd}") }).size(tk.small).color(tk.muted), format!("Applies by itself at {} unless vetoed", fmt::utc(due)), iced::widget::tooltip::Position::Left));
             }
         }
         let mut dc = column![head].spacing(10);

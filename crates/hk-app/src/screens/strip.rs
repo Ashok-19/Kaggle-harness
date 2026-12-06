@@ -4,7 +4,7 @@
 //! - Ordered like Needs you (held decisions, then by due time, then newest).
 //! - No one-click Apply anywhere here: a plan change gets Veto (it reduces autonomy) and
 //!   "Review ›" (Needs you, with the bet, gain, why and evidence); irreversible kinds get only
-//!   "Review ›". A held decision shows "Approved · applies in N s" with Undo.
+//!   "Review ›". A held decision shows "Approved: undo for N s" with Undo.
 //! - A due time already passed or under an hour away is drawn in the warning colour.
 
 use super::gates_model::{self as gm, GateVm};
@@ -30,7 +30,7 @@ fn due_color(app: &App, v: &GateVm) -> iced::Color {
 pub fn due_short(app: &App, v: &GateVm) -> Option<String> {
     let cd = fmt::countdown(v.due.as_deref()?, app.now)?;
     Some(match (v.auto_apply, cd == "due") {
-        (true, true) => "applies now".into(),
+        (true, true) => "overdue: applies when the loop runs".into(),
         (true, false) => format!("applies in {cd}"),
         (false, true) => "deadline passed".into(),
         (false, false) => format!("deadline in {cd}"),
@@ -41,10 +41,9 @@ pub fn due_short(app: &App, v: &GateVm) -> Option<String> {
 /// Review alone otherwise.
 fn actions<'a>(app: &'a App, v: &GateVm) -> El<'a> {
     let tk = &app.tk;
-    if let Some((dec, until, _)) = &v.pending {
+    if let Some((dec, until, deferred)) = &v.pending {
         let secs = fmt::secs_until(until, app.now).unwrap_or(0).max(0);
-        let word = if dec == "approve" { "Approved" } else { "Rejected" };
-        return row![small(tk, format!("{word} · applies in {secs} s")).color(tk.text2), secondary_btn(tk, "Undo", Some(Msg::Act("undo".into())))].spacing(8).align_y(Alignment::Center).into();
+        return row![small(tk, gm::pending_text(dec, *deferred, secs)).color(tk.text2), secondary_btn(tk, "Undo", Some(Msg::Act("undo".into())))].spacing(8).align_y(Alignment::Center).into();
     }
     let mut r = row![].spacing(8).align_y(Alignment::Center);
     let busy = app.sx.deciding.contains(&(v.slug.clone(), v.id.clone()));

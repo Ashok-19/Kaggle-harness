@@ -266,7 +266,10 @@ impl Toast {
 pub enum OnOk {
     Toast(String),
     Undoable(String, Undo),
+    /// Nothing on success, nor on failure (background bookkeeping like "mark seen").
     Silent,
+    /// Nothing on success; a failure is a toast (a quiet write the user still relies on).
+    ErrorsOnly,
     CopyManifest,
     Git(String),
     Gate(String),
@@ -388,6 +391,9 @@ pub enum Msg {
     // competitions
     Pause(String, bool),
     PauseAll,
+    /// The title bar's Pause all: the first click arms it (true), leaving it disarms (false).
+    PauseAllArm(bool),
+    ResumeAll,
     Pin(String, bool),
     Archive(String, bool),
     Mute(String, bool),
@@ -556,6 +562,9 @@ pub struct App {
     pub win: Option<window::Id>,
     pub drag: Option<Dragging>,
     pub now: chrono::DateTime<chrono::Utc>,
+    /// The title bar's Pause all was clicked once at this time: a second click within
+    /// [`crate::ui::shell::PAUSE_ARM_S`] pauses every competition.
+    pub pause_armed: Option<Instant>,
     pub size: Size,
     pub first_run: bool,
     pub custom_socket: bool,
@@ -645,6 +654,7 @@ impl App {
             win: None,
             drag: None,
             now: chrono::Utc::now(),
+            pause_armed: None,
             size: Size::new(1600.0, 960.0),
             first_run,
             custom_socket: args.socket.is_some(),
@@ -1366,9 +1376,9 @@ impl App {
                         self.want(*t);
                     }
                 } else if let OnOk::Data(k) = p.on_ok {
-                    self.r_fail(k, &p.label, e.message);
+                    self.r_fail(k, &p.label, crate::fmt::service_error(e.code, &e.message));
                 } else if !matches!(p.on_ok, OnOk::Silent) {
-                    self.toast(format!("{}: {}", p.label, e.message), Tone::Err);
+                    self.toast(format!("{}: {}", p.label, crate::fmt::service_error(e.code, &e.message)), Tone::Err);
                 }
             }
             Ok(v) => {
@@ -1381,7 +1391,7 @@ impl App {
                     OnOk::Data(k) => return self.r_reply(k, v),
                     // Routed to crate::screens::got at the top of `reply`.
                     OnOk::Screen(_) => {}
-                    OnOk::Silent => {}
+                    OnOk::Silent | OnOk::ErrorsOnly => {}
                     OnOk::Toast(t) => self.toast(t, Tone::Ok),
                     OnOk::Undoable(t, u) => self.toast_undo(t, Tone::Ok, Some(u)),
                     OnOk::CopyManifest => {
@@ -1494,6 +1504,7 @@ impl App {
                 Update::Vm(vm) => {
                     let first = self.vm.conn != Conn::Connected && vm.conn == Conn::Connected;
                     self.vm = vm;
+                    self.r.offline = self.vm.conn != Conn::Connected;
                     if first {
                         // Retry what failed while away; a new service process re-reads all.
                         self.r_reconnected();
@@ -1676,6 +1687,9 @@ impl App {
                     t.until = t.until.max(now + Duration::from_secs(2));
                 }
                 self.toasts.retain(|t| t.until > now);
+                if self.pause_armed.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(crate::ui::shell::PAUSE_ARM_S)) {
+                    self.pause_armed = None;
+                }
                 if self.sui.highlight.is_some_and(|(_, t)| now.duration_since(t) > crate::ui::settings_view::HIT_FADE_END) {
                     self.sui.highlight = None;
                 }
@@ -1758,8 +1772,17 @@ impl App {
                 };
                 self.call(method, json!({"slug": slug}), format!("{label} {slug}"), on_ok);
             }
+            Msg::PauseAllArm(on) => {
+                self.pause_armed = on.then(Instant::now);
+            }
+            Msg::ResumeAll => {
+                self.menu = None;
+                self.pause_armed = None;
+                self.call(m::COMP_RESUME, json!({"all": true}), "Resume all", OnOk::Undoable("Every competition resumed".into(), Undo::Call { method: m::COMP_PAUSE.into(), params: json!({"all": true}), label: "Pause all".into() }));
+            }
             Msg::PauseAll => {
                 self.menu = None;
+                self.pause_armed = None;
                 self.call(m::COMP_PAUSE, json!({"all": true}), "Pause all", OnOk::Undoable("Every competition paused".into(), Undo::Call { method: m::COMP_RESUME.into(), params: json!({"all": true}), label: "Resume all".into() }));
             }
             Msg::Pin(slug, on) => {
@@ -1814,7 +1837,7 @@ impl App {
                 if !self.vm.order_rev.is_empty() {
                     p["expect_rev"] = json!(self.vm.order_rev);
                 }
-                self.call(m::COMP_ORDER_SET, p, format!("Reorder {slug}"), OnOk::Silent);
+                self.call(m::COMP_ORDER_SET, p, format!("Could not save the sidebar order ({slug})"), OnOk::ErrorsOnly);
                 if let Some(c) = self.cursor {
                     self.cursor = Some(((c as i64) + dir as i64).clamp(0, v.len() as i64 - 1) as usize);
                 }
@@ -2218,7 +2241,7 @@ impl App {
         if self.minimized {
             return None;
         }
-        if self.toasts.iter().any(|t| !t.sticky()) {
+        if self.toasts.iter().any(|t| !t.sticky()) || self.pause_armed.is_some() {
             return Some(Duration::from_secs(1));
         }
         // The drain panel's elapsed time (only while a drain runs).

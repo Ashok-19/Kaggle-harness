@@ -154,7 +154,7 @@ fn adaptive_rows<'a>(app: &'a App, compact: bool) -> Option<El<'a>> {
             .align_y(Alignment::Center),
         );
         if !compact {
-            col = col.push(small(tk, format!("{} · {} · you use {:.1} cores, {:.1} GB RAM free · {} eviction(s) in the last hour", a.cpu_level, a.mem_level, a.user_cores, a.mem_avail_gb, a.evictions_1h)));
+            col = col.push(small(tk, format!("{} · {} · you use {:.1} cores, {:.1} GB RAM free · {} in the last hour", a.cpu_level, a.mem_level, a.user_cores, a.mem_avail_gb, plural(a.evictions_1h as usize, "eviction", "evictions"))));
         }
     }
     Some(col.into())
@@ -253,14 +253,13 @@ fn test_row(app: &App) -> El<'_> {
             o.progress.last().cloned().unwrap_or_default()
         ),
         Some(o) => format!(
-            "{:?}: {}",
-            o.state,
+            "{}: {}",
+            crate::ui::overlays::op_state_word(o.state),
             o.error
                 .clone()
                 .or(o.progress.last().cloned())
                 .unwrap_or_default()
-        )
-        .to_lowercase(),
+        ),
         None => app.wizard.limits.clone().unwrap_or_else(|| {
             "Checks that the cgroup limits really hold (a short canary worker).".into()
         }),
@@ -586,6 +585,7 @@ fn window_editor<'a>(app: &'a App) -> El<'a> {
 struct Curve {
     tk: Tokens,
     share: f64,
+    floor: f64,
     elapsed: Option<f64>,
     used: Option<f64>,
 }
@@ -647,14 +647,15 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Curve {
             },
             0.0,
         );
-        // The allowed curve: a straight line from 0 to `share`, dotted.
+        // The allowed curve: a straight line from the floor to `share`, dotted (the service's).
+        let fl = self.floor.min(self.share);
         let blue = Color::from_rgb8(0x56, 0xb4, 0xe9);
         let mut f = 0.0;
         while f <= 1.0 {
             q(
                 r,
                 px(f) - 1.0,
-                py(self.share * f) - 1.0,
+                py(fl + (self.share - fl) * f) - 1.0,
                 2.5,
                 2.5,
                 blue,
@@ -665,7 +666,7 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Curve {
         if let Some(e) = self.elapsed {
             q(r, px(e), y0, 1.0, h, tk.muted, 0.0);
             if let Some(u) = self.used {
-                let over = u > self.share * e + 0.005;
+                let over = u > fl + (self.share - fl) * e + 0.005;
                 let c = if over {
                     Color::from_rgb8(0xe6, 0x9f, 0x00)
                 } else {
@@ -696,8 +697,12 @@ fn usage<'a>(app: &'a App) -> El<'a> {
     let rd = u.reading.as_ref();
     let five = rd.and_then(|x| x.five_hour);
     let seven = rd.and_then(|x| x.seven_day);
+    // The numbers in force now (a schedule window may override the defaults), with the floor,
+    // as the service paces.
+    let (_, share_now, cap_now) = compute::usage_effective(&u.cfg, app.now);
     let allowed = compute::pace_allowed(
-        u.cfg.seven_day_share,
+        share_now,
+        u.cfg.floor,
         rd.and_then(|x| x.seven_day_resets_at),
         app.now,
     );
@@ -713,27 +718,32 @@ fn usage<'a>(app: &'a App) -> El<'a> {
     };
     let can = app.vm.can_write();
     let e = &app.r.usage_edit;
-    let asof = match (&u.reading_ts, u.source.as_deref()) {
-        (Some(ts), src) => format!(
-            "as of {}{}",
-            fmt::ago(ts, app.now),
-            match src {
-                Some("get_usage") => " · live check".to_string(),
-                Some(r) if !r.is_empty() => format!(" · from the last {} run", r.replace('_', " ")),
-                _ => String::new(),
-            }
-        ),
-        (None, _) => "no reading yet".into(),
+    let asof = compute::usage_asof(u, app.now);
+    let busy = app.r.usage_busy;
+    let reload_tip = if busy {
+        "Checking Claude usage now (a live check through claude; up to a minute)".to_string()
+    } else if !can {
+        if app.vm.service.mock { "Read-only: the mock server does not check usage".to_string() } else { "Not connected to the service".to_string() }
+    } else {
+        "Read Claude usage now (a live check through claude; at most one a minute)".to_string()
     };
     let head = row![
         small(tk, asof).color(if u.stale { tk.warn } else { tk.muted }),
-        secondary_btn(tk, "Reload", can.then(|| r(RMsg::UsageReload))),
+        tip(
+            tk,
+            secondary_btn(tk, if busy { "Reloading…" } else { "Reload" }, (can && !busy).then(|| r(RMsg::UsageReload))),
+            reload_tip,
+            iced::widget::tooltip::Position::Bottom
+        ),
     ]
     .spacing(12)
     .align_y(Alignment::Center);
     let mut notes = column![].spacing(4);
+    if let Some(e) = app.vm.fetch_err.get(&crate::model::Fetch::Usage) {
+        notes = notes.push(small(tk, format!("Could not refresh the usage readings: {}. The numbers below are older.", fmt::first_line(e))).color(tk.red));
+    }
     if u.stale {
-        notes = notes.push(small(tk, "Out of date: a usage window has reset since this reading. Reload for the current numbers.").color(tk.warn));
+        notes = notes.push(small(tk, compute::USAGE_STALE_NOTE).color(tk.warn));
     }
     if let Some(e) = &u.refresh_error {
         notes = notes.push(small(tk, format!("Last live check failed: {}", crate::screens::clip(e, 160))).color(tk.red));
@@ -746,9 +756,9 @@ fn usage<'a>(app: &'a App) -> El<'a> {
             bar(
                 tk,
                 five.unwrap_or(0.0),
-                u.cfg.five_hour_cap,
+                cap_now,
                 260.0,
-                Some(u.cfg.five_hour_cap)
+                Some(cap_now)
             ),
             num(
                 tk,
@@ -760,7 +770,7 @@ fn usage<'a>(app: &'a App) -> El<'a> {
                 tk,
                 format!(
                     "cap {:.0}% · {}",
-                    u.cfg.five_hour_cap * 100.0,
+                    cap_now * 100.0,
                     reset(rd.and_then(|x| x.resets_at))
                 )
             )
@@ -787,7 +797,7 @@ fn usage<'a>(app: &'a App) -> El<'a> {
                 tk,
                 format!(
                     "share {:.0}% · {}",
-                    u.cfg.seven_day_share * 100.0,
+                    share_now * 100.0,
                     reset(rd.and_then(|x| x.seven_day_resets_at))
                 )
             )
@@ -795,7 +805,7 @@ fn usage<'a>(app: &'a App) -> El<'a> {
         .spacing(10)
         .align_y(Alignment::Center),
         small(tk, compute::pace_text(seven, allowed)).color(tk.text),
-        small(tk, u.decision.clone().unwrap_or_default()),
+        small(tk, compute::pace_line(u, app.now)).color(tk.text2),
         row![
             column![
                 label(tk, "7-day share"),
@@ -819,10 +829,21 @@ fn usage<'a>(app: &'a App) -> El<'a> {
                 )
             ]
             .spacing(4),
-            primary_btn(
+            tip(
                 tk,
-                "Save pacing",
-                (can && !e.is_empty()).then(|| r(RMsg::UsageSave))
+                primary_btn(
+                    tk,
+                    "Save pacing",
+                    (can && !e.is_empty()).then(|| r(RMsg::UsageSave))
+                ),
+                if !can {
+                    if app.vm.service.mock { "Read-only: the mock server does not save".to_string() } else { "Not connected to the service".to_string() }
+                } else if e.is_empty() {
+                    "Change the 7-day share or the 5-hour cap first (percent, like 80)".to_string()
+                } else {
+                    "Save the new pacing numbers".to_string()
+                },
+                iced::widget::tooltip::Position::Bottom
             ),
         ]
         .spacing(14)
@@ -832,7 +853,8 @@ fn usage<'a>(app: &'a App) -> El<'a> {
     let curve = column![
         iced::Element::new(Curve {
             tk: *tk,
-            share: u.cfg.seven_day_share,
+            share: share_now,
+            floor: u.cfg.floor,
             elapsed,
             used: seven
         }),
@@ -1199,9 +1221,18 @@ pub fn activity(app: &App) -> El<'_> {
     if let Some(a) = adaptive_rows(app, true) {
         col = col.push(a);
     }
-    if let Some(u) = app.vm.usage.as_ref().and_then(|u| u.reading.as_ref().map(|r| (u, r))) {
-        let allowed = compute::pace_allowed(u.0.cfg.seven_day_share, u.1.seven_day_resets_at, app.now);
-        col = col.push(column![label(tk, "Claude usage"), small(tk, format!("5 h {:.0}% (cap {:.0}%) · {}", u.1.five_hour.unwrap_or(0.0) * 100.0, u.0.cfg.five_hour_cap * 100.0, compute::pace_text(u.1.seven_day, allowed))).color(tk.text)].spacing(4));
+    if let Some(u) = app.vm.usage.as_ref() {
+        // The same reading, dating and out-of-date note as the Usage panel; no reading is "—",
+        // never 0 %.
+        let rd = u.reading.clone().unwrap_or_default();
+        let (_, share_now, cap_now) = compute::usage_effective(&u.cfg, app.now);
+        let allowed = compute::pace_allowed(share_now, u.cfg.floor, rd.seven_day_resets_at, app.now);
+        let five = rd.five_hour.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "—".into());
+        let mut c = column![label(tk, "Claude usage"), small(tk, format!("5 h {five} (cap {:.0}%) · {}", cap_now * 100.0, compute::pace_text(rd.seven_day, allowed))).color(tk.text), small(tk, compute::usage_asof(u, app.now)).color(if u.stale { tk.warn } else { tk.muted })].spacing(4);
+        if u.stale {
+            c = c.push(small(tk, compute::USAGE_STALE_NOTE).color(tk.warn));
+        }
+        col = col.push(c);
     }
     if let Some(q) = &app.vm.quota {
         if let (used, Some(total)) = super::ledger_view::quota_hours(&q.quota) {

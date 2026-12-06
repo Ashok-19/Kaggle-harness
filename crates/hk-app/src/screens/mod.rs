@@ -545,7 +545,7 @@ pub fn got(app: &mut App, g: Got, label: String, method: String, params: Value, 
     if let Got::Data(k) = &g {
         let val = match result {
             Ok(v) => k.parse(v),
-            Err(e) => DVal::Err(e.message),
+            Err(e) => DVal::Err(crate::fmt::service_error(e.code, &e.message)),
         };
         let again = app.sx.store.land(k, val);
         after_data(app, k);
@@ -572,7 +572,7 @@ pub fn got(app: &mut App, g: Got, label: String, method: String, params: Value, 
                 app.toast(format!("{label}: changed elsewhere, reloaded"), Tone::Info);
                 reread_for(app, &g);
             } else {
-                app.toast(format!("{label}: {}", e.message), Tone::Err);
+                app.toast(format!("{label}: {}", crate::fmt::service_error(e.code, &e.message)), Tone::Err);
             }
             return Task::none();
         }
@@ -622,7 +622,7 @@ pub fn got(app: &mut App, g: Got, label: String, method: String, params: Value, 
             if let Some(a) = app.sx.kick.approval.get_mut(&slug) {
                 a.reset();
             }
-            app.toast(format!("{slug}: draft saved ({changed} contract field(s) changed)"), Tone::Ok);
+            app.toast(format!("{slug}: draft saved ({} changed)", crate::ui::plural(changed, "contract field", "contract fields")), Tone::Ok);
         }
         Got::KickApproved(slug) => {
             app.sx.kick.busy = None;

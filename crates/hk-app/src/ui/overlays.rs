@@ -74,7 +74,18 @@ pub fn comp_menu<'a>(app: &'a App, slug: &str) -> El<'a> {
     let can = app.vm.can_write();
     let meta_ok = can || app.vm.service.mock; // app metadata works on the mock too
     let paused = c.activity == "paused";
-    let mut col = column![
+    let mut col = column![].spacing(0);
+    if let Some(w) = crate::waiting::for_app(app, slug) {
+        col = col.push(container(small(tk, w.text()).color(tk.text2)).padding([6, 10]).width(Length::Fill));
+        if let Some((s2, id)) = &w.gate {
+            col = col.push(menu_item(tk, "Open the gate ›".into(), None, Some(crate::screens::g(crate::screens::GMsg::Review(s2.clone(), id.clone())))));
+        }
+        col = col.push(sep(tk));
+    }
+    if !can {
+        col = col.push(container(small(tk, if app.vm.service.mock { "Read-only (mock server): pause, archive and settings saves are off" } else { "Not connected to the service: greyed items need it" }).color(tk.muted)).padding([6, 10]).width(Length::Fill));
+    }
+    let col = col.push(column![
         menu_item(tk, if paused { "Resume".into() } else { "Pause".into() }, km.hint("comp.pause"), can.then(|| Msg::Pause(s.clone(), !paused))),
         menu_item(tk, "Rename…".into(), km.hint("comp.rename"), meta_ok.then(|| Msg::RenameStart(s.clone()))),
         menu_item(tk, if c.meta.pinned { "Unpin".into() } else { "Pin".into() }, None, meta_ok.then(|| Msg::Pin(s.clone(), !c.meta.pinned))),
@@ -85,7 +96,8 @@ pub fn comp_menu<'a>(app: &'a App, slug: &str) -> El<'a> {
         menu_item(tk, "Snooze 1 hour".into(), None, meta_ok.then(|| Msg::Snooze(s.clone(), Snooze::Hour))),
         menu_item(tk, "Snooze until morning".into(), None, meta_ok.then(|| Msg::Snooze(s.clone(), Snooze::Morning))),
     ]
-    .spacing(0);
+    .spacing(0));
+    let mut col = col;
     if c.meta.snooze_until.is_some() {
         col = col.push(menu_item(tk, "End snooze".into(), None, meta_ok.then(|| Msg::Snooze(s.clone(), Snooze::Off))));
     }
@@ -156,8 +168,18 @@ pub fn op_label(app: &App, o: &hk_proto::OpInfo) -> String {
         m => crate::fmt::cap(&m.replace(['.', '_'], " ")),
     };
     match &o.slug {
-        Some(s) => format!("{what} · {s}"),
+        Some(s) => format!("{what} · {}", app.vm.comp(s).map(|c| c.name.clone()).unwrap_or_else(|| s.clone())),
         None => what,
+    }
+}
+
+/// An op's state as a word ("Running", "Done", "Failed", "Cancelled").
+pub fn op_state_word(s: hk_proto::OpState) -> &'static str {
+    match s {
+        hk_proto::OpState::Running => "Running",
+        hk_proto::OpState::Done => "Done",
+        hk_proto::OpState::Failed => "Failed",
+        hk_proto::OpState::Cancelled => "Cancelled",
     }
 }
 
@@ -174,9 +196,9 @@ pub fn op_rows<'a>(app: &'a App, max: usize) -> Vec<El<'a>> {
                 let age = crate::fmt::secs_until(&o.started, app.now).map(|s| -s).unwrap_or(0);
                 (spinner(app, 14.0, tk.accent), crate::fmt::timer(age.max(0)))
             }
-            hk_proto::OpState::Done => (icon_c(Icon::Check, 14.0, tk.muted).into(), "Done".into()),
-            hk_proto::OpState::Failed => (icon_c(Icon::CircleX, 14.0, tk.red).into(), "Failed".into()),
-            hk_proto::OpState::Cancelled => (icon_c(Icon::CircleDashed, 14.0, tk.faint).into(), "Cancelled".into()),
+            hk_proto::OpState::Done => (icon_c(Icon::Check, 14.0, tk.muted).into(), op_state_word(o.state).into()),
+            hk_proto::OpState::Failed => (icon_c(Icon::CircleX, 14.0, tk.red).into(), op_state_word(o.state).into()),
+            hk_proto::OpState::Cancelled => (icon_c(Icon::CircleDashed, 14.0, tk.faint).into(), op_state_word(o.state).into()),
         };
         let detail = o.error.clone().or_else(|| o.progress.last().cloned()).unwrap_or_default();
         let mut text_col = column![row![txt(tk, op_label(app, o)).wrapping(text::Wrapping::None), spacer(), num(tk, status).size(tk.small).color(tk.muted)].spacing(8).align_y(Alignment::Center)].spacing(1).width(Length::Fill);
@@ -187,8 +209,7 @@ pub fn op_rows<'a>(app: &'a App, max: usize) -> Vec<El<'a>> {
         if o.state == hk_proto::OpState::Running {
             r = r.push(icon_btn_sm(tk, Icon::X, format!("Cancel {}", op_label(app, o)), app.vm.can_write().then(|| Msg::OpCancel(o.op_id.clone()))));
         }
-        let ow = o.op_id.clone();
-        let full = format!("{} · {} · started {}", o.method, ow, crate::fmt::utc(&o.started));
+        let full = format!("{} · started {}", op_label(app, o), crate::fmt::utc(&o.started));
         v.push(tip(tk, container(r).padding([5, 10]).width(Length::Fill), full, iced::widget::tooltip::Position::Right));
     }
     v

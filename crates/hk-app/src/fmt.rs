@@ -12,6 +12,9 @@ pub fn ago(ts: &str, now: DateTime<Utc>) -> String {
         None => String::new(),
         Some(t) => {
             let s = (now - t).num_seconds().max(0);
+            if s < 5 {
+                return "just now".into();
+            }
             format!("{} ago", span(s))
         }
     }
@@ -48,6 +51,9 @@ pub fn timer(s: i64) -> String {
 pub fn when(ts: &str, now: DateTime<Utc>, twelve: bool) -> String {
     let Some(t) = parse_ts(ts) else { return String::new() };
     let age = (now - t).num_seconds();
+    if (0..5).contains(&age) {
+        return "just now".into();
+    }
     if (0..86400).contains(&age) {
         return format!("{} ago", span(age));
     }
@@ -86,6 +92,47 @@ pub fn cap(s: &str) -> String {
     }
 }
 
+/// An internal word in plain text: "plan_diff" → "plan diff".
+pub fn plain(s: &str) -> String {
+    s.trim().replace('_', " ")
+}
+
+/// The first cause of an error text, on one line: the first line of an `anyhow` `{:#}` chain
+/// ("reading x: permission denied (os error 13)" keeps both parts only when short), at most
+/// 160 characters.
+pub fn first_line(s: &str) -> String {
+    let line = s.trim().lines().next().unwrap_or("").trim();
+    // `{:#}` joins causes with ": "; keep the outermost context and its direct cause.
+    let parts: Vec<&str> = line.split(": ").collect();
+    let short = if parts.len() > 2 && line.chars().count() > 100 { format!("{}: {}", parts[0], parts[1]) } else { line.to_string() };
+    clip(&short, 160)
+}
+
+/// A service error for a toast or an inline line: known codes and texts in the app's words,
+/// anything else clipped to its first cause ([`first_line`]).
+pub fn service_error(code: i64, msg: &str) -> String {
+    use hk_proto::codes;
+    let m = msg.to_lowercase();
+    let first = first_line(msg);
+    if m.contains("connection refused") || m.contains("broken pipe") || m.contains("not connected") || m.contains("no such file or directory (os error 2)") && m.contains("sock") {
+        return "Not connected to the service. Start it from the service menu, then try again.".into();
+    }
+    if m.contains("timed out") || m.contains("timeout") {
+        return "The service did not answer in time. It may be busy: try again in a moment.".into();
+    }
+    match code {
+        codes::REFUSED => "The service refused this app (it runs as another user, or this is a worker sandbox).".into(),
+        codes::METHOD_NOT_FOUND => "The service does not know this request: it is an older build. Upgrade it from the service menu.".into(),
+        codes::PROTO_MISMATCH => "The service speaks another protocol version. Upgrade it from the service menu.".into(),
+        codes::INVALID_PARAMS => format!("The service did not accept the request: {first}"),
+        codes::NOT_FOUND => format!("Not found: {first}"),
+        codes::BUSY => format!("Already running: {first}"),
+        codes::NOT_ALLOWED if first.is_empty() => "Not allowed right now (the service is on hold, the mock server, or an archived competition).".into(),
+        _ if first.is_empty() => "Failed (the service gave no reason).".into(),
+        _ => first,
+    }
+}
+
 /// A signed number with a real minus (U+2212) and an explicit "+"; "±0" for zero.
 pub fn signed(v: f64, p: usize) -> String {
     let s = format!("{:.p$}", v.abs());
@@ -98,14 +145,14 @@ pub fn signed(v: f64, p: usize) -> String {
     }
 }
 
-/// A countdown to `due`: "4:12" under an hour (ticks each second), "2h 05m" after.
+/// A countdown to `due`: "4m 12s" under an hour (ticks each second), "2h 5m" after.
 pub fn countdown(due: &str, now: DateTime<Utc>) -> Option<String> {
     let t = parse_ts(due)?;
     let s = (t - now).num_seconds();
     if s <= 0 {
         return Some("due".into());
     }
-    Some(if s < 3600 { format!("{}:{:02}", s / 60, s % 60) } else { span(s) })
+    Some(timer(s))
 }
 
 /// Seconds until `due` (negative: past).
@@ -273,7 +320,7 @@ mod tests {
         assert_eq!(timer(3 * 3600 + 660), "3h 11m");
         assert_eq!(span(2 * 86400 + 4 * 3600), "2d 4h");
         let now = t("2026-11-29T10:00:00Z");
-        assert_eq!(countdown("2026-11-29T10:04:12Z", now).as_deref(), Some("4:12"));
+        assert_eq!(countdown("2026-11-29T10:04:12Z", now).as_deref(), Some("4m 12s"));
         assert_eq!(countdown("2026-11-29T12:05:00Z", now).as_deref(), Some("2h 5m"));
         assert_eq!(countdown("2026-11-29T09:00:00Z", now).as_deref(), Some("due"));
         assert_eq!(ago("2026-11-29T09:57:00Z", now), "3m ago");
@@ -303,6 +350,27 @@ mod tests {
         assert_eq!(better(0.81, 0.81, "min"), None);
         assert_eq!(signed(-0.5, 2), "\u{2212}0.50");
         assert_eq!(cap("plan_diff"), "Plan diff");
+        assert_eq!(plain("not_entered"), "not entered");
+    }
+
+    #[test]
+    fn service_errors_in_app_words() {
+        use hk_proto::codes;
+        assert!(service_error(codes::FAILED, "io error: Connection refused (os error 111)").starts_with("Not connected to the service"));
+        assert!(service_error(codes::METHOD_NOT_FOUND, "method not found: x.y").contains("older build"));
+        assert_eq!(service_error(codes::BUSY, "git push on titanic"), "Already running: git push on titanic");
+        assert_eq!(service_error(codes::FAILED, "boom\nat line 3"), "boom");
+        assert_eq!(service_error(codes::FAILED, ""), "Failed (the service gave no reason).");
+        assert!(service_error(codes::FAILED, "request timed out after 30s").contains("did not answer in time"));
+    }
+
+    #[test]
+    fn first_lines() {
+        assert_eq!(first_line("boom\nstack line"), "boom");
+        assert_eq!(first_line("  short: cause  "), "short: cause");
+        let long = format!("reading the ledger: opening file: {}", "x".repeat(120));
+        assert_eq!(first_line(&long), "reading the ledger: opening file");
+        assert!(first_line(&"y".repeat(300)).chars().count() <= 160);
     }
 
     #[test]

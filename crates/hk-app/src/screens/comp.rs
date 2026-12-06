@@ -421,7 +421,7 @@ fn tab_bar<'a>(app: &'a App, cs: &'a hk_proto::CompSummary) -> El<'a> {
         }
         parts.push(plural(cs.experiments as usize, "experiment", "experiments"));
         if cs.activity == "paused" {
-            parts.push("Paused".into());
+            parts.push(if matches!(cs.pause_reason.as_deref(), Some("user") | None) { "Paused by you".into() } else { "Paused".into() });
         }
         r = r.push(spacer());
         r = r.push(container(meta(tk, parts.join(" · "))).clip(true));
@@ -430,6 +430,16 @@ fn tab_bar<'a>(app: &'a App, cs: &'a hk_proto::CompSummary) -> El<'a> {
     if app.vm.conn != crate::model::Conn::Connected {
         let s = &app.vm.service;
         col = col.push(row![icon_c(Icon::CircleAlert, 14.0, tk.warn), small(tk, format!("{}: showing what was last read.", if s.state == crate::model::ServiceState::Running { "Not connected" } else { s.state.label() })).color(tk.text2), link(tk, "Service ›", Some(Msg::Menu(Some(crate::app::Menu::Service))))].spacing(6).align_y(Alignment::Center));
+    }
+    if app.vm.conn == crate::model::Conn::Connected {
+        // Data on screen whose last refresh failed: say so (it is older than it looks), with Retry.
+        for (k, e) in app.r_stale(Some(&cs.slug)).into_iter().take(3) {
+            let what = k.what();
+            col = col.push(crate::ui::ledger_view::error_line(tk, format!("Could not refresh {what}: {} · showing what was last read", fmt::first_line(&e)), Some(Msg::R(crate::data::RMsg::Refresh(k)))));
+        }
+        for (f, e) in app.vm.fetch_err.iter().filter(|(f, _)| matches!(f, crate::model::Fetch::CompList | crate::model::Fetch::Gates) || matches!(f, crate::model::Fetch::Exps(s) | crate::model::Fetch::Ideas(s) | crate::model::Fetch::Git(s) if *s == cs.slug)).take(2) {
+            col = col.push(crate::ui::ledger_view::error_line(tk, format!("Could not refresh {}: {} · showing what was last read", f.what(), fmt::first_line(e)), Some(Msg::RetryFetch(f.clone()))));
+        }
     }
     if cs.meta.archived {
         col = col.push(meta(tk, "Archived: read-only. Unarchive it from the ⋯ menu to make changes."));
@@ -661,12 +671,6 @@ fn header<'a>(app: &'a App, cs: &'a hk_proto::CompSummary) -> El<'a> {
         }
     }
     parts.push(plural(cs.experiments as usize, "experiment", "experiments"));
-    if cs.activity == "paused" {
-        parts.push(match cs.pause_reason.as_deref() {
-            Some("user") | None => "Paused by you".to_string(),
-            Some(r) => format!("Paused · {r}"),
-        });
-    }
     // A gate waiting more than a day (G38).
     if let Some(age) = cs.oldest_gate.as_deref().and_then(|t| fmt::secs_until(t, app.now)).map(|s| -s).filter(|a| *a > 86400) {
         parts.push(format!("oldest gate waiting {}", fmt::span(age)));
@@ -711,10 +715,40 @@ fn header<'a>(app: &'a App, cs: &'a hk_proto::CompSummary) -> El<'a> {
     if let Some(l) = below {
         col = col.push(container(l).width(Length::Fill).clip(true));
     }
+    if let Some(st) = status_line(app, cs) {
+        col = col.push(st);
+    }
     if !cs.since.line.is_empty() {
         col = col.push(tip(tk, meta(tk, format!("Since you last looked: {}", cs.since.line)), cs.since.seen_at.as_deref().map(|s| format!("Last looked {} · {}", fmt::ago(s, app.now), fmt::utc(s))).unwrap_or_else(|| "Since you last opened it".into()), iced::widget::tooltip::Position::Bottom));
     }
     col.into()
+}
+
+/// What the competition is doing or why it waits, with the one action when the user has one
+/// (open the gate, resume): the header's second line, also at the top of the Actions menu.
+fn status_line<'a>(app: &'a App, cs: &hk_proto::CompSummary) -> Option<El<'a>> {
+    let tk = &app.tk;
+    if let Some(w) = crate::waiting::for_app(app, &cs.slug) {
+        let by_user = cs.activity == "paused" && matches!(cs.pause_reason.as_deref(), Some("user") | None);
+        let mut r = row![icon_c(if w.you { Icon::CircleAlert } else { Icon::Hourglass }, 14.0, if w.you { tk.warn } else { tk.muted }), container(small(tk, w.text()).color(tk.text2)).clip(true)].spacing(8).align_y(Alignment::Center);
+        if let Some((word, msg)) = crate::waiting::action(&w, &cs.slug, by_user) {
+            let ok = app.vm.can_write() || w.gate.is_some();
+            let b = text_btn(tk, word, ok.then_some(msg));
+            r = r.push(if ok { b } else { tip(tk, b, app.ro_reason().to_string(), iced::widget::tooltip::Position::Bottom) });
+        }
+        return Some(r.into());
+    }
+    let a = app.vm.activity.get(&cs.slug).filter(|a| !a.text.is_empty())?;
+    let when = if a.ts.is_empty() { String::new() } else { format!(" · {}", fmt::ago(&a.ts, app.now)) };
+    Some(meta(tk, format!("Now: {}{when}", a.text)).into())
+}
+
+/// One line for the top of the Actions menu: why it waits, else what it does.
+fn status_text(app: &App, slug: &str) -> Option<String> {
+    if let Some(w) = crate::waiting::for_app(app, slug) {
+        return Some(w.text());
+    }
+    app.vm.activity.get(slug).filter(|a| !a.text.is_empty()).map(|a| format!("Now: {}", a.text))
 }
 
 /// The run picker's options from what the app already has: the runs list (`runs.list`) and
@@ -839,7 +873,7 @@ fn workers<'a>(app: &'a App, slug: &str) -> Option<El<'a>> {
         let shown = app.sx.comp.run.as_deref() == Some(run.run.as_str());
         // How long it has run (from its first transcript line), and the last sign of life.
         let age = run.started.as_deref().and_then(|t| fmt::secs_until(t, app.now)).map(|s| fmt::span(-s)).unwrap_or_default();
-        let mut w = row![crate::ui::spinner(app, 14.0, tk.accent), small(tk, format!("{} · {}{}", fmt::cap(&run.role), run.run, if shown { " · in the transcript" } else { "" })).color(tk.text2)].spacing(8).align_y(Alignment::Center);
+        let mut w = row![crate::ui::spinner(app, 14.0, tk.accent), small(tk, format!("{}{}{}", cm::run_who(&run.run, &run.role), run.started.as_deref().map(|t| format!(" · started {}", fmt::clock(t, app.settings.general.clock == "12h"))).unwrap_or_default(), if shown { " · in the transcript" } else { "" })).color(tk.text2)].spacing(8).align_y(Alignment::Center);
         if !age.is_empty() {
             w = w.push(tip(tk, num(tk, age).size(tk.small).color(tk.muted), format!("Running since {}; last output {}", run.started.as_deref().map(|t| fmt::clock(t, app.settings.general.clock == "12h")).unwrap_or_default(), fmt::ago(&run.modified, app.now)), iced::widget::tooltip::Position::Bottom));
         }
@@ -849,7 +883,10 @@ fn workers<'a>(app: &'a App, slug: &str) -> Option<El<'a>> {
         col = col.push(w);
     }
     for o in ops {
-        col = col.push(row![crate::ui::spinner(app, 14.0, tk.accent), small(tk, format!("{} · {}", o.method, o.progress.last().cloned().unwrap_or_default())).color(tk.text2), text_btn(tk, "Stop", app.vm.can_write().then(|| c(CMsg::StopOp(o.op_id.clone()))))].spacing(8).align_y(Alignment::Center));
+        let last = o.progress.last().map(|p| format!(" · {p}")).unwrap_or_default();
+        let stop = text_btn(tk, "Stop", app.vm.can_write().then(|| c(CMsg::StopOp(o.op_id.clone()))));
+        let stop = if app.vm.can_write() { stop } else { tip(tk, stop, app.ro_reason().to_string(), iced::widget::tooltip::Position::Bottom) };
+        col = col.push(row![crate::ui::spinner(app, 14.0, tk.accent), small(tk, format!("{}{last}", crate::ui::overlays::op_label(app, o))).color(tk.text2), stop].spacing(8).align_y(Alignment::Center));
     }
     Some(container(col).padding(pad(0.0, 0.0, 0.0, 4.0)).into())
 }
@@ -871,10 +908,10 @@ pub fn gate_box<'a>(app: &'a App, v: &super::gates_model::GateVm, more: usize) -
     let recap = v.recap.iter().take(3).cloned().collect::<Vec<_>>().join(" ");
     let mut col = column![meta(tk, format!("{} · {}", v.head, fmt::ago(&v.ts, app.now))), txt(tk, super::clip(&recap, 360)).color(tk.text2), txt(tk, v.question.clone()).font(medium(tk.ui))].spacing(6);
     let mut r = row![].spacing(8).align_y(Alignment::Center);
-    if let Some((dec, until, _)) = &v.pending {
+    if let Some((dec, until, deferred)) = &v.pending {
         let secs = fmt::secs_until(until, app.now).unwrap_or(0).max(0);
         r = r.push(icon_c(Icon::Clock, 14.0, tk.muted));
-        r = r.push(small(tk, format!("{} · applies in {secs} s", fmt::cap(&format!("{dec}d")))).color(tk.text2));
+        r = r.push(small(tk, super::gates_model::pending_text(dec, *deferred, secs)).color(tk.text2));
         r = r.push(spacer());
         r = r.push(secondary_btn(tk, "Undo", Some(Msg::Act("undo".into()))));
     } else {
@@ -976,7 +1013,18 @@ pub fn actions_menu(app: &App) -> El<'_> {
         button(r).width(Length::Fill).padding([7, 12]).style(theme::ghost(tk, false)).on_press_maybe(msg).into()
     };
     let paused = cp.activity == "paused";
-    let mut col = column![item(if paused { "Resume".into() } else { "Pause".into() }, app.keymap.hint("comp.pause"), w.then(|| Msg::Pause(slug.clone(), !paused))), crate::ui::hairline(tk)].spacing(0);
+    let mut col = column![].spacing(0);
+    if let Some(st) = status_text(app, &slug) {
+        col = col.push(container(small(tk, st).color(tk.text2)).padding([6, 12]).width(Length::Fill));
+        if let Some((word, msg)) = crate::waiting::for_app(app, &slug).and_then(|wt| crate::waiting::action(&wt, &slug, paused && matches!(cp.pause_reason.as_deref(), Some("user") | None))) {
+            if word == "Open the gate" {
+                col = col.push(item(format!("{word} ›"), None, Some(msg)));
+            }
+        }
+        col = col.push(crate::ui::hairline(tk));
+    }
+    col = col.push(item(if paused { "Resume".into() } else { "Pause".into() }, app.keymap.hint("comp.pause"), w.then(|| Msg::Pause(slug.clone(), !paused))));
+    col = col.push(crate::ui::hairline(tk));
     for (id, lbl, needs) in cm::ACTIONS {
         let (l, arg) = match (needs, &exp) {
             (true, Some(e)) => (format!("{lbl}: {e}"), e.clone()),
@@ -989,10 +1037,17 @@ pub fn actions_menu(app: &App) -> El<'_> {
         col = col.push(item(l, Some(cmd), (ok && allowed).then(|| c(CMsg::Act(id.to_string(), arg)))));
     }
     col = col.push(crate::ui::hairline(tk));
-    let why = if app.vm.service.mock {
-        Some("read-only: the mock server refuses actions")
-    } else if app.vm.service.held && app.vm.conn == crate::model::Conn::Connected {
-        Some("the service is held: actions that dispatch wait")
+    // Every greyed item says why, once, here.
+    let why = if cp.meta.archived {
+        Some("Archived: read-only. Unarchive it (⋯ menu) to act on it")
+    } else if app.vm.service.mock {
+        Some("Read-only: the mock server refuses actions")
+    } else if app.vm.conn != crate::model::Conn::Connected {
+        Some("Not connected to the service: actions are off")
+    } else if app.vm.service.held {
+        Some("The service is on hold: actions that start work are off until you release it (service menu)")
+    } else if exp.is_none() {
+        Some("Actions on an experiment wait for the first experiment")
     } else {
         None
     };
@@ -1000,6 +1055,9 @@ pub fn actions_menu(app: &App) -> El<'_> {
         col = col.push(container(small(tk, wy)).padding([6, 12]));
     }
     col = col.push(item("Open on Kaggle".into(), None, Some(Msg::Link(hk_ui::Link::Url(format!("https://www.kaggle.com/competitions/{}", cp.competition))))));
+    if app.vm.git.get(&slug).and_then(|g| g.remote.clone()).is_none() {
+        col = col.push(container(small(tk, "No git remote linked yet: Records › Git links one")).padding([6, 12]));
+    }
     col = col.push(item("Open the git repo".into(), None, app.vm.git.get(&slug).and_then(|g| g.remote.clone()).map(|r| Msg::Link(hk_ui::Link::Url(if r.starts_with("http") { r } else { format!("https://github.com/{r}") })))));
     col = col.push(item("Copy slug".into(), None, Some(Msg::Copy(slug.clone()))));
     container(col).padding(6).width(380).style(theme::floating(tk)).into()

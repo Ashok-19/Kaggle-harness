@@ -61,7 +61,11 @@ pub fn alerts(app: &App) -> Vec<Alert> {
             v.push(Alert { slug: Some(c.slug.clone()), text: format!("{}: {} errors in 24 h", c.name, c.errors_24h), detail: "Repeated failures: the event log and the jobs say which.".into(), action: open.clone(), severe: false });
         }
         if let Some(idle) = idle_alert(app, c) {
-            v.push(Alert { slug: Some(c.slug.clone()), text: format!("{}: idle {}", c.name, crate::fmt::span(idle)), detail: "Active and approved, but nothing has run. Check the limits, the queue and the Activity sheet.".into(), action: open, severe: false });
+            // Why it waits, when the app knows; the gate to open when one waits for you.
+            let w = crate::waiting::for_app(app, &c.slug);
+            let detail = w.as_ref().map(|w| w.text()).unwrap_or_else(|| "Active and approved, but nothing has run and the loop gave no reason. Check the limits, the queue and the Activity sheet.".into());
+            let action = w.as_ref().and_then(|w| crate::waiting::action(w, &c.slug, false)).or(open);
+            v.push(Alert { slug: Some(c.slug.clone()), text: format!("{}: idle {}", c.name, crate::fmt::span(idle)), detail, action, severe: false });
         }
     }
     if let Some(q) = &app.vm.quota {
@@ -72,6 +76,24 @@ pub fn alerts(app: &App) -> Vec<Alert> {
         }
     }
     v
+}
+
+/// What a kickoff waiting on you needs, as one instruction (from `waiting_for`).
+pub fn kickoff_todo(k: &p::KickoffSummary) -> String {
+    match k.waiting_for.as_deref() {
+        Some("answers") => match k.open_questions {
+            0 => "Answer the interview questions, then continue".into(),
+            n => format!("Answer {} in the interview, then continue", crate::ui::plural(n as usize, "question", "questions")),
+        },
+        Some("entry") => "Join the competition on kaggle.com and accept its rules, then continue here".into(),
+        Some("approval") => "Review the kickoff draft and approve it to start the loop".into(),
+        Some("error") => match k.error.as_deref().filter(|e| !e.trim().is_empty()) {
+            Some(e) => format!("The kickoff stopped: {}. Open it to retry", crate::fmt::first_line(e)),
+            None => "The kickoff stopped on an error. Open it to retry".into(),
+        },
+        Some(other) => format!("Waiting for you: {}", crate::fmt::plain(other)),
+        None => format!("Waiting for you at the {} step", crate::fmt::plain(&k.stage)),
+    }
 }
 
 /// Kickoffs waiting on you (interview, entry, approval).
@@ -88,4 +110,23 @@ pub fn gates<'a>(app: &'a App, filter: Option<&str>) -> Vec<&'a p::GateView> {
 pub fn count(app: &App) -> usize {
     let overage = app.vm.usage.as_ref().is_some_and(|u| u.overage_stop.is_some()) as usize;
     app.vm.total_open_gates() + alerts(app).len() + kickoffs_waiting(app).len() + overage
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kickoff_todo_says_what_to_do() {
+        let mut k = p::KickoffSummary { slug: "t".into(), stage: "interview".into(), waiting_on_user: true, ..Default::default() };
+        assert_eq!(kickoff_todo(&k), "Waiting for you at the interview step");
+        k.waiting_for = Some("answers".into());
+        k.open_questions = 2;
+        assert_eq!(kickoff_todo(&k), "Answer 2 questions in the interview, then continue");
+        k.waiting_for = Some("entry".into());
+        assert!(kickoff_todo(&k).starts_with("Join the competition on kaggle.com"));
+        k.waiting_for = Some("error".into());
+        k.error = Some("kaggle: 403 forbidden\ntrace".into());
+        assert_eq!(kickoff_todo(&k), "The kickoff stopped: kaggle: 403 forbidden. Open it to retry");
+    }
 }

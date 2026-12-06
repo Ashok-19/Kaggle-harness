@@ -68,9 +68,47 @@ pub enum Key {
     Occupancy,
     /// A write: on success toast `label` and refetch `then`.
     Wrote(String, Option<Box<Key>>),
+    /// `then` of a usage write (`usage.set`: `true`; `usage.refresh`: `false`): on success the
+    /// usage view is read again and the pacing edits (saved) are cleared.
+    Usage(bool),
 }
 
 impl Key {
+    /// What the read is, for "Could not refresh …" ("the ledger").
+    pub fn what(&self) -> &'static str {
+        match self {
+            Key::Ledger(_) => "the ledger",
+            Key::Series(_) => "the chart",
+            Key::Exp(..) => "the experiment",
+            Key::Diff(..) => "the diff",
+            Key::Jobs(_) => "the jobs",
+            Key::Quota => "the Kaggle quota",
+            Key::Facts(_) => "the facts",
+            Key::Audits(_) => "the audits",
+            Key::Digest(_) => "the digest",
+            Key::Tokens(_) => "the tokens report",
+            Key::Events(_) => "the event log",
+            Key::Debug(..) => "the prompt",
+            Key::CompSettings(_) => "the settings",
+            Key::ObjStatus(_) => "the objective status",
+            Key::ObjBank(_) => "the bank",
+            Key::LimitsStatus => "the worker scopes",
+            Key::Gpu => "the GPU ledger",
+            Key::Package(_) => "the package status",
+            Key::Cv(_) => "the CV status",
+            Key::Notify => "the notification settings",
+            Key::Notes(_) => "the notes",
+            Key::Colab => "the Colab lane",
+            Key::Roles => "the model roles",
+            Key::Concurrency => "the slots and sessions",
+            Key::Glance => "the overview",
+            Key::Tree(_) => "the trajectory tree",
+            Key::Funnel(_) => "the stage funnel",
+            Key::Occupancy => "the occupancy",
+            Key::Wrote(..) | Key::Usage(_) => "the change",
+        }
+    }
+
     pub fn slug(&self) -> Option<&str> {
         match self {
             Key::Ledger(s)
@@ -231,6 +269,11 @@ pub struct RState {
     pub window_edit: BTreeMap<&'static str, String>,
     pub until: String,
     pub usage_edit: BTreeMap<&'static str, String>,
+    /// A usage reload (`usage.refresh`, a live check through `claude`) is in flight.
+    pub usage_busy: bool,
+    /// The service is not connected (set with each view model): unread data says so instead
+    /// of "Loading…".
+    pub offline: bool,
     pub status_prev: Option<(Vec<p::ScopeUsage>, f64)>,
     pub status_cur: Option<(Vec<p::ScopeUsage>, f64)>,
     pub tokens_slug: Option<String>,
@@ -436,6 +479,7 @@ pub fn method_of(k: &Key) -> (&'static str, Value) {
         Key::Funnel(s) => (m::STAGES_FUNNEL, json!({"slug": s})),
         Key::Occupancy => (m::COMPUTE_OCCUPANCY, json!({})),
         Key::Wrote(..) => ("", Value::Null),
+        Key::Usage(_) => (m::USAGE_GET, json!({})),
     }
 }
 
@@ -473,7 +517,7 @@ pub fn decode(k: &Key, v: Value) -> Result<Got, String> {
         Key::Tree(_) => Got::Tree(Arc::new(de(v)?)),
         Key::Funnel(_) => Got::Funnel(Arc::new(de(v)?)),
         Key::Occupancy => Got::Occupancy(de(v)?),
-        Key::Wrote(..) => return Err("not data".into()),
+        Key::Wrote(..) | Key::Usage(_) => return Err("not data".into()),
     })
 }
 
@@ -519,6 +563,7 @@ impl RState {
             (Some(g), _, _) => Status::Ready(g),
             (None, Some(e), _) => Status::Failed(e, k.clone()),
             (None, None, true) => Status::Loading,
+            _ if self.offline => Status::Offline,
             _ => Status::Missing,
         }
     }
@@ -554,6 +599,8 @@ impl RState {
 
 pub enum Status<'a> {
     Missing,
+    /// Never read, and the service is not connected: nothing will come until it is.
+    Offline,
     Loading,
     Ready(&'a Got),
     /// The read failed: the error and the key to read again (Retry).
@@ -661,6 +708,16 @@ impl App {
                 if let Key::Roles = &*t {
                     self.r.roles_edit.clear();
                 }
+                if let Key::Usage(saved) = &*t {
+                    // The reply is the new usage view: the model reads it again.
+                    if *saved {
+                        self.r.usage_edit.clear();
+                    } else {
+                        self.r.usage_busy = false;
+                    }
+                    self.send(crate::backend::Cmd::Refresh(crate::model::Fetch::Usage));
+                    return Task::none();
+                }
                 self.want(*t);
             }
             return Task::none();
@@ -706,7 +763,10 @@ impl App {
 
     pub fn r_fail(&mut self, k: Key, call_label: &str, msg: String) {
         self.r.loading.remove(&k);
-        if let Key::Wrote(label, _) = &k {
+        if let Key::Wrote(label, then) = &k {
+            if then.as_deref() == Some(&Key::Usage(false)) {
+                self.r.usage_busy = false;
+            }
             // The call's own label when it has one ("Settings of titanic"), else the success
             // text up to its colon ("Digest sent to Slack").
             let what = if call_label != label { call_label } else { label.split(':').next().unwrap_or(label) };
@@ -1077,7 +1137,11 @@ impl App {
                 }
                 self.r.chart = Some(o);
             }
-            RMsg::QuotaRead => self.want(Key::Quota),
+            RMsg::QuotaRead => {
+                // Both copies read again, so this pane, the alerts and the Activity sheet agree.
+                self.want(Key::Quota);
+                self.send(crate::backend::Cmd::Refresh(crate::model::Fetch::Quota));
+            }
             RMsg::GpuRead => self.want(Key::Gpu),
             RMsg::NotifyDesktop(v) => {
                 let mut p = json!({"desktop": v});
@@ -1576,18 +1640,13 @@ impl App {
             RMsg::UsageSave => {
                 let mut params = serde_json::Map::new();
                 for (k, v) in self.r.usage_edit.clone() {
-                    let x: f64 = match v.trim().trim_end_matches('%').parse() {
+                    let x = match parse_percent(usage_field_label(k), &v) {
                         Ok(x) => x,
-                        Err(_) => {
-                            self.toast(format!("{k}: not a number"), Tone::Err);
+                        Err(e) => {
+                            self.toast(e, Tone::Err);
                             return Task::none();
                         }
                     };
-                    let x = if x > 1.0 { x / 100.0 } else { x };
-                    if !(0.0..=1.0).contains(&x) {
-                        self.toast(format!("{k}: between 0% and 100%"), Tone::Err);
-                        return Task::none();
-                    }
                     params.insert(k.to_string(), json!(x));
                 }
                 if params.is_empty() {
@@ -1596,16 +1655,20 @@ impl App {
                 if let Some(u) = &self.vm.usage {
                     params.insert("expect_rev".into(), json!(u.rev));
                 }
-                self.r.usage_edit.clear();
+                // The edits stay until the save succeeds (a refused save keeps what was typed).
                 self.write(
                     m::USAGE_SET,
                     Value::Object(params),
                     "Usage pacing saved".to_string(),
-                    None,
+                    Some(Key::Usage(true)),
                 );
             }
             RMsg::UsageReload => {
-                self.write(m::USAGE_REFRESH, json!({}), "Claude usage reloaded".to_string(), None);
+                if self.r.usage_busy {
+                    return Task::none();
+                }
+                self.r.usage_busy = true;
+                self.write(m::USAGE_REFRESH, json!({}), "Claude usage reloaded".to_string(), Some(Key::Usage(false)));
             }
             RMsg::TokensSlug(s) => {
                 self.r.tokens_slug = Some(s.clone());
@@ -1900,6 +1963,27 @@ impl App {
 
 static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
+/// The label a usage pacing field shows ("7-day share"), for its errors.
+pub fn usage_field_label(k: &str) -> &'static str {
+    match k {
+        "seven_day_share" => "7-day share",
+        "five_hour_cap" => "5-hour cap",
+        "floor" => "Floor",
+        _ => "This field",
+    }
+}
+
+/// A percent typed in a pacing field ("80", "80%", "0.5") as a fraction: always read as a
+/// percent ("1" is 1 %, never 100 %), between 0 % and 100 %.
+pub fn parse_percent(label: &str, v: &str) -> Result<f64, String> {
+    let t = v.trim().trim_end_matches('%').trim();
+    let x: f64 = t.parse().map_err(|_| format!("{label}: type a percent, like 80"))?;
+    if !(0.0..=100.0).contains(&x) {
+        return Err(format!("{label}: between 0% and 100%"));
+    }
+    Ok(x / 100.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1913,5 +1997,18 @@ mod tests {
         assert!(decode(&Key::Digest("t".into()), json!({"nope": 1})).is_err());
         assert_eq!(Key::Exp("t".into(), "e1".into()).slug(), Some("t"));
         assert_eq!(Key::Quota.slug(), None);
+        assert!(decode(&Key::Usage(true), json!({})).is_err(), "a usage write is not cached data");
+    }
+
+    #[test]
+    fn percents_are_always_percents() {
+        assert_eq!(parse_percent("7-day share", "80").unwrap(), 0.8);
+        assert_eq!(parse_percent("7-day share", " 80 % ").unwrap(), 0.8);
+        assert_eq!(parse_percent("5-hour cap", "1").unwrap(), 0.01);
+        assert_eq!(parse_percent("5-hour cap", "0.5").unwrap(), 0.005);
+        assert_eq!(parse_percent("5-hour cap", "100").unwrap(), 1.0);
+        assert_eq!(parse_percent("5-hour cap", "120").unwrap_err(), "5-hour cap: between 0% and 100%");
+        assert_eq!(parse_percent("7-day share", "lots").unwrap_err(), "7-day share: type a percent, like 80");
+        assert_eq!(usage_field_label("seven_day_share"), "7-day share");
     }
 }

@@ -147,8 +147,11 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
                     };
                     let why = s(r, "why");
                     recap.push(match s(r, "status").as_str() {
-                        "done" => format!("{e}: refit vault {} vs as-is {}, recommends {} ({why}); submitting {choice}", r["refit_vault"], r["asis_vault"], if s(r, "recommend") == "refit" { "the refit" } else { "the original" }),
-                        st => format!("{e}: refit {st}{}; submitting {choice}", if why.is_empty() { String::new() } else { format!(" ({why})") }),
+                        "done" => {
+                            let v = |k: &str| r.get(k).and_then(|x| x.as_f64()).map(|x| crate::fmt::score(x, "auto")).unwrap_or_else(|| "—".into());
+                            format!("{e}: refit vault {} vs as-is {}, recommends {} ({why}); submitting {choice}", v("refit_vault"), v("asis_vault"), if s(r, "recommend") == "refit" { "the refit" } else { "the original" })
+                        }
+                        st => format!("{e}: refit {}{}; submitting {choice}", crate::fmt::plain(st), if why.is_empty() { String::new() } else { format!(" ({why})") }),
                     });
                 }
             }
@@ -177,7 +180,7 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
         }
         "priors_diff" => {
             let rows = d.get("rows").and_then(|r| r.as_array()).cloned().unwrap_or_default();
-            recap.push(format!("{} technique row(s) for the {} priors library (text about techniques only).", rows.len(), s(d, "domain")));
+            recap.push(format!("{} for the {} priors library (text about techniques only).", crate::ui::plural(rows.len(), "technique row", "technique rows"), crate::fmt::plain(&s(d, "domain"))));
             for r in rows.iter().take(6) {
                 evidence.push(format!("{} · Δ {}", s(r, "technique"), s(r, "delta")));
             }
@@ -252,14 +255,35 @@ pub fn due_line(v: &GateVm, now: chrono::DateTime<chrono::Utc>, twelve: bool) ->
     let d = v.due.as_deref()?;
     let cd = crate::fmt::countdown(d, now)?;
     let at = crate::fmt::clock(d, twelve);
+    let submits = matches!(v.kind.as_str(), "submit" | "final_pick");
     Some(if v.auto_apply {
-        (if cd == "due" { "Applies now".to_string() } else { format!("Applies in {cd}") }, format!("Applies by itself at {at} unless you veto it"))
-    } else {
+        if cd == "due" {
+            ("Overdue: applies when the loop runs".to_string(), format!("Was due at {at}: it applies the next time the loop runs, unless you veto it first"))
+        } else {
+            (format!("Applies in {cd}"), format!("Applies by itself at {at} unless you veto it"))
+        }
+    } else if submits {
         (
             if cd == "due" { "Deadline passed · nothing was submitted".to_string() } else { format!("Deadline in {cd} · nothing is submitted unless you approve") },
             format!("Deadline at {at}. Nothing is submitted unless you approve; unanswered, the gate closes at the deadline and Kaggle picks by its own rule."),
         )
+    } else {
+        (
+            if cd == "due" { "Deadline passed".to_string() } else { format!("Deadline in {cd}") },
+            format!("Deadline at {at}. Nothing happens unless you decide."),
+        )
     })
+}
+
+/// A decision waiting out its undo window: "Approved: undo for 42 s", or, when the service
+/// holds it until the loop picks it up (deferred), "Approved: happens in 42 s unless you undo".
+pub fn pending_text(decision: &str, deferred: bool, secs: i64) -> String {
+    let word = if decision == "approve" { "Approved" } else { "Rejected" };
+    if deferred {
+        format!("{word}: happens in {secs} s unless you undo")
+    } else {
+        format!("{word}: undo for {secs} s")
+    }
 }
 
 /// Fraction of a veto window left (1 → 0), for the countdown ring. The window starts when the
@@ -327,6 +351,27 @@ mod tests {
         assert!(v.auto_apply);
         assert!(due_line(&v, now, false).unwrap().0.starts_with("Applies in "));
         assert!(due_line(&gate_vm(&g("submit", json!({}))), now, false).is_none());
+        // Under an hour: minutes and seconds in words.
+        pd.due = Some("2026-11-29T00:04:12Z".into());
+        assert_eq!(due_line(&gate_vm(&pd), now, false).unwrap().0, "Applies in 4m 12s");
+        // Overdue: it waits for the loop.
+        pd.due = Some("2026-11-28T23:00:00Z".into());
+        assert_eq!(due_line(&gate_vm(&pd), now, false).unwrap().0, "Overdue: applies when the loop runs");
+        // Only submitting kinds say "nothing is submitted".
+        let mut cv = g("cv_change", json!({}));
+        cv.due = Some("2026-11-30T00:00:00Z".into());
+        assert_eq!(due_line(&gate_vm(&cv), now, false).unwrap().0, "Deadline in 1d");
+    }
+
+    #[test]
+    fn plain_wording() {
+        assert_eq!(pending_text("approve", false, 42), "Approved: undo for 42 s");
+        assert_eq!(pending_text("reject", false, 5), "Rejected: undo for 5 s");
+        assert_eq!(pending_text("approve", true, 9), "Approved: happens in 9 s unless you undo");
+        let v = gate_vm(&g("priors_diff", json!({"rows": [{"technique": "x"}], "domain": "tabular_ml"})));
+        assert!(v.recap[0].starts_with("1 technique row for the tabular ml priors"), "{}", v.recap[0]);
+        let v = gate_vm(&g("final_pick", json!({"picks": ["e1"], "refits": {"e1": {"status": "done", "asis_vault": 0.81, "refit_vault": 0.8312345, "recommend": "refit", "why": "w"}}})));
+        assert!(v.recap.iter().any(|r| r.contains("refit vault 0.8312 vs as-is 0.8100")), "{:?}", v.recap);
     }
 
     #[test]

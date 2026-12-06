@@ -106,25 +106,40 @@ fn titlebar(app: &App) -> El<'_> {
     let mut live = app.vm.comps.iter().filter(|c| !c.meta.archived && c.approved).peekable();
     let all_paused = live.peek().is_some() && live.all(|c| c.activity == "paused");
     let can_pause = app.vm.can_write();
-    let pause_fg = if !can_pause { theme::alpha(tk.muted, 0.4) } else if all_paused { tk.warn } else { tk.muted };
+    let armed = app.pause_armed.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(PAUSE_ARM_S));
+    let pb = pause_all_btn(all_paused, armed);
+    let pause_fg = if !can_pause { theme::alpha(tk.muted, 0.4) } else if pb == PauseAllBtn::Confirm { tk.warn } else { tk.muted };
+    let label_fg = if !can_pause { theme::alpha(tk.text, 0.4) } else if pb == PauseAllBtn::Confirm { tk.warn } else { tk.text };
+    let pause_btn = not_allowed(
+        button(container({
+            // Narrow windows (and high zoom): icon only, so the window controls never clip
+            // (armed, the words show anyway: the second click must be a choice).
+            let mut r = row![icon_c(pb.icon(), 16.0, pause_fg)].spacing(6).align_y(Alignment::Center);
+            if !narrow(app) || pb == PauseAllBtn::Confirm {
+                r = r.push(text(pb.label()).font(medium(tk.ui)).size(tk.size).color(label_fg));
+            }
+            r
+        }).center_y(Length::Fill))
+            .height(32)
+            .padding([0, if narrow(app) { 8 } else { 10 }])
+            .style(theme::ghost(tk, false))
+            .on_press_maybe(can_pause.then(|| pb.msg())),
+        can_pause,
+    );
+    // Leaving the button disarms it.
+    let pause_btn: El<'_> = if armed { mouse_area(pause_btn).on_exit(Msg::PauseAllArm(false)).into() } else { pause_btn };
     let pause_all = tip(
         tk,
-        not_allowed(
-            button(container({
-                // Narrow windows (and high zoom): icon only, so the window controls never clip.
-                let mut r = row![icon_c(if all_paused { Icon::CirclePlay } else { Icon::CirclePause }, 16.0, pause_fg)].spacing(6).align_y(Alignment::Center);
-                if !narrow(app) {
-                    r = r.push(text(if all_paused { "All paused" } else { "Pause all" }).font(medium(tk.ui)).size(tk.size).color(if can_pause { tk.text } else { theme::alpha(tk.text, 0.4) }));
-                }
-                r
-            }).center_y(Length::Fill))
-                .height(32)
-                .padding([0, if narrow(app) { 8 } else { 10 }])
-                .style(theme::ghost(tk, false))
-                .on_press_maybe(can_pause.then_some(Msg::PauseAll)),
-            can_pause,
-        ),
-        if can_pause { km.tip("Pause every competition", "pause.all") } else { "Pause all · needs the service (read-only now)".into() },
+        pause_btn,
+        if !can_pause {
+            "Pause all · needs the service (read-only now)".into()
+        } else {
+            match pb {
+                PauseAllBtn::Resume => "Every competition is paused · resume them all (undo for a few seconds)".to_string(),
+                PauseAllBtn::Arm => km.tip("Pause every competition (click twice: the first click asks to confirm)", "pause.all"),
+                PauseAllBtn::Confirm => "Click again to pause every competition (undo for a few seconds)".to_string(),
+            }
+        },
         iced::widget::tooltip::Position::Bottom,
     );
     let wc = |i: Icon, t: &str, m: Msg, close: bool| -> El<'_> {
@@ -138,7 +153,8 @@ fn titlebar(app: &App) -> El<'_> {
         title,
         spacer(),
         pause_all,
-        gap(12.0),
+        // Well away from the window controls: a near miss must not pause everything.
+        gap(24.0),
         wc(Icon::Minus, "Minimize", Msg::Minimize, false),
         wc(if maxed { Icon::Copy } else { Icon::Square }, if maxed { "Restore" } else { "Maximize" }, Msg::Maximize, false),
         wc(Icon::X, "Close", Msg::CloseRequested, true)
@@ -481,4 +497,72 @@ pub fn diagnostics(app: &App) -> String {
         }
     }
     t
+}
+
+/// How long the first click of Pause all stays armed (seconds).
+pub const PAUSE_ARM_S: u64 = 4;
+
+/// What the title bar's Pause all button does now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PauseAllBtn {
+    /// Every competition is paused: resume them all.
+    Resume,
+    /// First click: arm (nothing is paused yet).
+    Arm,
+    /// Armed: this click pauses every competition.
+    Confirm,
+}
+
+pub fn pause_all_btn(all_paused: bool, armed: bool) -> PauseAllBtn {
+    if all_paused {
+        PauseAllBtn::Resume
+    } else if armed {
+        PauseAllBtn::Confirm
+    } else {
+        PauseAllBtn::Arm
+    }
+}
+
+impl PauseAllBtn {
+    pub fn label(self) -> &'static str {
+        match self {
+            PauseAllBtn::Resume => "Resume all",
+            PauseAllBtn::Arm => "Pause all",
+            PauseAllBtn::Confirm => "Click again to pause all",
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            PauseAllBtn::Resume => Icon::CirclePlay,
+            _ => Icon::CirclePause,
+        }
+    }
+
+    pub fn msg(self) -> Msg {
+        match self {
+            PauseAllBtn::Resume => Msg::ResumeAll,
+            PauseAllBtn::Arm => Msg::PauseAllArm(true),
+            PauseAllBtn::Confirm => Msg::PauseAll,
+        }
+    }
+}
+
+#[cfg(test)]
+mod pause_all_tests {
+    use super::*;
+
+    #[test]
+    fn pause_all_takes_two_clicks_and_resumes_when_all_paused() {
+        let b = pause_all_btn(true, false);
+        assert_eq!((b, b.label()), (PauseAllBtn::Resume, "Resume all"));
+        assert!(matches!(b.msg(), Msg::ResumeAll));
+        assert_eq!(pause_all_btn(true, true), PauseAllBtn::Resume, "all paused: never pauses again");
+        let b = pause_all_btn(false, false);
+        assert_eq!(b.label(), "Pause all");
+        assert!(matches!(b.msg(), Msg::PauseAllArm(true)), "the first click only arms");
+        let b = pause_all_btn(false, true);
+        assert_eq!(b.label(), "Click again to pause all");
+        assert!(matches!(b.msg(), Msg::PauseAll));
+    }
 }
