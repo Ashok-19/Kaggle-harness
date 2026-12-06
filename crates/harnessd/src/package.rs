@@ -11,6 +11,11 @@
 //! user/slug -v <version> -f <file> -m "hk <exp> <sha>"`) → poll (`competitions submissions`,
 //! never `--wait`) → scored or a failure class.
 //!
+//! Adapter competitions (`ScorerType::Adapter`) keep no trained model: their package is the
+//! notebook `kit/adapter_package.py`, which retrains the champion (or each member of an adapter
+//! blend, combined by the adapter's `combine`) inside the time limit through the pinned adapter
+//! and writes the adapter's submission file. No training kernel is attached.
+//!
 //! The governor (`code_state.json`): at most one pending code submission per competition,
 //! packages deduplicated by hash, a hash refused after 2 failures (and never retried unchanged),
 //! timeouts scale future runtime projections by 1.25×.
@@ -422,6 +427,10 @@ pub struct PkgJob {
     /// The user approved the submission (a submit gate or the final-pick gate).
     #[serde(default)]
     pub approved: bool,
+    /// The file the package writes and submits, when it isn't the contract's (adapter packages
+    /// record theirs at start).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_file: Option<String>,
 }
 
 pub fn job_path(ws: &Ws, exp: &str) -> PathBuf {
@@ -469,6 +478,11 @@ pub fn members_for(ws: &Ws, exp: &str) -> Vec<Member> {
             }
         }
     }
+    // An adapter blend accepted before its spec was written: the members its kernel chose.
+    if let Some(fin) = crate::adapter::blend_final_members(ws, exp) {
+        let w = 1.0 / fin.len() as f64;
+        return fin.into_iter().map(|e| Member { exp: e, weight: w }).collect();
+    }
     vec![Member { exp: exp.into(), weight: 1.0 }]
 }
 
@@ -509,15 +523,67 @@ pub fn package_config(comp: &Comp, holdout_ids: &[String], job: &PkgJob, harsh: 
     }))
 }
 
-/// Assemble the package for a job: (code, package hash).
-pub fn assemble(ws: &Ws, comp: &Comp, job: &PkgJob, harsh: u32) -> Result<(String, String)> {
-    let split = crate::step::load_split(ws)?;
+fn is_adapter(comp: &Comp) -> bool {
+    comp.scorer == ScorerType::Adapter
+}
+
+/// The file an adapter package writes and submits: the Code Requirements output file; an
+/// adapter that declares `SUBMISSION_FILE` must name the same file. Pure.
+pub fn adapter_output_file(src: &str, code: &CodeCfg) -> std::result::Result<String, String> {
+    match crate::adapter::py_const(src, "SUBMISSION_FILE") {
+        Some(f) if !f.is_empty() && f != code.output_file => Err(format!("the adapter's SUBMISSION_FILE `{f}` is not the Code Requirements output file `{}`", code.output_file)),
+        _ => Ok(code.output_file.clone()),
+    }
+}
+
+/// The units an adapter package trains on: the split's fit side (fold ≥ 0), exactly what the
+/// champion's full run trained on — as the tabular package ships the full run's model (fit
+/// rows only), not a refit on fit + holdout. Pure.
+pub fn adapter_fit_uids(split: &kernel::Split) -> Vec<String> {
+    split.folds.iter().filter(|(_, f)| **f >= 0).map(|(u, _)| u.clone()).collect()
+}
+
+/// The adapter package notebook's config. Deterministic for the same members, contract and split.
+pub fn adapter_package_config(comp: &Comp, fit_ids: &[String], job: &PkgJob, harsh: u32, output_file: &str) -> Result<Value> {
+    let code = comp.code.as_ref().context("not a code competition (no Comp.code)")?;
+    Ok(json!({
+        "competition": comp.competition, "slug": comp.slug, "exp": job.exp, "mode": "package", "seed": comp.seed,
+        "output_file": output_file, "hidden_rows": code.hidden_rows, "harsh": harsh, "members": job.members,
+        "wheels": job.wheels, "fit_b64": kernel::ids_b64(fit_ids)?, "kit_sha": store::sha256_hex(crate::adapter::PACKAGE.as_bytes()),
+        "device": if code.uses_gpu() { "cuda" } else { "cpu" }, "time_budget_s": code.limit_s(),
+    }))
+}
+
+fn member_sources(ws: &Ws, job: &PkgJob) -> Result<Vec<(String, String)>> {
     let mut sources = vec![];
     for m in &job.members {
         let src = std::fs::read_to_string(ws.exp_dir(&m.exp).join("solution.py")).with_context(|| format!("{} has no solution.py", m.exp))?;
         let src = format!("{}{src}", crate::hklib::kernel_preamble(ws, &src)?);
         sources.push((m.exp.clone(), src));
     }
+    Ok(sources)
+}
+
+/// An adapter competition's package notebook: (code, package hash = sha256 of the code, which
+/// holds everything it runs).
+pub fn assemble_adapter(ws: &Ws, comp: &Comp, job: &PkgJob, harsh: u32) -> Result<(String, String)> {
+    let src = crate::adapter::pinned(ws, comp)?;
+    let code = comp.code.as_ref().context("not a code competition (no Comp.code)")?;
+    let out = adapter_output_file(&src, code).map_err(anyhow::Error::msg)?;
+    let split = crate::step::load_split(ws)?;
+    let cfg = adapter_package_config(comp, &adapter_fit_uids(&split), job, harsh, &out)?;
+    let script = crate::adapter::assemble_package(&src, &cfg, &member_sources(ws, job)?)?;
+    let h = store::sha256_hex(script.as_bytes());
+    Ok((script, h))
+}
+
+/// Assemble the package for a job: (code, package hash).
+pub fn assemble(ws: &Ws, comp: &Comp, job: &PkgJob, harsh: u32) -> Result<(String, String)> {
+    if is_adapter(comp) {
+        return assemble_adapter(ws, comp, job, harsh);
+    }
+    let split = crate::step::load_split(ws)?;
+    let sources = member_sources(ws, job)?;
     let cfg = package_config(comp, &split.holdout_ids, job, harsh)?;
     let code = kernel::assemble_package(&cfg, &sources)?;
     // The hash covers the package code and the members' model manifests (same code, same models).
@@ -545,14 +611,29 @@ pub fn start(ws: &Ws, comp: &Comp, exp: &str, via: &str) -> Result<PkgJob> {
         bail!("package job {} is still running ({})", a.exp, a.stage);
     }
     let members = members_for(ws, exp);
-    for m in &members {
-        training_kref(ws, &m.exp)?;
+    let mut output_file = None;
+    if is_adapter(comp) {
+        // Retrained inside the notebook: the members' sources, no saved model to attach.
+        let src = crate::adapter::pinned(ws, comp)?;
+        if members.len() > 1 && !crate::adapter::has_combine(&src) {
+            bail!("{exp} blends {} members but the adapter defines no combine()", members.len());
+        }
+        for m in &members {
+            if !ws.exp_dir(&m.exp).join("solution.py").exists() {
+                bail!("{} has no solution.py to retrain in the package", m.exp);
+            }
+        }
+        output_file = Some(adapter_output_file(&src, comp.code.as_ref().context("not a code competition")?).map_err(anyhow::Error::msg)?);
+    } else {
+        for m in &members {
+            training_kref(ws, &m.exp)?;
+        }
     }
     let spec = store::load_json::<Value>(&ws.jobs_dir().join(exp).join("blend_spec.json")).ok();
     let blend = spec.as_ref().and_then(|v| v["rule"].as_str().map(String::from)).unwrap_or_else(|| "mean".into());
     let threshold = spec.as_ref().and_then(|v| v["threshold"].as_f64());
     let classes: Vec<String> = spec.as_ref().and_then(|v| serde_json::from_value(v["classes"].clone()).ok()).unwrap_or_default();
-    let job = PkgJob { exp: exp.into(), members, blend, threshold, classes, stage: "push".into(), via: via.into(), started: Some(now()), ..Default::default() };
+    let job = PkgJob { exp: exp.into(), members, blend, threshold, classes, stage: "push".into(), via: via.into(), started: Some(now()), output_file, ..Default::default() };
     save_job(ws, &job)?;
     ops::event(ws, "package_start", json!({"exp": exp, "via": via, "members": job.members}))?;
     Ok(job)
@@ -675,6 +756,7 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>
     }
     let Some(mut job) = active(ws)?.into_iter().next() else { return Ok(None) };
     let code = comp.code.clone().context("not a code competition")?;
+    let out_file = job.output_file.clone().unwrap_or_else(|| code.output_file.clone());
     match job.stage.as_str() {
         "push" => {
             let mut st = load_state(ws);
@@ -689,8 +771,10 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>
                 }
             }
             let mut sources: Vec<String> = vec![];
-            for m in &job.members {
-                sources.push(training_kref(ws, &m.exp)?);
+            if !is_adapter(comp) {
+                for m in &job.members {
+                    sources.push(training_kref(ws, &m.exp)?);
+                }
             }
             if let Some(w) = &job.wheels_kref {
                 sources.push(w.clone());
@@ -765,7 +849,7 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>
             }
             let out = ws.jobs_dir().join(&job.exp).join("package").join("out");
             let _ = std::fs::remove_dir_all(&out);
-            let o = kg.collect(&kref, &out, Duration::from_secs(600), &[code.output_file.as_str()]).await?;
+            let o = kg.collect(&kref, &out, Duration::from_secs(600), &[out_file.as_str()]).await?;
             crate::step::resolve_pending_kernel(ws, &job.exp, "package", &kref, o.status == KStatus::Complete)?;
             std::fs::write(ws.jobs_dir().join(&job.exp).join("package").join("log.txt"), store::tail(&o.log_text, 200_000))?;
             if job.gpu_reserved {
@@ -884,7 +968,7 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>
             let kref = job.kref.clone().context("no package kernel")?;
             let version = job.version.context("the package kernel's version is unknown (push output had none)")?;
             let msg = format!("hk {} {}", job.exp, &sha[..12]);
-            kg.submit_code(&comp.competition, &kref, version, &code.output_file, &msg).await?;
+            kg.submit_code(&comp.competition, &kref, version, &out_file, &msg).await?;
             ops::log_submission(ws, &job.exp, &gate, &job.via, &msg)?;
             if !job.approved {
                 if let Some(g) = ops::gates(ws)?.get(&gate).cloned().filter(|g| g.status == GateStatus::Open) {
@@ -1182,5 +1266,124 @@ esac
         assert!(kjobs::check_allowed(&a.iter().map(|s| s.as_str()).collect::<Vec<_>>()).is_ok());
         assert_eq!(wheel_reqs(&["sklearn".into(), "polars".into()], &["scikit-learn==1.5.2".into()]), vec!["scikit-learn==1.5.2".to_string(), "polars".to_string()]);
         assert_eq!(short_slug(&"x".repeat(40)).len(), 28);
+    }
+
+    /// Adapter code competitions: the package notebook retrains the champion (or an adapter
+    /// blend's members) from the pinned adapter, on the visible test (rehearsal) and on a
+    /// swapped-in hidden test (rerun), and writes the submission. No hk_model/, no training kernel.
+    #[test]
+    fn adapter_package_retrains_in_the_notebook_and_writes_the_submission() {
+        if std::process::Command::new("python3").arg("-c").arg("import pandas, numpy").status().map(|s| !s.success()).unwrap_or(true) {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "ap".into(), root: d.path().join("ws") };
+        for dd in [ws.split_dir(), ws.work_dir(), ws.jobs_dir(), ws.cards_dir()] {
+            std::fs::create_dir_all(dd).unwrap();
+        }
+        let toy = format!("{}\ndef combine(preds_list, weights):\n    out = []\n    for i in range(len(preds_list[0])):\n        v = {{}}\n        for w, p in zip(weights, preds_list):\n            v[p[i]] = v.get(p[i], 0) + w\n        out.append(max(sorted(v), key=lambda k: v[k]))\n    return out\n", crate::adapter::tests::TOY);
+        std::fs::create_dir_all(crate::adapter::dir(&ws)).unwrap();
+        std::fs::write(crate::adapter::source_path(&ws), &toy).unwrap();
+        let mut comp = Comp { slug: "ap".into(), competition: "ntl".into(), scorer: ScorerType::Adapter, approved: true, daily_submission_cap: 5, seed: 7,
+            code: Some(CodeCfg { hidden_rows: Some(40), ..Default::default() }), ..Default::default() };
+        comp.adapter = Some(AdapterCfg { sha: store::sha256_hex(toy.as_bytes()), ..Default::default() });
+        store::save_json(&ws.comp_json(), &comp).unwrap();
+        // Holdout units 0..9; fit units 10..399 (one gap row, fold -2, is left out).
+        let mut folds = serde_json::Map::new();
+        for i in 10..400 {
+            folds.insert(i.to_string(), json!(if i == 10 { -2 } else { i % 4 }));
+        }
+        store::save_json(&ws.split_dir().join("split.json"), &json!({"holdout_ids": (0..10).map(|i| i.to_string()).collect::<Vec<_>>(), "folds": folds, "seed": 7})).unwrap();
+        let sols = [
+            ("e0001", "import random\ndef fit(train, unlabeled):\n    assert len(train) == 389, len(train)\n    return {'r': random.random()}\ndef predict(m, x):\n    print('SEEDED', m['r'])\n    return [t.split()[0] for t in x['text']]\n"),
+            ("e0002", "def fit(train, unlabeled):\n    return None\ndef predict(m, x):\n    return ['gpt' for _ in range(len(x))]\n"),
+            ("e0003", "def fit(train, unlabeled):\n    return None\ndef predict(m, x):\n    return [t.split()[0] for t in x['text']]\n"),
+        ];
+        for (e, src) in sols {
+            std::fs::create_dir_all(ws.exp_dir(e)).unwrap();
+            std::fs::write(ws.exp_dir(e).join("solution.py"), src).unwrap();
+        }
+        // An adapter blend accepted before blend specs were written: its members come from its log.
+        std::fs::create_dir_all(ws.jobs_dir().join("e0009").join("adapter_blend")).unwrap();
+        std::fs::write(ws.jobs_dir().join("e0009/adapter_blend/log.txt"), "x\nHK_RESULT {\"ok\": true, \"final\": [\"e0001\", \"e0003\", \"e0002\"]}\n").unwrap();
+        // The competition: train with labels, a visible test of 2 rows.
+        let input = d.path().join("input");
+        let cdir = input.join("ntl");
+        std::fs::create_dir_all(&cdir).unwrap();
+        let models = ["gpt", "claude", "llama", "gemini"];
+        let mut train = String::from("id,prompt,text,model\n");
+        for i in 0..400 {
+            let m = models[(i * 7 + i / 3) % 4];
+            train.push_str(&format!("{i},p{},{m} writes about {},{m}\n", i % 40, i % 13));
+        }
+        std::fs::write(cdir.join("train.csv"), train).unwrap();
+        std::fs::write(cdir.join("test.csv"), "id,prompt,text\n9001,q1,gpt writes about 1\n9002,q2,claude writes about 2\n").unwrap();
+        let run = |script: &str, work: &std::path::Path, rerun: bool| -> (Option<Value>, String) {
+            let f = d.path().join(format!("{}.py", uuid::Uuid::new_v4()));
+            std::fs::write(&f, script).unwrap();
+            std::fs::create_dir_all(work).unwrap();
+            let mut c = std::process::Command::new("python3");
+            c.arg(&f).env("HK_INPUT_DIR", &input).env("HK_WORK_DIR", work);
+            if rerun {
+                c.env("KAGGLE_IS_COMPETITION_RERUN", "1");
+            }
+            let o = c.output().unwrap();
+            let log = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            (kernel::parse_package(&log), log)
+        };
+
+        // A single champion: no training kernel needed, the adapter's file recorded.
+        let job = start(&ws, &comp, "e0001", "auto").unwrap();
+        assert_eq!((job.members.len(), job.output_file.as_deref()), (1, Some("submission.csv")));
+        let (script, sha) = assemble(&ws, &comp, &job, 0).unwrap();
+        assert!(script.contains("hk adapter package") && !script.contains("hk_model"));
+        assert_eq!(assemble(&ws, &comp, &job, 0).unwrap().1, sha, "deterministic");
+        let w1 = d.path().join("w1");
+        let (rep, log) = run(&script, &w1, false);
+        let rep = rep.unwrap_or_else(|| panic!("{log}"));
+        assert_eq!(rep["ok"], true, "{log}");
+        assert_eq!((rep["n_fit"].as_u64(), rep["n_test"].as_u64(), rep["test_scale"].as_f64()), (Some(389), Some(2), Some(20.0)), "{rep}");
+        assert!(rehearsal_gate(&rep, comp.code.as_ref().unwrap(), 1.0).is_ok(), "{rep}");
+        let sub = std::fs::read_to_string(w1.join("submission.csv")).unwrap();
+        assert_eq!(sub.trim(), "id,model\n9001,gpt\n9002,claude");
+        // Seeded like the experiment kernels: the same draw on every run.
+        let seeded = |l: &str| l.lines().find(|x| x.starts_with("SEEDED")).map(String::from);
+        let (_, log2) = run(&script, &d.path().join("w1b"), false);
+        assert!(seeded(&log).is_some() && seeded(&log) == seeded(&log2), "{log}");
+
+        // Kaggle's rerun: the hidden test replaces the visible one; any error raises.
+        std::fs::write(cdir.join("test.csv"), "id,prompt,text\n7001,q1,llama writes about 1\n7002,q2,gemini writes\n7003,q3,gpt writes\n").unwrap();
+        let w2 = d.path().join("w2");
+        let (rep, log) = run(&script, &w2, true);
+        assert_eq!(rep.map(|r| (r["ok"].clone(), r["rerun"].clone())), Some((json!(true), json!(true))), "{log}");
+        assert_eq!(std::fs::read_to_string(w2.join("submission.csv")).unwrap().trim(), "id,model\n7001,llama\n7002,gemini\n7003,gpt");
+
+        // An adapter blend: each member retrained, combined by the adapter's equal-weight vote.
+        let _ = std::fs::remove_file(job_path(&ws, "e0001"));
+        let job = start(&ws, &comp, "e0009", "auto").unwrap();
+        assert_eq!(job.members.iter().map(|m| m.exp.as_str()).collect::<Vec<_>>(), ["e0001", "e0003", "e0002"]);
+        let (script, _) = assemble(&ws, &comp, &job, 0).unwrap();
+        let w3 = d.path().join("w3");
+        let (rep, log) = run(&script, &w3, false);
+        let rep = rep.unwrap_or_else(|| panic!("{log}"));
+        assert_eq!(rep["ok"], true, "{log}");
+        assert_eq!(rep["members"].as_array().unwrap().len(), 3);
+        assert_eq!(std::fs::read_to_string(w3.join("submission.csv")).unwrap().trim(), "id,model\n7001,llama\n7002,gemini\n7003,gpt", "two members out-vote the constant one");
+
+        // A solution that breaks check_preds fails the rehearsal gate.
+        std::fs::write(ws.exp_dir("e0002").join("solution.py"), "def fit(t, u):\n    return None\ndef predict(m, x):\n    return ['gpt']\n").unwrap();
+        let _ = std::fs::remove_file(job_path(&ws, "e0009"));
+        let job = start(&ws, &comp, "e0002", "auto").unwrap();
+        let (rep, log) = run(&assemble(&ws, &comp, &job, 0).unwrap().0, &d.path().join("w4"), false);
+        let rep = rep.unwrap_or_else(|| panic!("{log}"));
+        assert!(rep["errors"][0].as_str().unwrap().contains("ValueError: length"), "{rep}");
+        assert!(rehearsal_gate(&rep, comp.code.as_ref().unwrap(), 1.0).is_err());
+
+        // SUBMISSION_FILE must match the Code Requirements output file.
+        let c = comp.code.clone().unwrap();
+        assert_eq!(adapter_output_file("SUBMISSION_FILE = \"submission.csv\"\n", &c).unwrap(), "submission.csv");
+        assert!(adapter_output_file("SUBMISSION_FILE = \"preds.parquet\"\n", &c).unwrap_err().contains("preds.parquet"));
+        assert_eq!(crate::adapter::submission_file_of("SUBMISSION_FILE = 'preds.parquet'\n"), "preds.parquet");
+        assert_eq!(crate::adapter::submission_file_of("NAME = 'x'\n"), "submission.csv");
     }
 }

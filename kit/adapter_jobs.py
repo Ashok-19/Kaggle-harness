@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import random
+import sys
 import time
 import traceback
 import types
@@ -149,6 +150,22 @@ def run_data(ad):
     return {"ok": True, "mode": "adapter_data", "n_fit": len(fit), "n_holdout": len(hold)}
 
 
+def seed_all(seed):
+    """The run's seed for every RNG the solution may use (the package notebook seeds the same)."""
+    random.seed(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    try:
+        import numpy as np
+        np.random.seed(seed % (2 ** 32))
+    except ImportError:
+        pass
+    if "torch" in sys.modules:
+        try:
+            sys.modules["torch"].manual_seed(seed)
+        except Exception:
+            pass
+
+
 def run_experiment(ad):
     sol = types.ModuleType("solution")
     exec(compile(SOLUTION_SRC, "solution.py", "exec"), sol.__dict__)  # noqa: F821
@@ -163,6 +180,7 @@ def run_experiment(ad):
         idx = sorted(random.Random(1).sample(range(len(huids)), 300))
         huids = [huids[i] for i in idx]
         hx = hx.iloc[idx].reset_index(drop=True) if hasattr(hx, "iloc") else [hx[i] for i in idx]
+    seed_all(int(CFG.get("seed", 0)))
     t0 = time.time()
     model = sol.fit(train, hx)
     res["fit_s"] = round(time.time() - t0, 2)

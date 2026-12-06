@@ -43,7 +43,7 @@ pub fn kept(ws: &Ws) -> Result<Vec<BankRec>> {
 /// Record a banked candidate's prediction files.
 pub fn record(ws: &Ws, row: &LedgerRow) -> Result<()> {
     let d = out_dir(ws, &row.exp);
-    let (h, t) = (d.join("hk_holdout_preds.csv"), d.join("submission.csv"));
+    let (h, t) = (d.join("hk_holdout_preds.csv"), d.join(crate::adapter::submission_file(ws)));
     if !h.exists() || !t.exists() {
         bail!("{}: banked but predictions missing under {}", row.exp, d.display());
     }

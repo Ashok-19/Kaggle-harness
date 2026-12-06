@@ -25,6 +25,7 @@ pub const TEMPLATE: &str = include_str!("../../../kit/adapter_template.py");
 pub const SELFTEST: &str = include_str!("../../../kit/adapter_selftest.py");
 pub const JOBS: &str = include_str!("../../../kit/adapter_jobs.py");
 pub const METRIC: &str = include_str!("../../../kit/adapter_metric.py");
+pub const PACKAGE: &str = include_str!("../../../kit/adapter_package.py");
 pub const MAX_SOURCE: usize = 60_000;
 const KERNEL_TIMEOUT: Duration = Duration::from_secs(3600);
 const PROBE_OUTPUT: usize = 6000;
@@ -129,6 +130,40 @@ pub fn assemble_job(comp: &Comp, src: &str, mode: &str, cfg_extra: Value, soluti
         serde_json::to_string(solution.unwrap_or(""))?,
         JOBS
     ))
+}
+
+/// The file the adapter's `to_submission` writes: its optional `SUBMISSION_FILE`, else
+/// submission.csv. Pure.
+pub fn submission_file_of(src: &str) -> String {
+    py_const(src, "SUBMISSION_FILE").filter(|f| !f.is_empty() && !f.contains('/')).unwrap_or_else(|| "submission.csv".into())
+}
+
+/// The submission file of this workspace's adapter (submission.csv without one).
+pub fn submission_file(ws: &Ws) -> String {
+    current(ws).map(|(s, _)| submission_file_of(&s)).unwrap_or_else(|| "submission.csv".into())
+}
+
+/// The code-competition submission notebook of an adapter competition
+/// (`kit/adapter_package.py`): config, the pinned adapter and each member's solution source,
+/// ordered by exp so the same inputs give the same bytes.
+pub fn assemble_package(src: &str, cfg: &Value, members: &[(String, String)]) -> Result<String> {
+    let srcs: std::collections::BTreeMap<&str, &str> = members.iter().map(|(e, s)| (e.as_str(), s.as_str())).collect();
+    Ok(format!(
+        "import json\nHK_CONFIG = json.loads({})\nADAPTER_SRC = {}\nMEMBER_SRCS = json.loads({})\n# === hk adapter package ===\n{}\n",
+        serde_json::to_string(&cfg.to_string())?,
+        serde_json::to_string(src)?,
+        serde_json::to_string(&serde_json::to_string(&srcs)?)?,
+        PACKAGE
+    ))
+}
+
+/// The members an accepted adapter blend chose (`final`, in selection order), from its
+/// kernel's HK_RESULT line in `jobs/<exp>/adapter_blend/log.txt`.
+pub fn blend_final_members(ws: &Ws, exp: &str) -> Option<Vec<String>> {
+    let log = std::fs::read_to_string(ws.jobs_dir().join(exp).join("adapter_blend").join("log.txt")).ok()?;
+    let res: Value = log.lines().rev().find_map(|l| l.split_once("HK_RESULT ").and_then(|(_, j)| serde_json::from_str(j).ok()))?;
+    let v: Vec<String> = res["final"].as_array()?.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+    (!v.is_empty()).then_some(v)
 }
 
 /// The holdout score of adapter predictions, by the pinned adapter's metric, run locally under
@@ -355,8 +390,8 @@ pub const ADAPTER_BLEND_CANDS: usize = 8;
 /// blend is skipped rather than pushing a huge script.
 pub const ADAPTER_BLEND_MAX_BYTES: usize = 20_000_000;
 const BLEND_TIMEOUT: Duration = Duration::from_secs(3 * 3600);
-/// The files an adapter blend kernel's output keeps.
-const BLEND_OUTPUTS: &[&str] = &["hk_holdout_preds.csv", "hk_test_preds.csv", "submission.csv"];
+/// The files an adapter blend kernel's output keeps (and the adapter's submission file).
+const BLEND_OUTPUTS: &[&str] = &["hk_holdout_preds.csv", "hk_test_preds.csv"];
 
 /// Does the adapter define the optional `combine(preds_list, weights)`? Top-level only.
 pub fn has_combine(src: &str) -> bool {
@@ -527,10 +562,12 @@ pub async fn blend_poll(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<crat
     let out = out_dir(ws, &job.exp);
     let _ = std::fs::remove_dir_all(&out);
     crate::paths::ensure_dir(&out)?;
-    let jo = kg.collect(&job.kref, &out, BLEND_TIMEOUT, BLEND_OUTPUTS).await?;
+    let sub = submission_file(ws);
+    let allow: Vec<&str> = BLEND_OUTPUTS.iter().copied().chain([sub.as_str()]).collect();
+    let jo = kg.collect(&job.kref, &out, BLEND_TIMEOUT, &allow).await?;
     std::fs::write(ws.jobs_dir().join(&job.exp).join("adapter_blend").join("log.txt"), store::tail(&jo.log_text, 200_000))?;
     let res: Value = jo.log_text.lines().rev().find_map(|l| l.split_once("HK_RESULT ").and_then(|(_, j)| serde_json::from_str(j).ok())).unwrap_or(json!({"ok": false, "error": "no HK_RESULT line"}));
-    if res["ok"].as_bool() != Some(true) || !out.join("hk_holdout_preds.csv").exists() || !out.join("submission.csv").exists() {
+    if res["ok"].as_bool() != Some(true) || !out.join("hk_holdout_preds.csv").exists() || !out.join(&sub).exists() {
         let why = format!("kernel ended {:?}: {}", jo.status, res["error"].as_str().map(|e| store::tail(e, 600)).unwrap_or_else(|| "outputs missing".into()));
         end_job(ws, &mut job, "failed", why.clone())?;
         return Ok(Some(Rejected(format!("adapter blend {}: {why}", job.exp))));
@@ -560,13 +597,19 @@ pub async fn blend_poll(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<crat
         ..Default::default()
     };
     store::save_json(&ws.jobs_dir().join(&job.exp).join("meta.json"), &meta)?;
+    // The package notebook of a code competition retrains these members and combines them.
+    if let Some(fin) = res["final"].as_array().filter(|a| !a.is_empty()) {
+        let w = 1.0 / fin.len() as f64;
+        let members: Vec<crate::package::Member> = fin.iter().filter_map(|x| x.as_str()).map(|e| crate::package::Member { exp: e.into(), weight: w }).collect();
+        crate::package::write_blend_spec_with(ws, &job.exp, &members, "combine", None, &[])?;
+    }
     end_job(ws, &mut job, "done", format!("holdout {score:.6}"))?;
     let c = crate::step::finish_external(ws, comp, &meta, score)?;
     Ok(Some(Scored(c)))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -588,7 +631,7 @@ mod tests {
     }
 
     /// A toy text-classification adapter: units grouped by prompt, accuracy by uid.
-    const TOY: &str = r#"
+    pub(crate) const TOY: &str = r#"
 import json, os, shutil
 import numpy as np
 import pandas as pd

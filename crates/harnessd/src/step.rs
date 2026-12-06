@@ -668,6 +668,16 @@ pub(crate) fn comparisons_in(rows: &[LedgerRow], since: Option<chrono::DateTime<
 /// run's raw test predictions (adapter blends combine them).
 pub const FULL_OUTPUTS: &[&str] = &["hk_holdout_preds.csv", "submission.csv", "hk_model/manifest.json", "hk_holdout_proba.csv", "hk_test_proba.csv", "hk_test_preds.csv"];
 
+/// `FULL_OUTPUTS` plus the adapter's own submission file (its optional `SUBMISSION_FILE`).
+pub fn full_outputs(ws: &Ws) -> Vec<String> {
+    let mut v: Vec<String> = FULL_OUTPUTS.iter().map(|s| s.to_string()).collect();
+    let sub = crate::adapter::submission_file(ws);
+    if !v.contains(&sub) {
+        v.push(sub);
+    }
+    v
+}
+
 /// What a kernel poll found.
 pub(crate) enum Poll {
     Running,
@@ -695,11 +705,12 @@ pub(crate) async fn poll_exp_kernel(ws: &Ws, kg: &Kaggle, exp: &str, mode: Mode,
             Err(_) => {}
         }
     }
-    let allow: &[&str] = match mode {
-        Mode::Full => FULL_OUTPUTS,
-        _ => &["hk_holdout_preds.csv"],
+    let full = full_outputs(ws);
+    let allow: Vec<&str> = match mode {
+        Mode::Full => full.iter().map(|s| s.as_str()).collect(),
+        _ => vec!["hk_holdout_preds.csv"],
     };
-    let o = match kg.collect(kref, &out, Duration::from_secs(timeout_s), allow).await {
+    let o = match kg.collect(kref, &out, Duration::from_secs(timeout_s), &allow).await {
         Ok(o) => o,
         Err(e) if kjobs::is_transient_err(&e) => {
             if block {
@@ -1014,7 +1025,9 @@ impl WorkerCtx {
                 cv.group_col.as_deref().map(|c| format!(", groups `{c}`")).unwrap_or_default()
             ));
         }
-        if comp.code.is_some() {
+        if let Some(code) = comp.code.as_ref().filter(|_| comp.scorer == ScorerType::Adapter) {
+            prompt.push_str(&format!("\n\nCODE COMPETITION: no model is saved. The submission notebook retrains your solution from scratch on Kaggle's rerun (internet off, {:.0} h limit): `fit(train, test_inputs)` then `predict` on the hidden test, through the adapter. Everything (data preparation, fit, predict) must finish well inside that limit; `fit()`'s unlabeled argument is the test inputs there.", code.limit_s() / 3600.0));
+        } else if comp.code.is_some() {
             prompt.push_str("\n\nCODE COMPETITION: `fit()` sees only the holdout's unlabeled features (the hidden test isn't there at fit time): anything that uses test rows belongs in `predict()`. The full run saves your model for the submission package: define `save(model, dir)` and `load(dir)` if joblib can't pickle it.");
         }
         // Model routing (docs/token-efficiency.md): a fresh pipeline (no parent = a new family's
