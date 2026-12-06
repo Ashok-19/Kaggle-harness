@@ -78,7 +78,8 @@ pub fn lane_transition(ws: &Ws, old: Option<lanes::Stage>, new: &lanes::Lane) {
         (None, Worker) => rec(st::WORKER, st::STARTED, new.idea_id.as_deref().map(|i| format!("idea {i}")).as_deref().unwrap_or("")),
         (None, s) => rec(lane_stage_name(s), st::STARTED, new.rerun_of().map(|r| format!("harness rerun of {r}")).as_deref().unwrap_or("")),
         (Some(o), Failed) => {
-            let why = new.failed_row.as_ref().and_then(|r| r.failure.clone()).unwrap_or_default();
+            let stopped = crate::expstop::stopped(ws, exp).map(|_| crate::expstop::NOTE.to_string());
+            let why = new.failed_row.as_ref().and_then(|r| r.failure.clone()).or(stopped).unwrap_or_default();
             rec(lane_stage_name(o), st::FAILED, &why);
         }
         (Some(Worker), Smoke) => {
@@ -133,6 +134,11 @@ pub fn obj_transition(ws: &Ws, exp: &str, old: Option<&str>, new: &str, failure:
         (None, "worker") => rec(st::WORKER, st::STARTED, ""),
         (None, n) => rec(obj_stage_name(n), st::STARTED, ""),
         (Some(o), "failed") => rec(obj_stage_name(o), st::FAILED, failure.unwrap_or("")),
+        // Closed without a row: stopped by the user, or requeued (usage limit, shutdown).
+        (Some(o), "abandoned") => {
+            let why = if crate::expstop::stopped(ws, exp).is_some() { crate::expstop::NOTE } else { "requeued" };
+            rec(obj_stage_name(o), st::FAILED, why);
+        }
         (Some("worker"), "build") => {
             rec(st::WORKER, st::DONE, "solution submitted");
             rec(st::FULL, st::STARTED, "build kernel");
@@ -275,6 +281,13 @@ pub fn stopped_failure(req: &StopReq) -> String {
 /// After a stopped experiment's row is committed: requeue or drop its idea. Returns false when
 /// the experiment was not stopped by the user (the caller closes the idea as usual).
 pub fn settle_stopped(ws: &Ws, idea_id: Option<&str>, exp: &str) -> Result<bool> {
+    // "Stop experiment" (expstop.rs): no row was written; the idea goes back to the queue.
+    if crate::expstop::stopped(ws, exp).is_some() {
+        if let Some(id) = idea_id {
+            crate::expstop::requeue_idea(ws, id, exp)?;
+        }
+        return Ok(true);
+    }
     let Some(req) = stop_requested(ws, exp) else { return Ok(false) };
     if let Some(id) = idea_id {
         if req.requeue {

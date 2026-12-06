@@ -629,6 +629,7 @@ impl Model {
             "audit_done" => (format!("audit of {exp} done"), false),
             "kernel_push" | "smoke_start" => (format!("smoke kernel on Kaggle · {exp}"), true),
             "submitted" => (format!("submitted {exp}"), false),
+            "exp_stopped" => (format!("{exp} stopped by you{}", if inner.get("requeued").and_then(|x| x.as_bool()).unwrap_or(false) { "; its idea is back in the queue" } else { "" }), false),
             "lb_score" => (format!("LB score for {exp}: {}", inner.get("lb").and_then(|x| x.as_f64()).map(|x| format!("{x:.5}")).unwrap_or_default()), false),
             "paused" => ("paused".into(), false),
             "resumed" => ("resumed".into(), false),

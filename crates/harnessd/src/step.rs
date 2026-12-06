@@ -847,6 +847,11 @@ pub struct Committed {
 /// The single place a ledger row is appended. Never writes a second row for the same exp.
 /// Banks predictions, enforces the workspace cap and fires the `LedgerRow` / `NewChampion` hooks.
 pub fn commit_row(ws: &Ws, row: LedgerRow, idea_id: Option<&str>) -> Result<Committed> {
+    // Stopped by the user (expstop.rs): never a row, whatever was mid-step when it stopped.
+    if crate::expstop::stopped(ws, &row.exp).is_some() {
+        ops::event(ws, "ledger_skipped_stopped", json!({"exp": row.exp}))?;
+        return Ok(Committed { row, idea_id: idea_id.map(String::from), appended: false });
+    }
     if ledger_has(ws, &row.exp)? {
         ops::event(ws, "ledger_duplicate_skipped", json!({"exp": row.exp}))?;
         return Ok(Committed { row, idea_id: idea_id.map(String::from), appended: false });
@@ -1140,6 +1145,10 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, wc: &mut WorkerCt
         if let Some(rl) = &wo.rate_limit {
             ops::event(ws, "rate_limit", serde_json::to_value(rl)?)?;
             wc.rate = Some(rl.clone());
+        }
+        // Stopped by the user (exp.stop): no row, no debug round; the idea is requeued.
+        if crate::expstop::stopped(ws, &exp).is_some() {
+            return Ok(WorkerEnd::Interrupted(format!("was {}", crate::expstop::NOTE)));
         }
         // Stopped by the user (worker.stop): no debug round, the experiment ends here.
         if let Some(req) = crate::stages::stop_requested(ws, &exp) {

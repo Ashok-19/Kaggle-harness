@@ -583,6 +583,22 @@ fn worker_stop_research_and_order() {
     assert_eq!(p["confirm"], true);
     t.answer(req, m::WORKER_STOP, Ok(json!({"ok": true, "slug": "titanic", "run": "e0007/r0", "unit": "hk-x.scope", "role": "experimenter", "exp": "e0007", "requeue": true})));
     assert!(t.toast_has("stop sent"));
+    // Stop experiment (any stage): exp.stop, confirmed through the shared dialog; the service's
+    // line is the toast. A finished one answers stopped: false with why, no dialog.
+    t.s(SMsg::C(CMsg::StopExp("titanic".into(), "e0007".into())));
+    let (req, p) = t.only(m::EXP_STOP);
+    assert_eq!((p["slug"].as_str(), p["exp"].as_str()), (Some("titanic"), Some("e0007")));
+    t.answer(req, m::EXP_STOP, Err(RpcError { code: codes::NEEDS_CONFIRMATION, message: "Stop e0007?".into(), data: Some(json!({"summary": "Stop e0007?", "before": {"state": "running"}, "after": {"state": "stopped"}})) }));
+    assert!(t.app.confirm.is_some());
+    let _ = t.app.update(Msg::Confirm(true));
+    let (req, p) = t.only(m::EXP_STOP);
+    assert_eq!(p["confirm"], true);
+    t.answer(req, m::EXP_STOP, Ok(json!({"ok": true, "slug": "titanic", "exp": "e0007", "stopped": true, "stage": "full", "idea": "i0003", "requeued": true, "message": "Stopped e0007. Its idea is back in the queue."})));
+    assert!(t.toast_has("Its idea is back in the queue"));
+    t.s(SMsg::C(CMsg::StopExp("titanic".into(), "e0006".into())));
+    let (req, _) = t.only(m::EXP_STOP);
+    t.answer(req, m::EXP_STOP, Ok(json!({"ok": true, "slug": "titanic", "exp": "e0006", "stopped": false, "message": "e0006 already finished, so there is nothing to stop."})));
+    assert!(t.toast_has("nothing to stop") && t.app.confirm.is_none());
     // The research tab reads the lane's memory; Ask sends the user's question with its hook.
     t.app.set_tab(crate::app::CompTab::Ideas);
     t.s(SMsg::I(IMsg::Research(true)));

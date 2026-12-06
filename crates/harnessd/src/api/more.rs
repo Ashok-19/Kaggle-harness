@@ -133,6 +133,47 @@ pub fn worker_stop(api: &Arc<Api>, wp: p::WorkerStopParams) -> R<p::WorkerStoppe
     Ok(out)
 }
 
+// ---------- exp.stop ----------
+
+/// Stop a running experiment at any stage (expstop.rs). Not running: a no-op that says why.
+pub fn exp_stop(api: &Arc<Api>, sp: p::ExpStopParams) -> R<p::ExpStopped> {
+    let ws = api.ws_mut(&sp.slug)?;
+    crate::paths::validate_slug(&sp.exp).map_err(|e| bad(format!("{e:#}")))?;
+    let exp = sp.exp.clone();
+    let base = p::ExpStopped { ok: true, slug: ws.slug.clone(), exp: exp.clone(), ..Default::default() };
+    let stage = match crate::expstop::running_stage(&ws, &exp).map_err(ApiErr::from)? {
+        Ok(s) => s,
+        Err(why) => return Ok(p::ExpStopped { message: why, ..base }),
+    };
+    let idea = crate::step::load_meta(&ws, &exp).ok().and_then(|m| m.idea_id);
+    let what = format!(
+        "Stop {exp}? It is at the {stage} step. Its work so far is lost and no result is recorded; {}.",
+        if idea.is_some() { "its idea goes back to the queue" } else { "it has no idea to requeue" }
+    );
+    confirm_tier(&sp.m, Some((what, json!({"exp": exp, "state": "running", "stage": stage}), json!({"exp": exp, "state": "stopped", "requeue": idea.is_some()}))))?;
+    // The worker's scope, if one is live (found before the stop closes the experiment).
+    let live = live_run(&ws, super::views::runs_of(&ws).into_iter().filter(|r| r.exp.as_deref() == Some(exp.as_str())).collect());
+    let s = match crate::expstop::stop(&ws, &exp, "via app").map_err(ApiErr::from)? {
+        crate::expstop::Outcome::NotRunning(why) => return Ok(p::ExpStopped { message: why, ..base }),
+        crate::expstop::Outcome::Stopped(s) => s,
+    };
+    if let Some((run, unit)) = &live {
+        if let Err(e) = (api.cfg.signal)(unit) {
+            // The aborted task already killed it, or it ended meanwhile: the stop stands.
+            println!("{exp}: stop signal for {run}: {e}");
+        }
+    }
+    if !s.colab.is_empty() {
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(crate::expstop::stop_colab(s.colab.clone()));
+        }
+    }
+    let message = format!("Stopped {exp}. {}", if s.requeued { "Its idea is back in the queue." } else { "No result was recorded." });
+    let out = p::ExpStopped { stopped: true, stage: Some(s.stage.clone()), idea: s.idea.clone(), requeued: s.requeued, message, ..base };
+    api.publish(topics::EXP, kinds::EXP_STOPPED, Some(&ws.slug), serde_json::to_value(&out)?);
+    Ok(out)
+}
+
 // ---------- plan.history ----------
 
 fn plan_v(pl: &Plan) -> p::Plan {

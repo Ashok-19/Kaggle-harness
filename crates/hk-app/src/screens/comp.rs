@@ -231,6 +231,11 @@ pub fn update(app: &mut App, msg: CMsg) -> Task<Msg> {
             }
             app.call(m::WORKER_STOP, p, format!("Stop {run}"), OnOk::Screen(Got::Wrote(format!("{run}: stop sent"), vec![DKey::Runs(s.clone())])));
         }
+        CMsg::StopExp(s, e) => {
+            // The service confirms first (what is lost, the idea requeued); the shared dialog
+            // shows it and resends with confirm: true. A finished experiment is a no-op.
+            app.call(m::EXP_STOP, json!({"slug": s, "exp": e}), format!("Stop {e}"), OnOk::Screen(Got::ExpStopped(s.clone(), e.clone())));
+        }
         CMsg::CopyLast => {
             let t = &app.transcript;
             let last = (0..t.len()).rev().find(|i| matches!(t.content(*i).as_deref(), Some(hk_ui::ItemContent::Markdown(_))));
@@ -848,7 +853,8 @@ fn stage_line<'a>(app: &'a App, slug: &str, st: &cm::StageVm) -> Option<El<'a>> 
             _ => "Auditor checking the result",
         };
         let motion = !app.transcript.reduce_motion();
-        button(row![live_dots(tk, app.now.timestamp() as u32, motion), txt(tk, format!("{what} · {}", st.exp)), num(tk, fmt::timer(age)).size(tk.small).color(tk.muted), text("›").font(tk.ui).size(tk.size).color(tk.muted)].spacing(8).align_y(Alignment::Center)).padding([2, 0]).style(theme::link_btn(tk)).on_press_maybe(open).into()
+        let line = button(row![live_dots(tk, app.now.timestamp() as u32, motion), txt(tk, format!("{what} · {}", st.exp)), num(tk, fmt::timer(age)).size(tk.small).color(tk.muted), text("›").font(tk.ui).size(tk.size).color(tk.muted)].spacing(8).align_y(Alignment::Center)).padding([2, 0]).style(theme::link_btn(tk)).on_press_maybe(open);
+        row![line, stop_exp_btn(app, slug, &st.exp)].spacing(8).align_y(Alignment::Center).into()
     } else if let Some(e) = &st.error {
         row![icon_c(Icon::CircleX, 14.0, tk.red), small(tk, format!("{} failed: {}", st.exp, super::clip(e, 120))).color(tk.text2)].spacing(8).align_y(Alignment::Center).into()
     } else {
@@ -857,6 +863,20 @@ fn stage_line<'a>(app: &'a App, slug: &str, st: &cm::StageVm) -> Option<El<'a>> 
         row![icon_c(if st.champion { Icon::Crown } else { Icon::Check }, 14.0, if st.champion { tk.good } else { tk.muted }), small(tk, t).color(if st.champion { tk.good } else { tk.muted }), small(tk, fmt::ago(&st.step_ts, app.now)).color(tk.faint)].spacing(8).align_y(Alignment::Center).into()
     };
     Some(container(r).padding(pad(2.0, 0.0, 2.0, 4.0)).into())
+}
+
+/// "Stop…" for a running experiment (any stage): `exp.stop`, which the service confirms first.
+pub fn stop_exp_btn<'a>(app: &'a App, slug: &str, exp: &str) -> El<'a> {
+    let tk = &app.tk;
+    let can = app.vm.can_write() && !app.vm.comp(slug).is_some_and(|c| c.meta.archived);
+    let why = if can {
+        "Stop this experiment: you are asked to confirm. Its work so far is lost, no result is recorded and its idea goes back to the queue.".to_string()
+    } else if app.vm.service.mock {
+        "Read-only: the mock server does not stop experiments".into()
+    } else {
+        "Needs the service".into()
+    };
+    tip(tk, text_btn(tk, "Stop…", can.then(|| c(CMsg::StopExp(slug.to_string(), exp.to_string())))), why, iced::widget::tooltip::Position::Bottom)
 }
 
 /// Live workers and running operations: one muted line each, with Stop.

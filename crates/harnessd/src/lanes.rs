@@ -235,6 +235,18 @@ pub fn task_running(ws: &Ws, exp: &str) -> bool {
     }
 }
 
+/// Drop this experiment's worker task (a user stop): its claude process is killed on drop.
+pub fn abort_task(ws: &Ws, exp: &str) -> bool {
+    match tasks().lock().unwrap().remove(&task_key(ws, exp)) {
+        Some(h) => {
+            let live = !h.is_finished();
+            h.abort();
+            live
+        }
+        None => false,
+    }
+}
+
 /// Wait for this competition's worker tasks (`hk run --once` must not kill them on exit).
 pub async fn join_tasks(ws: &Ws) {
     let prefix = format!("{}/", ws.root.display());
@@ -320,7 +332,13 @@ pub(crate) fn requeue_interrupted(ws: &Ws, lane: &mut Lane, why: &str) -> Result
     lane.stage = Stage::Failed;
     lane.committed = true;
     if let Some(id) = &lane.idea_id {
-        crate::ideas::set_status(ws, id, IdeaStatus::Queued, None, Some(&format!("requeued: {} {why}", lane.exp)))?;
+        if crate::expstop::stopped(ws, &lane.exp).is_some() {
+            // Stopped by the user: requeued only while still running here (it may be running
+            // again in a newer experiment by now).
+            crate::expstop::requeue_idea(ws, id, &lane.exp)?;
+        } else {
+            crate::ideas::set_status(ws, id, IdeaStatus::Queued, None, Some(&format!("requeued: {} {why}", lane.exp)))?;
+        }
     }
     ops::event(ws, "exp_interrupted", json!({"exp": lane.exp, "idea": lane.idea_id, "why": why}))?;
     Ok(())
@@ -827,6 +845,13 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
             continue;
         }
         let exp = lane.exp.clone();
+        // Stopped by the user (expstop.rs): closed again, whatever a task saved since.
+        if crate::expstop::stopped(ws, &exp).is_some() {
+            if let Err(e) = crate::expstop::settle(ws, &exp) {
+                println!("  {exp}: settling the stop: {e:#}");
+            }
+            continue;
+        }
         let r: Result<()> = async {
             match lane.stage {
                 Stage::Worker => {

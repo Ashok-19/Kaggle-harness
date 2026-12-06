@@ -123,6 +123,7 @@ methods! {
     ACT_FRONTIER = "act.frontier": Dispatch,
     // Workers.
     WORKER_STOP = "worker.stop": Write,
+    EXP_STOP = "exp.stop": Write,
     // Research lane.
     RESEARCH_QUESTIONS = "research.questions": Read,
     RESEARCH_PAPERS = "research.papers": Read,

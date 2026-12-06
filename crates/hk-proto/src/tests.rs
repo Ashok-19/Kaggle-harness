@@ -358,7 +358,7 @@ fn app_screen_additions_round_trip() {
     for mth in [methods::KICKOFF_LIST, methods::PLAN_HISTORY, methods::EXP_STAGES, methods::RESEARCH_QUESTIONS, methods::RESEARCH_PAPERS, methods::RESEARCH_CLAIMS, methods::RESEARCH_REPORT, methods::GPU_LEDGER, methods::PACKAGE_STATUS, methods::CV_STATUS] {
         assert_eq!(class_of(mth), Some(MethodClass::Read), "{mth}");
     }
-    for mth in [methods::WORKER_STOP, methods::RESEARCH_ASK, methods::RESEARCH_TOGGLE] {
+    for mth in [methods::WORKER_STOP, methods::EXP_STOP, methods::RESEARCH_ASK, methods::RESEARCH_TOGGLE] {
         assert_eq!(class_of(mth), Some(MethodClass::Write), "{mth}");
     }
     assert!(topics::ALL.contains(&topics::EXP) && topics::ALL.contains(&topics::RESEARCH));
@@ -391,6 +391,8 @@ fn app_screen_additions_round_trip() {
     rt(ExpStages { slug: "s".into(), exp: "e0001".into(), stages: vec![stg], current: Some("smoke".into()) });
     rt(WorkerStopParams { slug: "s".into(), exp: Some("e0001".into()), role: None, requeue: true, m: m() });
     rt(WorkerStopped { ok: true, slug: "s".into(), run: "e0001/r0".into(), unit: "hk-x.scope".into(), role: "experimenter".into(), exp: Some("e0001".into()), idea: Some("i0001".into()), requeue: true });
+    rt(ExpStopParams { slug: "s".into(), exp: "e0001".into(), m: m() });
+    rt(ExpStopped { ok: true, slug: "s".into(), exp: "e0001".into(), stopped: true, stage: Some("full".into()), idea: Some("i0001".into()), requeued: true, message: "Stopped e0001.".into() });
     // Plan history.
     rt(PlanHistory { slug: "s".into(), versions: vec![PlanVersion { version: 1, ts: "t".into(), how: "plan_diff".into(), who: "you (app)".into(), why: "w".into(), gate: Some("g1".into()), expected_gain: "+0.01".into(), evidence: vec!["e1".into()], plan: Plan { bet: "b".into(), ..Default::default() }, changes: vec![PlanChange { field: "bet".into(), before: json!(""), after: json!("b") }] }], rev: "r".into() });
     // Research.
