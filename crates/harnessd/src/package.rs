@@ -1450,7 +1450,7 @@ esac
         }
         store::save_json(&ws.split_dir().join("split.json"), &json!({"holdout_ids": (0..10).map(|i| i.to_string()).collect::<Vec<_>>(), "folds": folds, "seed": 7})).unwrap();
         let sols = [
-            ("e0001", "import random\ndef fit(train, unlabeled):\n    assert len(train) == 389, len(train)\n    return {'r': random.random()}\ndef predict(m, x):\n    print('SEEDED', m['r'])\n    return [t.split()[0] for t in x['text']]\n"),
+            ("e0001", "import random\ndef fit(train, unlabeled):\n    assert len(train) == 399, len(train)\n    return {'r': random.random()}\ndef predict(m, x):\n    print('SEEDED', m['r'])\n    return [t.split()[0] for t in x['text']]\n"),
             ("e0002", "def fit(train, unlabeled):\n    return None\ndef predict(m, x):\n    return ['gpt' for _ in range(len(x))]\n"),
             ("e0003", "def fit(train, unlabeled):\n    return None\ndef predict(m, x):\n    return [t.split()[0] for t in x['text']]\n"),
         ];
@@ -1497,7 +1497,7 @@ esac
         let (rep, log) = run(&script, &w1, false);
         let rep = rep.unwrap_or_else(|| panic!("{log}"));
         assert_eq!(rep["ok"], true, "{log}");
-        assert_eq!((rep["n_fit"].as_u64(), rep["n_test"].as_u64(), rep["test_scale"].as_f64()), (Some(389), Some(2), Some(20.0)), "{rep}");
+        assert_eq!((rep["n_fit"].as_u64(), rep["n_test"].as_u64(), rep["test_scale"].as_f64()), (Some(399), Some(2), Some(20.0)), "{rep}");
         assert!(rehearsal_gate(&rep, comp.code.as_ref().unwrap(), 1.0).is_ok(), "{rep}");
         let sub = std::fs::read_to_string(w1.join("submission.csv")).unwrap();
         assert_eq!(sub.trim(), "id,model\n9001,gpt\n9002,claude");

@@ -641,7 +641,7 @@ mod tests {
         // A declined one: its ideas run without it.
         let (ok, _) = propose(&ws, "researcher", &args("gnps-lib", &["https://external.gnps2.org/x.mgf"], "CC0-1.0")).unwrap();
         assert!(ok);
-        let g2 = ops::gates(&ws).unwrap().into_values().find(|g| g.kind == GATE_KIND && g.status == GateStatus::Open).unwrap();
+        let g2 = ops::gates(&ws).unwrap().into_values().find(|g| g.kind == GATE_KIND && g.status == GateStatus::Open && g.data["name"] == "gnps-lib").unwrap();
         on_rejected(&ws, &g2).unwrap();
         let i2 = Idea { draft: IdeaDraft { refs: vec!["xdata:gnps-lib".into()], ..Default::default() }, ..idea.clone() };
         assert!(held(&ws, &i2).is_none());
