@@ -159,6 +159,8 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
             ("Final picks", "Approve", "Reject")
         }
         "mission" => ("Objective contract", "Approve", "Reject"),
+        "adapter" => ("Competition adapter", "Approve and start", "Reject"),
+        "adapter_help" => ("Adapter drafts failed", "Try again", "Leave it stopped"),
         "kickoff" => {
             recap.push("Approving writes your directions and seed ideas and starts the loop.".into());
             ("Kickoff draft", "Approve", "Reject")
@@ -216,6 +218,8 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
         "priors_diff" => "Write these rows to the priors library?".into(),
         "cv_change" => "Change the CV scheme?".into(),
         "audit_review" => "Acknowledge the audit finding?".into(),
+        "adapter" => "Approve this adapter (data loading, holdout units and the metric) and start experimenting?".into(),
+        "adapter_help" => "Let the harness draft the adapter again?".into(),
         _ => "Approve?".into(),
     };
     GateVm {
