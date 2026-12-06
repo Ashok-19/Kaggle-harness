@@ -1072,8 +1072,8 @@ mod tests {
     /// there is no user manager (CI containers).
     #[test]
     fn helper_scope_runtime_max_sec_is_enforced() {
-        if !std::process::Command::new("systemctl").args(["--user", "is-system-running"]).output().map(|o| !o.stdout.is_empty()).unwrap_or(false) {
-            return;
+        if !crate::testenv::user_scopes_work() {
+            return crate::testenv::skip("helper_scope_runtime_max_sec_is_enforced", "no user systemd manager");
         }
         let b = LocalBudget { hash: Budget { wall_s: 2, cpu_s: 30, cores: 1.0, ram_mb: 256 }, ..Default::default() };
         let (p, a) = wrap_job_scoped(JobClass::Hash, &b, "sleep", &["8".into()], true).unwrap();

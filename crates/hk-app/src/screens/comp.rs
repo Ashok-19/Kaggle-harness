@@ -855,6 +855,9 @@ fn stage_line<'a>(app: &'a App, slug: &str, st: &cm::StageVm) -> Option<El<'a>> 
         let motion = !app.transcript.reduce_motion();
         let line = button(row![live_dots(tk, app.now.timestamp() as u32, motion), txt(tk, format!("{what} · {}", st.exp)), num(tk, fmt::timer(age)).size(tk.small).color(tk.muted), text("›").font(tk.ui).size(tk.size).color(tk.muted)].spacing(8).align_y(Alignment::Center)).padding([2, 0]).style(theme::link_btn(tk)).on_press_maybe(open);
         row![line, stop_exp_btn(app, slug, &st.exp)].spacing(8).align_y(Alignment::Center).into()
+    } else if st.error.as_deref().is_some_and(|e| e.contains("stopped by you")) {
+        // A stop the user asked for is not a failure: neutral, and it says where the idea went.
+        row![icon_c(Icon::CircleX, 14.0, tk.muted), small(tk, format!("{} stopped by you; its idea is back in the queue", st.exp)).color(tk.text2)].spacing(8).align_y(Alignment::Center).into()
     } else if let Some(e) = &st.error {
         row![icon_c(Icon::CircleX, 14.0, tk.red), small(tk, format!("{} failed: {}", st.exp, super::clip(e, 120))).color(tk.text2)].spacing(8).align_y(Alignment::Center).into()
     } else {

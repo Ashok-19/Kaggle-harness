@@ -588,8 +588,7 @@ fn payoff_review(ws: &Ws, ls: &mut LaneState) -> Result<()> {
     let (sh, sn) = memory::hit_rate(&att, IdeaSource::Strategist);
     ls.payoff_reviewed = true;
     let body = format!(
-        "After {rn} research experiments: research hit rate {rh}/{rn}, strategist {sh}/{sn}. The research share is unchanged; `hk research {}` has the full report.",
-        ws.slug
+        "After {rn} research experiments: research hit rate {rh}/{rn}, strategist {sh}/{sn}. The research share is unchanged; the full report is in the app (the competition's Ideas & Plan tab).",
     );
     ops::event(ws, "research_payoff_review", json!({"research": [rh, rn], "strategist": [sh, sn]}))?;
     ops::notify(&format!("hk {}: research payoff review", ws.slug), &body);

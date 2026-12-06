@@ -1136,7 +1136,7 @@ pub(crate) async fn final_pick(ws: &Ws, comp: &Comp, fd: chrono::DateTime<chrono
         ops::notify_level(
             crate::slackfmt::Level::Ping,
             &format!("hk {}: final picks need you ({} h left)", ws.slug, left.num_hours()),
-            &format!("Gate {} proposes {}. Nothing is submitted unless you approve it (app, Slack 👍 or `hk gate approve {} {}`). If the deadline passes unanswered, no finals are submitted by the harness.", g.id, picks.join(" + "), ws.slug, g.id),
+            &format!("Gate {} proposes {}. Nothing is submitted unless you approve it (in the app, or 👍 in Slack). If the deadline passes unanswered, no finals are submitted by the harness.", g.id, picks.join(" + ")),
         );
     }
     Ok(())

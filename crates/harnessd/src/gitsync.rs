@@ -918,6 +918,9 @@ mod tests {
 
     #[tokio::test]
     async fn real_is_private() {
+        if !crate::testenv::gh_logged_in() {
+            return crate::testenv::skip("real_is_private", "gh is not logged in");
+        }
         assert!(is_private("Ashok-19/Kaggle-harness").await.unwrap());
         assert!(is_private("git@github.com:Ashok-19/Kaggle-harness.git").await.unwrap());
     }

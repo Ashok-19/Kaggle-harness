@@ -1689,6 +1689,9 @@ def build(out_dir, tasks=None):
     /// build(); the child sees only a read-only path and the public facts.
     #[test]
     fn build_kernel_resolves_champion_from_own_build_output() {
+        if crate::testenv::is_root() {
+            return crate::testenv::skip("build_kernel_resolves_champion", "root can write read-only files");
+        }
         let tmp = tempfile::tempdir().unwrap();
         let t = tmp.path();
         let (input, work) = (t.join("input"), t.join("work"));

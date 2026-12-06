@@ -1562,8 +1562,8 @@ mod tests {
 
     #[tokio::test]
     async fn scripts_call_read_only_tools_through_the_guards_and_return_only_prints() {
-        if std::process::Command::new("bwrap").arg("--version").output().is_err() {
-            return;
+        if !crate::testenv::bwrap_works() {
+            return crate::testenv::skip("scripts_call_read_only_tools", "bwrap can't build a jail here");
         }
         let d = tempfile::tempdir().unwrap();
         let mut s = spec(d.path());

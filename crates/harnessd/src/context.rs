@@ -242,9 +242,12 @@ pub fn contract_digest(comp: &Comp) -> String {
 /// Python modules probed for the environment line (import specs only; nothing is imported).
 const PROBE_PKGS: &[&str] = &["numpy", "pandas", "sklearn", "scipy", "lightgbm", "xgboost", "catboost", "torch", "statsmodels", "optuna", "polars"];
 
-/// The interpreter for local checks: `$HK_PY` if set, else `python3`.
+/// The interpreter for local checks: `$HK_PY` if set, else the one workers get as `$HK_PY`
+/// (`py::resolve`, the harness venv), else `python3`. The service never has `$HK_PY` itself, so
+/// without the resolve step the environment line described the system python3 (no numpy, no
+/// pandas) and told workers to guard imports they actually have.
 pub fn local_python() -> String {
-    std::env::var("HK_PY").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "python3".into())
+    std::env::var("HK_PY").ok().filter(|s| !s.trim().is_empty()).or_else(|| crate::py::resolve().map(|p| p.python.to_string_lossy().to_string())).unwrap_or_else(|| "python3".into())
 }
 
 fn probe_env() -> String {
@@ -263,9 +266,9 @@ fn probe_env() -> String {
     };
     format!(
         "ENVIRONMENT\n\
-         - Local checks: `{py}` (Python {ver}{hkpy}). Installed: {have}. Not installed locally: {miss}. Guard imports of the missing ones (try/except) so local checks still run.\n\
+         - Local checks: `{shown}` (Python {ver}). Installed: {have}. Not installed locally: {miss}. Guard imports of the missing ones (try/except) so local checks still run.\n\
          - Kaggle kernels: the standard Kaggle Python image (numpy, pandas, scikit-learn, scipy, lightgbm, xgboost, catboost, torch, statsmodels and more); internet off.",
-        hkpy = if py != "python3" { ", from $HK_PY" } else { "" },
+        shown = if py != "python3" { "$HK_PY" } else { "python3" },
         have = if have.trim().is_empty() { "-".to_string() } else { have.trim().to_string() },
         miss = if miss.trim().is_empty() { "none of the probed packages".to_string() } else { miss.trim().to_string() },
     )

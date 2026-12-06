@@ -162,7 +162,7 @@ pub async fn run(env: &DoctorEnv) -> Vec<Check> {
     if env.need_py313 {
         match &env.py313 {
             Some(p) => v.push(ck("python3.13", Lvl::Ok, p.display().to_string())),
-            None => v.push(ck("python3.13", Lvl::Fail, "an exact-objective competition is active but no CPython 3.13 is set up (`hk py setup`)")),
+            None => v.push(ck("python3.13", Lvl::Fail, "an exact-objective competition is active but no CPython 3.13 is set up (Settings › Setup › Python: Set up)")),
         }
     }
     // 7. Colab (optional lane): the CLI, its login and the balance.

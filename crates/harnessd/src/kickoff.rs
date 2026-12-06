@@ -1350,7 +1350,7 @@ fn write_contract(ws: &Ws, d: &Draft) -> Result<String> {
         d.contract.get("cv").map(|f| clip(&f.evidence, 120)).unwrap_or_default(),
         if d.directions.is_empty() { "- none".to_string() } else { d.directions.iter().enumerate().map(|(i, x)| format!("- D{} [{}] \"{}\" — {}", i + 1, x.class.as_str(), x.text, x.enforcement)).collect::<Vec<_>>().join("\n") }
     ));
-    crate::ops::kickoff_contract(ws, &comp, &mission, &d.plan, &format!("Approve the kickoff of {} (kickoff.toml)", d.competition))
+    crate::ops::kickoff_contract(ws, &comp, &mission, &d.plan, &format!("Approve the kickoff of {}", d.competition))
 }
 
 // ---------------------------------------------------------------------------------------------

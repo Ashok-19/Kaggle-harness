@@ -84,8 +84,8 @@ mod tests {
 
     #[tokio::test]
     async fn runs_in_the_jail_without_network() {
-        if std::process::Command::new("bwrap").arg("--version").output().is_err() {
-            return;
+        if !crate::testenv::bwrap_works() {
+            return crate::testenv::skip("runs_in_the_jail_without_network", "bwrap can't build a jail here");
         }
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("train.csv"), "a,b\n1,2\n3,4\n").unwrap();
