@@ -719,7 +719,7 @@ fn usage<'a>(app: &'a App) -> El<'a> {
             fmt::ago(ts, app.now),
             match src {
                 Some("get_usage") => " · live check".to_string(),
-                Some(r) if !r.is_empty() => format!(" · from a {r} run"),
+                Some(r) if !r.is_empty() => format!(" · from the last {} run", r.replace('_', " ")),
                 _ => String::new(),
             }
         ),

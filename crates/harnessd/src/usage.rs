@@ -504,8 +504,15 @@ pub fn parse_get_usage(resp: &Value) -> Result<crate::model::RateLimit> {
         bail!("this account reports no rate limits");
     }
     let rl = &resp["rate_limits"];
+    if !rl.is_object() {
+        bail!("no rate_limits in the reply");
+    }
     let win = |k: &str| -> Result<(f64, Option<i64>, bool)> {
         let w = &rl[k];
+        // A window with no use since its reset comes back as null: 0 % used, no reset yet.
+        if w.is_null() {
+            return Ok((0.0, None, false));
+        }
         let u = w["utilization_precise"].as_f64().or_else(|| w["utilization"].as_f64()).ok_or_else(|| anyhow::anyhow!("no {k} utilization in the reply"))?;
         let reset = w["resets_at"].as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok()).map(|t| t.timestamp());
         let locked = !w["locked_reason"].is_null() || u >= 100.0;
@@ -702,7 +709,12 @@ mod tests {
         full["rate_limits"]["seven_day"]["utilization_precise"] = 100.0.into();
         assert_eq!(parse_get_usage(&full).unwrap().status, "rejected");
         assert!(parse_get_usage(&serde_json::json!({"rate_limits_available": false})).is_err());
-        assert!(parse_get_usage(&serde_json::json!({"rate_limits": {}})).is_err());
+        assert!(parse_get_usage(&serde_json::json!({"rate_limits_available": true})).is_err());
+        // Right after a reset the 5-hour window is null: 0 % used (6 Dec 2026 failure).
+        let idle = parse_get_usage(&serde_json::json!({"rate_limits_available": true, "rate_limits": {"five_hour": null,
+            "seven_day": {"utilization": 56, "utilization_precise": 55.2, "resets_at": "2026-12-09T02:00:00.335359+00:00", "locked_reason": null}}})).unwrap();
+        assert_eq!((idle.five_hour, idle.resets_at, idle.status.as_str()), (Some(0.0), None, "allowed"));
+        assert!((idle.seven_day.unwrap() - 0.552).abs() < 1e-9);
     }
 
     #[test]
