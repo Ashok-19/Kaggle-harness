@@ -1231,7 +1231,21 @@ pub fn set_paused_for(ws: &Ws, paused: bool, reason: &str) -> Result<()> {
     if reason == "user" {
         crate::serve::forget_auth_pause(ws);
     }
-    event(ws, if paused { "paused" } else { "resumed" }, json!({"reason": reason}))
+    event(ws, if paused { "paused" } else { "resumed" }, json!({"reason": reason}))?;
+    // Paused means nothing spends Claude usage from now: stop the agents it has running (in
+    // the service; the CLI goes through the service's socket).
+    if paused {
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            let (w, why) = (ws.clone(), if reason == "user" { "you paused the competition".to_string() } else { format!("the competition was paused ({reason})") });
+            h.spawn(async move {
+                let stopped = crate::adaptive::evict_comp(&w.slug, &why).await;
+                if !stopped.is_empty() {
+                    let _ = event(&w, "pause_stopped_agents", json!({"units": stopped}));
+                }
+            });
+        }
+    }
+    Ok(())
 }
 
 pub fn ideas_print(ws: &Ws, all: bool) -> Result<()> {

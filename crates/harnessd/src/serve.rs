@@ -620,6 +620,15 @@ impl Supervisor {
                 e.wake.notify_one();
                 e.state = "stopping".into();
                 emits.push((slug.clone(), "loop_stopping".into(), json!({"why": if halt { "drain" } else { "no longer active" }})));
+                // Paused (or closed): its agents stop now, not when their session ends.
+                if !halt {
+                    if let Ok(h) = tokio::runtime::Handle::try_current() {
+                        let s = slug.clone();
+                        h.spawn(async move {
+                            crate::adaptive::evict_comp(&s, "the competition was paused").await;
+                        });
+                    }
+                }
             }
         }
         loops.retain(|slug, e| e.running() || want.contains(slug));

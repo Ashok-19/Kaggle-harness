@@ -1317,6 +1317,7 @@ pub async fn run(spec: &WorkerSpec) -> Result<WorkerOutcome> {
     }
     let cg = crate::limits::scope_cgroup(&unit).await;
     let reg = crate::adaptive::register(&unit, crate::adaptive::Kind::Claude, &spec.role, lim.gpu, cg.clone());
+    reg.tag_comp(&spec.run_dir);
     let limit_kill: Arc<std::sync::Mutex<Option<String>>> = Default::default();
     let watchdog = tokio::spawn(crate::engine::watchdog(unit.clone(), lim.clone(), spec.writable.clone(), spec.run_dir.join("limits.txt"), child.id(), limit_kill.clone()));
     let mut be = Real {

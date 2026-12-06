@@ -924,6 +924,7 @@ async fn run_worker_inner(spec: &WorkerSpec) -> Result<WorkerOutcome> {
     }
     let cg = crate::limits::scope_cgroup(&unit).await;
     let reg = crate::adaptive::register(&unit, crate::adaptive::Kind::Claude, &spec.role, lim.gpu, cg.clone());
+    reg.tag_comp(&spec.run_dir);
     let limit_kill: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
     let watchdog = tokio::spawn(watchdog(
         unit.clone(),

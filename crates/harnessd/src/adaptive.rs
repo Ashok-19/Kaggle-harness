@@ -462,6 +462,29 @@ async fn evict(unit: &str, reason: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The competition a run dir belongs to: the component after the last `comps`. Pure.
+pub fn comp_of(run_dir: &std::path::Path) -> Option<String> {
+    let parts: Vec<String> = run_dir.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let i = parts.iter().rposition(|c| c == "comps")?;
+    parts.get(i + 1).filter(|s| !s.is_empty()).cloned()
+}
+
+/// The registered jobs working for `slug`. Pure over the registry.
+pub fn units_for_comp(slug: &str) -> Vec<String> {
+    shared().reg.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, e)| e.comp.as_deref() == Some(slug)).map(|(u, _)| u.clone()).collect()
+}
+
+/// A pause stops what the competition has running now (agents mid-session included), through
+/// the eviction path: each engine returns `preempted`, an experimenter is requeued from its
+/// checkpoint, and nothing spends Claude usage after the pause. Returns the stopped units.
+pub async fn evict_comp(slug: &str, reason: &str) -> Vec<String> {
+    let units = units_for_comp(slug);
+    for u in &units {
+        let _ = evict(u, reason).await;
+    }
+    units
+}
+
 // ---------------------------------------------------------------- registry, status, admission
 
 struct Entry {
@@ -472,6 +495,8 @@ struct Entry {
     gpu: bool,
     cg: Option<PathBuf>,
     hist: std::collections::VecDeque<(f64, u64)>,
+    /// The competition the job works for (`tag_comp`), so a pause can stop it.
+    comp: Option<String>,
 }
 
 #[derive(Default)]
@@ -527,6 +552,15 @@ impl Registration {
         self.preempt.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Record the competition this job works for, read from its run dir
+    /// (`…/comps/<slug>/…`), so pausing that competition stops it (`evict_comp`).
+    pub fn tag_comp(&self, run_dir: &std::path::Path) {
+        let slug = comp_of(run_dir);
+        if let Some(e) = shared().reg.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.unit) {
+            e.comp = slug;
+        }
+    }
+
     /// Learn the job's `memory.peak` (admission estimates per role).
     pub fn finish(&self, peak: Option<u64>) {
         let role = shared().reg.lock().unwrap_or_else(|e| e.into_inner()).get(&self.unit).map(|e| e.role.clone());
@@ -553,7 +587,7 @@ pub fn register(unit: &str, kind: Kind, role: &str, gpu: bool, cg: Option<PathBu
     let preempt: Arc<Mutex<Option<String>>> = Default::default();
     shared().reg.lock().unwrap_or_else(|e| e.into_inner()).insert(
         unit.to_string(),
-        Entry { kind, role: role.to_string(), started: std::time::Instant::now(), preempt: preempt.clone(), gpu, cg, hist: Default::default() },
+        Entry { kind, role: role.to_string(), started: std::time::Instant::now(), preempt: preempt.clone(), gpu, cg, hist: Default::default(), comp: None },
     );
     shared().wake.notify_one();
     bump();
@@ -1304,6 +1338,22 @@ mod tests {
         let (_tx2, rx2) = tokio::sync::watch::channel(0u64);
         let e = wait_admit(rx2, || Some("m1".into()), |_| {}, || true, std::time::Duration::from_secs(1)).await.unwrap_err();
         assert!(e.to_string().contains("stopping"));
+    }
+
+    #[tokio::test]
+    async fn pausing_a_competition_preempts_only_its_agents() {
+        use std::path::Path;
+        assert_eq!(comp_of(Path::new("/h/.local/share/kaggle-harness/comps/titanic/runs/strategist-1")).as_deref(), Some("titanic"));
+        assert_eq!(comp_of(Path::new("/tmp/x/runs/e0001/r0")), None);
+        let a = register("hk-test-pause-a.scope", Kind::Claude, "strategist", false, None);
+        a.tag_comp(Path::new("/w/comps/titanic-pt/runs/strategist-1"));
+        let b = register("hk-test-pause-b.scope", Kind::Claude, "experimenter", false, None);
+        b.tag_comp(Path::new("/w/comps/casmi-pt/runs/e0003/r0"));
+        assert_eq!(units_for_comp("titanic-pt"), vec!["hk-test-pause-a.scope".to_string()]);
+        let stopped = evict_comp("titanic-pt", "you paused the competition").await;
+        assert_eq!(stopped, vec!["hk-test-pause-a.scope".to_string()]);
+        assert_eq!(a.preempted().as_deref(), Some("you paused the competition"));
+        assert!(b.preempted().is_none(), "another competition's agent keeps running");
     }
 
     /// Live (a real throwaway scope in the test slice; never real pressure): an eviction
