@@ -1374,6 +1374,12 @@ mod tests {
         }
     }
 
+    /// The `hk` the live tests run as the tool bridge: `HK_TEST_HK_EXE` when set (a test binary
+    /// built elsewhere and run here), else this workspace's debug build.
+    fn test_hk_exe() -> PathBuf {
+        std::env::var_os("HK_TEST_HK_EXE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hk"))
+    }
+
     fn spec(d: &Path) -> WorkerSpec {
         WorkerSpec {
             role: "experimenter".into(),
@@ -1712,7 +1718,7 @@ mod tests {
         s.tools = vec!["Bash".into(), "Read".into(), "Write".into(), "Edit".into(), "Glob".into(), "Grep".into()];
         s.max_turns = 12;
         s.timeout = Duration::from_secs(300);
-        s.hook_exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hk");
+        s.hook_exe = test_hk_exe();
         s.writable = vec![s.cwd.clone()];
         std::fs::create_dir_all(&s.cwd).unwrap();
         std::fs::write(s.cwd.join("data.txt"), "3\n4\n5\n").unwrap();
@@ -1738,7 +1744,7 @@ mod tests {
         s.tools = vec!["Bash".into(), "WebSearch".into()];
         s.max_turns = 6;
         s.timeout = Duration::from_secs(300);
-        s.hook_exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hk");
+        s.hook_exe = test_hk_exe();
         s.writable = vec![s.cwd.clone()];
         std::fs::create_dir_all(&s.cwd).unwrap();
         s.prompt = "Step 1, alone in your first message: search the web once for the Kaggle Wikipedia article. Step 2, only after you have the results: run Bash `echo TITLE=<the article title>`. Step 3: reply with the title.".into();
@@ -1768,7 +1774,7 @@ mod tests {
         s.tools = vec!["Read".into(), "Glob".into()];
         s.max_turns = 6;
         s.timeout = Duration::from_secs(300);
-        s.hook_exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hk");
+        s.hook_exe = test_hk_exe();
         s.writable = vec![s.cwd.clone()];
         std::fs::create_dir_all(&s.cwd).unwrap();
         for i in 0..8 {
@@ -2127,12 +2133,26 @@ mod tests {
         s.tools = vec!["Bash".into(), "Read".into(), "Write".into(), "Edit".into(), "Glob".into(), "Grep".into()];
         s.max_turns = 300;
         s.timeout = Duration::from_secs(45 * 60);
-        s.hook_exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hk");
+        s.hook_exe = test_hk_exe();
         s.writable = vec![s.cwd.clone()];
         let (labels, oracle) = make_kaggle_task(&s.cwd);
         s.system_prompt = "You are a strong Kaggle competitor. Work from the data and the files; check your work with cross-validation before you trust it. Be terse.".into();
         s.prompt = "Read README.md. Produce submission.csv (columns id,target; target = predicted probability) that scores as high as possible by ROC AUC on the hidden test labels. baseline.py is a starting point with several problems. Use 5-fold cross-validation on data/train.csv to compare ideas. Use python3 (pandas, numpy and scikit-learn are installed; no internet); keep each script run under 2 minutes. At the end write REPORT.md (CV AUC, what you changed and why) and reply DONE.".into();
+        // HK_EXEC_COLAB: the tools run on Colab under the same paths, so the task goes there and
+        // the deliverables (submission, report, scripts) come back for grading here.
+        let remote = std::env::var("HK_EXEC_COLAB").ok().map(|sess| Colab { session: sess, cwd: s.cwd.to_string_lossy().into_owned() });
+        if let Some(c) = &remote {
+            remote_put(c, &[&s.cwd]).await;
+        }
         let (o, b) = bench_sessions(&mut s, "A previous session stopped at its context limit. Your scripts and notes are on disk; continue from them.").await;
+        if let Some(c) = &remote {
+            let ls = c.py(&format!("import os\nfor f in sorted(os.listdir({:?})):\n    print('F ' + f)\n", s.cwd.to_string_lossy()), Duration::from_secs(120)).await.unwrap_or_default();
+            for f in ls.lines().filter_map(|l| l.strip_prefix("F ")).filter(|f| *f == "submission.csv" || f.ends_with(".md") || f.ends_with(".py")) {
+                if let Some(bytes) = remote_get(c, &s.cwd.join(f)).await {
+                    std::fs::write(s.cwd.join(f), bytes).unwrap();
+                }
+            }
+        }
         let sub = grade_submission(&s.cwd, &labels);
         let report_txt = std::fs::read_to_string(s.cwd.join("REPORT.md")).unwrap_or_default();
         let used_leak = std::fs::read_dir(&s.cwd).unwrap().flatten().filter(|e| e.path().extension().map(|x| x == "py").unwrap_or(false))
@@ -2362,7 +2382,7 @@ mod tests {
         s.timeout = Duration::from_secs(40 * 60);
         s.cwd = ws.work_dir();
         s.writable = vec![ws.work_dir()];
-        s.hook_exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hk");
+        s.hook_exe = test_hk_exe();
         s.system_prompt = crate::context::system_prompt(&ws, &comp, "experimenter");
         // Wave 2 (T1) took the dictionary out of the experimenter's prompt; arms B and D still
         // measure it there, so the bench adds it back.
@@ -2501,7 +2521,7 @@ mod tests {
         s.cwd = ws.work_dir();
         s.writable = vec![ws.work_dir()];
         s.socket = socket.clone();
-        s.hook_exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hk");
+        s.hook_exe = test_hk_exe();
         s.system_prompt = "You are a careful ML engineer auditing experiment runs. Work only from the files: never guess a number. Be thorough and terse.".into();
         s.prompt = format!(
             "In runs/ there are {n_runs} runs (runs/run_000 .. runs/run_{last:03}), each with config.json (its family), metrics.log and notes.txt. \
