@@ -188,6 +188,29 @@ pub fn gate_vm_prec(g: &p::GateView, prec: &str) -> GateVm {
             recap.push(format!("{} claims were read from your earlier work ({}). They are marked old: the harness verifies before relying on them, and tries families the old work never touched first.", d.get("claims").and_then(|x| x.as_u64()).unwrap_or(0), s(d, "source")));
             ("Earlier work", "Use it", "Discard")
         }
+        "kernel_private" => {
+            never_auto = true;
+            recap.push(format!("Kaggle says {} is not private. No experiment kernel is pushed until you answer.", s(d, "kref")));
+            recap.push("Make it private (or delete it) on kaggle.com, then approve: the next push checks the visibility again. Reject pauses the competition.".into());
+            ("Kernel not private", "Re-check", "Pause")
+        }
+        "data_kernel_help" => {
+            recap.push(format!("Every automatic round of the label-isolation data kernel failed; no experiment runs without it. Last error: {}", s(d, "error")));
+            ("Data kernel failed", "Try again", "Pause")
+        }
+        "loop_error" => {
+            recap.push(format!("The same error stopped the loop three times in a row: {}", s(d, "error")));
+            recap.push("It keeps retrying every 5 min either way; approving retries now, rejecting pauses the competition.".into());
+            ("Loop keeps failing", "Retry now", "Pause")
+        }
+        "kickoff_help" => {
+            recap.push(format!("The kickoff failed three automatic retries. Last error: {}", s(d, "error")));
+            ("Kickoff failed", "Retry", "Leave it stopped")
+        }
+        "direction_retire" => {
+            recap.push(format!("Nothing has used your preference {} \"{}\" for {} days.", s(d, "id"), s(d, "text"), s(d, "days")));
+            ("Unused preference", "Retire", "Keep")
+        }
         "kickoff" => {
             recap.push("Approving writes your directions and seed ideas and starts the loop.".into());
             ("Kickoff draft", "Approve", "Reject")
@@ -246,7 +269,7 @@ pub fn gate_vm_prec(g: &p::GateView, prec: &str) -> GateVm {
             if !why.is_empty() {
                 recap.push(format!("Why: {why}"));
             }
-            recap.push("Rejecting keeps it on Kaggle.".into());
+            recap.push("Rejecting keeps it on Kaggle. Unanswered for 6 h, or once Kaggle can run it, the run goes to Kaggle and this card closes.".into());
             exps.push(s(d, "exp"));
             ("Colab run", "Run on Colab", "Not on Colab")
         }
@@ -278,6 +301,11 @@ pub fn gate_vm_prec(g: &p::GateView, prec: &str) -> GateVm {
         "adapter" => "Approve this adapter (data loading, holdout units and the metric) and start experimenting?".into(),
         "adapter_help" => "Let the harness draft the adapter again?".into(),
         "prior_work" => "Use these claims from your earlier work?".into(),
+        "kernel_private" => "Made it private? Check the visibility again?".into(),
+        "data_kernel_help" => "Give the data kernel a new round of tries?".into(),
+        "loop_error" => "Retry the loop now?".into(),
+        "kickoff_help" => "Retry the kickoff?".into(),
+        "direction_retire" => "Retire this preference?".into(),
         _ => "Approve?".into(),
     };
     GateVm {

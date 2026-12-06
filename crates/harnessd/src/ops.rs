@@ -340,6 +340,13 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
             // Rejected prior work is not kept around to anchor anything.
             let _ = std::fs::remove_dir_all(crate::prior_work::dir(ws));
         }
+        // "Leave it stopped" answers pause the competition with a reason the app explains, so
+        // nothing waits on an answer that was already given; resuming means "try again".
+        if let Some(reason) = reject_pause_reason(&g.kind) {
+            set_paused_for(ws, true, reason)?;
+            println!("rejected {id}: {} paused ({reason})", ws.slug);
+            return Ok(());
+        }
         println!("rejected {id}");
         return Ok(());
     }
@@ -426,6 +433,38 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
         "colab_run" => decide(ws, &g, GateStatus::Approved, g.data.clone())?,
         // A user direction the auditor says was violated: acknowledged by the user.
         "direction_drift" => decide(ws, &g, GateStatus::Approved, g.data.clone())?,
+        // A kernel came back public: approving lets the next push read its visibility back
+        // again (the re-check); if it is still public, a new gate opens.
+        "kernel_private" => {
+            decide(ws, &g, GateStatus::Approved, g.data.clone())?;
+            println!("kernel_private {id} approved: the next push checks the visibility again");
+        }
+        // Every automatic round of the label-isolation data kernel failed: a new round.
+        "data_kernel_help" => {
+            crate::isolate::new_round(ws)?;
+            decide(ws, &g, GateStatus::Approved, g.data.clone())?;
+            println!("the data kernel gets a new round of tries");
+        }
+        // The same loop error kept coming back: approving retries now (the decision wakes
+        // the loop).
+        "loop_error" => decide(ws, &g, GateStatus::Approved, g.data.clone())?,
+        // A kickoff that kept failing: approving gives it a new series of automatic retries.
+        "kickoff_help" => {
+            decide(ws, &g, GateStatus::Approved, g.data.clone())?;
+            crate::kickoff::retry_now(ws)?;
+            println!("kickoff of {} retried", ws.slug);
+        }
+        // A preference nothing used for days: Retire (approve) or Keep (reject).
+        "direction_retire" => {
+            let did = g.data["id"].as_str().context("gate without a direction id")?;
+            // Already retired or replaced in the app meanwhile: nothing left to do.
+            let active = crate::directions::active(ws)?.iter().any(|d| d.id == did);
+            if active {
+                crate::directions::retire(ws, did)?;
+            }
+            decide(ws, &g, GateStatus::Approved, g.data.clone())?;
+            println!("direction {did} {}", if active { "retired" } else { "was no longer active" });
+        }
         // Research lane: L3 priors diff after the post-close sweep; licence user gate.
         "priors_diff" | "research_licence" => {
             crate::research::lane::apply_gate(ws, &g)?;
@@ -433,6 +472,17 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
         other => bail!("unknown gate kind {other}"),
     }
     Ok(())
+}
+
+/// Gate kinds whose rejection pauses the competition, and the pause reason. Pure.
+pub fn reject_pause_reason(kind: &str) -> Option<&'static str> {
+    match kind {
+        "adapter_help" => Some("adapter_rejected"),
+        "data_kernel_help" => Some("data_kernel_rejected"),
+        "loop_error" => Some("loop_error"),
+        "kernel_private" => Some("kernel_private"),
+        _ => None,
+    }
 }
 
 // ---------- submissions (LB probes) ----------
@@ -917,26 +967,52 @@ pub fn final_files(ws: &Ws, data: &Value, picks: &[String]) -> Vec<FinalFile> {
 /// Entry check: reading our own submissions fails with 403 until the user has joined the
 /// competition and accepted its rules. Never tries to join automatically.
 pub async fn entry_check(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<()> {
+    match entry_wait(ws, comp, kg).await? {
+        Some(msg) => bail!("{msg}"),
+        None => Ok(()),
+    }
+}
+
+/// The marker in `State.reminded` of a not-entered wait that was already pinged.
+const NOT_ENTERED_PINGED: &str = "not_entered";
+
+/// The entry check for the loop: Some(why it waits) while the user has not joined, None once
+/// entered (or when Kaggle could not say: retried later). The user is pinged once per wait,
+/// not on every check; the loop checks again by itself.
+pub async fn entry_wait(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>> {
     if context::load_state(ws)?.entry_ok.is_some() {
-        return Ok(());
+        return Ok(None);
     }
     match kg.submissions(&comp.competition).await {
         Ok(_) => {
-            context::update_state(ws, |st| st.entry_ok = Some(now()))?;
-            event(ws, "entry_ok", json!({}))
+            context::update_state(ws, |st| {
+                st.entry_ok = Some(now());
+                st.reminded.retain(|r| r != NOT_ENTERED_PINGED);
+            })?;
+            event(ws, "entry_ok", json!({}))?;
+            Ok(None)
         }
         Err(e) if crate::kjobs::is_not_entered(&format!("{e:#}")) => {
             let msg = format!(
-                "You have not entered '{c}' or not accepted its rules. Join and accept the rules at https://www.kaggle.com/competitions/{c}/rules (the harness never does this for you). The harness checks again by itself and carries on once you have joined.",
+                "You have not entered '{c}' or not accepted its rules. Join and accept the rules at https://www.kaggle.com/competitions/{c}/rules (the harness never does this for you). The harness checks again every 30 min by itself and carries on once you have joined.",
                 c = comp.competition
             );
-            event(ws, "not_entered", json!({"error": format!("{e:#}")}))?;
-            notify_level(crate::slackfmt::Level::Ping, &format!("hk {}: competition not entered", ws.slug), &msg);
-            bail!("{msg}")
+            let first = context::update_state(ws, |st| {
+                let first = !st.reminded.iter().any(|r| r == NOT_ENTERED_PINGED);
+                if first {
+                    st.reminded.push(NOT_ENTERED_PINGED.into());
+                }
+                first
+            })?;
+            if first {
+                event(ws, "not_entered", json!({"error": format!("{e:#}")}))?;
+                notify_level(crate::slackfmt::Level::Ping, &format!("hk {}: competition not entered", ws.slug), &msg);
+            }
+            Ok(Some(format!("waiting for your answer on kaggle.com: join '{}' and accept its rules (checked every 30 min)", comp.competition)))
         }
         Err(e) => {
             println!("entry check skipped (will retry): {e:#}");
-            Ok(())
+            Ok(None)
         }
     }
 }

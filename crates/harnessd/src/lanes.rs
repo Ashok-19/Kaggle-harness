@@ -118,6 +118,9 @@ pub struct Lane {
     /// Colab had no high-RAM T4 last time: overflow asks for a standard T4.
     #[serde(default)]
     pub colab_plain_t4: bool,
+    /// Colab jobs of this lane that never ran (no capacity, VM reclaimed): capped.
+    #[serde(default)]
+    pub colab_retries: u32,
     /// V1 reseeds (`kind` "reseed:<src>:<k>"): added to the competition seed of the full run.
     #[serde(default)]
     pub seed_offset: u64,
@@ -172,6 +175,92 @@ pub const COLAB_WAIT_H: i64 = 6;
 /// The Colab-only wait is over. Pure.
 pub fn colab_wait_over(since: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> bool {
     now - since >= chrono::Duration::hours(COLAB_WAIT_H)
+}
+
+/// Colab jobs that never ran before a lane stops asking Colab.
+pub const COLAB_RETRY_MAX: u32 = 6;
+
+/// A lane stops trying Colab: too many jobs that never ran, or waiting since its first attempt
+/// for longer than `COLAB_WAIT_H`. Pure.
+pub fn colab_gave_up(retries: u32, since: Option<chrono::DateTime<chrono::Utc>>, now: chrono::DateTime<chrono::Utc>) -> bool {
+    retries >= COLAB_RETRY_MAX || since.map(|s| colab_wait_over(s, now)).unwrap_or(false)
+}
+
+/// An unanswered `colab_run` gate stops holding its lane after `COLAB_WAIT_H`. Pure.
+pub fn colab_gate_expired(opened: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> bool {
+    colab_wait_over(opened, now)
+}
+
+/// A lane's own open `colab_run` gate is no longer needed (the run went to Kaggle, or nobody
+/// answered in time): decided as superseded so the app stops showing it.
+fn supersede_colab_gate(ws: &Ws, lane: &mut Lane, why: &str) -> Result<()> {
+    let Some(id) = lane.colab_gate.take() else { return Ok(()) };
+    if let Some(g) = ops::gates(ws)?.get(&id).filter(|g| g.status == GateStatus::Open) {
+        let mut data = g.data.clone();
+        data["superseded"] = json!(why);
+        data["by"] = json!("harness");
+        ops::decide(ws, g, GateStatus::Rejected, data)?;
+    }
+    Ok(())
+}
+
+/// Scope of a lane's error streak (streaks.rs).
+fn streak_scope(exp: &str) -> String {
+    format!("lane:{exp}")
+}
+
+/// A lane step failed. Expired logins pause the competition; a kernel that came back public
+/// opens the `kernel_private` gate and holds pushes; any other error that repeats
+/// `STREAK_MAX` times in a row ends the lane (no ledger row) and requeues its idea (or sets it
+/// aside after repeated harness errors), with one notice.
+fn lane_error(ws: &Ws, exp: &str, text: &str) -> Result<()> {
+    if crate::streaks::auth_paused(ws, text) {
+        return Ok(());
+    }
+    if crate::streaks::is_not_private(text) {
+        let id = crate::streaks::kernel_private_gate(ws, text)?;
+        if let Ok(mut l) = load(ws, exp) {
+            l.wait = Some(format!("waiting for your answer: a kernel came back public (gate {id})"));
+            save(ws, &l)?;
+        }
+        return Ok(());
+    }
+    // The stopped data kernel is a wait for every lane (dispatch holds; its gate asks), never
+    // the idea's fault.
+    if crate::isolate::is_data_kernel_err(text) {
+        return Ok(());
+    }
+    let n = crate::streaks::bump(ws, &streak_scope(exp), text)?;
+    if n < crate::streaks::STREAK_MAX {
+        return Ok(());
+    }
+    crate::streaks::clear(ws, &streak_scope(exp));
+    let mut l = load(ws, exp)?;
+    if !l.in_flight() {
+        return Ok(());
+    }
+    // A kernel the lane was waiting on no longer holds its session in the pending log.
+    let note = Some(store::tail(&format!("lane given up: {text}"), 300));
+    for (mode, p) in [(Mode::Smoke, l.smoke.clone()), (Mode::Full, l.full.clone())] {
+        if let Some(p) = p {
+            step::append_pending_pub(ws, exp, mode, &p.kref, l.idea_id.as_deref(), PendingStatus::Failed, Some(false), None, note.clone())?;
+        }
+    }
+    supersede_colab_gate(ws, &mut l, "the lane stopped after repeated errors")?;
+    l.failed_row = None;
+    l.stage = Stage::Failed;
+    l.committed = true;
+    l.wait = Some(format!("stopped after {n} identical errors: {}", store::tail(text, 200)));
+    save(ws, &l)?;
+    ops::event(ws, "lane_given_up", json!({"exp": exp, "idea": l.idea_id, "errors": n, "error": store::tail(text, 400)}))?;
+    ops::notify(
+        &format!("hk {}: {exp} stopped", ws.slug),
+        &format!("The same error came back {n} times in a row, so the lane was freed{}: {}", if l.idea_id.is_some() { " and its idea goes back to the queue" } else { "" }, store::tail(text, 300)),
+    );
+    if let Some(id) = &l.idea_id {
+        crate::daemon::requeue_or_retire(ws, id, text)?;
+    }
+    Ok(())
 }
 
 pub fn lane_path(ws: &Ws, exp: &str) -> PathBuf {
@@ -268,10 +357,20 @@ fn spawn_worker(ws: &Ws, comp: &Comp, exp: &str) {
                         let _ = requeue_interrupted(&ws2, &mut l, "was not started: the service was stopping");
                         let _ = save(&ws2, &l);
                     } else {
-                        let meta = step::load_meta(&ws2, &exp2).unwrap_or_default();
-                        l.failed_row = Some(step::base_row_pub(&meta, ExpStatus::WorkerFailed, Some(format!("harness error in the worker phase: {e:#}"))));
+                        // A harness-side crash (claude CLI, MCP bridge, socket): not the idea's
+                        // fault. No ledger row; the idea is requeued, and set aside only when
+                        // the same happens IDEA_ERROR_MAX times in a row.
+                        let text = format!("harness error in the worker phase: {e:#}");
+                        l.failed_row = None;
                         l.stage = Stage::Failed;
+                        l.committed = true;
                         let _ = save(&ws2, &l);
+                        let _ = ops::event(&ws2, "worker_harness_error", json!({"exp": exp2, "idea": l.idea_id, "error": store::tail(&text, 400)}));
+                        if let Some(id) = &l.idea_id {
+                            if let Err(e2) = crate::daemon::requeue_or_retire(&ws2, id, &text) {
+                                println!("  {exp2}: requeue: {e2:#}");
+                            }
+                        }
                     }
                 }
             }
@@ -657,9 +756,16 @@ pub(crate) async fn try_colab(ws: &Ws, comp: &Comp, split: &kernel::Split, lane:
                 lane.wait = Some(format!("Colab {}: waiting for your approval ({id})", m.key()));
                 return Ok(ColabTry::Gated);
             }
-            Some(id) => match ops::gates(ws)?.get(&id).map(|g| g.status.clone()) {
-                Some(GateStatus::Approved) => {}
-                Some(GateStatus::Open) => return Ok(ColabTry::Gated),
+            Some(id) => match ops::gates(ws)?.get(&id).map(|g| (g.status.clone(), g.ts)) {
+                Some((GateStatus::Approved, _)) => {}
+                // Unanswered for COLAB_WAIT_H: the lane stops holding on it (Kaggle instead).
+                Some((GateStatus::Open, opened)) if colab_gate_expired(opened, now()) => {
+                    supersede_colab_gate(ws, lane, &format!("expired: no answer in {COLAB_WAIT_H} h, so the run went to Kaggle"))?;
+                    lane.colab_req = None;
+                    lane.colab_want = None;
+                    return Ok(ColabTry::NotNow(format!("no answer on Colab {} for {COLAB_WAIT_H} h ({id} expired)", m.key())));
+                }
+                Some((GateStatus::Open, _)) => return Ok(ColabTry::Gated),
                 _ => {
                     lane.colab_req = None;
                     lane.colab_want = None;
@@ -822,12 +928,23 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
     let mut out = vec![];
     let split = step::load_split(ws).ok();
     let mut quota: Option<gpu::Quota> = None;
+    // A kernel came back public: no experiment kernel is pushed until the user answers.
+    let private_hold = crate::streaks::open_gate_of(ws, "kernel_private").map(|g| g.id);
+    let hold_wait = |id: &str| format!("waiting for your answer: a kernel came back public (gate {id}); nothing is pushed until then");
     for mut lane in all(ws)? {
         if !lane.in_flight() {
             continue;
         }
         let exp = lane.exp.clone();
         let r: Result<()> = async {
+            let pushes = matches!((lane.stage, &lane.smoke, &lane.full), (Stage::Smoke, None, _) | (Stage::Full, _, None));
+            if let (true, Some(id)) = (pushes, private_hold.as_deref()) {
+                if lane.wait.as_deref() != Some(hold_wait(id).as_str()) {
+                    lane.wait = Some(hold_wait(id));
+                    save(ws, &lane)?;
+                }
+                return Ok(());
+            }
             match lane.stage {
                 Stage::Worker => {
                     if task_running(ws, &exp) {
@@ -912,6 +1029,14 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                             let sol = std::fs::read_to_string(kernel_solution_path(ws, &exp))?;
                             // Colab first when the idea asked for a machine Kaggle lacks, or a
                             // Kaggle run died of OOM (docs/colab.md).
+                            // Colab jobs that keep not running (or a wait since the first try
+                            // past COLAB_WAIT_H) end the Colab attempt: Kaggle instead.
+                            if (lane.colab_want.is_some() || lane.colab_req.is_some()) && colab_gave_up(lane.colab_retries, lane.colab_wait_since, now()) {
+                                lane.colab_want = None;
+                                lane.colab_req = None;
+                                lane.wait = Some(format!("Colab never ran this ({} tries in {COLAB_WAIT_H} h at most); trying Kaggle instead", lane.colab_retries));
+                                ops::event(ws, "colab_given_up", json!({"exp": exp, "retries": lane.colab_retries}))?;
+                            }
                             if let Some(m) = lane.colab_want.clone().or_else(|| lane.colab_req.clone()) {
                                 let hours = if m.accel == "NONE" { kernel::FULL_TIMEOUT_S as f64 / 3600.0 } else { lane.gpu_need.hours.max(1.0) };
                                 match try_colab(ws, comp, split, &mut lane, &sol, m, hours, "requested").await? {
@@ -923,7 +1048,7 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                         // A machine only Colab has can't fall back: wait for it.
                                         let kaggle_can = lane.colab_want.is_some() || matches!(lane.colab_req.as_ref().map(|m| m.accel.as_str()), Some("T4"));
                                         let since = *lane.colab_wait_since.get_or_insert_with(now);
-                                        if !kaggle_can && lane.colab_runs == 0 && !why.contains("declined") && !colab_wait_over(since, now()) {
+                                        if !kaggle_can && lane.colab_runs == 0 && !why.contains("declined") && !why.contains("expired") && !colab_wait_over(since, now()) {
                                             lane.wait = Some(format!("Colab: {why}"));
                                             lane.wait_until = Some(now() + chrono::Duration::minutes(30));
                                             save(ws, &lane)?;
@@ -949,7 +1074,8 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                 GpuPlan::Gpu(_) => {
                                     if all(ws)?.iter().any(|l| l.exp != exp && l.on_gpu()) {
                                         // GPU overflow: the Kaggle GPU lane is busy, try Colab.
-                                        if let ColabTry::Started | ColabTry::Gated = try_colab(ws, comp, split, &mut lane, &sol, overflow_m.clone(), gpu_hours, "overflow: the Kaggle GPU lane is busy").await? {
+                                        let try_it = !colab_gave_up(lane.colab_retries, lane.colab_wait_since, now());
+                                        if try_it && matches!(try_colab(ws, comp, split, &mut lane, &sol, overflow_m.clone(), gpu_hours, "overflow: the Kaggle GPU lane is busy").await?, ColabTry::Started | ColabTry::Gated) {
                                             save(ws, &lane)?;
                                             return Ok(());
                                         }
@@ -973,7 +1099,7 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                         }
                                         gpu::Admission::Wait { why, until } => {
                                             // GPU overflow: a quota wait of more than an hour goes to Colab.
-                                            if until.map(|u| u > now() + chrono::Duration::hours(1)).unwrap_or(true) {
+                                            if until.map(|u| u > now() + chrono::Duration::hours(1)).unwrap_or(true) && !colab_gave_up(lane.colab_retries, lane.colab_wait_since, now()) {
                                                 if let ColabTry::Started | ColabTry::Gated = try_colab(ws, comp, split, &mut lane, &sol, overflow_m.clone(), gpu_hours, &format!("overflow: {why}")).await? {
                                                     save(ws, &lane)?;
                                                     return Ok(());
@@ -1006,6 +1132,8 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                             let q_used = quota.as_ref().map(|q| q.used_h);
                             match step::push_exp_kernel(ws, comp, kg, split, &exp, Mode::Full, &sol, lane.idea_id.as_deref(), accel.clone(), timeout_s, &opts).await {
                                 Ok(mut p) => {
+                                    // The run went to Kaggle: a Colab gate still open for it is moot.
+                                    supersede_colab_gate(ws, &mut lane, "the run went to Kaggle instead")?;
                                     if accel.is_gpu() {
                                         gpu::reserve(ws, &exp, &p.kref, &accel, reserved, q_used, "train")?;
                                         p.reserved_h = reserved;
@@ -1042,6 +1170,9 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                     // doesn't count; try again in 10 minutes (Kaggle meanwhile if it can).
                                     lane.full = None;
                                     lane.colab_runs = lane.colab_runs.saturating_sub(1);
+                                    // Capped (colab_gave_up): counted, and the wait runs from the first try.
+                                    lane.colab_retries += 1;
+                                    lane.colab_wait_since.get_or_insert(p.pushed_at);
                                     if p.accel == "colab:T4-hm" && why.contains("no capacity") {
                                         lane.colab_plain_t4 = true;
                                     }
@@ -1090,9 +1221,16 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
             Ok(())
         }
         .await;
-        if let Err(e) = r {
-            println!("  {exp}: lane error: {e:#}");
-            ops::event(ws, "lane_error", json!({"exp": exp, "stage": lane.stage, "error": format!("{e:#}")}))?;
+        match r {
+            Err(e) => {
+                let text = format!("{e:#}");
+                println!("  {exp}: lane error: {text}");
+                ops::event(ws, "lane_error", json!({"exp": exp, "stage": lane.stage, "error": text}))?;
+                if let Err(e2) = lane_error(ws, &exp, &text) {
+                    println!("  {exp}: lane error handling: {e2:#}");
+                }
+            }
+            Ok(()) => crate::streaks::clear(ws, &streak_scope(&exp)),
         }
     }
     Ok(out)
@@ -1753,5 +1891,44 @@ mod colab_wait_tests {
         let t0 = chrono::Utc::now();
         assert!(!colab_wait_over(t0, t0 + chrono::Duration::hours(COLAB_WAIT_H - 1)));
         assert!(colab_wait_over(t0, t0 + chrono::Duration::hours(COLAB_WAIT_H)));
+    }
+
+    #[test]
+    fn colab_retries_are_capped_from_the_first_attempt_and_gates_expire() {
+        let t0 = chrono::Utc::now();
+        let h = |n: i64| t0 + chrono::Duration::hours(n);
+        assert!(!colab_gave_up(0, None, t0), "never tried");
+        assert!(!colab_gave_up(2, Some(t0), h(1)));
+        assert!(colab_gave_up(COLAB_RETRY_MAX, Some(t0), h(1)), "too many jobs that never ran");
+        assert!(colab_gave_up(1, Some(t0), h(COLAB_WAIT_H)), "waiting since the first attempt");
+        assert!(!colab_gate_expired(t0, h(COLAB_WAIT_H - 1)));
+        assert!(colab_gate_expired(t0, h(COLAB_WAIT_H)), "an unanswered colab_run gate stops holding the lane");
+    }
+
+    #[test]
+    fn a_lane_error_repeated_three_times_frees_the_lane_and_requeues_the_idea() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "le".into(), root: d.path().to_path_buf() };
+        std::fs::create_dir_all(ws.jobs_dir()).unwrap();
+        let draft = IdeaDraft { text: "Swap the GBDT for a linear model on the raw features".into(), ..Default::default() };
+        let idea = crate::ideas::add(&ws, draft, IdeaSource::User).unwrap().map_err(|r| anyhow::anyhow!("{r:?}")).unwrap();
+        crate::ideas::set_status(&ws, &idea.id, IdeaStatus::Running, None, None).unwrap();
+        let lane = Lane { exp: "e0001".into(), idea_id: Some(idea.id.clone()), stage: Stage::Smoke, ..Default::default() };
+        save(&ws, &lane).unwrap();
+        for i in 1..crate::streaks::STREAK_MAX {
+            lane_error(&ws, "e0001", &format!("kaggle push rejected: bad metadata (try {i})")).unwrap();
+            assert!(load(&ws, "e0001").unwrap().in_flight(), "error {i} is retried");
+        }
+        lane_error(&ws, "e0001", "kaggle push rejected: bad metadata (try 3)").unwrap();
+        let l = load(&ws, "e0001").unwrap();
+        assert!(!l.in_flight() && l.failed_row.is_none(), "freed, no ledger row");
+        assert_eq!(crate::ideas::get(&ws, &idea.id).unwrap().unwrap().status, IdeaStatus::Queued);
+        // The stopped data kernel never counts against a lane.
+        let lane = Lane { exp: "e0002".into(), stage: Stage::Smoke, ..Default::default() };
+        save(&ws, &lane).unwrap();
+        for _ in 0..5 {
+            lane_error(&ws, "e0002", "the label-isolation data kernel failed 2 times (x); experiments wait").unwrap();
+        }
+        assert!(load(&ws, "e0002").unwrap().in_flight());
     }
 }

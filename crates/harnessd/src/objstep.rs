@@ -1140,7 +1140,16 @@ async fn run_worker_round(ws: &Ws, comp: &Comp, exp: &str) -> Result<()> {
             mark_stage(ws, &mut meta, "requeue")?;
             return Err(e);
         }
-        Err(e) => Some(step::base_row_pub(&meta, ExpStatus::WorkerFailed, Some(format!("harness error in the worker phase: {e:#}")))),
+        // A harness-side crash (the claude CLI, the MCP bridge, a socket): not the idea's fault.
+        // No ledger row; the next drive requeues the idea through `requeue_or_retire`.
+        Err(e) => {
+            let mut meta = step::load_meta(ws, exp).unwrap_or(meta);
+            if let Some(o) = meta.obj.as_mut() {
+                o.worker_ctx = Some(json!({"kind": "requeue", "why": store::tail(&format!("harness error in the worker phase: {e:#}"), 300), "harness_error": true}));
+            }
+            mark_stage(ws, &mut meta, "requeue")?;
+            return Err(e);
+        }
     };
     let mut meta = step::load_meta(ws, exp).unwrap_or(meta);
     if let Some(o) = meta.obj.as_mut() {
@@ -1279,13 +1288,18 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
             "requeue" => {
                 // The round ended through no fault of the idea: requeue it, no ledger row.
                 let why = ob.worker_ctx.as_ref().and_then(|c| c["why"].as_str().map(String::from)).unwrap_or_default();
+                // A harness error (a crash of the worker's tools, or one that kept repeating) is
+                // counted, so an idea that always hits it is set aside instead of looping.
+                let harness = ob.worker_ctx.as_ref().and_then(|c| c["harness_error"].as_bool()).unwrap_or(false);
                 if let Some(id) = &meta.idea_id {
                     let live = crate::ideas::get(ws, id)?.map(|i| i.status == IdeaStatus::Running && i.exp.as_deref() == Some(exp)).unwrap_or(false);
-                    if live {
+                    if live && harness {
+                        crate::daemon::requeue_or_retire(ws, id, &format!("{exp}: {}", store::tail(&why, 200)))?;
+                    } else if live {
                         crate::ideas::set_status(ws, id, IdeaStatus::Queued, None, Some(&format!("requeued: {exp}: {}", store::tail(&why, 200))))?;
                     }
                 }
-                ops::event(ws, "worker_requeued", json!({"exp": exp, "why": why}))?;
+                ops::event(ws, "worker_requeued", json!({"exp": exp, "why": why, "harness_error": harness}))?;
                 mark_stage(ws, &mut meta, "abandoned")?;
                 return Ok(None);
             }
@@ -1825,17 +1839,67 @@ fn commit(ws: &Ws, comp: &Comp, mut row: LedgerRow, meta: &ExpMeta, trow: Option
     Ok(c)
 }
 
+/// Stages whose next step may push a Kaggle kernel (a build or a verify shard). Pure.
+pub fn pushes_kernels(stage: &str) -> bool {
+    matches!(stage, "worker_done" | "push_build" | "verify")
+}
+
+fn obj_scope(exp: &str) -> String {
+    format!("obj:{exp}")
+}
+
+/// An experiment's step failed. Expired logins pause the competition; a kernel that came back
+/// public opens the `kernel_private` gate (pushes wait for it); any other error that repeats
+/// `STREAK_MAX` times in a row ends the experiment without a ledger row and requeues its idea
+/// (set aside after repeated harness errors), with one notice.
+fn obj_error(ws: &Ws, exp: &str, text: &str) -> Result<()> {
+    if crate::streaks::auth_paused(ws, text) {
+        return Ok(());
+    }
+    if crate::streaks::is_not_private(text) {
+        crate::streaks::kernel_private_gate(ws, text)?;
+        return Ok(());
+    }
+    let n = crate::streaks::bump(ws, &obj_scope(exp), text)?;
+    if n < crate::streaks::STREAK_MAX {
+        return Ok(());
+    }
+    // Driven elsewhere right now: the next error counts again.
+    let Some(_lock) = step::try_lock_exp_pub(ws, exp)? else { return Ok(()) };
+    crate::streaks::clear(ws, &obj_scope(exp));
+    let mut meta = step::load_meta(ws, exp)?;
+    if let Some(o) = meta.obj.as_mut() {
+        o.worker_ctx = Some(json!({"kind": "requeue", "why": store::tail(text, 300), "harness_error": true}));
+    }
+    mark_stage(ws, &mut meta, "requeue")?;
+    ops::event(ws, "exp_given_up", json!({"exp": exp, "idea": meta.idea_id, "errors": n, "error": store::tail(text, 400)}))?;
+    ops::notify(&format!("hk {}: {exp} stopped", ws.slug), &format!("The same error came back {n} times in a row, so the experiment was ended{}: {}", if meta.idea_id.is_some() { " and its idea goes back to the queue" } else { "" }, store::tail(text, 300)));
+    Ok(())
+}
+
 /// Move every in-flight experiment forward without blocking (daemon ticks, reconcile), and
 /// collect finished ingest kernels. Returns newly committed rows.
 pub async fn advance_all(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>> {
     let mut out = vec![];
+    // A kernel came back public: no stage that pushes a kernel moves until the user answers.
+    let private_hold = crate::streaks::open_gate_of(ws, "kernel_private").is_some();
     for m in in_flight(ws)? {
+        if private_hold && m.obj.as_ref().map(|o| pushes_kernels(&o.stage)).unwrap_or(false) {
+            continue;
+        }
         match drive(ws, comp, kg, &m.exp, false).await {
-            Ok(Some(c)) => out.push(c),
-            Ok(None) => {}
+            Ok(Some(c)) => {
+                crate::streaks::clear(ws, &obj_scope(&m.exp));
+                out.push(c)
+            }
+            Ok(None) => crate::streaks::clear(ws, &obj_scope(&m.exp)),
             Err(e) => {
-                println!("  {}: {e:#}", m.exp);
-                ops::event(ws, "objective_advance_error", json!({"exp": m.exp, "error": format!("{e:#}")}))?;
+                let text = format!("{e:#}");
+                println!("  {}: {text}", m.exp);
+                ops::event(ws, "objective_advance_error", json!({"exp": m.exp, "error": text}))?;
+                if let Err(e2) = obj_error(ws, &m.exp, &text) {
+                    println!("  {}: error handling: {e2:#}", m.exp);
+                }
             }
         }
     }

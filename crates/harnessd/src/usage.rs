@@ -852,5 +852,5 @@ pub fn auth_stop(why: &str) {
 pub fn auth_stopped_in(home: &std::path::Path, now: DateTime<Utc>) -> Option<(u64, String)> {
     let v: Value = store::load_json(&home.join("auth_stop.json")).ok()?;
     let left = v.get("ts")?.as_i64()? + AUTH_PAUSE_S - now.timestamp();
-    (left > 0).then(|| (left as u64, format!("claude reported a login problem ({}); paused — run `claude` once to check the login", v.get("why").and_then(|w| w.as_str()).unwrap_or("?"))))
+    (left > 0).then(|| (left as u64, format!("claude reported a login problem ({}); new Claude calls wait {} min and then try again by themselves (the app's Settings › Setup shows the Claude login check)", v.get("why").and_then(|w| w.as_str()).unwrap_or("?"), AUTH_PAUSE_S / 60)))
 }

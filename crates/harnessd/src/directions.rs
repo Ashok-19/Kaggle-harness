@@ -353,11 +353,13 @@ pub fn escalate_stale(ws: &Ws) -> Result<usize> {
         e.escalated = true;
         store::append_jsonl(&path(ws), &e)?;
         crate::ops::event(ws, "direction_stale", json!({"id": d.id}))?;
-        crate::ops::notify_level(
-            crate::slackfmt::Level::Ping,
-            &format!("hk {}: direction {} not acted on", ws.slug, d.id),
-            &format!("Nothing has used your preference \"{}\" for {STALE_DAYS} days. Turn it into an idea or a constraint, or retire it (`hk directions {} retire {}`).", d.text, ws.slug, d.id),
-        );
+        // A gate (app + Slack, which notifies): Retire or Keep, no command to type.
+        crate::ops::open_gate(
+            ws,
+            "direction_retire",
+            &format!("Nothing has used your preference {} \"{}\" for {STALE_DAYS} days. Retire it, or keep it (you can also turn it into an idea or a constraint in the app).", d.id, d.text),
+            json!({"id": d.id, "text": d.text, "days": STALE_DAYS}),
+        )?;
     }
     Ok(st.len())
 }

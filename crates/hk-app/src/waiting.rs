@@ -47,6 +47,10 @@ pub fn pause_text(reason: Option<&str>, which: Option<&str>) -> (String, bool) {
             true,
         ),
         Some("overage") => ("Paused: extra usage was billed on your Claude plan; check your usage, then resume".into(), true),
+        Some("adapter_rejected") => ("Paused: you chose to leave the adapter stopped after its drafts failed; resume to let the harness draft it again".into(), true),
+        Some("data_kernel_rejected") => ("Paused: you chose to leave the label-isolation data kernel stopped; resume to give it a new round of tries".into(), true),
+        Some("loop_error") => ("Paused: you paused it after the same loop error kept coming back; resume to try again".into(), true),
+        Some("kernel_private") => ("Paused: a kernel came back public on Kaggle; make it private on kaggle.com, then resume (the next push checks again)".into(), true),
         Some(r) => (format!("Paused: {}", crate::fmt::plain(r)), true),
     }
 }
@@ -221,6 +225,8 @@ mod tests {
         assert_eq!(pause_text(Some("user"), None).0, "Paused by you: nothing new starts until you resume");
         assert!(pause_text(Some("overage"), None).0.contains("extra usage"));
         assert_eq!(pause_text(Some("disk_full"), None).0, "Paused: disk full");
+        assert!(pause_text(Some("adapter_rejected"), None).0.contains("resume to let the harness draft it again"));
+        assert!(pause_text(Some("loop_error"), None).0.contains("resume"));
     }
 
     #[test]

@@ -200,7 +200,7 @@ pub fn auth_pause(ws: &Ws, which: &str, text: &str) -> Result<()> {
         crate::store::save_json(&auth_paused_path(&home), &m)?;
     }
     ops::event(ws, "auth_paused", json!({"which": which, "error": crate::store::tail(text, 400)}))?;
-    let fix = if which == "kaggle" { "check ~/.kaggle/kaggle.json (`kaggle competitions list`)" } else { "run `claude` and log in again" };
+    let fix = if which == "kaggle" { "import a fresh kaggle.json in the app (Settings › Setup › Import kaggle.json)" } else { "sign in to Claude again (the app's Settings › Setup shows the Claude login check)" };
     ops::notify_level(Level::Ping, &format!("hk {}: {which} login expired", ws.slug), &format!("Paused this competition; the service keeps running. Fix: {fix}. It resumes by itself once the login works."));
     Ok(())
 }
@@ -1071,6 +1071,19 @@ fn recover_kickoffs(home: &Path, resume: bool) -> Vec<String> {
     out
 }
 
+/// Kickoffs never wait on a Retry press: one stopped by an error retries with backoff (then
+/// asks through a gate), one waiting on Kaggle entry re-checks hourly (kickoff::auto_step).
+fn kickoff_auto(home: &Path, resume: bool) {
+    for e in std::fs::read_dir(home.join("comps")).into_iter().flatten().flatten() {
+        let ws = Ws { slug: e.file_name().to_string_lossy().to_string(), root: e.path() };
+        match crate::kickoff::auto_step(&ws, resume) {
+            Ok(Some(what)) => log("INFO", Some(&ws.slug), &format!("kickoff: {what}")),
+            Ok(None) => {}
+            Err(err) => log("WARN", Some(&ws.slug), &format!("kickoff auto-retry: {err:#}")),
+        }
+    }
+}
+
 /// G48: one Slack message when a kickoff has waited on you for more than 10 min (per wait).
 fn kickoff_waits(home: &Path) {
     for e in std::fs::read_dir(home.join("comps")).into_iter().flatten().flatten() {
@@ -1080,17 +1093,23 @@ fn kickoff_waits(home: &Path) {
         if Utc::now() - st.updated < chrono::Duration::minutes(10) {
             continue;
         }
-        let key = format!("{what}@{}", st.updated.to_rfc3339());
+        // The hourly entry re-check and the automatic retries save the state again: one
+        // message per entry wait, and per distinct error, not one per re-check.
+        let key = match what {
+            "entry" => "entry".to_string(),
+            "error" => format!("error@{}", crate::streaks::err_key(st.error.as_deref().unwrap_or(""))),
+            _ => format!("{what}@{}", st.updated.to_rfc3339()),
+        };
         let marker = crate::kickoff::dir(&ws).join("slack_waiting.txt");
         if std::fs::read_to_string(&marker).ok().as_deref() == Some(key.as_str()) {
             continue;
         }
         let _ = std::fs::write(&marker, &key);
         let ask = match what {
-            "entry" => format!("join the competition and accept its rules at https://www.kaggle.com/competitions/{}/rules, then press Recheck", st.competition),
+            "entry" => format!("join the competition and accept its rules at https://www.kaggle.com/competitions/{}/rules; the harness re-checks every hour by itself (Recheck in the app checks at once)", st.competition),
             "answers" => format!("{} interview question(s) wait for your answers", st.questions.len()),
             "approval" => "the drafted contract waits for your approval".to_string(),
-            _ => format!("it stopped with an error: {}", st.error.clone().unwrap_or_default()),
+            _ => format!("it stopped with an error and retries by itself (10 min, 30 min, 2 h; then it asks you): {}", st.error.clone().unwrap_or_default()),
         };
         let _ = ops::event(&ws, "kickoff_waiting", json!({"for": what}));
         ops::notify_level(Level::Ping, &format!("hk {}: kickoff waiting for you in the app", ws.slug), &ask);
@@ -1130,6 +1149,7 @@ async fn upkeep_task(sup: Arc<Supervisor>, mut stop: watch::Receiver<bool>) {
             _ = stop.changed() => return,
         }
         kickoff_waits(&sup.cfg.home);
+        kickoff_auto(&sup.cfg.home, !sup.held());
         // Shared compute, independent of any competition's tick (audit #2, #6, #14): release
         // sessions of finished kernels nobody polls, and end Colab jobs whose lanes stopped.
         if last_reap.map(|t| t.elapsed() >= Duration::from_secs(300)).unwrap_or(true) {
