@@ -2971,7 +2971,7 @@ mod tests {
     fn an_idea_that_keeps_failing_is_set_aside() {
         let d = tempfile::tempdir().unwrap();
         let ws = Ws { slug: "t".into(), root: d.path().to_path_buf() };
-        let draft = IdeaDraft { text: "x".into(), mechanism: "because the data has this property here".into(), test: "holdout gain above noise".into(), ..Default::default() };
+        let draft = IdeaDraft { text: "a ridge baseline on the raw features".into(), mechanism: "because the data has this property here".into(), test: "holdout gain above noise".into(), ..Default::default() };
         let id = ideas::add(&ws, draft, IdeaSource::User).unwrap().unwrap().id;
         for n in 1..IDEA_ERROR_MAX {
             requeue_or_retire(&ws, &id, "parent has no solution.py").unwrap();
