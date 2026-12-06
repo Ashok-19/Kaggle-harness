@@ -378,6 +378,57 @@ pub struct CorpusView {
     template_consts: HashSet<String>,
     own: Vec<Own>,
     line_df: HashMap<String, u32>,
+    /// Notebooks whose huge embedded string blobs were cut out before normalising.
+    pub blobs: Vec<String>,
+}
+
+/// A whitespace-free run at least this long is an embedded blob (base64/base85, compressed bytes).
+pub const BLOB_RUN: usize = 4096;
+
+/// Whether a source holds an embedded blob. Pure.
+pub fn has_blob(src: &str) -> bool {
+    src.split(char::is_whitespace).any(|w| w.len() >= BLOB_RUN)
+}
+
+/// The source with every blob run replaced by `BLOB` (lines kept, so line numbers hold). Pure.
+pub fn strip_blobs(src: &str) -> String {
+    let mut out = String::with_capacity(src.len().min(1 << 20));
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if run.len() >= BLOB_RUN {
+            out.push_str("BLOB");
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    };
+    for ch in src.chars() {
+        if ch.is_whitespace() {
+            flush(&mut run, &mut out);
+            out.push(ch);
+        } else {
+            run.push(ch);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// `normalize_files` that never fails the whole view: a failed batch is retried file by file,
+/// and a file that still fails counts as empty (no shingles).
+fn normalize_lenient(ws: &Ws, paths: &[PathBuf]) -> Vec<Norm> {
+    match normalize_files(Some(ws), paths) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("provenance: normalising {} notebooks failed ({e:#}); retrying one by one", paths.len());
+            paths
+                .iter()
+                .map(|p| {
+                    normalize_files(Some(ws), std::slice::from_ref(p)).ok().and_then(|v| v.into_iter().next()).unwrap_or_else(|| Norm { error: Some(format!("normaliser failed on {}", p.display())), ..Default::default() })
+                })
+                .collect()
+        }
+    }
 }
 
 fn template_texts() -> Vec<&'static str> {
@@ -453,8 +504,31 @@ impl CorpusView {
         if nbs.is_empty() {
             return Ok(None);
         }
-        let paths: Vec<PathBuf> = nbs.iter().map(|n| n.path.clone()).collect();
-        let norms = normalize_files(Some(ws), &paths)?;
+        // Huge embedded blobs (base64/base85 wheels, compressed models in a string) are cut out
+        // before normalising (a stripped copy) and the notebook is flagged.
+        let mut blobs = vec![];
+        let mut srcs = vec![];
+        let mut paths: Vec<PathBuf> = vec![];
+        for nb in &nbs {
+            let src = std::fs::read_to_string(&nb.path).unwrap_or_default();
+            if has_blob(&src) {
+                let stripped = strip_blobs(&src);
+                let d = norm_cache_dir(ws).join("stripped");
+                crate::paths::ensure_dir(&d)?;
+                let p = d.join(format!("{}.py", nb.name));
+                std::fs::write(&p, &stripped)?;
+                blobs.push(nb.kref.clone());
+                paths.push(p);
+                srcs.push(stripped);
+            } else {
+                paths.push(nb.path.clone());
+                srcs.push(src);
+            }
+        }
+        if !blobs.is_empty() {
+            eprintln!("provenance: embedded blob(s) cut out of {}", blobs.join(", "));
+        }
+        let norms = normalize_lenient(ws, &paths);
         let mut v = CorpusView {
             nbs: vec![],
             df: HashMap::new(),
@@ -463,21 +537,25 @@ impl CorpusView {
             template_consts: HashSet::new(),
             own: vec![],
             line_df: HashMap::new(),
+            blobs,
         };
-        for (nb, n) in nbs.into_iter().zip(norms) {
+        // Document frequency counts each distinct code once: identical forks are one document.
+        let mut seen_sha: HashSet<String> = HashSet::new();
+        for ((nb, n), src) in nbs.into_iter().zip(norms).zip(srcs) {
             let sh = shingles(&n);
             let consts = const_set(&n);
-            for h in sh.keys() {
-                *v.df.entry(*h).or_insert(0) += 1;
-            }
-            for c in &consts {
-                *v.const_df.entry(c.clone()).or_insert(0) += 1;
-            }
-            let src = std::fs::read_to_string(&nb.path).unwrap_or_default();
             let lines: Vec<String> = src.lines().filter_map(code_line).collect();
-            let wins: HashSet<String> = line_windows(&lines).into_iter().collect();
-            for w in wins {
-                *v.line_df.entry(w).or_insert(0) += 1;
+            if seen_sha.insert(store::sha256_hex(src.as_bytes())) {
+                for h in sh.keys() {
+                    *v.df.entry(*h).or_insert(0) += 1;
+                }
+                for c in &consts {
+                    *v.const_df.entry(c.clone()).or_insert(0) += 1;
+                }
+                let wins: HashSet<String> = line_windows(&lines).into_iter().collect();
+                for w in wins {
+                    *v.line_df.entry(w).or_insert(0) += 1;
+                }
             }
             v.nbs.push(Nb { kref: nb.kref, first_seen: nb.first_seen, sh, consts, lines });
         }
@@ -1090,6 +1168,35 @@ def predict(model, features):
         let f = refusal_outcome(2, "m").unwrap();
         assert!(is_public_derived(Some(&f)) && f.ends_with(": m"));
         assert!(!is_public_derived(Some("lint: x")) && !is_public_derived(None));
+    }
+
+    #[test]
+    fn blobs_flagged_and_cut_keeping_lines() {
+        let blob = "A".repeat(BLOB_RUN + 10);
+        let src = format!("import base64\nw = b'{blob}'\nx = 1\n");
+        assert!(has_blob(&src));
+        assert!(!has_blob(PUBLIC));
+        let s = strip_blobs(&src);
+        assert_eq!(s, "import base64\nw = BLOB\nx = 1\n");
+        assert_eq!(s.lines().count(), src.lines().count());
+        assert_eq!(strip_blobs("a  b\n\tc"), "a  b\n\tc");
+    }
+
+    #[test]
+    fn identical_forks_count_once_in_document_frequency() {
+        let (_d, ws) = ws();
+        std::fs::create_dir_all(corpus::kernels_dir(&ws)).unwrap();
+        let mut idx = vec![];
+        for r in ["pub/a-orig", "fork1/a-copy", "fork2/a-copy"] {
+            let name = corpus::name_for(r);
+            std::fs::write(corpus::kernels_dir(&ws).join(format!("{name}.txt")), PUBLIC).unwrap();
+            idx.push(corpus::CorpusEntry { kref: r.into(), name, first_seen: Utc::now(), ..Default::default() });
+        }
+        store::save_json(&corpus::kernels_dir(&ws).join("index.json"), &idx).unwrap();
+        let v = CorpusView::load(&ws, None).unwrap().unwrap();
+        assert_eq!(v.nbs.len(), 3);
+        assert!(!v.df.is_empty() && v.df.values().all(|&n| n == 1), "three identical copies are one document");
+        assert!(v.blobs.is_empty());
     }
 
     #[test]

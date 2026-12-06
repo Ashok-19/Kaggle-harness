@@ -1891,7 +1891,8 @@ pub(crate) async fn reconcile_with(ws: &Ws, kg: &Kaggle) -> Result<Vec<Reconcile
 }
 
 pub fn outcome_text(r: &LedgerRow) -> String {
-    format!("{:?}{}", r.status, r.holdout.map(|h| format!(" holdout {h:.5}")).unwrap_or_default())
+    let why = r.failure.as_deref().map(|f| format!(": {}", f.chars().take(300).collect::<String>().replace('\n', " "))).unwrap_or_default();
+    format!("{:?}{}{why}", r.status, r.holdout.map(|h| format!(" holdout {h:.5}")).unwrap_or_default())
 }
 
 fn fail_and_requeue(ws: &Ws, exp: &str, idea_id: Option<&str>, mode: Mode, kref: &str, why: &str) -> Result<Reconciled> {

@@ -153,11 +153,33 @@ pub fn tomb_rule(d_text: &str, d_key: &str, d_refs: &HashSet<String>, t_text: &s
     None
 }
 
-/// A tombstone's family key and references, derived when it predates them (wave2-C D2).
-fn tomb_key_refs(t: &Tombstone, seen: &[(String, String, String)]) -> (String, HashSet<String>) {
-    let key = t.family_key.clone().unwrap_or_else(|| crate::famkey::idea_key(seen, &t.claim, None));
-    let refs = if t.refs.is_empty() { ref_ids(&format!("{} {} {}", t.claim, t.reason, t.evidence.join(" "))) } else { t.refs.iter().map(|r| r.to_lowercase()).collect() };
+/// A tombstone's family key and references (wave2-C D2). The key is the family of the idea behind
+/// an experiment the tombstone cites (derived now: keys move as the ledger grows), else none ("":
+/// never matches by key). The claim's own words are never a key.
+fn tomb_key_refs(t: &Tombstone, seen: &[(String, String, String)], ideas: &std::collections::HashMap<String, Idea>) -> (String, HashSet<String>) {
+    let refs: HashSet<String> = if t.refs.is_empty() { ref_ids(&format!("{} {} {}", t.claim, t.reason, t.evidence.join(" "))) } else { t.refs.iter().map(|r| r.to_lowercase()).collect() };
+    let key = cited_family_key(&refs, seen, ideas).unwrap_or_default();
     (key, refs)
+}
+
+/// The family key of the first cited experiment (in id order) whose originating idea is known. Pure.
+pub fn cited_family_key(refs: &HashSet<String>, seen: &[(String, String, String)], ideas: &std::collections::HashMap<String, Idea>) -> Option<String> {
+    let mut exps: Vec<&String> = refs.iter().filter(|r| r.len() >= 5 && r.starts_with('e') && r[1..].chars().all(|c| c.is_ascii_digit())).collect();
+    exps.sort();
+    exps.into_iter().find_map(|e| ideas.get(e.as_str())).map(|i| crate::famkey::idea_key(seen, &i.draft.text, i.draft.family.as_deref()))
+}
+
+/// A run that never tested its idea: the worker ended without a submit or a refutation, or a
+/// harness fault (restart, harness error, context ceiling, limit kill). Pure.
+pub fn untested_run(status: crate::model::ExpStatus, failure: Option<&str>) -> bool {
+    let f = failure.unwrap_or("").trim_start();
+    crate::famkey::harness_fault(f) || (status == crate::model::ExpStatus::WorkerFailed && !f.starts_with("refuted"))
+}
+
+/// `untested_run` from a Done idea's outcome text alone (`step::outcome_text`). Pure.
+pub fn untested_outcome(reason: &str) -> bool {
+    let r = reason.trim_start();
+    crate::famkey::harness_fault(r) || (r.starts_with("WorkerFailed") && !r.contains("refuted"))
 }
 
 /// Family keys seen in the ledger (empty without a comp.json).
@@ -192,9 +214,10 @@ fn tombstone_matches(ws: &Ws, draft: &IdeaDraft) -> Result<Vec<(Tombstone, f64, 
     let text = format!("{} {}", draft.text, draft.mechanism);
     let key = crate::famkey::idea_key(&seen, &draft.text, draft.family.as_deref());
     let refs = ref_ids(&format!("{} {}", draft.refs.join(" "), text));
+    let ideas = crate::famkey::exp_ideas(ws);
     let mut out = vec![];
     for t in tombstones(ws)? {
-        let (tk, tr) = tomb_key_refs(&t, &seen);
+        let (tk, tr) = tomb_key_refs(&t, &seen, &ideas);
         if let Some((sim, rule)) = tomb_rule(&text, &key, &refs, &format!("{} {}", t.claim, t.reason), &tk, &tr) {
             out.push((t, sim, rule));
         }
@@ -318,9 +341,21 @@ pub fn gate_check(ws: &Ws, draft: &IdeaDraft, source: IdeaSource) -> Result<Opti
     }
     let dt = draft_tokens(draft);
     let mut best: Option<(Idea, f64)> = None;
+    let ledger: std::collections::HashMap<String, crate::model::LedgerRow> = store::read_jsonl::<crate::model::LedgerRow>(&ws.ledger()).unwrap_or_default().into_iter().map(|r| (r.exp.clone(), r)).collect();
     for i in list(ws)? {
         if i.status == IdeaStatus::Rejected {
             continue;
+        }
+        // Closed after a run that never tested it (worker failed without a refutation, harness
+        // fault): not a duplicate, it may be proposed again.
+        if i.status == IdeaStatus::Done {
+            let untested = match i.exp.as_deref().and_then(|e| ledger.get(e)) {
+                Some(r) => untested_run(r.status, r.failure.as_deref()),
+                None => i.reason.as_deref().map(untested_outcome).unwrap_or(false),
+            };
+            if untested {
+                continue;
+            }
         }
         // A tombstoned method re-proposed under a named changed condition is not a duplicate of
         // its own earlier, finished run.
@@ -425,6 +460,9 @@ pub fn set_status_held(held: &store::FileLock, ws: &Ws, id: &str, status: IdeaSt
     i.status = status;
     if let Some(e) = exp {
         i.exp = Some(e.to_string());
+    } else if status == IdeaStatus::Queued {
+        // Requeued: the old experiment is history (the ledger and exp meta keep the link).
+        i.exp = None;
     }
     if let Some(r) = reason {
         i.reason = Some(r.to_string());
@@ -630,8 +668,10 @@ pub fn add_tombstone_scoped(ws: &Ws, claim: &str, reason: &str, evidence: Vec<St
     lockf.lock()?;
     let n = tombstones_all(ws)?.len() + 1;
     // wave2-C D2: the family key and references, for the matching rules.
-    let family_key = Some(crate::famkey::idea_key(&seen_keys(ws), claim, None));
-    let mut refs: Vec<String> = ref_ids(&format!("{claim} {reason} {}", evidence.join(" "))).into_iter().collect();
+    // The key is the cited experiment's idea family (none without one), never the claim's words.
+    let ref_set = ref_ids(&format!("{claim} {reason} {}", evidence.join(" ")));
+    let family_key = cited_family_key(&ref_set, &seen_keys(ws), &crate::famkey::exp_ideas(ws));
+    let mut refs: Vec<String> = ref_set.into_iter().collect();
     refs.sort();
     let t = Tombstone {
         id: format!("t{n:04}"),
@@ -884,6 +924,57 @@ mod tests {
     }
 
     #[test]
+    fn untested_done_ideas_are_not_duplicates_and_requeue_clears_exp() {
+        use crate::model::ExpStatus;
+        assert!(untested_run(ExpStatus::WorkerFailed, Some("worker ended (success) without an accepted submit")));
+        assert!(untested_run(ExpStatus::WorkerFailed, Some("harness error in the worker phase: e0064")));
+        assert!(untested_run(ExpStatus::RunFailed, Some("worker ended (limit_exceeded) without an accepted submit")));
+        assert!(!untested_run(ExpStatus::WorkerFailed, Some("refuted: no headroom")));
+        assert!(!untested_run(ExpStatus::SmokeFailed, Some("every candidate failed verification")));
+        assert!(untested_outcome("WorkerFailed"));
+        assert!(untested_outcome("WorkerFailed: worker ended (context_ceiling) without an accepted submit"));
+        assert!(!untested_outcome("WorkerFailed: refuted: worse"));
+        assert!(!untested_outcome("Scored holdout 0.84358"));
+
+        let d0 = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "ut".into(), root: d0.path().to_path_buf() };
+        std::fs::create_dir_all(ws.jobs_dir()).unwrap();
+        crate::store::save_json(&ws.comp_json(), &crate::model::Comp { slug: "ut".into(), competition: "c".into(), ..Default::default() }).unwrap();
+        let draft = || d("target encode high cardinality categorical columns", "categoricals carry signal that one hot loses", "holdout gain above noise");
+        let a = add(&ws, draft(), IdeaSource::Strategist).unwrap().unwrap();
+        set_status(&ws, &a.id, IdeaStatus::Running, Some("e0001"), None).unwrap();
+        let meta = crate::model::ExpMeta { exp: "e0001".into(), idea: a.draft.text.clone(), idea_id: Some(a.id.clone()), ..Default::default() };
+        let row = crate::step::base_row_pub(&meta, ExpStatus::WorkerFailed, Some("worker ended (context_ceiling) without an accepted submit".into()));
+        crate::store::append_jsonl(&ws.ledger(), &row).unwrap();
+        set_status(&ws, &a.id, IdeaStatus::Done, Some("e0001"), Some("WorkerFailed")).unwrap();
+        let b = add(&ws, draft(), IdeaSource::Strategist).unwrap().expect("an untested idea may come back");
+        // A requeue drops the old exp.
+        set_status(&ws, &b.id, IdeaStatus::Running, Some("e0002"), None).unwrap();
+        set_status(&ws, &b.id, IdeaStatus::Queued, None, Some("requeued: e0002 was interrupted")).unwrap();
+        assert_eq!(get(&ws, &b.id).unwrap().unwrap().exp, None);
+        // The queued one is still a duplicate.
+        assert!(add(&ws, draft(), IdeaSource::Strategist).unwrap().is_err());
+    }
+
+    #[test]
+    fn tombstone_key_is_the_cited_experiments_idea_family() {
+        let d0 = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "tk".into(), root: d0.path().to_path_buf() };
+        std::fs::create_dir_all(ws.jobs_dir()).unwrap();
+        crate::store::save_json(&ws.comp_json(), &crate::model::Comp { slug: "tk".into(), competition: "c".into(), ..Default::default() }).unwrap();
+        let mut dr = d("Replace the GBM with the WCG rule model", "group survival carries signal beyond gender", "holdout gain above noise");
+        dr.family = Some("rule-based family groups (WCG)".into());
+        let a = add(&ws, dr, IdeaSource::Strategist).unwrap().unwrap();
+        set_status(&ws, &a.id, IdeaStatus::Done, Some("e0004"), Some("Scored holdout 0.84")).unwrap();
+        let t = add_tombstone(&ws, "P3-female residual rules add nothing", "net CV -5 rows", vec!["e0004".into()], "worker").unwrap();
+        let want = crate::famkey::idea_key(&[], &a.draft.text, a.draft.family.as_deref());
+        assert_eq!(want, ": rule based family groups");
+        assert_eq!(t.family_key.as_deref(), Some(want.as_str()));
+        let (k, _) = tomb_key_refs(&Tombstone { family_key: None, ..t.clone() }, &[], &crate::famkey::exp_ideas(&ws));
+        assert_eq!(k, want);
+    }
+
+    #[test]
     fn unrelated_not_matched() {
         let tomb = "pseudo labeling the test set improves holdout leaked test rows inflate the score";
         let d = "Ridge stacking of fold predictions with a monotone constraint. stacking weights are stable across folds";
@@ -898,7 +989,7 @@ mod tests {
         std::fs::create_dir_all(ws.jobs_dir()).unwrap();
         crate::store::save_json(&ws.comp_json(), &crate::model::Comp { slug: "tb".into(), competition: "c".into(), ..Default::default() }).unwrap();
         let t = add_tombstone(&ws, "pseudo labeling the test set improves holdout", "leaked test rows inflate the score", vec!["e0007".into()], "auditor").unwrap();
-        assert_eq!(t.family_key.as_deref(), Some(": pseudo labeling"));
+        assert_eq!(t.family_key, None, "e0007 has no known idea: no key, not the claim's first words");
         assert_eq!(t.refs, vec!["e0007".to_string()]);
         let draft = IdeaDraft {
             text: "Pseudo labeling the test set improves holdout once confidence is calibrated".into(),
@@ -910,8 +1001,8 @@ mod tests {
         assert!(r.reason.contains(&t.id) && r.reason.contains("bigram"), "{}", r.reason);
         // An old tombstone (no key, no refs stored) is matched the same way: derived lazily.
         let old = Tombstone { family_key: None, refs: vec![], ..t.clone() };
-        let (k, refs) = tomb_key_refs(&old, &[]);
-        assert_eq!((k.as_str(), refs.contains("e0007")), (": pseudo labeling", true));
+        let (k, refs) = tomb_key_refs(&old, &[], &Default::default());
+        assert_eq!((k.as_str(), refs.contains("e0007")), ("", true));
         // An unrelated idea passes.
         let ok = IdeaDraft { text: "ridge stacking of fold predictions".into(), mechanism: "errors of the families are weakly correlated".into(), test: "stack beats the best single".into(), ..Default::default() };
         assert!(gate_check(&ws, &ok, IdeaSource::Strategist).unwrap().is_none());

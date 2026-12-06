@@ -15,8 +15,10 @@
 //!
 //! Public floor: the Kaggle CLI's `kernels list` exposes only ref, title, author, lastRunTime
 //! and totalVotes (checked against CLI 2.2.5 on titanic, 2026-11-28): no notebook score. A score
-//! field is picked up automatically if a later CLI exposes one; until then `public_floor` is None
-//! and public gap mode stays dormant (logged). Nothing is ever run or submitted to obtain one.
+//! field is picked up automatically if a later CLI exposes one. Until then the floor is the best
+//! LB score a notebook title claims near our own (`public_track::parse_claim`), kind "claimed"
+//! (unverified); with no such claim gap mode stays dormant (logged). Nothing is ever run or
+//! submitted to obtain one.
 
 use crate::kjobs::Kaggle;
 use crate::model::*;
@@ -77,6 +79,24 @@ pub struct CorpusEntry {
     /// Public LB score if the CLI ever exposes it (never claimed, never trusted for banking).
     #[serde(default)]
     pub public_score: Option<f64>,
+    /// LB score the notebook's title claims (`public_track::parse_claim`, near our own score):
+    /// unverified, feeds the public floor as "claimed", never banking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_score: Option<f64>,
+    /// Sources declared in the notebook's kernel-metadata.json (`dataset_sources`,
+    /// `kernel_sources`, `competition_sources`, `model_sources`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dataset_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kernel_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub competition_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_sources: Vec<String>,
+    /// An identical copy (same code_sha) of this already-stored notebook: its code file and
+    /// submission are not stored again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_of: Option<String>,
     #[serde(default)]
     pub sub_file: Option<String>,
     #[serde(default)]
@@ -109,11 +129,25 @@ pub struct CorpusMeta {
     pub public_floor: Option<f64>,
     #[serde(default)]
     pub public_floor_ref: Option<String>,
+    /// "list score" (a score field of `kernels list`) or "claimed" (a notebook title's claim).
+    #[serde(default)]
+    pub floor_kind: String,
     #[serde(default)]
     pub floor_note: String,
     #[serde(default)]
     pub errors: Vec<String>,
+    /// A submission download came back empty (exit 0, nothing downloaded) without the output
+    /// listing saying there is no submission.csv: refresh again at this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<DateTime<Utc>>,
+    /// Consecutive retry refreshes (at most `MAX_RETRIES` before the daily cadence resumes).
+    #[serde(default)]
+    pub retries: u32,
 }
+
+/// Minutes until a retry refresh after an empty download, and how many in a row.
+pub const RETRY_MIN: i64 = 40;
+pub const MAX_RETRIES: u32 = 3;
 
 pub fn intel_dir(ws: &Ws) -> PathBuf {
     ws.root.join("intel")
@@ -235,10 +269,29 @@ pub fn record_code(ws: &Ws, kref: &str, code: &str, source: &str) -> Result<Corp
     Ok(e)
 }
 
+/// The declared sources of a kernel-metadata.json, by key (strings only). Pure.
+pub fn meta_sources(m: &Value, key: &str) -> Vec<String> {
+    m.get(key).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).map(String::from).filter(|s| !s.is_empty()).collect()).unwrap_or_default()
+}
+
+/// Another entry whose stored code has this sha (the notebook is an identical fork of it). Pure.
+pub fn fork_origin(idx: &[CorpusEntry], kref: &str, sha: &str) -> Option<String> {
+    idx.iter().find(|e| e.kref != kref && e.fork_of.is_none() && e.code_sha.as_deref() == Some(sha)).map(|e| e.kref.clone())
+}
+
 fn upsert_code(ws: &Ws, idx: &mut Vec<CorpusEntry>, kref: &str, code: &str, source: &str, meta: Option<&Value>) -> Result<CorpusEntry> {
     let name = name_for(kref);
     paths::ensure_dir(&kernels_dir(ws))?;
-    std::fs::write(kernels_dir(ws).join(format!("{name}.txt")), code)?;
+    let sha = store::sha256_hex(code.as_bytes());
+    // Corpus refresh: an identical fork of a stored notebook is recorded, not stored again
+    // (kaggle_read always stores what the strategist read).
+    let fork = if source == "kaggle_read" { None } else { fork_origin(idx, kref, &sha) };
+    let file = kernels_dir(ws).join(format!("{name}.txt"));
+    if fork.is_none() {
+        std::fs::write(&file, code)?;
+    } else {
+        let _ = std::fs::remove_file(&file);
+    }
     let pos = match idx.iter().position(|e| e.kref == kref) {
         Some(p) => p,
         None => {
@@ -250,18 +303,19 @@ fn upsert_code(ws: &Ws, idx: &mut Vec<CorpusEntry>, kref: &str, code: &str, sour
     if !e.sources.iter().any(|s| s == source) {
         e.sources.push(source.into());
     }
-    e.code_sha = Some(store::sha256_hex(code.as_bytes()));
+    e.code_sha = Some(sha);
     e.code_bytes = code.len() as u64;
     e.last_pulled = Some(now());
-    if let Some(m) = meta {
+    e.fork_of = fork;
+    // kernel-metadata.json has no licence field: `licence` stays None (unknown).
+    if let Some(m) = meta.filter(|m| m.is_object()) {
         if let Some(l) = m.get("language").and_then(|v| v.as_str()) {
             e.language = Some(l.into());
         }
-        for k in ["license", "licence", "licenseName"] {
-            if let Some(l) = m.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                e.licence = Some(l.into());
-            }
-        }
+        e.dataset_sources = meta_sources(m, "dataset_sources");
+        e.kernel_sources = meta_sources(m, "kernel_sources");
+        e.competition_sources = meta_sources(m, "competition_sources");
+        e.model_sources = meta_sources(m, "model_sources");
     }
     Ok(e.clone())
 }
@@ -295,8 +349,54 @@ pub fn public_floor(entries: &[CorpusEntry], dir: Direction) -> Option<(f64, Str
     best
 }
 
+/// Best title-claimed score among entries (the "claimed" public floor), with its ref. Pure.
+pub fn claimed_floor(entries: &[CorpusEntry], dir: Direction) -> Option<(f64, String)> {
+    let mut best: Option<(f64, String)> = None;
+    for e in entries {
+        let Some(s) = e.claimed_score.filter(|s| s.is_finite()) else { continue };
+        if best.as_ref().map(|b| dir.better(s, b.0)).unwrap_or(true) {
+            best = Some((s, e.kref.clone()));
+        }
+    }
+    best
+}
+
+/// Our own score on the LB's scale, the reference titles' claims are read against: the
+/// objective lane's overall score, else the champion's LB score, else its holdout.
+fn our_reference(ws: &Ws, comp: &Comp) -> Option<f64> {
+    let v = if comp.scorer == ScorerType::ExactObjective {
+        crate::objective::overall(ws, comp).ok().map(|x| x.0)
+    } else {
+        crate::context::load_state(ws).ok().and_then(|s| s.champion).map(|c| c.lb.unwrap_or(c.holdout))
+    };
+    v.filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// What an empty submission download (exit 0, nothing downloaded) means, from the output listing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmptyDownload {
+    /// The listing has files but no submission.csv.
+    NoSubmission,
+    /// The listing has a submission.csv, or is itself empty: try again later.
+    Retry,
+}
+
+/// Pure.
+pub fn empty_download_verdict(listed: &[String]) -> EmptyDownload {
+    let has_sub = listed.iter().any(|n| n == "submission.csv" || n.ends_with("/submission.csv"));
+    if listed.is_empty() || has_sub {
+        EmptyDownload::Retry
+    } else {
+        EmptyDownload::NoSubmission
+    }
+}
+
 pub fn due(ws: &Ws) -> bool {
-    match meta(ws).ok().and_then(|m| m.last_refresh) {
+    let m = meta(ws).unwrap_or_default();
+    if m.retry_at.map(|t| now() >= t).unwrap_or(false) {
+        return true;
+    }
+    match m.last_refresh {
         Some(t) => now() - t >= Duration::hours(REFRESH_EVERY_H),
         None => true,
     }
@@ -370,7 +470,8 @@ pub async fn refresh_with(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<CorpusMet
             if let Some(s) = row_score(r) {
                 e.public_score = Some(s);
             }
-            let changed = e.last_run.as_deref() != Some(lr.as_str()) || !kernels_dir(ws).join(format!("{}.txt", e.name)).exists();
+            let stored = e.fork_of.is_some() || kernels_dir(ws).join(format!("{}.txt", e.name)).exists();
+            let changed = e.last_run.as_deref() != Some(lr.as_str()) || !stored;
             if !lr.is_empty() {
                 e.last_run = Some(lr);
             }
@@ -395,6 +496,7 @@ pub async fn refresh_with(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<CorpusMet
     let mut by_score: Vec<usize> = (0..idx.len()).filter(|&i| idx[i].score_rank.map(|r| r as usize <= TOP_SUBS).unwrap_or(false)).collect();
     by_score.sort_by_key(|&i| idx[i].score_rank);
     let mut total: u64 = 0;
+    let mut retry = false;
     for i in by_score {
         let (kref, name, lr) = (idx[i].kref.clone(), idx[i].name.clone(), idx[i].last_run.clone());
         let dest = sd.join(format!("{name}.csv"));
@@ -402,12 +504,44 @@ pub async fn refresh_with(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<CorpusMet
             total += idx[i].sub_bytes;
             continue;
         }
+        // An identical fork's submission adds nothing: not downloaded again.
+        if let Some(o) = idx[i].fork_of.clone() {
+            idx[i].sub_note = Some(format!("fork of {o} (same code): submission not stored again"));
+            continue;
+        }
         let tmp = sd.join(format!(".tmp-{name}"));
         let _ = std::fs::remove_dir_all(&tmp);
         paths::ensure_dir(&tmp)?;
-        let got = kg.output(&kref, &tmp, &["submission.csv"]).await;
-        let f = tmp.join("submission.csv");
+        // Only submission.csv (no log: it can be large and is not used here).
+        let got = kg.output_files_only(&kref, &tmp, &["submission.csv"]).await;
+        let f = match &got {
+            Ok(files) => files.iter().find(|p| p.file_name().map(|n| n == "submission.csv").unwrap_or(false)).cloned().unwrap_or_else(|| tmp.join("submission.csv")),
+            Err(_) => tmp.join("submission.csv"),
+        };
+        // Exit 0 with nothing downloaded: a real "no submission.csv" only when the output
+        // listing says so; otherwise retryable.
+        let empty_verdict = match &got {
+            Ok(files) if files.is_empty() && !f.exists() => Some(match kg.kernel_files(&kref).await {
+                Ok(names) => empty_download_verdict(&names),
+                Err(_) => EmptyDownload::Retry,
+            }),
+            _ => None,
+        };
         let e = &mut idx[i];
+        match empty_verdict {
+            Some(EmptyDownload::NoSubmission) => {
+                e.sub_note = Some("no submission.csv in the notebook's output".into());
+                let _ = std::fs::remove_dir_all(&tmp);
+                continue;
+            }
+            Some(EmptyDownload::Retry) => {
+                e.sub_note = Some("download came back empty (exit 0, no files): retrying within the hour".into());
+                retry = true;
+                let _ = std::fs::remove_dir_all(&tmp);
+                continue;
+            }
+            None => {}
+        }
         match got {
             Ok(_) if f.exists() => {
                 let n = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
@@ -429,15 +563,28 @@ pub async fn refresh_with(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<CorpusMet
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
+    // Claimed scores: the LB score a title claims near our own (public_track::parse_claim).
+    let ours = our_reference(ws, comp);
+    for e in idx.iter_mut() {
+        e.claimed_score = ours.and_then(|o| crate::public_track::parse_claim(&e.title, o, comp.direction));
+    }
     save_index(ws, &idx)?;
-    let floor = public_floor(&idx, comp.direction);
+    let (floor, floor_kind) = match public_floor(&idx, comp.direction) {
+        Some(f) => (Some(f), "list score"),
+        None => (claimed_floor(&idx, comp.direction), "claimed"),
+    };
     let floor_note = match &floor {
+        Some((s, r)) if floor_kind == "claimed" => format!("public floor {s} claimed in the title of {r} (unverified)"),
         Some((s, r)) => format!("public floor {s} from {r} (kernel list score)"),
         None => format!(
-            "no public notebook score obtainable: `kernels list` exposes only [{}]; public gap mode is dormant",
-            if fields.is_empty() { "nothing".to_string() } else { fields.join(", ") }
+            "no public notebook score obtainable: `kernels list` exposes only [{}] and no title claims a score near ours ({}); public gap mode is dormant",
+            if fields.is_empty() { "nothing".to_string() } else { fields.join(", ") },
+            ours.map(|o| o.to_string()).unwrap_or_else(|| "no own score yet".into())
         ),
     };
+    let prev = meta(ws).unwrap_or_default();
+    let retries = if retry { prev.retries + 1 } else { 0 };
+    let retry_at = (retry && retries <= MAX_RETRIES).then(|| now() + Duration::minutes(RETRY_MIN));
     let m = CorpusMeta {
         last_refresh: Some(now()),
         policy: policy.into(),
@@ -446,9 +593,12 @@ pub async fn refresh_with(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<CorpusMet
         subs_bytes: dir_bytes(&sd),
         list_fields: fields,
         public_floor: floor.as_ref().map(|f| f.0),
-        public_floor_ref: floor.map(|f| f.1),
+        public_floor_ref: floor.as_ref().map(|f| f.1.clone()),
+        floor_kind: if floor.is_some() { floor_kind.into() } else { String::new() },
         floor_note,
         errors,
+        retry_at,
+        retries: if retry_at.is_some() { retries } else { 0 },
     };
     paths::ensure_dir(&intel_dir(ws))?;
     store::save_json(&meta_path(ws), &m)?;
@@ -486,6 +636,10 @@ mod tests {
         std::fs::create_dir_all(&fx).unwrap();
         let nb = json!({"cells": [{"cell_type": "markdown", "source": "# hi"}, {"cell_type": "code", "source": ["import pandas as pd\n", "x = 1\n"]}]});
         std::fs::write(fx.join("nb.ipynb"), nb.to_string()).unwrap();
+        let nb2 = json!({"cells": [{"cell_type": "code", "source": ["import pandas as pd\n", "y = 2\n"]}]});
+        std::fs::write(fx.join("nb2.ipynb"), nb2.to_string()).unwrap();
+        let meta = json!({"id": "b/two", "language": "python", "dataset_sources": ["someone/extra-data"], "kernel_sources": ["c/three"], "competition_sources": ["comp-x"], "model_sources": []});
+        std::fs::write(fx.join("kernel-metadata.json"), meta.to_string()).unwrap();
         std::fs::write(fx.join("submission.csv"), "id,y\n1,0\n2,1\n").unwrap();
         let script = dir.join("fake-kaggle");
         std::fs::write(
@@ -501,7 +655,10 @@ case "$1 $2" in
   esac ;;
 "kernels pull")
   echo x >> "$F/pulls"
-  cp "$F/nb.ipynb" "$5/" ;;
+  case "$3" in
+    b/two) cp "$F/nb2.ipynb" "$5/nb.ipynb"; cp "$F/kernel-metadata.json" "$5/" ;;
+    *) cp "$F/nb.ipynb" "$5/" ;;
+  esac ;;
 "kernels output")
   cp "$F/submission.csv" "$5/" ;;
 *) echo "unexpected: $*" >&2; exit 1 ;;
@@ -529,8 +686,13 @@ esac
         assert!(m.public_floor.is_none() && m.floor_note.contains("dormant"), "{}", m.floor_note);
         let code = std::fs::read_to_string(kernels_dir(&ws).join("b_two.txt")).unwrap();
         assert!(code.contains("import pandas as pd") && !code.contains("cell_type"), "{code}");
+        assert!(std::fs::read_to_string(kernels_dir(&ws).join("a_one.txt")).unwrap().starts_with("# # hi"), "markdown kept as a comment");
         let idx = index(&ws).unwrap();
         let two = idx.iter().find(|e| e.kref == "b/two").unwrap();
+        assert_eq!(two.dataset_sources, vec!["someone/extra-data".to_string()]);
+        assert_eq!(two.kernel_sources, vec!["c/three".to_string()]);
+        assert_eq!(two.competition_sources, vec!["comp-x".to_string()]);
+        assert!(two.licence.is_none() && two.fork_of.is_none());
         assert_eq!(two.score_rank, Some(1));
         assert_eq!(two.vote_rank, Some(2));
         assert!(two.sub_file.is_some() && two.sub_sha.is_some());
@@ -573,5 +735,38 @@ esac
         assert_eq!(public_floor(&es, Direction::Max).unwrap().1, "a/y");
         assert_eq!(public_floor(&es, Direction::Min).unwrap().1, "a/x");
         assert!(public_floor(&[e("a/z", None)], Direction::Max).is_none());
+    }
+
+    #[test]
+    fn claimed_floor_from_titles() {
+        let e = |r: &str, title: &str| CorpusEntry { kref: r.into(), title: title.into(), first_seen: now(), ..Default::default() };
+        let mut es = vec![e("a/x", "Titanic | LB 0.80382 | stacking"), e("a/y", "0.82 top 3% simple WCG"), e("a/z", "EDA 2026 tutorial")];
+        for x in es.iter_mut() {
+            x.claimed_score = crate::public_track::parse_claim(&x.title, 0.78, Direction::Max);
+        }
+        assert_eq!(es[2].claimed_score, None);
+        let (s, r) = claimed_floor(&es, Direction::Max).unwrap();
+        assert_eq!((s, r.as_str()), (0.82, "a/y"));
+        assert!(public_floor(&es, Direction::Max).is_none(), "a claim is not a list score");
+    }
+
+    #[test]
+    fn empty_downloads_retry_unless_the_listing_has_no_submission() {
+        assert_eq!(empty_download_verdict(&[]), EmptyDownload::Retry);
+        assert_eq!(empty_download_verdict(&["submission.csv".into()]), EmptyDownload::Retry);
+        assert_eq!(empty_download_verdict(&["out/submission.csv".into(), "x.png".into()]), EmptyDownload::Retry);
+        assert_eq!(empty_download_verdict(&["model.pkl".into(), "__results__.html".into()]), EmptyDownload::NoSubmission);
+    }
+
+    #[test]
+    fn metadata_sources_and_forks() {
+        let m = json!({"dataset_sources": ["a/b", "", 3], "kernel_sources": [], "license": "nope"});
+        assert_eq!(meta_sources(&m, "dataset_sources"), vec!["a/b".to_string()]);
+        assert!(meta_sources(&m, "model_sources").is_empty());
+        let e = |r: &str, sha: &str, fork: Option<&str>| CorpusEntry { kref: r.into(), code_sha: Some(sha.into()), fork_of: fork.map(String::from), first_seen: now(), ..Default::default() };
+        let idx = vec![e("a/orig", "s1", None), e("b/copy", "s1", Some("a/orig")), e("c/other", "s2", None)];
+        assert_eq!(fork_origin(&idx, "d/new", "s1").as_deref(), Some("a/orig"));
+        assert_eq!(fork_origin(&idx, "a/orig", "s1"), None, "not a fork of itself");
+        assert_eq!(fork_origin(&idx, "d/new", "s3"), None);
     }
 }
