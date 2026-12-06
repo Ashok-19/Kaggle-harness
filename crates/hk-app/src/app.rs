@@ -559,6 +559,8 @@ pub struct App {
     pub sui: SettingsUi,
     pub focused: bool,
     pub minimized: bool,
+    /// The user opened Setup themselves (the launch-time Setup may be left for the Overview).
+    pub setup_opened_by_user: bool,
     pub win: Option<window::Id>,
     pub drag: Option<Dragging>,
     pub now: chrono::DateTime<chrono::Utc>,
@@ -651,6 +653,7 @@ impl App {
             sui: SettingsUi { page: "General", search: String::new(), highlight: None, edits: BTreeMap::new(), quiet: None },
             focused: true,
             minimized: false,
+            setup_opened_by_user: false,
             win: None,
             drag: None,
             now: chrono::Utc::now(),
@@ -1514,6 +1517,15 @@ impl App {
                     }
                     self.r_on_vm();
                     crate::screens::on_vm(self);
+                    // A service with competitions is set up, whether or not the wizard's Done was
+                    // pressed: stop opening on Setup at every launch (6 Dec 2026).
+                    if setup_settled(self.layout.setup_done, self.vm.conn == Conn::Connected, self.vm.comps.len()) {
+                        self.layout.setup_done = true;
+                        if self.route == Route::Setup && !self.setup_opened_by_user {
+                            self.go(Route::Overview, false);
+                        }
+                        self.save_layout();
+                    }
                     if self.vm.conn == Conn::Connected && !self.vm.comps.is_empty() {
                         if let Some(sh) = self.pending_show.take() {
                             return self.apply_show(&sh);
@@ -1695,6 +1707,9 @@ impl App {
                 }
             }
             Msg::Nav(r) => {
+                if r == Route::Setup {
+                    self.setup_opened_by_user = true;
+                }
                 self.go(r, true);
                 if self.route == Route::Setup {
                     return Task::done(Msg::RecheckAll);
@@ -2347,6 +2362,11 @@ pub fn frames_sub() -> Subscription<Msg> {
     window::frames().map(|_| Msg::Frame)
 }
 
+/// Setup counts as done once a connected service has competitions. Pure.
+pub fn setup_settled(done: bool, connected: bool, comps: usize) -> bool {
+    !done && connected && comps > 0
+}
+
 /// How often the app re-reads the Claude usage (the daemon checks it live while it is read).
 const USAGE_POLL: Duration = Duration::from_secs(120);
 
@@ -2559,6 +2579,14 @@ pub fn start_backend(cfg: backend::Config, instance: Option<std::os::unix::net::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_is_done_once_the_service_has_competitions() {
+        assert!(setup_settled(false, true, 2));
+        assert!(!setup_settled(false, true, 0), "a fresh install stays on Setup");
+        assert!(!setup_settled(false, false, 2), "offline: nothing known");
+        assert!(!setup_settled(true, true, 2), "already done");
+    }
 
     #[test]
     fn routes_round_trip() {
