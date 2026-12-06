@@ -1,0 +1,8 @@
+# Tests run in parallel and many spawn numpy/sklearn: one BLAS/OpenMP thread per process, or
+# the pools oversubscribe the CPU (six kit e2e tests: 890 s each uncapped, 20 s capped).
+# Applies to processes cargo starts (tests, build scripts); an explicit env value wins.
+[env]
+OMP_NUM_THREADS = "1"
+OPENBLAS_NUM_THREADS = "1"
+MKL_NUM_THREADS = "1"
+NUMEXPR_NUM_THREADS = "1"

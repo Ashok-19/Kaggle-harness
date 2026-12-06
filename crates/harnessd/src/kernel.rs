@@ -744,8 +744,11 @@ def predict(model, features):
 "#;
 
     fn run_py(args: &[&str], cwd: &Path, input: &Path, work: &Path) -> String {
+        // One BLAS/OpenMP thread per process, as the harness's local helpers get (limits::thread_caps):
+        // tests run in parallel, and uncapped pools made each of these take 890 s instead of 20 s.
         let out = Command::new("python3")
             .args(args)
+            .envs(["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"].map(|k| (k, "1")))
             .current_dir(cwd)
             .env("HK_INPUT_DIR", input)
             .env("HK_WORK_DIR", work)

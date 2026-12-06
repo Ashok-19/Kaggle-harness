@@ -767,6 +767,9 @@ pub fn job_command(class: JobClass, prog: &str, args: &[String]) -> Result<std::
     let (p, a) = wrap_job(class, &b, prog, args)?;
     let mut c = std::process::Command::new(p);
     c.args(a);
+    for (k, v) in thread_caps(class, &b) {
+        c.env(k, v);
+    }
     Ok(c)
 }
 
@@ -776,7 +779,19 @@ pub fn job_command_async(class: JobClass, prog: &str, args: &[String]) -> Result
     let (p, a) = wrap_job(class, &b, prog, args)?;
     let mut c = Command::new(p);
     c.args(a);
+    for (k, v) in thread_caps(class, &b) {
+        c.env(k, v);
+    }
     Ok(c)
+}
+
+/// Thread-pool sizes for a local helper: its budget's cores (at least 1). numpy/scipy/sklearn
+/// otherwise start one BLAS/OpenMP thread per machine core in every process; with a few helpers
+/// at once that oversubscribes the CPU (measured on a 2-core runner: six kit runs took 890 s
+/// each, 20 s capped). Local compute stays light, as the budgets intend.
+pub fn thread_caps(class: JobClass, b: &LocalBudget) -> Vec<(&'static str, String)> {
+    let n = b.budget(class).map(|g| g.cores.ceil().max(1.0) as u32).unwrap_or(1).to_string();
+    ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"].into_iter().map(|k| (k, n.clone())).collect()
 }
 
 /// Why a helper ended over its budget, if it did (None = it ended on its own). Pure.

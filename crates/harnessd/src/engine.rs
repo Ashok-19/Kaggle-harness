@@ -473,6 +473,12 @@ pub fn jail_args(spec: &WorkerSpec, own: bool) -> Vec<String> {
     for (k, v) in worker_env() {
         a.extend(["--setenv".into(), k, v]);
     }
+    // BLAS/OpenMP pools sized to the worker's CPU limit, not the machine: an uncapped numpy or
+    // sklearn local check starts one thread per host core inside a 4-core cgroup.
+    let threads = spec.limits.as_ref().map(|(_, l)| l.cpus.ceil().max(1.0) as u32).unwrap_or(2).to_string();
+    for k in ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"] {
+        a.extend(["--setenv".into(), k.into(), threads.clone()]);
+    }
     if let Some(p) = &py {
         a.extend(["--setenv".into(), "HK_PY".into(), ps(&p.python)]);
         // `import hk` from anywhere in work/ (hk.py lives in work/_sample; 14 worker transcripts
