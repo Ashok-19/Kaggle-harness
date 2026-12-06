@@ -458,6 +458,7 @@ pub fn guess_files(names: &[String]) -> (Option<String>, Option<String>, Option<
 
 pub const PROBE_PY: &str = r#####"
 import json, os
+import numpy as np
 import pandas as pd
 ROOT = "/kaggle/input"
 cfg = HK_CONFIG
@@ -483,6 +484,24 @@ def load(p, n=None):
         df = pd.read_parquet(p)
         return df if n is None else df.head(n)
     return pd.read_csv(p, nrows=n, low_memory=False)
+def hashable(df):
+    # Array-valued cells (peak lists, embeddings) are unhashable: nunique, value_counts and isin
+    # fail on them. Probe them as tuples (dicts as text); return the names of those columns.
+    arr = []
+    for c in df.columns:
+        if df[c].dtype != object:
+            continue
+        nn = df[c].dropna()
+        if nn.empty:
+            continue
+        v = nn.iloc[0]
+        if isinstance(v, (list, tuple, np.ndarray)):
+            df[c] = df[c].map(lambda x: tuple(np.asarray(x).ravel().tolist()) if isinstance(x, (list, tuple, np.ndarray)) else x)
+            arr.append(str(c))
+        elif isinstance(v, (dict, set)):
+            df[c] = df[c].map(lambda x: str(x) if isinstance(x, (dict, set)) else x)
+            arr.append(str(c))
+    return arr
 out = {"n_files": len(files), "files": [{"path": os.path.relpath(p, ROOT), "bytes": os.path.getsize(p)} for p in files[:300]]}
 frames = {}
 for role in ["train", "test", "sample_submission"]:
@@ -492,8 +511,9 @@ for role in ["train", "test", "sample_submission"]:
         continue
     big = os.path.getsize(p) > 400e6
     df = load(p, 300000 if big else None)
+    arr = hashable(df)
     frames[role] = df
-    r = {"path": os.path.relpath(p, ROOT), "bytes": os.path.getsize(p), "rows": nrows(p), "sampled": bool(big)}
+    r = {"path": os.path.relpath(p, ROOT), "bytes": os.path.getsize(p), "rows": nrows(p), "sampled": bool(big), "array_cols": arr}
     r["columns"] = [{"name": str(c), "dtype": str(df[c].dtype), "nunique": int(df[c].nunique()), "nulls": int(df[c].isna().sum())} for c in df.columns[:300]]
     r["n_columns"] = int(df.shape[1])
     r["head"] = [[str(x)[:40] for x in row] for row in df.head(3).values.tolist()]
@@ -1113,6 +1133,35 @@ pub fn card_text(f: &Facts) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The probe survives array-valued columns (CASMI's peak lists crashed `nunique`) and names
+    /// them. Skipped where python3 lacks pandas and pyarrow.
+    #[test]
+    fn probe_handles_array_columns() {
+        if !std::process::Command::new("python3").args(["-c", "import pandas, pyarrow"]).status().map(|s| s.success()).unwrap_or(false) {
+            eprintln!("skipped: python3 without pandas/pyarrow");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let inp = d.path().join("in/comp");
+        std::fs::create_dir_all(&inp).unwrap();
+        let mk = format!(
+            "import pandas as pd, numpy as np\nr = np.random.default_rng(0)\nfor name, n, lab in [('train', 120, True), ('test', 30, False)]:\n    df = pd.DataFrame({{'molecule_id': [f'm{{i % 20}}' for i in range(n)], 'ms2_mzs': [r.random(int(r.integers(2, 6))) for _ in range(n)], 'ce': [[20, 40]] * n, 'meta': [{{'a': 1}}] * n, 'mz': r.random(n)}})\n    if lab:\n        df['smiles'] = r.choice(['CCO', 'CC'], n)\n    df.to_parquet({p:?} + '/' + name + '.parquet')\npd.DataFrame({{'molecule_id': ['m0'], 'smiles': ['CCO']}}).to_csv({p:?} + '/sample_submission.csv', index=False)\n",
+            p = inp.to_string_lossy()
+        );
+        assert!(std::process::Command::new("python3").args(["-c", &mk]).status().unwrap().success());
+        let code = probe_code(Some("train.parquet"), Some("test.parquet"), Some("sample_submission.csv"))
+            .replace("/kaggle/input", &d.path().join("in").to_string_lossy())
+            .replace("/kaggle/working/", &format!("{}/", d.path().to_string_lossy()));
+        let o = std::process::Command::new("python3").args(["-c", &code]).output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        let line = out.lines().find_map(|l| l.strip_prefix("HK_PROBE ")).unwrap_or_else(|| panic!("no probe output: {}", String::from_utf8_lossy(&o.stderr)));
+        let v: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(v["train"]["array_cols"], json!(["ms2_mzs", "ce", "meta"]));
+        let nu = |c: &str| v["train"]["columns"].as_array().unwrap().iter().find(|x| x["name"] == c).unwrap()["nunique"].as_u64().unwrap();
+        assert_eq!(nu("ce"), 1);
+        assert_eq!(nu("molecule_id"), 20);
+    }
 
     fn pages() -> Vec<(String, String)> {
         vec![
