@@ -1972,6 +1972,12 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         run_strategist(ws, &format!("{reason}{}", phase_guidance(&phase)), diverge && !late).await?;
         return Ok(0);
     }
+    // Ideas that reproduce a public notebook: read its declared inputs and ask the user about
+    // the ones not allowed yet (one gate per notebook); those ideas wait, others dispatch.
+    if let Err(e) = crate::nbinputs::prepare(ws).await {
+        println!("notebook inputs: {e:#}");
+        ops::event(ws, "notebook_inputs_error", json!({"error": format!("{e:#}")}))?;
+    }
     // No new worker while a kernel came back public or the data kernel is stopped: it could
     // not push, so it would only spend Claude and fail.
     if let Some(why) = dispatch_hold(ws, &comp) {
@@ -3065,6 +3071,7 @@ mod tests {
             exp: exp.into(), ts: now(), idea: idea.into(), parent: None, status, holdout: Some(0.8), pred_hash: None, runtime_s: None,
             kernel_ref: None, failure: None, notes: String::new(), usage: Usage::default(), debug_rounds: 0, spot_check: None,
             banked: false, champion: false, kit_sha: None, family: None,
+            public_inputs: vec![],
         }
     }
 

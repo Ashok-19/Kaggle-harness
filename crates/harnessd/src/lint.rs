@@ -13,6 +13,9 @@ const LINT_PY: &str = r#"
 import ast, json, sys
 src = sys.stdin.read()
 OBJ = len(sys.argv) > 2 and sys.argv[2] == "objective"
+# Mount paths of the experiment's approved public inputs (nbinputs.rs): reading these is allowed.
+ALLOW = json.loads(sys.argv[3]) if len(sys.argv) > 3 else []
+def allowed_path(v): return ".." not in v and any(v == p or v.startswith(p + "/") for p in ALLOW)
 out = []
 try:
     tree = ast.parse(src, "solution.py")
@@ -74,6 +77,7 @@ def hk_attr(t):
 for n in ast.walk(tree):
     if isinstance(n, ast.Constant) and isinstance(n.value, str):
         for pat, msg in STR_BAD:
+            if pat == "kaggle/input" and allowed_path(n.value): continue
             if pat in n.value: add(n, msg + " (string %r)" % n.value[:40])
     elif isinstance(n, ast.Name) and n.id in NAME_BAD:
         add(n, NAME_BAD[n.id])
@@ -149,7 +153,7 @@ fn workspace_is_objective(path: &Path) -> bool {
 /// hard-coded CUDA devices; under a time or group CV scheme no KFold / ShuffleSplit / shuffled
 /// train_test_split (docs/mechanics.md §1, §3).
 pub fn lint_holdout(path: &Path) -> LintReport {
-    let mut r = run_lint(path, "holdout");
+    let mut r = run_lint_with(path, "holdout", &public_input_prefixes(path));
     if let Ok((_, src)) = crate::paths::read_nofollow(path, LINT_MAX).map(|(p, b)| (p, String::from_utf8_lossy(&b).into_owned())) {
         let mut extra = crate::cv::lint_device(&src);
         extra.extend(crate::cv::lint_cv(&src, workspace_scheme(path)));
@@ -185,7 +189,23 @@ pub fn lint_objective(path: &Path) -> LintReport {
 /// Largest solution the linter reads.
 const LINT_MAX: u64 = 4_000_000;
 
+/// The mount paths of the public inputs attached to the experiment of
+/// `<ws>/work/<exp>/solution.py` (`<ws>/jobs/<exp>/meta.json`, nbinputs.rs).
+fn public_input_prefixes(path: &Path) -> Vec<String> {
+    let exp_dir = path.parent();
+    let (Some(exp), Some(ws)) = (exp_dir.and_then(|p| p.file_name()), exp_dir.and_then(|p| p.parent()).and_then(|p| p.parent())) else { return vec![] };
+    std::fs::read_to_string(ws.join("jobs").join(exp).join("meta.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<crate::model::ExpMeta>(&s).ok())
+        .map(|m| crate::nbinputs::lint_prefixes(&m.public_inputs))
+        .unwrap_or_default()
+}
+
 fn run_lint(path: &Path, mode: &str) -> LintReport {
+    run_lint_with(path, mode, &[])
+}
+
+fn run_lint_with(path: &Path, mode: &str, allow: &[String]) -> LintReport {
     let fail = |m: String| LintReport { ok: false, problems: vec![m] };
     if !path.is_file() {
         return fail(format!("{} does not exist", path.display()));
@@ -196,16 +216,24 @@ fn run_lint(path: &Path, mode: &str) -> LintReport {
         Ok((_, b)) => b,
         Err(e) => return fail(format!("{e:#}")),
     };
-    run_py_lint(LINT_PY, &src, mode)
+    run_py_lint_args(LINT_PY, &src, mode, allow)
 }
 
 /// Run an AST lint script on `src` (stdin) as a budgeted helper job; it prints a JSON list of
 /// problems.
 fn run_py_lint(script: &str, src: &[u8], mode: &str) -> LintReport {
+    run_py_lint_args(script, src, mode, &[])
+}
+
+fn run_py_lint_args(script: &str, src: &[u8], mode: &str, allow: &[String]) -> LintReport {
     let fail = |m: String| LintReport { ok: false, problems: vec![m] };
     // A budgeted helper job (local is light: 1 core, 30 s, 512 MB).
     let t0 = std::time::Instant::now();
-    let out = crate::limits::job_command(crate::limits::JobClass::Ast, "python3", &["-I".into(), "-B".into(), "-c".into(), script.into(), "-".into(), mode.into()]).and_then(|mut c| {
+    let mut args: Vec<String> = vec!["-I".into(), "-B".into(), "-c".into(), script.into(), "-".into(), mode.into()];
+    if !allow.is_empty() {
+        args.push(serde_json::to_string(allow).unwrap_or_else(|_| "[]".into()));
+    }
+    let out = crate::limits::job_command(crate::limits::JobClass::Ast, "python3", &args).and_then(|mut c| {
         use std::io::Write;
         c.env("PYTHONDONTWRITEBYTECODE", "1").env("PYTHONIOENCODING", "utf-8").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
         let mut child = c.spawn()?;
@@ -447,6 +475,27 @@ def build(out_dir, tasks=None):\n    \"\"\"copies the reference; the evaluator s
         std::fs::write(d.path().join("comp.json"), serde_json::to_string(&comp).unwrap()).unwrap();
         let r = lint_solution(&exp.join("solution.py"));
         assert!(r.problems.iter().any(|p| p.contains("cv_splits")), "{:?}", r.problems);
+    }
+
+    #[test]
+    fn approved_public_input_paths_pass_the_lint() {
+        let d = tempfile::tempdir().unwrap();
+        let exp = d.path().join("work/e0001");
+        std::fs::create_dir_all(&exp).unwrap();
+        std::fs::create_dir_all(d.path().join("jobs/e0001")).unwrap();
+        let sol = |p: &str| format!("import os\nP = {p:?}\ndef fit(train, unlabeled):\n    return os.path.isdir(P)\ndef predict(model, features):\n    return [0] * len(features)\n");
+        std::fs::write(exp.join("solution.py"), sol("/kaggle/input/pool/cands.parquet")).unwrap();
+        assert!(!lint_solution(&exp.join("solution.py")).ok, "no public inputs: refused");
+        let meta = crate::model::ExpMeta { exp: "e0001".into(), public_inputs: vec![crate::model::PublicInput { reference: "x/pool".into(), kind: crate::model::SourceKind::Dataset, notebook: "b/nb".into() }], ..Default::default() };
+        std::fs::write(d.path().join("jobs/e0001/meta.json"), serde_json::to_string(&meta).unwrap()).unwrap();
+        let r = lint_solution(&exp.join("solution.py"));
+        assert!(r.ok, "{:?}", r.problems);
+        std::fs::write(exp.join("solution.py"), sol("/kaggle/input/datasets/x/pool")).unwrap();
+        assert!(lint_solution(&exp.join("solution.py")).ok);
+        for bad in ["/kaggle/input/poolside/a.csv", "/kaggle/input/pool/../comp/train.csv", "/kaggle/input"] {
+            std::fs::write(exp.join("solution.py"), sol(bad)).unwrap();
+            assert!(!lint_solution(&exp.join("solution.py")).ok, "{bad}");
+        }
     }
 
     #[test]

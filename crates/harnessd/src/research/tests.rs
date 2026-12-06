@@ -153,7 +153,7 @@ fn research_gate_and_scoped_tombstones() {
     assert_eq!(ok.source, IdeaSource::Research);
     assert_eq!(memory::effective_status(&ws, &memory::papers(&ws)[0]), "adopted");
     // Its experiment ran and failed: the auditor's tombstone is scoped to the paper with Δ and CI.
-    crate::store::append_jsonl(&ws.ledger(), &LedgerRow { exp: "e0003".into(), ts: chrono::Utc::now(), idea: ok.draft.text.clone(), parent: Some("e0001".into()), status: ExpStatus::Scored, holdout: Some(0.8), pred_hash: None, runtime_s: None, kernel_ref: None, failure: None, notes: String::new(), usage: Usage::default(), debug_rounds: 0, spot_check: None, banked: false, champion: false, kit_sha: None, family: Some("gbdt/abc".into()) }).unwrap();
+    crate::store::append_jsonl(&ws.ledger(), &LedgerRow { exp: "e0003".into(), ts: chrono::Utc::now(), idea: ok.draft.text.clone(), parent: Some("e0001".into()), status: ExpStatus::Scored, holdout: Some(0.8), pred_hash: None, runtime_s: None, kernel_ref: None, failure: None, notes: String::new(), usage: Usage::default(), debug_rounds: 0, spot_check: None, banked: false, champion: false, kit_sha: None, family: Some("gbdt/abc".into()), public_inputs: vec![] }).unwrap();
     std::fs::write(ws.cards_dir().join("e0003.json"), json!({"idea_id": ok.id, "acceptance": {"gain": -0.0021, "ci": [-0.01, 0.006]}}).to_string()).unwrap();
     crate::ideas::set_status(&ws, &ok.id, IdeaStatus::Done, Some("e0003"), None).unwrap();
     let t = crate::ideas::add_tombstone(&ws, "pseudo labels from curriculum self-training help here", "no gain: -0.0021 within noise", vec!["e0003".into()], "auditor").unwrap();
@@ -339,7 +339,7 @@ fn report_attributes_by_source() {
     let mut d = research_draft("curriculum pseudo-labeling on the test rows", Some("arXiv:2302.14013"), &["arXiv:2302.14013"]);
     d.research.as_mut().unwrap().question = Some(q.id.clone());
     let i = crate::ideas::add(&ws, d, IdeaSource::Research).unwrap().unwrap();
-    crate::store::append_jsonl(&ws.ledger(), &LedgerRow { exp: "e0002".into(), ts: chrono::Utc::now(), idea: i.draft.text.clone(), parent: None, status: ExpStatus::Scored, holdout: Some(0.82), pred_hash: None, runtime_s: None, kernel_ref: None, failure: None, notes: String::new(), usage: Usage::default(), debug_rounds: 0, spot_check: None, banked: true, champion: true, kit_sha: None, family: None }).unwrap();
+    crate::store::append_jsonl(&ws.ledger(), &LedgerRow { exp: "e0002".into(), ts: chrono::Utc::now(), idea: i.draft.text.clone(), parent: None, status: ExpStatus::Scored, holdout: Some(0.82), pred_hash: None, runtime_s: None, kernel_ref: None, failure: None, notes: String::new(), usage: Usage::default(), debug_rounds: 0, spot_check: None, banked: true, champion: true, kit_sha: None, family: None, public_inputs: vec![] }).unwrap();
     std::fs::write(ws.cards_dir().join("e0002.json"), json!({"idea_id": i.id, "acceptance": {"gain": 0.011, "ci": [0.002, 0.02]}}).to_string()).unwrap();
     crate::ideas::set_status(&ws, &i.id, IdeaStatus::Done, Some("e0002"), None).unwrap();
     let r = report(&ws);

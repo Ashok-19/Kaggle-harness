@@ -772,6 +772,7 @@ fn spec_of(ws: &Ws, comp: &Comp, what: &str, code: String, kernel_sources: Vec<S
         competition_sources: vec![comp.competition.clone()],
         dataset_sources,
         kernel_sources,
+        model_sources: vec![],
         accel: Accel::Cpu,
         internet: false,
         docker_image: o.docker_image.clone(),

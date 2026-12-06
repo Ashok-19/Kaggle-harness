@@ -51,6 +51,7 @@ pub fn job_spec(ws: &Ws, comp: &Comp, slot: &str, code: String) -> Result<JobSpe
         competition_sources: vec![comp.competition.clone()],
         dataset_sources: vec![],
         kernel_sources: vec![],
+        model_sources: vec![],
         accel: Accel::Cpu,
         internet: false,
         docker_image: None,
@@ -411,10 +412,12 @@ pub fn exp_slug(ws: &Ws, exp: &str, mode: &str) -> String {
     format!("hk-{}-{exp}-{m}", crate::package::short_slug(&ws.slug))
 }
 
-/// A holdout experiment's kernel spec: the competition plus allowlisted sources.
-pub fn exp_job_spec(ws: &Ws, comp: &Comp, exp: &str, mode: Mode, code: String, accel: Accel) -> Result<JobSpec> {
+/// A holdout experiment's kernel spec: the competition plus the experiment's public inputs
+/// (`ExpMeta.public_inputs`, nbinputs.rs), each checked against the allowlist.
+pub fn exp_job_spec(ws: &Ws, comp: &Comp, exp: &str, mode: Mode, code: String, accel: Accel, inputs: &[PublicInput]) -> Result<JobSpec> {
     let slug = exp_slug(ws, exp, mode.as_str());
-    let spec = JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: vec![], accel, internet: false, docker_image: None };
+    let mut spec = JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: vec![], model_sources: vec![], accel, internet: false, docker_image: None };
+    crate::nbinputs::attach(&mut spec, inputs);
     kjobs::check_sources(&spec, &comp.competition, &comp.allowed_sources)?;
     Ok(spec)
 }
@@ -495,10 +498,12 @@ pub(crate) async fn push_exp_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &S
             return Ok(p);
         }
     }
-    let mut spec = exp_job_spec(ws, comp, exp, mode, code.clone(), accel.clone())?;
+    let inputs = load_meta(ws, exp).map(|m| m.public_inputs).unwrap_or_default();
+    let mut spec = exp_job_spec(ws, comp, exp, mode, code.clone(), accel.clone(), &inputs)?;
     if let Some(k) = &data {
-        // Harness-owned source, added after the allowlist check; the competition is not mounted.
-        spec.competition_sources.clear();
+        // Harness-owned source, added after the allowlist check; the competition is not mounted
+        // (another competition a public notebook declared stays).
+        spec.competition_sources.retain(|c| *c != comp.competition);
         spec.kernel_sources.push(k.clone());
     }
     let build = ws.jobs_dir().join(exp).join(mode.as_str()).join("build");
@@ -863,6 +868,7 @@ fn base_row(meta: &ExpMeta, status: ExpStatus, failure: Option<String>) -> Ledge
         champion: false,
         kit_sha: Some(kernel::kit_sha()),
         family: None,
+        public_inputs: crate::nbinputs::labels(&meta.public_inputs),
     }
 }
 
@@ -949,7 +955,24 @@ pub(crate) fn check_parent(ws: &Ws, comp: &Comp, parent: Option<&str>) -> Result
 pub(crate) fn new_exp(ws: &Ws, idea: &str, parent: Option<&str>, idea_id: Option<&str>) -> Result<ExpMeta> {
     let exp = next_exp_id(ws)?;
     paths::ensure_dir(&ws.exp_dir(&exp))?;
-    let meta = ExpMeta { exp: exp.clone(), idea: idea.into(), idea_id: idea_id.map(String::from), parent: parent.map(String::from), started: Some(now()), ..Default::default() };
+    let mut meta = ExpMeta { exp: exp.clone(), idea: idea.into(), idea_id: idea_id.map(String::from), parent: parent.map(String::from), started: Some(now()), ..Default::default() };
+    // Public notebook inputs (nbinputs.rs): the idea's approved ones, plus those of the code it
+    // starts from (a parent, or a rerun source), so that code still finds its inputs.
+    if let Ok(comp) = ops::load_comp(ws) {
+        let draft = match idea_id {
+            Some(id) => crate::ideas::get(ws, id)?.map(|i| i.draft),
+            None => None,
+        };
+        let mut from: Vec<String> = parent.map(String::from).into_iter().collect();
+        if let Some(d) = &draft {
+            let (inputs, note) = crate::nbinputs::for_idea(ws, d);
+            meta.public_inputs = inputs;
+            meta.public_inputs_note = note;
+            from.extend(d.refs.iter().filter_map(|r| r.strip_prefix("rerun:")).map(String::from));
+        }
+        let from: Vec<&str> = from.iter().map(String::as_str).collect();
+        crate::nbinputs::merge(&mut meta.public_inputs, crate::nbinputs::of_exps(ws, &comp, &from));
+    }
     save_meta(ws, &meta)?;
     if let Some(id) = idea_id {
         crate::ideas::set_status(ws, id, IdeaStatus::Running, Some(&exp), None)?;
@@ -1635,6 +1658,7 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
         champion: is_champion,
         kit_sha: res.kit_sha,
         family: pa.analysis.family.clone(),
+        public_inputs: crate::nbinputs::labels(&meta.public_inputs),
     })
 }
 
@@ -1783,6 +1807,7 @@ pub async fn rerun(ws: &Ws, src: &str, reason: &str) -> Result<LedgerRow> {
         parent: Some(src.into()),
         started: Some(now()),
         notes: format!("harness rerun of {src} ({reason}); code unchanged"),
+        public_inputs: crate::nbinputs::of_exps(ws, &comp, &[src]),
         ..Default::default()
     };
     save_meta(ws, &meta)?;

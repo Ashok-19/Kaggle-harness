@@ -872,7 +872,11 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>
                 }
             }
             let slug = pkg_slug(ws, &job.exp);
-            let spec = JobSpec { slug: slug.clone(), title: slug.clone(), code: src, competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: sources, accel: accel.clone(), internet: false, docker_image: None };
+            let mut spec = JobSpec { slug: slug.clone(), title: slug.clone(), code: src, competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: sources, model_sources: vec![], accel: accel.clone(), internet: false, docker_image: None };
+            // Public notebook inputs (nbinputs.rs) the packaged experiment and its members ran with.
+            let mut exps: Vec<&str> = vec![job.exp.as_str()];
+            exps.extend(job.members.iter().map(|m| m.exp.as_str()));
+            crate::nbinputs::attach(&mut spec, &crate::nbinputs::of_exps(ws, comp, &exps));
             kjobs::check_sources_harness(&spec, &comp.competition, &comp.allowed_sources, kg.username(), &short_slug(&ws.slug), &[])?;
             let dir = ws.jobs_dir().join(&job.exp).join("package");
             let q_before = if use_gpu { crate::gpu::quota(kg).await.ok().map(|q| q.used_h) } else { None };
@@ -896,7 +900,7 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>
                 Some(k) => k,
                 None => {
                     let slug = format!("hk-{}-wheels-{}", short_slug(&ws.slug), wheels_hash(&job.wheels));
-                    let spec = JobSpec { slug: slug.clone(), title: slug, code: kernel::assemble_wheels(&job.wheels), competition_sources: vec![], dataset_sources: vec![], kernel_sources: vec![], accel: kjobs::Accel::Cpu, internet: true, docker_image: None };
+                    let spec = JobSpec { slug: slug.clone(), title: slug, code: kernel::assemble_wheels(&job.wheels), competition_sources: vec![], dataset_sources: vec![], kernel_sources: vec![], model_sources: vec![], accel: kjobs::Accel::Cpu, internet: true, docker_image: None };
                     let dir = ws.jobs_dir().join(&job.exp).join("wheels");
                     let k = kjobs::with_comp_key(&comp.competition, kg.push_timed(&spec, &dir.join("push"), Duration::from_secs(1800))).await?;
                     crate::step::append_pending_kernel(ws, &job.exp, "wheels", &k, None, &kjobs::Accel::Cpu, 1800)?;

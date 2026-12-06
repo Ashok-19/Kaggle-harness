@@ -895,8 +895,14 @@ pub fn experimenter_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, parent: O
 
 /// The brief's deliverable lines: the kit contract, or the adapter's for an adapter competition.
 fn deliverable(ws: &Ws, comp: &Comp, exp: &str) -> String {
+    // Public notebook inputs mounted in this experiment's kernels (nbinputs.rs).
+    let inputs = crate::step::load_meta(ws, exp).map(|m| crate::nbinputs::brief_section(ws, &m)).unwrap_or_default();
+    format!("{}{inputs}", deliverable_base(ws, comp, exp))
+}
+
+fn deliverable_base(ws: &Ws, comp: &Comp, exp: &str) -> String {
     if comp.scorer == crate::model::ScorerType::Adapter {
-            format!("Deliverable: write `{exp}/solution.py` (relative to your cwd) defining `fit(train, unlabeled)` → model and `predict(model, inputs)` → one prediction per unit, on what the adapter's loaders return (ADAPTER DATA CARD; source `_sample/adapter.py`). No `import hk` here.\nCheck it locally with `$HK_PY _sample/run_local.py {exp}/solution.py` when `_sample/data` exists, else `python3 -m py_compile {exp}/solution.py`.\nIf the idea names a public notebook, its source is in `{}`; anything it needs that the kernel cannot attach (other datasets, weights, internet): build the strongest version that runs without it and say what is missing in your notes. Never stop at a placeholder.", ws.root.join("intel").join("kernels").display())
+            format!("Deliverable: write `{exp}/solution.py` (relative to your cwd) defining `fit(train, unlabeled)` → model and `predict(model, inputs)` → one prediction per unit, on what the adapter's loaders return (ADAPTER DATA CARD; source `_sample/adapter.py`). No `import hk` here.\nCheck it locally with `$HK_PY _sample/run_local.py {exp}/solution.py` when `_sample/data` exists, else `python3 -m py_compile {exp}/solution.py`.\nIf the idea names a public notebook, its source is in `{}`; the inputs it declares that you were allowed are mounted in your kernels (PUBLIC INPUTS below, when there are any); anything else it needs that the kernel cannot attach (other datasets, weights, internet): build the strongest version that runs without it and say what is missing in your notes. Never stop at a placeholder.", ws.root.join("intel").join("kernels").display())
         } else {
             format!("Deliverable: write `{exp}/solution.py` (relative to your cwd) defining\n`fit(train, unlabeled)` → model and `predict(model, features)` → predictions, using `import hk` for\ncolumns, folds, metric and seeding (see the kit API in your instructions).\nThe data card and environment in your instructions are current: do not re-inspect `_sample/` to learn the layout.\nCheck it locally with `python3 _sample/run_local.py {exp}/solution.py` (small labelled sample, no holdout).")
         }
@@ -1179,10 +1185,22 @@ pub fn auditor_brief(ws: &Ws, comp: &Comp, exp: &str, parent: Option<&str>) -> R
          Your task now: audit `{exp}`.",
         goal = goal_block(ws, comp)?,
         diff = solution_diff(ws, exp, parent),
-        public = public_similarity_line(ws, exp),
+        public = format!("{}{}", public_similarity_line(ws, exp), public_inputs_line(ws, exp)),
         prereg = format!("{}{}", crate::research::memory::card_for_exp(ws, exp).map(|c| format!("{c}\nCheck that the code implements this method as a single change and that the notes' claims match it.\n\n")).unwrap_or_default(), prereg_for_exp(ws, exp)),
         facts = format!("{}{}{}", crate::facts::brief_section(ws, &[], 10), crate::discussions::auditor_section(ws), crate::prior_work::rules_section(ws)),
     ))
+}
+
+/// Auditor line for an experiment whose kernels attached a public notebook's inputs (nbinputs.rs).
+pub fn public_inputs_line(ws: &Ws, exp: &str) -> String {
+    let Ok(m) = crate::step::load_meta(ws, exp) else { return String::new() };
+    if m.public_inputs.is_empty() {
+        return String::new();
+    }
+    format!(
+        "PUBLIC INPUTS: its kernels attached {} (allowed by the user). Its score rests on that public work: check that none of them carries the competition's labels for our holdout units, and treat the gain as public work, not ours.\n\n",
+        crate::nbinputs::labels(&m.public_inputs).join(", ")
+    )
 }
 
 /// Auditor line for a candidate whose test predictions sit near a public submission.
