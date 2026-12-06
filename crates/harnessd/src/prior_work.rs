@@ -99,6 +99,24 @@ pub fn enabled(ws: &Ws) -> bool {
     records_path(ws).exists() && meta(ws).approved
 }
 
+/// Imported earlier work that was never answered gets its "Earlier work" gate (an import made
+/// before the gate existed, or one whose gate was lost): unapproved claims are otherwise ignored
+/// forever with nothing asking the user. A rejected import is deleted, so this never reopens one.
+/// Returns the new gate's id. Opening a card uses no compute, so it runs even while paused.
+pub fn ensure_gate(ws: &Ws) -> Result<Option<String>> {
+    let m = meta(ws);
+    if m.approved || !records_path(ws).exists() {
+        return Ok(None);
+    }
+    if crate::ops::gates(ws)?.values().any(|g| g.kind == "prior_work") {
+        return Ok(None);
+    }
+    let n = records(ws).len();
+    let id = crate::ops::open_gate(ws, "prior_work", &format!("{n} claims read from the earlier work ({}); approve to use them", m.source), serde_json::json!({"source": m.source, "claims": n}))?;
+    crate::ops::event(ws, "prior_work_gate", serde_json::json!({"gate": id, "claims": n}))?;
+    Ok(Some(id))
+}
+
 pub fn approve(ws: &Ws) -> Result<usize> {
     let mut m = meta(ws);
     m.approved = true;
@@ -494,6 +512,24 @@ pub async fn run_reader(ws: &Ws) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unanswered_earlier_work_gets_one_card_and_a_rejection_never_reopens() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "pg".into(), root: d.path().to_path_buf() };
+        std::fs::create_dir_all(ws.jobs_dir()).unwrap();
+        store::save_json(&ws.comp_json(), &crate::model::Comp { slug: "pg".into(), competition: "c".into(), ..Default::default() }).unwrap();
+        assert!(ensure_gate(&ws).unwrap().is_none(), "nothing imported");
+        std::fs::create_dir_all(src_dir(&ws).join("p")).unwrap();
+        std::fs::write(src_dir(&ws).join("p/STATE.md"), "Best own public LB: 0.363").unwrap();
+        store::save_json(&dir(&ws).join("meta.json"), &Meta { source: "/backup".into(), ..Default::default() }).unwrap();
+        record(&ws, &json!({"records": [{"kind": "fact", "claim": "Fingerprint MLP scored 0.363 on the public LB", "evidence": "p/STATE.md", "quote": "Best own public LB: 0.363", "measured_on": "public_lb", "family": "fp mlp"}]})).unwrap().unwrap();
+        let id = ensure_gate(&ws).unwrap().expect("an import made before the gate existed is asked about");
+        assert!(ensure_gate(&ws).unwrap().is_none(), "once");
+        crate::ops::gate_decide(&ws, &id, false).await.unwrap();
+        assert!(!dir(&ws).exists(), "rejected work is deleted");
+        assert!(ensure_gate(&ws).unwrap().is_none(), "and never asked about again");
+    }
 
     #[test]
     fn records_are_validated_and_briefed_with_rules_first() {
