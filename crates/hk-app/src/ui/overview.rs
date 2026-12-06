@@ -229,14 +229,20 @@ fn line<'a>(app: &'a App, c: &'a hk_proto::CompSummary, open: bool) -> El<'a> {
         }
         r = r.push(tip(tk, gr, why, iced::widget::tooltip::Position::Bottom));
     }
-    let running = c.running || app.vm.activity.get(&c.slug).is_some_and(|a| a.live);
-    let state = if running {
-        "running".to_string()
+    // A loop that is up but held (pacing, a gate, a slot) says why instead of "running".
+    let live = app.vm.activity.get(&c.slug).is_some_and(|a| a.live);
+    let wait = (!live).then(|| crate::waiting::for_app(app, &c.slug)).flatten();
+    let (state, warn) = if live {
+        ("running".to_string(), false)
+    } else if let Some(w) = &wait {
+        (crate::screens::clip(w.lines.first().map(|l| l.as_str()).unwrap_or("waiting"), 70), w.you)
+    } else if c.running {
+        ("running".to_string(), false)
     } else {
-        crate::screens::needs::idle_secs(app, &c.slug).map(|s| format!("idle {}", fmt::span(s))).unwrap_or_default()
+        (crate::screens::needs::idle_secs(app, &c.slug).map(|s| format!("idle {}", fmt::span(s))).unwrap_or_default(), crate::screens::needs::idle_alert(app, c).is_some())
     };
     if !state.is_empty() {
-        r = r.push(small(tk, state).color(if crate::screens::needs::idle_alert(app, c).is_some() { tk.warn } else { tk.muted }));
+        r = r.push(small(tk, state).color(if warn { tk.warn } else { tk.muted }));
     }
     let chev = button(container(chevron(app, if open { 90.0 } else { 0.0 }, 12.0, tk.muted)).center(Length::Fill)).width(24).height(24).padding(0).style(theme::ghost(tk, false)).on_press(crate::screens::g(crate::screens::GMsg::Card(c.slug.clone())));
     r.push(tip(tk, chev, if open { "Fold to one line".into() } else { "Show the whole card".into() }, iced::widget::tooltip::Position::Bottom)).into()
