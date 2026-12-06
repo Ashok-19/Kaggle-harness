@@ -10,9 +10,9 @@
 //!   refuses new ideas for it unless the idea cites one of its experiments;
 //! - `pick_next` orders strategist ideas by fewest informative runs on their key, then priority.
 
-use crate::model::{Comp, LedgerRow, ScorerType};
+use crate::model::{Comp, Idea, LedgerRow, ScorerType};
 use crate::paths::Ws;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const STOP: &[&str] = &["a", "an", "the", "of", "for", "and", "with", "to", "in", "on", "via", "by", "new"];
 pub const DEAD_RUNS: u32 = 4;
@@ -95,13 +95,19 @@ impl Stats {
     }
 }
 
-/// The family label of an idea or a ledger row: its family when set (non-blank), else the first
-/// two words of its text after the task. One rule for the ledger, the dead-family gate and the
-/// dispatch order, so an idea and the rows it produces land on the same key. Pure.
+/// The family label of an idea: its family when set (non-blank), else the first two words of its
+/// text's first line after the task prefix (only when there is one: a colon later in a tabular
+/// sentence, or in a "Mechanism: ..." line, is not a prefix). One rule for the ledger (via the
+/// row's originating idea), the dead-family gate and the dispatch order, so an idea and the rows
+/// it produces land on the same key. Pure.
 pub fn label_of(family: Option<&str>, text: &str) -> String {
     match family.map(str::trim).filter(|f| !f.is_empty()) {
         Some(f) => f.to_string(),
-        None => text.split_once(':').map(|x| x.1).unwrap_or(text).split_whitespace().take(2).collect::<Vec<_>>().join(" "),
+        None => {
+            let line = text.lines().next().unwrap_or("");
+            let body = if task_of(line).is_empty() { line } else { line.split_once(':').map(|x| x.1).unwrap_or(line) };
+            body.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+        }
     }
 }
 
@@ -110,9 +116,48 @@ pub fn idea_key(seen: &[(String, String, String)], text: &str, family: Option<&s
     key_for(seen, &task_of(text), &label_of(family, text))
 }
 
-/// The label of a ledger row (`label_of`).
-fn row_label(r: &LedgerRow) -> String {
-    label_of(r.family.as_deref(), &r.idea)
+/// A harness-computed code family (`bucket/rephash`, family.rs), not a strategist label. Pure.
+pub fn is_code_family(f: &str) -> bool {
+    match f.trim().split_once('/') {
+        Some((b, h)) => !b.is_empty() && !b.contains(char::is_whitespace) && h.len() >= 6 && h.chars().all(|c| c.is_ascii_hexdigit()),
+        None => false,
+    }
+}
+
+/// Experiment -> originating idea (latest row): the exp's meta `idea_id` first, else any
+/// ideas.jsonl row that carried the exp (a requeued idea's latest row no longer does).
+pub fn exp_ideas(ws: &Ws) -> HashMap<String, Idea> {
+    let rows: Vec<Idea> = crate::store::read_jsonl(&crate::ideas::ideas_path(ws)).unwrap_or_default();
+    let mut by_exp: HashMap<String, String> = HashMap::new();
+    for r in &rows {
+        if let Some(e) = r.exp.as_deref().filter(|e| !e.is_empty()) {
+            by_exp.insert(e.to_string(), r.id.clone());
+        }
+    }
+    let latest: HashMap<String, Idea> = rows.into_iter().map(|i| (i.id.clone(), i)).collect();
+    if let Ok(rd) = std::fs::read_dir(ws.jobs_dir()) {
+        for e in rd.flatten() {
+            let exp = e.file_name().to_string_lossy().to_string();
+            if let Ok(m) = crate::store::load_json::<crate::model::ExpMeta>(&e.path().join("meta.json")) {
+                if let Some(id) = m.idea_id.filter(|id| latest.contains_key(id)) {
+                    by_exp.insert(exp, id);
+                }
+            }
+        }
+    }
+    by_exp.into_iter().filter_map(|(e, id)| latest.get(&id).map(|i| (e, i.clone()))).collect()
+}
+
+/// The (task, label) of a ledger row: its originating idea's own (`label_of` of the idea's
+/// family and text), so rows and ideas share keys. Without a known idea: a strategist family
+/// stored on the row (objective lane), never a computed code family, else the head of the row
+/// text's first line (never its mechanism). Pure.
+pub fn row_task_label(r: &LedgerRow, idea: Option<&Idea>) -> (String, String) {
+    if let Some(i) = idea {
+        return (task_of(&i.draft.text), label_of(i.draft.family.as_deref(), &i.draft.text));
+    }
+    let fam = r.family.as_deref().filter(|f| !is_code_family(f));
+    (task_of(&r.idea), label_of(fam, &r.idea))
 }
 
 /// Per canonical key: informative runs, promotions, near-misses (exact-objective: a banked own
@@ -121,7 +166,8 @@ fn row_label(r: &LedgerRow) -> String {
 pub fn stats(ws: &Ws, comp: &Comp) -> (BTreeMap<String, Stats>, Vec<(String, String, String)>) {
     let rows: Vec<LedgerRow> = crate::store::read_jsonl(&ws.ledger()).unwrap_or_default();
     let rows: Vec<LedgerRow> = rows.into_iter().filter(|r| !crate::polish::is_polish(&r.idea) && !r.idea.starts_with("harness-run")).collect();
-    let items: Vec<(String, String)> = rows.iter().map(|r| (task_of(&r.idea), row_label(r))).collect();
+    let ideas = exp_ideas(ws);
+    let items: Vec<(String, String)> = rows.iter().map(|r| row_task_label(r, ideas.get(&r.exp))).collect();
     let keys = canonical_keys(&items);
     let near: HashSet<String> = if comp.scorer == ScorerType::ExactObjective { objective_near_misses(ws) } else { rows.iter().filter(|r| r.banked && !r.champion).map(|r| r.exp.clone()).collect() };
     let mut m: BTreeMap<String, Stats> = BTreeMap::new();
@@ -227,6 +273,29 @@ mod tests {
         assert!(s.dead());
         assert!(!Stats { informative: 4, near_misses: 1, ..Default::default() }.dead());
         assert!(!Stats { informative: 3, ..Default::default() }.dead());
+    }
+
+    #[test]
+    fn rows_take_their_originating_ideas_family_not_code_family_or_mechanism() {
+        use crate::model::{IdeaDraft, IdeaSource, IdeaStatus};
+        assert!(is_code_family("gbdt/7454fdc0"));
+        assert!(!is_code_family("new compiler (boundary-word choice + dead-branch don't-care XAG)"));
+        assert!(!is_code_family("rule-based family groups (WCG)"));
+        let idea = Idea { id: "i3".into(), ts: chrono::Utc::now(), source: IdeaSource::Strategist, draft: IdeaDraft { text: "Replace the GBM with the WCG rule model".into(), family: Some("rule-based family groups (WCG)".into()), ..Default::default() }, status: IdeaStatus::Done, deadline: None, exp: Some("e0004".into()), reason: None };
+        let meta = crate::model::ExpMeta { exp: "e0004".into(), idea: "Replace the GBM with the WCG rule model.\nMechanism (why it should work): about 80% of the rows".into(), ..Default::default() };
+        let mut row = crate::step::base_row_pub(&meta, crate::model::ExpStatus::Scored, None);
+        row.family = Some("gbdt/7454fdc0".into());
+        let (t, l) = row_task_label(&row, Some(&idea));
+        assert_eq!((t.as_str(), l.as_str()), ("", "rule-based family groups (WCG)"));
+        assert_eq!(key_for(&[], &t, &l), idea_key(&[], &idea.draft.text, idea.draft.family.as_deref()), "row and idea share a key");
+        // No idea known: never the code family, never text after the mechanism's colon.
+        let (_, l) = row_task_label(&row, None);
+        assert_eq!(l, "Replace the");
+        // gq: a strategist family stored on the row, and the task prefix.
+        row.idea = "dqi: compiler tweak\nMechanism: x".into();
+        row.family = Some("new compiler (variant)".into());
+        assert_eq!(row_task_label(&row, None), ("dqi".to_string(), "new compiler (variant)".to_string()));
+        assert_eq!(label_of(None, "Use a GBDT: depth 6"), "Use a");
     }
 
     #[test]

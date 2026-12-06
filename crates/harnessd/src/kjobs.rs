@@ -1163,6 +1163,23 @@ impl Kaggle {
         Ok((text, files))
     }
 
+    /// `output` without the log (the public corpus: a public notebook's log can be large and is
+    /// never read). Returns the downloaded whitelisted files; empty when nothing came back.
+    pub async fn output_files_only(&self, kernel_ref: &str, dest: &Path, allow: &[&str]) -> Result<Vec<PathBuf>> {
+        std::fs::create_dir_all(dest)?;
+        let alts: Vec<String> = allow.iter().map(|a| regex::escape(a)).collect();
+        let pattern = format!("^(?:.*/)?(?:{})$", alts.join("|"));
+        let d = dest.to_string_lossy().to_string();
+        let cap = local_download("kernel_output", None, dest)?;
+        self.exec_capped(&["kernels", "output", kernel_ref, "-p", &d, "--file-pattern", &pattern, "-q"], Duration::from_secs(300), Retry::Always, cap).await?;
+        log_download("kernel_output", dest);
+        let (log, files) = prune_output(dest, allow)?;
+        if let Some(p) = log {
+            let _ = std::fs::remove_file(p);
+        }
+        Ok(files)
+    }
+
     /// Download the log and the output files whose path matches `pattern` (a regex on the path
     /// relative to the output root) into `dest`; everything else is deleted. Returns (log, files).
     pub async fn output_matching(&self, kernel_ref: &str, dest: &Path, pattern: &str) -> Result<(String, Vec<PathBuf>)> {
@@ -1589,14 +1606,16 @@ pub fn bound_text(s: &str, max: usize) -> String {
     format!("{}\n…[truncated: showing {} of {} bytes]", &s[..cut], cut, s.len())
 }
 
-/// Code cells of a notebook as plain text (outputs, metadata and markdown dropped).
+/// Code cells of a notebook as plain text, markdown cells kept as `#`-prefixed comments (the
+/// author's reasoning); outputs, metadata and raw cells dropped.
 pub fn ipynb_to_code(raw: &str) -> Result<String> {
     let v: Value = serde_json::from_str(raw).context("not a valid .ipynb")?;
     let cells = v.get("cells").and_then(|c| c.as_array()).ok_or_else(|| anyhow!("ipynb has no cells"))?;
     let mut out = String::new();
     let mut n = 0;
     for c in cells {
-        if c.get("cell_type").and_then(|t| t.as_str()) != Some("code") {
+        let kind = c.get("cell_type").and_then(|t| t.as_str()).unwrap_or("");
+        if kind != "code" && kind != "markdown" {
             continue;
         }
         let src = match c.get("source") {
@@ -1605,6 +1624,11 @@ pub fn ipynb_to_code(raw: &str) -> Result<String> {
             _ => String::new(),
         };
         if src.trim().is_empty() {
+            continue;
+        }
+        if kind == "markdown" {
+            let md: Vec<String> = src.trim_end().lines().map(|l| if l.trim().is_empty() { "#".to_string() } else { format!("# {l}") }).collect();
+            out.push_str(&format!("{}\n\n", md.join("\n")));
             continue;
         }
         n += 1;
@@ -2408,7 +2432,10 @@ mod tests {
             {"cell_type":"code","source":"print(df.shape)","outputs":[]}
         ],"metadata":{"kernelspec":{"name":"python3"}},"nbformat":4}"##;
         let c = ipynb_to_code(nb).unwrap();
-        assert_eq!(c, "# --- cell 1 ---\nimport pandas as pd\ndf = pd.read_csv('x')\n\n# --- cell 2 ---\nprint(df.shape)");
+        assert_eq!(c, "# # Title\n\n# --- cell 1 ---\nimport pandas as pd\ndf = pd.read_csv('x')\n\n# --- cell 2 ---\nprint(df.shape)");
+        assert!(!c.contains("SECRET OUTPUT"));
+        let md = r##"{"cells":[{"cell_type":"markdown","source":"Use **target encoding**\n\nthen blend"},{"cell_type":"raw","source":"raw stuff"}]}"##;
+        assert_eq!(ipynb_to_code(md).unwrap(), "# Use **target encoding**\n#\n# then blend");
         assert!(ipynb_to_code("{}").is_err());
         assert!(ipynb_to_code("nope").is_err());
     }

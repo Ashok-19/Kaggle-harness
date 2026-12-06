@@ -1551,8 +1551,6 @@ pub fn parse_kaggle_read(args: &Value) -> std::result::Result<KRead, String> {
 }
 
 const KREAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
-/// Most of a notebook's code the harness keeps for paging (chars).
-const KREAD_MAX_CODE: usize = 48 * 1024;
 
 fn kread_client() -> Arc<crate::kjobs::Kaggle> {
     static K: std::sync::OnceLock<Arc<crate::kjobs::Kaggle>> = std::sync::OnceLock::new();
@@ -1575,8 +1573,10 @@ pub fn kread_key(comp: &str, req: &KRead) -> (&'static str, String) {
     }
 }
 
+/// The stored read of a notebook: its whole code (markdown as `#` comments), never cut, so
+/// `full` / `part` paging reaches the end.
 fn kernel_body(ctx: &ServerCtx, kref: &str, code: &str) -> String {
-    let body = format!("notebook {kref} (code only):\n{}", crate::kjobs::bound_text(code, KREAD_MAX_CODE));
+    let body = format!("notebook {kref} (code; markdown cells as # comments; {} chars):\n{code}", code.chars().count());
     if crate::provenance::ideas_only(&ctx.comp) {
         format!("{}{body}", crate::provenance::PUBLIC_NOTE)
     } else {
@@ -1586,8 +1586,11 @@ fn kernel_body(ctx: &ServerCtx, kref: &str, code: &str) -> String {
 
 /// The notebook's code from the harness corpus, when the daily refresh already holds it.
 fn corpus_code(ctx: &ServerCtx, kref: &str) -> Option<(String, Option<String>)> {
-    let e = crate::corpus::index(&ctx.ws).ok()?.into_iter().find(|e| e.kref == kref && e.last_pulled.is_some())?;
-    let code = std::fs::read_to_string(crate::corpus::kernels_dir(&ctx.ws).join(format!("{}.txt", e.name))).ok()?;
+    let idx = crate::corpus::index(&ctx.ws).ok()?;
+    let e = idx.iter().find(|e| e.kref == kref && e.last_pulled.is_some())?.clone();
+    // An identical fork is stored once, under the notebook it copies.
+    let name = e.fork_of.as_deref().and_then(|o| idx.iter().find(|x| x.kref == o)).map(|o| o.name.clone()).unwrap_or_else(|| e.name.clone());
+    let code = std::fs::read_to_string(crate::corpus::kernels_dir(&ctx.ws).join(format!("{name}.txt"))).ok()?;
     Some((code, e.last_run))
 }
 
