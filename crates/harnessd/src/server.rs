@@ -411,7 +411,8 @@ fn idea_draft_schema() -> Value {
         "family": {"type": "string", "description": "Model/approach family."},
         "parent": {"type": "string", "pattern": "^e\\d{4}$", "description": "Experiment to build on."},
         "priority": {"type": "integer", "minimum": 1, "maximum": 5, "description": "1 highest, default 3."},
-        "refs": {"type": "array", "items": {"type": "string"}, "description": "Papers, writeups, experiment ids."}
+        "refs": {"type": "array", "items": {"type": "string"}, "description": "Papers, writeups, experiment ids."},
+        "runtime_h": {"type": "number", "minimum": 0, "maximum": 12, "description": "Expected CPU hours of one full run on the whole data. Set it when reproducing or fusing public notebooks that run for hours (read their runtime): above 1 h the run skips the 30-minute smoke and gets a timeout up to the competition's notebook limit."}
     }, "required": ["text", "mechanism", "test"], "additionalProperties": false})
 }
 

@@ -202,6 +202,19 @@ impl RunOpts {
 /// Kernel timeouts of holdout runs (the kit's budget follows from them).
 pub const SMOKE_TIMEOUT_S: u64 = 30 * 60;
 pub const FULL_TIMEOUT_S: u64 = 3 * 3600;
+/// Ideas expected to run longer than this (hours) skip smoke: a 30-minute smoke can never
+/// finish them, and their full run fails early on a crash anyway.
+pub const LONG_RUN_H: f64 = 1.0;
+
+/// The full-run timeout for an idea's expected runtime: 25% headroom, at least the default,
+/// at most the competition's notebook limit (9 h when unknown) less 15 minutes.
+pub fn full_timeout_for(comp: &Comp, runtime_h: Option<f64>) -> u64 {
+    let cap_h = comp.code.as_ref().map(|c| c.cpu_limit_h).filter(|h| *h > 0.0).unwrap_or(9.0).min(12.0) - 0.25;
+    match runtime_h.filter(|h| h.is_finite() && *h > 0.0) {
+        Some(h) => ((h * 1.25).min(cap_h) * 3600.0).max(FULL_TIMEOUT_S as f64) as u64,
+        None => FULL_TIMEOUT_S,
+    }
+}
 
 pub fn kit_sha() -> String {
     let mut h = Sha256::new();

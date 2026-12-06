@@ -1627,7 +1627,7 @@ pub fn apply_toml(d: &mut Draft, text: &str) -> std::result::Result<Vec<String>,
         if g("text").trim().is_empty() {
             continue;
         }
-        seeds.push(IdeaDraft { text: g("text"), mechanism: g("mechanism"), test: g("test"), family: Some(g("family")).filter(|f| !f.is_empty()), priority: x.get("priority").and_then(|p| p.as_u64()).map(|p| p as u8), refs: vec!["kickoff".into()], parent: None, research: None });
+        seeds.push(IdeaDraft { text: g("text"), mechanism: g("mechanism"), test: g("test"), family: Some(g("family")).filter(|f| !f.is_empty()), priority: x.get("priority").and_then(|p| p.as_u64()).map(|p| p as u8), refs: vec!["kickoff".into()], parent: None, research: None, runtime_h: x.get("runtime_h").and_then(|h| h.as_f64()).filter(|h| *h > 0.0 && *h <= 12.0) });
     }
     if seeds.len() > MAX_SEED_IDEAS {
         return Err(format!("at most {MAX_SEED_IDEAS} seed ideas"));
@@ -2890,7 +2890,7 @@ mod tests {
             plan: Plan { bet: "LightGBM \"baseline\"\nwith folds".into(), champion_family: "gbdt".into(), kill_criterion: "holdout accuracy below 0.8 by 2026-12-01".into(), review_at: Some("2026-12-01".into()) },
             phase: "baseline".into(),
             directions: vec![DraftDirection { text: "No neural networks.".into(), class: DirClass::Avoid, compiled: json!({"terms": ["neural network"]}), enforcement: "x".into() }],
-            seed_ideas: vec![IdeaDraft { text: "Title from Name".into(), mechanism: "titles encode age and status".into(), test: "holdout gain > 0.005".into(), family: Some("gbdt".into()), priority: Some(2), refs: vec!["kickoff".into()], parent: None, research: None }],
+            seed_ideas: vec![IdeaDraft { text: "Title from Name".into(), mechanism: "titles encode age and status".into(), test: "holdout gain > 0.005".into(), family: Some("gbdt".into()), priority: Some(2), refs: vec!["kickoff".into()], parent: None, research: None, runtime_h: None }],
             ..Default::default()
         };
         let t = render_toml(&d);

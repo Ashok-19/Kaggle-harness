@@ -571,6 +571,7 @@ pub fn restart_idea(stalled: u32) -> IdeaDraft {
         priority: Some(1),
         refs: vec![RESTART_REF.into()],
         research: None,
+        runtime_h: None,
     }
 }
 
@@ -1020,15 +1021,33 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                 Stage::Smoke => {
                     let split = split.as_ref().context("no split")?;
                     match lane.smoke.clone() {
+                        None if idea_runtime_h(ws, &lane).map(|h| h > kernel::LONG_RUN_H).unwrap_or(false) => {
+                            let h = idea_runtime_h(ws, &lane).unwrap_or_default();
+                            ops::event(ws, "smoke_skipped", json!({"exp": exp, "runtime_h": h, "timeout_s": kernel::full_timeout_for(comp, Some(h))}))?;
+                            println!("  {exp}: expected runtime {h:.1} h: no smoke, straight to the full run");
+                            lane.stage = Stage::Full;
+                            lane.full = None;
+                            save(ws, &lane)?;
+                        }
                         None => {
+                            if lane.wait_until.map(|u| u > now()).unwrap_or(false) {
+                                return Ok(());
+                            }
                             let sol = std::fs::read_to_string(kernel_solution_path(ws, &exp))?;
                             let opts = kernel::RunOpts::for_timeout(comp, Mode::Smoke, kernel::SMOKE_TIMEOUT_S);
                             match step::push_exp_kernel(ws, comp, kg, split, &exp, Mode::Smoke, &sol, lane.idea_id.as_deref(), Accel::Cpu, kernel::SMOKE_TIMEOUT_S, &opts).await {
                                 Ok(p) => {
                                     lane.smoke = Some(p);
                                     lane.wait = None;
+                                    lane.wait_until = None;
                                 }
-                                Err(e) if kjobs::is_capacity_err(&e) || kjobs::is_transient_err(&e) => lane.wait = Some(format!("smoke push requeued: {e:#}")),
+                                Err(e) if kjobs::is_capacity_err(&e) || kjobs::is_transient_err(&e) => {
+                                    lane.wait = Some(format!("smoke push requeued: {e:#}"));
+                                    if !kjobs::is_no_slot(&e) {
+                                        lane.wait_until = Some(now() + chrono::Duration::minutes(10));
+                                        ops::event(ws, "push_requeued", json!({"exp": exp, "mode": "smoke", "error": store::tail(&format!("{e:#}"), 300)}))?;
+                                    }
+                                }
                                 Err(e) => return Err(e),
                             }
                             save(ws, &lane)?;
@@ -1100,7 +1119,7 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                     save(ws, &lane)?;
                                     return Ok(());
                                 }
-                                GpuPlan::Cpu(_) => (Accel::Cpu, kernel::FULL_TIMEOUT_S, 0.0),
+                                GpuPlan::Cpu(_) => (Accel::Cpu, kernel::full_timeout_for(comp, idea_runtime_h(ws, &lane)), 0.0),
                                 GpuPlan::Gpu(_) => {
                                     if all(ws)?.iter().any(|l| l.exp != exp && l.on_gpu()) {
                                         // GPU overflow: the Kaggle GPU lane is busy, try Colab.
@@ -1142,7 +1161,7 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                         }
                                         gpu::Admission::Refuse(why) if lane.gpu_need.cpu_ok => {
                                             lane.wait = Some(format!("{why}; cpu_ok: running on CPU"));
-                                            (Accel::Cpu, kernel::FULL_TIMEOUT_S, 0.0)
+                                            (Accel::Cpu, kernel::full_timeout_for(comp, idea_runtime_h(ws, &lane)), 0.0)
                                         }
                                         gpu::Admission::Refuse(why) => {
                                             let meta = step::load_meta(ws, &exp)?;
@@ -1181,6 +1200,7 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                     // fair-share claim stays fresh. Kaggle's own refusal backs off.
                                     if !kjobs::is_no_slot(&e) {
                                         lane.wait_until = Some(now() + chrono::Duration::minutes(10));
+                                        ops::event(ws, "push_requeued", json!({"exp": exp, "mode": "full", "error": store::tail(&format!("{e:#}"), 300)}))?;
                                     }
                                 }
                                 Err(e) => return Err(e),
@@ -1264,6 +1284,12 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
         }
     }
     Ok(out)
+}
+
+/// The expected full-run CPU hours of the lane's idea (None for reruns and unknown ideas).
+fn idea_runtime_h(ws: &Ws, lane: &Lane) -> Option<f64> {
+    let id = lane.idea_id.as_deref()?;
+    crate::ideas::get(ws, id).ok().flatten()?.draft.runtime_h
 }
 
 /// The auditor reads the result card: write what is known before the audit.

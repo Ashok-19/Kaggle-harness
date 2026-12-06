@@ -320,6 +320,9 @@ pub fn classify_failure(text: &str) -> FailClass {
         "eof occurred in violation",
         "chunkedencodingerror",
         "incompleteread",
+        // The CLI failing to parse an empty or HTML reply (seen on SaveKernel with many sources).
+        "expecting value",
+        "jsondecodeerror",
     ];
     if MARKERS.iter().any(|m| l.contains(m)) {
         FailClass::Transient

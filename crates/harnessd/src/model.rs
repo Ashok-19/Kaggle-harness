@@ -757,6 +757,10 @@ pub struct IdeaDraft {
     /// Research-lane fields of a `Research` idea (lever, GPU hours, ablation plan, paper...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub research: Option<crate::research::IdeaMeta>,
+    /// Expected CPU hours of one full run (e.g. reproducing a public notebook that runs 8 h).
+    /// Above `kernel::LONG_RUN_H` the run skips smoke and gets a timeout that fits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_h: Option<f64>,
 }
 
 /// Append-only; the latest row per id wins.

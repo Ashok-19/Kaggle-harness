@@ -225,6 +225,27 @@ fn tombstone_matches(ws: &Ws, draft: &IdeaDraft) -> Result<Vec<(Tombstone, f64, 
     Ok(out)
 }
 
+/// The closest prior-work dead end a draft repeats (id, claim, rule), unless the draft cites it.
+fn prior_dead_end_match(ws: &Ws, draft: &IdeaDraft) -> Option<(String, String, String)> {
+    let dead = crate::prior_work::dead_ends(ws);
+    if dead.is_empty() {
+        return None;
+    }
+    let seen = seen_keys(ws);
+    let text = format!("{} {}", draft.text, draft.mechanism);
+    let cited = format!("{} {} {}", text, draft.test, draft.refs.join(" ")).to_lowercase();
+    let key = crate::famkey::idea_key(&seen, &draft.text, draft.family.as_deref());
+    let none = HashSet::new();
+    dead.into_iter()
+        .filter(|(id, _, _)| !cited.contains(&id.to_lowercase()))
+        .filter_map(|(id, claim, fam)| {
+            let tk = crate::famkey::idea_key(&seen, &claim, fam.as_deref());
+            tomb_rule(&text, &key, &none, &claim, &tk, &none).map(|(sim, rule)| (sim, id, claim, rule))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, id, claim, rule)| (id, claim, rule))
+}
+
 /// Tombstone and near-duplicate check, without adding. User ideas are never refused for matching
 /// (see `add`, which records the matches as a warning), but still need enough text.
 pub fn gate_check(ws: &Ws, draft: &IdeaDraft, source: IdeaSource) -> Result<Option<Rejection>> {
@@ -336,6 +357,16 @@ pub fn gate_check(ws: &Ws, draft: &IdeaDraft, source: IdeaSource) -> Result<Opti
             return Ok(Some(Rejection {
                 reason: format!("matches tombstone {} ({rule}): this path was already falsified", t.id),
                 evidence,
+            }));
+        }
+    }
+    // Dead ends from the imported earlier work (prior_work.rs) gate like tombstones; an idea may
+    // still revisit one if it cites the record id (pNNN) and so says what is different.
+    if source != IdeaSource::User {
+        if let Some((id, claim, rule)) = prior_dead_end_match(ws, draft) {
+            return Ok(Some(Rejection {
+                reason: format!("matches dead end {id} from the earlier work ({rule}): that path was already measured to fail here. Propose something else, or cite {id} and say what is different."),
+                evidence: vec![format!("{id}: {claim}")],
             }));
         }
     }
@@ -740,6 +771,28 @@ mod tests {
         let new = add(&ws, draft("contrastive retrieval against a molecule encoder", "contrastive retrieval"), IdeaSource::Strategist).unwrap().unwrap();
         let pick = pick_next(&ws, 0, Utc::now()).unwrap().unwrap();
         assert_eq!(pick.id, new.id, "the family the old work never tried goes first (old: {})", old.id);
+    }
+
+    #[test]
+    fn earlier_work_dead_ends_refuse_repeats_unless_cited() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "pd".into(), root: d.path().to_path_buf() };
+        std::fs::create_dir_all(ws.jobs_dir()).unwrap();
+        crate::store::save_json(&ws.comp_json(), &crate::model::Comp { slug: "pd".into(), competition: "c".into(), ..Default::default() }).unwrap();
+        let src = crate::prior_work::src_dir(&ws).join("part0");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("STATE.md"), "inserting pubchem candidates into the library hurt MRR").unwrap();
+        crate::store::save_json(&crate::prior_work::dir(&ws).join("meta.json"), &crate::prior_work::Meta { source: "/b".into(), ..Default::default() }).unwrap();
+        crate::prior_work::record(&ws, &serde_json::json!({"records": [{"kind": "dead_end", "claim": "inserting pubchem candidates into the retrieval library hurt MRR", "evidence": "part0/STATE.md", "quote": "inserting pubchem candidates into the library hurt MRR", "family": "pubchem insert"}]})).unwrap().unwrap();
+        crate::prior_work::approve(&ws).unwrap();
+        let id = crate::prior_work::dead_ends(&ws)[0].0.clone();
+        let draft = |text: &str| IdeaDraft { text: text.into(), mechanism: "a mechanism long enough to pass the length check".into(), test: "a pre-registered test long enough to pass".into(), family: Some("pubchem insert".into()), ..Default::default() };
+        let r = gate_check(&ws, &draft("insert pubchem candidates into the retrieval library"), IdeaSource::Strategist).unwrap().expect("repeat refused");
+        assert!(r.reason.contains(&id), "{}", r.reason);
+        assert!(gate_check(&ws, &draft(&format!("unlike {id}, insert pubchem candidates only for class 3 into the retrieval library")), IdeaSource::Strategist).unwrap().is_none(), "a citation passes");
+        assert!(gate_check(&ws, &draft("insert pubchem candidates into the retrieval library"), IdeaSource::User).unwrap().is_none(), "user ideas are never blocked");
+        let brief = crate::prior_work::rules_section(&ws);
+        assert!(brief.contains("DEAD ENDS") && brief.contains("pubchem"), "{brief}");
     }
 
     #[test]
