@@ -293,7 +293,7 @@ mod tests {
         assert!(l[0].starts_with("*titanic* digest: champion e0004 an idea 0.8421 (+0.0421 today) · LB 0.7799 · 0.0301 behind top 3"), "{}", l[0]);
         assert!(l[1].starts_with("24h: 4 runs, 2 scored, 1 promotion (e0004), 1 revoked by audit, 1 LB probe, 2 failed (LintFailed 1; RunFailed 1)"), "{}", l[1]);
         assert!(l[2].contains("Needs you: 1 open gate (g001 submit), 1 overdue idea of yours (i0002)"), "{}", l[2]);
-        assert!(l[3].starts_with("Claude 7d 49% vs pace") && l[3].contains("5h 47%") && l[3].contains("GPU 1.0h") && l[3].contains("paced 1.5h"), "{}", l[3]);
+        assert!(l[3].starts_with("Claude 7d 49% of the") && l[3].contains("5h 47%") && l[3].contains("GPU 1.0h") && l[3].contains("paced 1.5h"), "{}", l[3]);
         // Buttons for what needs the user, from harness code only.
         assert_eq!(m.buttons.len(), 2);
         assert_eq!(m.buttons[0].value, "titanic g001");
