@@ -815,7 +815,7 @@ mod tests {
     fn every_new_changed_or_pinned_topic_is_fetched() {
         let now = Utc::now();
         let mut st = State::default();
-        merge_poll(&mut st, &[row(1, 2, "2026-10-01"), row(2, 3, "2026-11-01"), row(3, 0, "2026-11-02")], &[], now);
+        merge_poll(&mut st, &[row(1, 2, "2026-11-03"), row(2, 3, "2026-11-02"), row(3, 0, "2026-11-01")], &[], now);
         // Nothing archived yet: every due topic.
         assert_eq!(needs_fetch(&st, |_| None), vec![1, 2, 3]);
         // Archived in full: none; one with a different count: that one.
@@ -825,7 +825,7 @@ mod tests {
             t.due_since = None;
         }
         // A deleted comment and a new one leave the count equal; a drop alone is still a change.
-        let d = merge_poll(&mut st, &[row(1, 1, "2026-10-01"), row(2, 3, "2026-11-01"), row(3, 0, "2026-11-02")], &[], now);
+        let d = merge_poll(&mut st, &[row(1, 1, "2026-11-03"), row(2, 3, "2026-11-02"), row(3, 0, "2026-11-01")], &[], now);
         assert_eq!(d.due, vec![1], "a count that went down is a change too");
         assert_eq!(st.topics[&1].comments, 1);
         // A pinned topic is fetched every pass, due or not (edits change no count).
