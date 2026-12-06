@@ -110,6 +110,12 @@ pub fn queue_after_promotion(ws: &Ws, comp: &Comp, exp: &str) -> Result<Vec<Stri
     if sets.len() >= SETS_PER_FAMILY {
         return Ok(vec![]);
     }
+    // A family whose reseed reproduced its champion's score exactly is deterministic: another
+    // seed measures nothing and only takes a lane.
+    if fam.is_some() && deterministic_srcs(ws, &recs).iter().any(|src| recs.iter().any(|r| &r.src == src && family_key(r.family.as_deref()) == fam)) {
+        crate::ops::event(ws, "reseed_skipped", serde_json::json!({"champion": exp, "why": "deterministic family: an earlier reseed matched its champion exactly"}))?;
+        return Ok(vec![]);
+    }
     let entries: Vec<String> = (1..=PER_CHAMPION).map(|k| format!("{exp}:{k}")).collect();
     let queued = crate::context::update_state(ws, |s| {
         if s.reseed_queue.iter().any(|e| parse_entry(e).map(|(src, _)| src == exp).unwrap_or(false)) {
@@ -183,7 +189,38 @@ pub fn record_score(ws: &Ws, exp: &str, holdout: f64) -> Result<()> {
     let Some(mut r) = all(ws).into_iter().find(|r| r.exp == exp) else { return Ok(()) };
     r.holdout = Some(holdout);
     r.ts = now();
-    store::append_jsonl(&path(ws), &r)
+    store::append_jsonl(&path(ws), &r)?;
+    // Same score as the champion to the last bit: the pipeline ignores the seed. Drop the
+    // champion's other queued reseeds instead of spending lanes on copies.
+    if champion_holdout(ws, &r.src) == Some(holdout) {
+        let src = r.src.clone();
+        let dropped = crate::context::update_state(ws, |s| {
+            let before = s.reseed_queue.len();
+            s.reseed_queue.retain(|e| parse_entry(e).map(|(x, _)| x != src).unwrap_or(true));
+            before - s.reseed_queue.len()
+        })?;
+        crate::ops::event(ws, "reseed_deterministic", serde_json::json!({"champion": r.src, "reseed": exp, "holdout": holdout, "dropped": dropped}))?;
+    }
+    Ok(())
+}
+
+/// The champion's own holdout (its latest ledger row).
+fn champion_holdout(ws: &Ws, src: &str) -> Option<f64> {
+    let rows: Vec<crate::model::LedgerRow> = store::read_jsonl(&ws.ledger()).unwrap_or_default();
+    rows.iter().rev().find(|r| r.exp == src).and_then(|r| r.holdout)
+}
+
+/// Champions whose reseed scored exactly what they scored (deterministic pipelines).
+fn deterministic_srcs(ws: &Ws, recs: &[ReseedRec]) -> Vec<String> {
+    let rows: Vec<crate::model::LedgerRow> = store::read_jsonl(&ws.ledger()).unwrap_or_default();
+    let mut out: Vec<String> = vec![];
+    for r in recs {
+        let champ = rows.iter().rev().find(|x| x.exp == r.src).and_then(|x| x.holdout);
+        if r.holdout.is_some() && r.holdout == champ && !out.contains(&r.src) {
+            out.push(r.src.clone());
+        }
+    }
+    out
 }
 
 /// σ² per family key and pooled over every family, from the reseeds of this split's champions
@@ -259,6 +296,25 @@ mod tests {
         assert!(!in_epoch(&rows, "e0009", Some(t0)), "unknown champion");
     }
     use super::*;
+
+    #[test]
+    fn a_reseed_that_matches_its_champion_exactly_drops_the_rest() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = crate::paths::Ws { slug: "rs".into(), root: d.path().to_path_buf() };
+        std::fs::create_dir_all(ws.jobs_dir()).unwrap();
+        let row = crate::model::LedgerRow {
+            exp: "e0004".into(), ts: chrono::Utc::now(), idea: String::new(), parent: None, status: crate::model::ExpStatus::Scored, holdout: Some(0.3817631696849651), pred_hash: None, runtime_s: None,
+            kernel_ref: None, failure: None, notes: String::new(), usage: crate::model::Usage::default(), debug_rounds: 0, spot_check: None,
+            banked: true, champion: true, kit_sha: None, family: None, public_inputs: vec![],
+        };
+        crate::store::append_jsonl(&ws.ledger(), &row).unwrap();
+        crate::context::update_state(&ws, |s| s.reseed_queue = vec!["e0004:2".into(), "e0009:1".into()]).unwrap();
+        record_dispatch(&ws, "e0005", "e0004", 1).unwrap();
+        record_score(&ws, "e0005", 0.3817631696849651).unwrap();
+        let q = crate::context::load_state(&ws).unwrap().reseed_queue;
+        assert_eq!(q, vec!["e0009:1".to_string()], "the champion's other reseed is dropped, others stay");
+        assert_eq!(deterministic_srcs(&ws, &all(&ws)), vec!["e0004".to_string()]);
+    }
 
     fn rec(exp: &str, src: &str, fam: &str, h: Option<f64>, sha: &str) -> ReseedRec {
         ReseedRec { exp: exp.into(), src: src.into(), k: 1, split_sha: Some(sha.into()), family: Some(fam.into()), holdout: h, ts: now() }

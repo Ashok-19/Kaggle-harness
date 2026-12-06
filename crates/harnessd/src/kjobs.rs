@@ -575,6 +575,17 @@ pub fn parse_status(text: &str) -> Option<KStatus> {
     })
 }
 
+/// The last timestamp (seconds from the kernel's start) in a kernel log. Pure.
+pub fn log_json_span(raw: &str) -> Option<f64> {
+    let re = Regex::new(r#""time"\s*:\s*([0-9]+(?:\.[0-9]+)?)"#).ok()?;
+    re.captures_iter(raw).filter_map(|c| c[1].parse::<f64>().ok()).fold(None, |m, t| Some(m.map_or(t, |m: f64| m.max(t))))
+}
+
+/// `log_json_span` of the *.log file in an output directory.
+fn log_span_in(dir: &Path) -> Option<f64> {
+    std::fs::read_dir(dir).ok()?.flatten().filter(|e| e.path().extension().map(|x| x == "log").unwrap_or(false)).filter_map(|e| std::fs::read_to_string(e.path()).ok()).filter_map(|t| log_json_span(&t)).fold(None, |m, t| Some(m.map_or(t, |m: f64| m.max(t))))
+}
+
 /// Kernel log (JSON array of {stream_name, time, data}) to plain text, in time order.
 /// Tolerates a truncated file by parsing line by line.
 pub fn log_json_to_text(raw: &str) -> String {
@@ -1497,6 +1508,9 @@ impl Kaggle {
             _ => self.wait(kref, timeout).await?,
         };
         let (log_text, files) = self.output(kref, out_dir, allow).await?;
+        // The kernel's own runtime (its log's last timestamp), not this call's wait: a kernel
+        // that ran 30 minutes before we looked must not read "5s".
+        let ran = log_span_in(out_dir).unwrap_or(0.0);
         Ok(JobOutcome {
             kernel_ref: kref.to_string(),
             status,
@@ -1504,7 +1518,7 @@ impl Kaggle {
             log_text,
             out_dir: out_dir.to_path_buf(),
             files,
-            elapsed_s: t0.elapsed().as_secs_f64(),
+            elapsed_s: t0.elapsed().as_secs_f64().max(ran),
         })
     }
 
@@ -2167,6 +2181,13 @@ pub fn format_topic(v: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn log_span_is_the_last_timestamp() {
+        let raw = r#"[{"stream_name":"stdout","time":1.5,"data":"a"},{"stream_name":"stdout","time":1812.25,"data":"b"}]"#;
+        assert_eq!(super::log_json_span(raw), Some(1812.25));
+        assert_eq!(super::log_json_span("no log"), None);
+    }
+
 
     #[test]
     fn topic_post_is_read_from_the_table_format() {

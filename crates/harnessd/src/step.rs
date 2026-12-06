@@ -1420,6 +1420,18 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
     let preds = kr.out_dir.join("hk_holdout_preds.csv");
     let labels = ws.split_dir().join("holdout_labels.csv");
     let (spot_ok, spot_note) = match (preds.exists(), labels.exists()) {
+        // Adapter scorers: the kernel reports no score; the harness itself ran the pinned
+        // metric on these predictions (`score_locally`). What is left to check is that the
+        // file scored is the file the kernel wrote.
+        (true, _) if comp.scorer == ScorerType::Adapter => {
+            match res.pred_hash.as_deref() {
+                Some(h) => {
+                    let hash_ok = h == store::sha256_hex(&std::fs::read(&preds)?).as_str();
+                    (Some(hash_ok), format!("scored by the harness with the pinned adapter metric; prediction hash {}", if hash_ok { "ok" } else { "MISMATCH" }))
+                }
+                None => (None, "scored by the harness with the pinned adapter metric; the kernel reported no prediction hash".into()),
+            }
+        }
         (true, true) => {
             let bytes = std::fs::read(&preds)?;
             let hash_ok = res.pred_hash.as_deref() == Some(store::sha256_hex(&bytes).as_str());
