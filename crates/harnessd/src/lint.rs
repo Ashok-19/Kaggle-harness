@@ -112,6 +112,26 @@ pub fn lint_solution(path: &Path) -> LintReport {
     lint_holdout(path)
 }
 
+/// The workspace's scorer ("holdout", "adapter", "exact_objective"), from comp.json.
+fn workspace_scorer(path: &Path) -> Option<String> {
+    let ws = path.parent().and_then(|p| p.parent()).and_then(|p| p.parent())?;
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(ws.join("comp.json")).ok()?).ok()?;
+    v.get("scorer").and_then(|x| x.as_str()).map(String::from)
+}
+
+/// Adapter competitions have no `hk` kit in the kernel: importing it fails every run. Pure.
+pub fn lint_adapter_imports(src: &str) -> Vec<String> {
+    src.lines()
+        .enumerate()
+        .filter(|(_, l)| {
+            let t = l.trim_start();
+            t.starts_with("import hk") && t["import hk".len()..].chars().next().map_or(true, |c| !c.is_alphanumeric() && c != '_')
+                || t.starts_with("from hk ") || t.starts_with("from hk.")
+        })
+        .map(|(i, _)| format!("line {}: adapter competitions have no `hk` kit (the run fails with ModuleNotFoundError): use what the adapter's loaders give fit/predict", i + 1))
+        .collect()
+}
+
 fn workspace_is_objective(path: &Path) -> bool {
     // <ws>/work/<exp>/solution.py -> <ws>/comp.json
     let Some(ws) = path.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) else { return false };
@@ -130,6 +150,9 @@ pub fn lint_holdout(path: &Path) -> LintReport {
     if let Ok((_, src)) = crate::paths::read_nofollow(path, LINT_MAX).map(|(p, b)| (p, String::from_utf8_lossy(&b).into_owned())) {
         let mut extra = crate::cv::lint_device(&src);
         extra.extend(crate::cv::lint_cv(&src, workspace_scheme(path)));
+        if workspace_scorer(path).as_deref() == Some("adapter") {
+            extra.extend(lint_adapter_imports(&src));
+        }
         if !extra.is_empty() {
             r.problems.extend(extra);
             r.ok = false;
@@ -316,6 +339,7 @@ mod tests {
 
     #[test]
     fn syntax_and_missing_functions() {
+        assert_eq!(lint_adapter_imports("import hk\nimport hkx\nfrom hk import folds\n  import hk as k\n").len(), 3);
         let stub = lint("def fit(train, unlabeled):\n    \"\"\"todo\"\"\"\n    raise RuntimeError(\"blocked\")\ndef predict(m, f):\n    return [0]\n");
         assert!(!stub.ok && stub.problems.iter().any(|p| p.contains("placeholder")), "{:?}", stub.problems);
         let r = lint("def fit(:\n  pass\n");

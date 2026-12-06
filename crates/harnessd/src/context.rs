@@ -171,8 +171,17 @@ pub fn plan_text(ws: &Ws) -> Result<String> {
     if p.bet.is_empty() {
         return Ok("PLAN: none set yet (S1). Work from the brief.".into());
     }
+    // A plan change waiting at its gate: later runs must reason against it, not the old plan.
+    let pending = crate::ops::gates(ws)
+        .ok()
+        .and_then(|gs| gs.into_values().filter(|g| g.kind == "plan_diff" && g.status == crate::model::GateStatus::Open).max_by_key(|g| g.ts))
+        .and_then(|g| {
+            let d: crate::model::PlanDiff = serde_json::from_value(g.data.get("diff")?.clone()).ok()?;
+            Some(format!("\nPENDING PLAN CHANGE (gate {}, applies on its own unless vetoed): bet \"{}\"; kill criterion \"{}\"; why: {}", g.id, d.proposed.bet, d.proposed.kill_criterion, crate::cards::cut_head(&d.rationale, 300)))
+        })
+        .unwrap_or_default();
     Ok(format!(
-        "PLAN\n- Current bet: {}\n- Champion family: {}\n- Kill criterion: {}\n- Next review: {}",
+        "PLAN\n- Current bet: {}\n- Champion family: {}\n- Kill criterion: {}\n- Next review: {}{pending}",
         p.bet,
         p.champion_family,
         p.kill_criterion,
@@ -190,6 +199,7 @@ pub fn contract_digest(comp: &Comp) -> String {
              - Data: only what the adapter's loaders give `fit`/`predict` (see the ADAPTER DATA CARD); never read competition files directly.\n\
              - Holdout: {:.0}% of train units (whole groups), hidden from you and scored by the harness.\n\
              - Kernel limits: CPU {:.0} h, GPU {:.0} h, internet off.\n\
+             {}\n\
              - Out of scope: {}",
             comp.competition,
             comp.metric,
@@ -197,6 +207,7 @@ pub fn contract_digest(comp: &Comp) -> String {
             comp.holdout_frac * 100.0,
             comp.code.as_ref().map(|c| c.cpu_limit_h).unwrap_or(9.0),
             comp.code.as_ref().map(|c| c.gpu_limit_h).unwrap_or(9.0),
+            sources_line(comp),
             oos
         );
     }
@@ -206,6 +217,7 @@ pub fn contract_digest(comp: &Comp) -> String {
          - Columns: id `{}`, target(s) `{}`\n\
          - Files (read only through the kit, never directly): {}, {}, {}\n\
          - Holdout: {:.0}% of train, hidden from you; {} folds over the rest (`hk.folds`).\n\
+         {}\n\
          - Out of scope: {}",
         comp.competition,
         comp.task,
@@ -218,6 +230,7 @@ pub fn contract_digest(comp: &Comp) -> String {
         comp.sample_submission,
         comp.holdout_frac * 100.0,
         comp.n_folds,
+        sources_line(comp),
         oos
     )
 }
@@ -472,7 +485,10 @@ pub fn system_prompt(ws: &Ws, comp: &Comp, role: &str) -> String {
 /// hold in an adapter competition: replace them with the adapter's. Pure but for the path.
 fn adapter_experimenter(ws: &Ws, base: &str) -> String {
     const TABULAR: &[&str] = &["- The real data lives on Kaggle.", "- Kit (`import hk`)", "- `fit(train, unlabeled)`", "- Optional for accuracy/F1", "- Smoke runs use a small subsample", "- Report internal CV with `hk.report"];
-    let extra = include_str!("../../../prompts/adapter_experimenter.md").replace("{intel}", &ws.root.join("intel").join("kernels").display().to_string());
+    let mut extra = include_str!("../../../prompts/adapter_experimenter.md").replace("{intel}", &ws.root.join("intel").join("kernels").display().to_string());
+    if crate::provenance::ideas_only(&crate::ops::load_comp(ws).unwrap_or_default()) {
+        extra = extra.replace("reuse their ideas and code inside `fit`/`predict`", "learn from their ideas, but write your own code: this competition's policy is ideas only, and copied code is refused");
+    }
     let mut out = String::new();
     for l in base.lines() {
         if TABULAR.iter().any(|t| l.starts_with(t)) {
@@ -666,13 +682,30 @@ fn ledger_line(r: &LedgerRow) -> String {
     if let Some(p) = &r.parent {
         flags.push(format!("parent {p}"));
     }
+    // Why a run failed or what its worker concluded: the strategist needs it to not repeat it.
+    let why = r
+        .failure
+        .as_deref()
+        .filter(|f| !f.trim().is_empty())
+        .map(|f| format!(" | failed: {}", crate::cards::cut_head(&f.split_whitespace().collect::<Vec<_>>().join(" "), 140)))
+        .or_else(|| (r.holdout.is_none() && !r.notes.trim().is_empty()).then(|| format!(" | worker: {}", crate::cards::cut_head(&r.notes.split_whitespace().collect::<Vec<_>>().join(" "), 140))))
+        .unwrap_or_default();
     format!(
-        "- {} {} holdout {}{}: {}",
+        "- {} {} holdout {}{}: {}{why}",
         r.exp,
         status_str(r.status),
         r.holdout.map(|h| format!("{h:.5}")).unwrap_or("-".into()),
         if flags.is_empty() { String::new() } else { format!(" [{}]", flags.join(", ")) },
         crate::cards::cut_head(&idea, 90)
+    )
+}
+
+/// What kernels can attach, for every role's contract: ideas that need more cannot run. Pure.
+fn sources_line(comp: &Comp) -> String {
+    let allowed: Vec<String> = comp.allowed_sources.iter().map(|a| a.reference.clone()).collect();
+    format!(
+        "- Kernels attach only the competition's data (through the harness) and these allowed outside sources: {}. Internet is off. An idea that needs other Kaggle datasets, model weights or downloads cannot run as is: plan the version that runs without them.",
+        if allowed.is_empty() { "none".to_string() } else { allowed.join(", ") }
     )
 }
 
@@ -849,11 +882,7 @@ pub fn experimenter_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, parent: O
             let (n, l) = crate::limits::active_now(&crate::limits::load()?);
             crate::limits::brief_line(&n, &l)
         },
-        deliver = if comp.scorer == crate::model::ScorerType::Adapter {
-            format!("Deliverable: write `{exp}/solution.py` (relative to your cwd) defining `fit(train, unlabeled)` → model and `predict(model, inputs)` → one prediction per unit, on what the adapter's loaders return (ADAPTER DATA CARD; source `_sample/adapter.py`). No `import hk` here.\nCheck it locally with `$HK_PY _sample/run_local.py {exp}/solution.py` when `_sample/data` exists, else `python3 -m py_compile {exp}/solution.py`.\nIf the idea names a public notebook, its source is in `{}`; anything it needs that the kernel cannot attach (other datasets, weights, internet): build the strongest version that runs without it and say what is missing in your notes. Never stop at a placeholder.", ws.root.join("intel").join("kernels").display())
-        } else {
-            format!("Deliverable: write `{exp}/solution.py` (relative to your cwd) defining\n`fit(train, unlabeled)` → model and `predict(model, features)` → predictions, using `import hk` for\ncolumns, folds, metric and seeding (see the kit API in your instructions).\nThe data card and environment in your instructions are current: do not re-inspect `_sample/` to learn the layout.\nCheck it locally with `python3 _sample/run_local.py {exp}/solution.py` (small labelled sample, no holdout).")
-        },
+        deliver = deliverable(ws, comp, exp),
         plan = plan_text(ws)?,
         goal = goal_block(ws, comp)?,
         card = crate::research::memory::card_for_idea_text(ws, idea).map(|c| format!("{c}\n\n")).unwrap_or_default(),
@@ -862,6 +891,15 @@ pub fn experimenter_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, parent: O
         facts = crate::facts::brief_section(ws, &[FactKind::Data, FactKind::Cv, FactKind::Metric, FactKind::Env], 10),
         ledger = recent_ledger(ws, 5)?,
     ))
+}
+
+/// The brief's deliverable lines: the kit contract, or the adapter's for an adapter competition.
+fn deliverable(ws: &Ws, comp: &Comp, exp: &str) -> String {
+    if comp.scorer == crate::model::ScorerType::Adapter {
+            format!("Deliverable: write `{exp}/solution.py` (relative to your cwd) defining `fit(train, unlabeled)` → model and `predict(model, inputs)` → one prediction per unit, on what the adapter's loaders return (ADAPTER DATA CARD; source `_sample/adapter.py`). No `import hk` here.\nCheck it locally with `$HK_PY _sample/run_local.py {exp}/solution.py` when `_sample/data` exists, else `python3 -m py_compile {exp}/solution.py`.\nIf the idea names a public notebook, its source is in `{}`; anything it needs that the kernel cannot attach (other datasets, weights, internet): build the strongest version that runs without it and say what is missing in your notes. Never stop at a placeholder.", ws.root.join("intel").join("kernels").display())
+        } else {
+            format!("Deliverable: write `{exp}/solution.py` (relative to your cwd) defining\n`fit(train, unlabeled)` → model and `predict(model, features)` → predictions, using `import hk` for\ncolumns, folds, metric and seeding (see the kit API in your instructions).\nThe data card and environment in your instructions are current: do not re-inspect `_sample/` to learn the layout.\nCheck it locally with `python3 _sample/run_local.py {exp}/solution.py` (small labelled sample, no holdout).")
+        }
 }
 
 /// Follow-up message when a kernel run fails and the same session is resumed to debug.
@@ -966,10 +1004,7 @@ pub fn restart_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str) -> Result<Stri
          This is a restart. Design a complete pipeline (representation, model, objective, validation-aware choices,\n\
          post-processing) from the data, the metric and the falsified claims below. There is no parent: do not read,\n\
          copy or import earlier experiments' code (`e*/` folders, `hklib`); the lint refuses hklib imports here.\n\n\
-         Deliverable: write `{exp}/solution.py` (relative to your cwd) defining\n\
-         `fit(train, unlabeled)` → model and `predict(model, features)` → predictions, using `import hk` for\n\
-         columns, folds, metric and seeding (see the kit API in your instructions).\n\
-         Check it locally with `python3 _sample/run_local.py {exp}/solution.py` (small labelled sample, no holdout).\n\
+         {deliver}\n\
          When it runs cleanly, call the `experiment_submit` tool with notes: what you built, internal CV if\n\
          you measured it, and any observations or surprises. If experiment_submit returns lint problems, fix them\n\
          and call it again. Stop right after an accepted submit.\n\n\
@@ -980,6 +1015,7 @@ pub fn restart_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str) -> Result<Stri
             let (n, l) = crate::limits::active_now(&crate::limits::load()?);
             crate::limits::brief_line(&n, &l)
         },
+        deliver = deliverable(ws, comp, exp),
         dict = blank_or(dictionary_lines(ws)),
         untapped = blank_or(crate::signal::untapped(ws, comp)),
         tombs = tombstones_text(ws, 20)?,
@@ -1066,7 +1102,7 @@ pub fn fresh_eyes_brief(ws: &Ws, comp: &Comp, reason: &str) -> Result<String> {
     };
     Ok(format!(
         "MISSION: {target}\n\
-         CV SCHEME: a hidden holdout of {hf:.0}% of train scores every run; {nf} folds over the rest for internal CV.\n\
+         CV SCHEME: {cv}\n\
          CHAMPION SCORE: {champ}\n\n\
          FALSIFIED CLAIMS (tombstones; do not re-propose them):\n{tombs}\n\n\
          FRESH-EYES BRIEF\n\
@@ -1076,8 +1112,11 @@ pub fn fresh_eyes_brief(ws: &Ws, comp: &Comp, reason: &str) -> Result<String> {
          training objective, validation-aware choices, post-processing) that could plausibly beat the champion's score by a wide margin.\n\
          Propose them with `idea_propose` (no parent; set `family`; mechanism and pre-registered test required), then stop.",
         target = comp.target,
-        hf = comp.holdout_frac * 100.0,
-        nf = comp.n_folds,
+        cv = if comp.scorer == crate::model::ScorerType::Adapter {
+            format!("a hidden holdout of {:.0}% of train units (whole groups), scored by the pinned adapter's metric.", comp.holdout_frac * 100.0)
+        } else {
+            format!("a hidden holdout of {:.0}% of train scores every run; {} folds over the rest for internal CV.", comp.holdout_frac * 100.0, comp.n_folds)
+        },
         tombs = if tombs.is_empty() { "(none)".to_string() } else { tombs.join("\n") },
     ))
 }

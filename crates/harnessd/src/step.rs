@@ -240,7 +240,7 @@ pub fn worker_spec(ws: &Ws, comp: &Comp, exp: &str, prompt: String, socket: &Pat
         writable: vec![ws.work_dir()],
         // Imported prior work (prior_work.rs), once approved: readable, never writable.
         // Public notebook sources (intel/kernels) too: workers reuse their ideas and code.
-        readonly: [paths::home_ro_allowlist(), if crate::prior_work::enabled(ws) { vec![crate::prior_work::src_dir(ws)] } else { vec![] }, Some(ws.root.join("intel").join("kernels")).filter(|p| p.is_dir()).into_iter().collect()].concat(),
+        readonly: [paths::home_ro_allowlist(), if crate::prior_work::enabled(ws) { vec![crate::prior_work::src_dir(ws)] } else { vec![] }, Some(ws.root.join("intel").join("kernels")).filter(|p| p.is_dir() && !crate::provenance::ideas_only(comp)).into_iter().collect()].concat(),
         hidden: vec![home.clone()],
         socket: socket.to_path_buf(),
         resume: None,

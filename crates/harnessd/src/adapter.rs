@@ -87,31 +87,7 @@ pub fn install_local(ws: &Ws, comp: &Comp, out: &std::path::Path) -> Result<()> 
 pub fn card_text(ws: &Ws) -> Option<String> {
     let v: Value = store::load_json(&local_card_path(ws)).ok()?;
     let mut out = String::from("ADAPTER DATA CARD (what your fit/predict receive; from the pinned adapter's loaders on the full data)\n");
-    let fmt = |d: &Value| -> String {
-        let mut t = d["type"].as_str().unwrap_or("?").to_string();
-        if let Some(sh) = d["shape"].as_array() {
-            t.push_str(&format!(" shape {}", sh.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("x")));
-        }
-        if let Some(n) = d["len"].as_u64() {
-            t.push_str(&format!(" len {n}"));
-        }
-        if let Some(cols) = d["columns"].as_array() {
-            t.push_str(&format!("; columns: {}", cols.iter().take(60).map(|c| format!("{} {}", c["name"].as_str().unwrap_or("?"), c["dtype"].as_str().unwrap_or("?"))).collect::<Vec<_>>().join(", ")));
-        }
-        if let Some(k) = d["keys"].as_object() {
-            t.push_str(&format!("; keys: {}", k.keys().cloned().collect::<Vec<_>>().join(", ")));
-        }
-        if let Some(f) = d.get("first").filter(|f| f.is_object()) {
-            t.push_str(&format!("; first item: {}", f["type"].as_str().unwrap_or("?")));
-        }
-        if let Some(h) = d["head"].as_array().and_then(|h| h.first()) {
-            t.push_str(&format!("\n  first row: {}", crate::store::tail(&h.to_string(), 900)));
-        }
-        if let Some(e) = d["error"].as_str() {
-            t.push_str(&format!(" (could not describe: {e})"));
-        }
-        t
-    };
+    let fmt = card_item;
     out.push_str(&format!("- `train` (fit's first argument, labelled): {}\n", fmt(&v["fit"])));
     for (k, what) in [("holdout", "holdout inputs (fit's second argument, and predict's input)"), ("test", "test inputs (predict's input on the full run)")] {
         if let Some(e) = v[k]["error"].as_str() {
@@ -127,6 +103,42 @@ pub fn card_text(ws: &Ws) -> Option<String> {
         out.push_str(&format!("- No local sample ({}): check syntax with `python3 -m py_compile <exp>/solution.py` and submit; the smoke kernel runs it on Kaggle.\n", v["sample"].as_str().unwrap_or("not made")));
     }
     Some(out)
+}
+
+/// One loader result of the data card, as text. Pure.
+fn card_item(d: &Value) -> String {
+    let mut t = d["type"].as_str().unwrap_or("?").to_string();
+    if let Some(sh) = d["shape"].as_array() {
+        t.push_str(&format!(" shape {}", sh.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("x")));
+    }
+    if let Some(n) = d["len"].as_u64() {
+        t.push_str(&format!(" len {n}"));
+    }
+    if let Some(r) = d["repr"].as_str() {
+        t.push_str(&format!(" {r}"));
+    }
+    if let Some(f) = d.get("file").filter(|f| f.is_object()) {
+        t.push_str(&format!(" (a path to {}, {} rows: {})", d["path"].as_str().unwrap_or("a file"), f["rows"], card_item(f)));
+    }
+    if let Some(dir) = d["dir"].as_array() {
+        t.push_str(&format!(" (a directory: {})", dir.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")));
+    }
+    if let Some(cols) = d["columns"].as_array() {
+        t.push_str(&format!("; columns: {}", cols.iter().take(60).map(|c| format!("{} {}", c["name"].as_str().unwrap_or("?"), c["dtype"].as_str().unwrap_or("?"))).collect::<Vec<_>>().join(", ")));
+    }
+    if let Some(k) = d["keys"].as_object() {
+        t.push_str(&format!("; keys: {}", k.iter().map(|(n, v)| format!("{n}: {}", v.as_str().map(String::from).unwrap_or_else(|| card_item(v)))).collect::<Vec<_>>().join("; ")));
+    }
+    if let Some(f) = d.get("first").filter(|f| f.is_object()) {
+        t.push_str(&format!("; first item: {}", card_item(f)));
+    }
+    if let Some(h) = d["head"].as_array().and_then(|h| h.first()) {
+        t.push_str(&format!("\n  first row: {}", crate::store::tail(&h.to_string(), 900)));
+    }
+    if let Some(e) = d["error"].as_str() {
+        t.push_str(&format!(" (could not describe: {e})"));
+    }
+    t
 }
 
 /// A copy of the approved source, so an edit made by hand after approval can be undone.
@@ -258,7 +270,7 @@ pub fn score_preds(ws: &Ws, comp: &Comp, preds: &std::path::Path) -> Result<(f64
     std::fs::write(&script, format!("ADAPTER_SRC = {}\n{}", serde_json::to_string(&src)?, METRIC))?;
     let args = ["-I".to_string(), "-B".into(), script.display().to_string(), labels.display().to_string(), preds.display().to_string()];
     let t0 = std::time::Instant::now();
-    let out = crate::limits::job_command(crate::limits::JobClass::Analysis, "python3", &args)?.output()?;
+    let out = crate::limits::job_command(crate::limits::JobClass::Analysis, &crate::py::data_python()?.display().to_string(), &args)?.output()?;
     crate::limits::check_job(crate::limits::JobClass::Analysis, "adapter metric", &out.status, t0.elapsed())?;
     if !out.status.success() {
         bail!("the adapter metric failed: {}", store::tail(&String::from_utf8_lossy(&out.stderr), 800));
@@ -701,6 +713,13 @@ mod tests {
         // A run that never really started is retried after half an hour, without using a try.
         let err = |ago_s: i64| json!({"n": 1, "ts": (now - chrono::Duration::seconds(3 * AUTO_AUTHOR_GAP_S)).to_rfc3339(), "err_ts": (now - chrono::Duration::seconds(ago_s)).to_rfc3339()});
         assert!(!auto_author_due(Some(&err(60)), now) && auto_author_due(Some(&err(AUTO_AUTHOR_ERR_GAP_S)), now));
+    }
+
+    #[test]
+    fn card_describes_file_loaders() {
+        let d = json!({"type": "str", "repr": "'/k/fit.parquet'", "path": "fit.parquet", "file": {"type": "DataFrame", "rows": 5000, "shape": [2000, 2], "columns": [{"name": "mzs", "dtype": "object"}, {"name": "smiles", "dtype": "object"}], "head": [{"mzs": "[1.0]", "smiles": "CCO"}]}});
+        let t = card_item(&d);
+        assert!(t.contains("fit.parquet") && t.contains("5000 rows") && t.contains("mzs object") && t.contains("CCO"), "{t}");
     }
 
     #[test]

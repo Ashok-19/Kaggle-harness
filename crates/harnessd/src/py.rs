@@ -118,6 +118,57 @@ pub fn python() -> Result<PathBuf> {
     }
 }
 
+/// What harness-side data jobs import (the adapter metric, vault checks, workers' local checks):
+/// the adapter template allows pandas, numpy and pyarrow.
+pub const DATA_PKGS: &[&str] = &["numpy", "scipy", "pandas", "pyarrow"];
+
+/// The interpreter for harness-side data jobs, with `DATA_PKGS` importable: the harness venv,
+/// created or topped up automatically (pip, once per process) instead of failing on the system
+/// python3, which has none of them.
+pub fn data_python() -> Result<PathBuf> {
+    static OK: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    let mut g = OK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = g.as_ref() {
+        return Ok(p.clone());
+    }
+    let missing = |py: &Path| -> Vec<&'static str> {
+        DATA_PKGS
+            .iter()
+            .copied()
+            .filter(|m| !std::process::Command::new(py).args(["-I", "-c", &format!("import {m}")]).output().map(|o| o.status.success()).unwrap_or(false))
+            .collect()
+    };
+    if !venv_dir().join("bin/python").exists() {
+        setup(None)?;
+    }
+    let py = venv_dir().join("bin/python");
+    let need = missing(&py);
+    if !need.is_empty() {
+        let has_pip = std::process::Command::new(&py).args(["-m", "pip", "--version"]).output().map(|o| o.status.success()).unwrap_or(false);
+        if !has_pip {
+            let _ = std::process::Command::new(&py).args(["-m", "ensurepip", "--default-pip"]).output();
+        }
+        // pip when the venv has it, else uv (a venv made by copying has no pip).
+        let mut out = std::process::Command::new(&py).args(["-m", "pip", "install", "--quiet"]).args(&need).output()?;
+        if !out.status.success() {
+            let uv = paths::home_dir().join(".local/bin/uv");
+            let uv = if uv.exists() { uv } else { PathBuf::from("uv") };
+            if let Ok(o) = std::process::Command::new(uv).args(["pip", "install", "--quiet", "--python"]).arg(&py).args(&need).output() {
+                out = o;
+            }
+        }
+        if !out.status.success() {
+            bail!("could not install {} into the harness venv: {}", need.join(" "), crate::store::tail(&String::from_utf8_lossy(&out.stderr), 400));
+        }
+        let still = missing(&py);
+        if !still.is_empty() {
+            bail!("the harness venv still cannot import {}", still.join(" "));
+        }
+    }
+    *g = Some(py.clone());
+    Ok(py)
+}
+
 /// `hk py setup [--from VENV]`: create `<hk_home>/py313` from uv's CPython 3.13 and give it numpy
 /// and scipy, either copied from an existing 3.13 venv (no network) or installed with pip.
 pub fn setup(from: Option<&Path>) -> Result<String> {
@@ -148,9 +199,9 @@ pub fn setup(from: Option<&Path>) -> Result<String> {
             if !st.success() {
                 bail!("ensurepip failed");
             }
-            let st = std::process::Command::new(venv.join("bin/python")).args(["-m", "pip", "install", "--quiet", "numpy", "scipy"]).status()?;
+            let st = std::process::Command::new(venv.join("bin/python")).args(["-m", "pip", "install", "--quiet"]).args(DATA_PKGS).status()?;
             if !st.success() {
-                bail!("pip install numpy scipy failed");
+                bail!("pip install {} failed", DATA_PKGS.join(" "));
             }
         }
     }

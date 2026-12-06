@@ -159,6 +159,14 @@ def _describe(x, depth=0):
         elif hasattr(x, "shape"):
             d["shape"] = [int(v) for v in x.shape]
             d["dtype"] = str(getattr(x, "dtype", ""))
+        elif isinstance(x, str) and os.path.isfile(x) and x.endswith((".parquet", ".csv", ".feather")):
+            import pandas as pd
+            df = pd.read_parquet(x) if x.endswith(".parquet") else (pd.read_feather(x) if x.endswith(".feather") else pd.read_csv(x, nrows=2000))
+            d["path"] = os.path.basename(x)
+            d["file"] = _describe(df.head(2000) if len(df) > 2000 else df, depth + 1)
+            d["file"]["rows"] = int(len(df))
+        elif isinstance(x, str) and os.path.isdir(x):
+            d["dir"] = sorted(os.listdir(x))[:40]
         else:
             d["repr"] = repr(x)[:200]
     except Exception as e:  # noqa: BLE001
@@ -221,6 +229,22 @@ def run_data(ad):
     return {"ok": True, "mode": "adapter_data", "n_fit": len(fit), "n_holdout": len(hold)}
 
 
+def _seed_everything(seed):
+    """Seed what a solution usually draws from; reseeds of a champion differ by `seed_offset`."""
+    os.environ["HK_SEED"] = str(seed)
+    random.seed(seed)
+    try:
+        import numpy as np
+        np.random.seed(seed % (2 ** 32))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import torch
+        torch.manual_seed(seed)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def run_experiment(ad):
     sol = types.ModuleType("solution")
     exec(compile(SOLUTION_SRC, "solution.py", "exec"), sol.__dict__)  # noqa: F821
@@ -231,10 +255,19 @@ def run_experiment(ad):
     tids, tx = ad.load_test(d)
     smoke = CFG.get("mode") == "smoke"
     if smoke and len(huids) > 300:
-        # Smoke runs predict a sample of the holdout; the harness scores that subset.
-        idx = sorted(random.Random(1).sample(range(len(huids)), 300))
-        huids = [huids[i] for i in idx]
-        hx = hx.iloc[idx].reset_index(drop=True) if hasattr(hx, "iloc") else [hx[i] for i in idx]
+        # Smoke runs predict a sample of the holdout; the harness scores that subset. Inputs are
+        # cut by unit: the adapter's `subset_holdout(inputs, uids)` when it has one, else by
+        # position only when there is exactly one input row per unit (several rows per unit, e.g.
+        # spectra per molecule, would otherwise mix units up: then the whole holdout runs).
+        keep = sorted(random.Random(1).sample(range(len(huids)), 300))
+        sub = [huids[i] for i in keep]
+        if hasattr(ad, "subset_holdout"):
+            hx = ad.subset_holdout(hx, sub)
+            huids = sub
+        elif hasattr(hx, "__len__") and len(hx) == len(huids):
+            hx = hx.iloc[keep].reset_index(drop=True) if hasattr(hx, "iloc") else [hx[i] for i in keep]
+            huids = sub
+    _seed_everything(int(CFG.get("seed", 42)) + int(CFG.get("seed_offset", 0) or 0))
     t0 = time.time()
     model = sol.fit(train, hx)
     res["fit_s"] = round(time.time() - t0, 2)

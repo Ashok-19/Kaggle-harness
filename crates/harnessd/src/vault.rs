@@ -189,7 +189,7 @@ pub fn adapter_metric(ws: &Ws, comp: &Comp, preds: &Path, opts: &Value) -> Resul
     std::fs::write(&optf, opts.to_string())?;
     let args = ["-I".to_string(), "-B".into(), script.display().to_string(), labels.display().to_string(), preds.display().to_string(), optf.display().to_string()];
     let t0 = std::time::Instant::now();
-    let out = crate::limits::job_command(crate::limits::JobClass::Analysis, "python3", &args)?.output();
+    let out = crate::limits::job_command(crate::limits::JobClass::Analysis, &crate::py::data_python()?.display().to_string(), &args)?.output();
     let _ = std::fs::remove_file(&script);
     let _ = std::fs::remove_file(&optf);
     let out = out?;
