@@ -422,7 +422,89 @@ pub struct PkgJob {
     /// The user approved the submission (a submit gate or the final-pick gate).
     #[serde(default)]
     pub approved: bool,
+    /// Set (and saved) just before `competitions submit`: a tick that finds it set checks
+    /// Kaggle's list for the message before submitting again.
+    #[serde(default)]
+    pub submitting_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Consecutive ticks the wheels/package kernel was not found or not readable.
+    #[serde(default)]
+    pub gone_rounds: u32,
 }
+
+/// Ticks a kernel may be not found / not readable before its job fails.
+pub const GONE_ROUNDS: u32 = 3;
+
+/// Does a status answer say the kernel is gone (not found, no access)? Pure.
+pub fn status_says_gone(r: &Result<KStatus>) -> bool {
+    match r {
+        Ok(KStatus::Unknown(_)) => true,
+        Err(e) => !kjobs::is_transient_err(e),
+        _ => false,
+    }
+}
+
+/// One more tick with the job's kernel gone; at GONE_ROUNDS the job fails, its pending row is
+/// resolved and its GPU reservation cancelled.
+fn gone_round(ws: &Ws, job: &mut PkgJob, kref: &str, mode: &str, why: &str) -> Result<Option<String>> {
+    job.gone_rounds += 1;
+    if job.gone_rounds < GONE_ROUNDS {
+        save_job(ws, job)?;
+        return Ok(Some(format!("package {}: {why} (round {} of {GONE_ROUNDS})", job.exp, job.gone_rounds)));
+    }
+    crate::step::resolve_pending_kernel(ws, &job.exp, mode, kref, false)?;
+    if mode == "package" && job.gpu_reserved {
+        crate::gpu::cancel(ws, &job.exp, kref, why)?;
+        job.gpu_reserved = false;
+    }
+    job.stage = "failed".into();
+    job.failure = Some(why.to_string());
+    save_job(ws, job)?;
+    ops::event(ws, "package_kernel_gone", json!({"exp": job.exp, "kref": kref, "mode": mode, "why": why}))?;
+    Ok(job.failure.clone())
+}
+
+/// The package `sha` reached Kaggle as `msg`: log it, approve an [auto] gate, set the
+/// governor's pending submission and move the job to `poll`.
+fn record_submitted(ws: &Ws, job: &mut PkgJob, st: &mut CodeState, sha: &str, gate: &str, msg: &str) -> Result<Option<String>> {
+    ops::log_submission(ws, &job.exp, gate, &job.via, msg)?;
+    if !job.approved {
+        if let Some(g) = ops::gates(ws)?.get(gate).cloned().filter(|g| g.status == GateStatus::Open) {
+            ops::decide(ws, &g, GateStatus::Approved, json!({"kind": "package", "exp": job.exp, "via": "auto", "message": msg}))?;
+        }
+    }
+    let r = st.packages.entry(sha.to_string()).or_insert_with(|| PkgRec { exp: job.exp.clone(), ..Default::default() });
+    r.submitted += 1;
+    r.projected_s = job.projected_s;
+    st.pending = Some(sha.to_string());
+    save_state(ws, st)?;
+    job.message = Some(msg.to_string());
+    job.submitted_at = Some(now());
+    job.submitting_at = None;
+    job.stage = "poll".into();
+    save_job(ws, job)?;
+    Ok(Some(format!("package {}: submitted ({msg})", job.exp)))
+}
+
+/// Seconds since the kernel `kref` of (exp, mode) was pushed: its last `Pending` row. Pure.
+pub fn push_elapsed_s(rows: &[PendingRec], exp: &str, mode: &str, kref: &str, now: chrono::DateTime<chrono::Utc>) -> Option<f64> {
+    rows.iter()
+        .rev()
+        .find(|r| r.exp == exp && r.mode == mode && r.kernel_ref == kref && r.status == PendingStatus::Pending)
+        .map(|r| (now - r.ts).num_milliseconds().max(0) as f64 / 1000.0)
+}
+
+/// A submission that never appeared or never scored is given up after the rerun limit plus
+/// this margin (hours), so `pending` doesn't block every later package.
+pub const POLL_MARGIN_H: f64 = 6.0;
+
+/// Has the poll of a code submission run out? Pure.
+pub fn poll_expired(submitted_at: Option<chrono::DateTime<chrono::Utc>>, limit_s: f64, now: chrono::DateTime<chrono::Utc>) -> bool {
+    submitted_at.map(|t| (now - t).num_seconds() as f64 > limit_s + POLL_MARGIN_H * 3600.0).unwrap_or(false)
+}
+
+/// After a `submitting` marker of age `age_s`: check Kaggle's list before submitting again;
+/// not there yet and younger than this → wait (the list can lag).
+pub const SUBMIT_RECHECK_S: i64 = 300;
 
 pub fn job_path(ws: &Ws, exp: &str) -> PathBuf {
     ws.jobs_dir().join(exp).join("package.json")
@@ -732,14 +814,23 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>
                     let slug = format!("hk-{}-wheels-{}", short_slug(&ws.slug), wheels_hash(&job.wheels));
                     let spec = JobSpec { slug: slug.clone(), title: slug, code: kernel::assemble_wheels(&job.wheels), competition_sources: vec![], dataset_sources: vec![], kernel_sources: vec![], accel: kjobs::Accel::Cpu, internet: true, docker_image: None };
                     let dir = ws.jobs_dir().join(&job.exp).join("wheels");
-                    let k = kg.push_timed(&spec, &dir.join("push"), Duration::from_secs(1800)).await?;
+                    let k = kjobs::with_comp_key(&comp.competition, kg.push_timed(&spec, &dir.join("push"), Duration::from_secs(1800))).await?;
                     crate::step::append_pending_kernel(ws, &job.exp, "wheels", &k, None, &kjobs::Accel::Cpu, 1800)?;
                     job.wheels_kref = Some(k.clone());
                     save_job(ws, &job)?;
                     return Ok(Some(format!("package {}: wheels kernel {k} for {}", job.exp, job.wheels.join(" "))));
                 }
             };
-            match kg.status(&kref).await {
+            let st = kg.status(&kref).await;
+            if status_says_gone(&st) {
+                let why = match &st {
+                    Ok(s) => format!("{s:?}"),
+                    Err(e) => format!("{e:#}"),
+                };
+                return gone_round(ws, &mut job, &kref, "wheels", &format!("wheels kernel {kref} is gone: {why}"));
+            }
+            job.gone_rounds = 0;
+            match st {
                 Ok(KStatus::Complete) => {
                     crate::step::resolve_pending_kernel(ws, &job.exp, "wheels", &kref, true)?;
                     job.stage = "push".into();
@@ -758,18 +849,34 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>
         }
         "rehearse" => {
             let kref = job.kref.clone().context("rehearse without a kernel")?;
-            match kg.status(&kref).await {
+            let st = kg.status(&kref).await;
+            if status_says_gone(&st) {
+                let why = match &st {
+                    Ok(s) => format!("{s:?}"),
+                    Err(e) => format!("{e:#}"),
+                };
+                return gone_round(ws, &mut job, &kref, "package", &format!("package kernel {kref} is gone: {why}"));
+            }
+            match st {
                 Ok(s) if s.is_terminal() => {}
-                Err(e) if !kjobs::is_transient_err(&e) => {}
                 _ => return Ok(None),
             }
             let out = ws.jobs_dir().join(&job.exp).join("package").join("out");
             let _ = std::fs::remove_dir_all(&out);
-            let o = kg.collect(&kref, &out, Duration::from_secs(600), &[code.output_file.as_str()]).await?;
+            let o = match kg.collect(&kref, &out, Duration::from_secs(600), &[code.output_file.as_str()]).await {
+                Ok(o) => o,
+                Err(e) if kjobs::is_disk_refusal(&e) => return Ok(Some(format!("package {}: rehearsal finished; waiting for disk space to collect it: {e:#}", job.exp))),
+                Err(e) if kjobs::is_transient_err(&e) => return Err(e),
+                Err(e) => return gone_round(ws, &mut job, &kref, "package", &format!("package kernel {kref} could not be collected: {e:#}")),
+            };
+            job.gone_rounds = 0;
             crate::step::resolve_pending_kernel(ws, &job.exp, "package", &kref, o.status == KStatus::Complete)?;
             std::fs::write(ws.jobs_dir().join(&job.exp).join("package").join("log.txt"), store::tail(&o.log_text, 200_000))?;
             if job.gpu_reserved {
-                if let Err(e) = crate::gpu::settle(ws, &job.exp, &kref, o.elapsed_s, kg).await {
+                // Billed for the kernel session (push → seen finished), not the collect call.
+                let rows: Vec<PendingRec> = store::read_jsonl(&crate::step::pending_path(ws)).unwrap_or_default();
+                let elapsed_s = push_elapsed_s(&rows, &job.exp, "package", &kref, now()).unwrap_or(o.elapsed_s);
+                if let Err(e) = crate::gpu::settle(ws, &job.exp, &kref, elapsed_s, kg).await {
                     println!("gpu settle {kref}: {e:#}");
                 }
             }
@@ -847,6 +954,18 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>
             }
             let sha = job.package_sha.clone().context("no package hash")?;
             let mut st = load_state(ws);
+            // An earlier attempt ended unclearly: did it reach Kaggle?
+            if let Some(t0) = job.submitting_at {
+                let msg = format!("hk {} {}", job.exp, &sha[..12]);
+                let subs = kg.submissions(&comp.competition).await?;
+                if subs.iter().any(|s| s.get("description").and_then(|d| d.as_str()) == Some(msg.as_str())) {
+                    let gate = job.submit_gate.clone().unwrap_or_else(|| "package".into());
+                    return record_submitted(ws, &mut job, &mut st, &sha, &gate, &msg);
+                }
+                if now() - t0 < chrono::Duration::seconds(SUBMIT_RECHECK_S) {
+                    return Ok(None);
+                }
+            }
             if let Err(why) = may_submit(&st, &sha, job.projected_s.unwrap_or(0.0)) {
                 if why.contains("pending") {
                     return Ok(None);
@@ -864,9 +983,17 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>
             let gate = match submit_auth(&job, comp, used, reserve, ops::auto_probes_today(ws).unwrap_or(0)) {
                 SubmitAuth::User => job.submit_gate.clone().unwrap_or_else(|| "package".into()),
                 SubmitAuth::Auto => {
-                    let id = ops::open_gate(ws, "submit", &format!("LB probe (code) {} [auto]", job.exp), json!({"kind": "package", "exp": job.exp, "sha256": sha, "via": "auto", "kref": job.kref, "version": job.version}))?;
-                    job.submit_gate = Some(id.clone());
-                    id
+                    // The [auto] gate of an earlier, unfinished attempt is reused (never a second one).
+                    let gates = ops::gates(ws)?;
+                    match job.submit_gate.clone().filter(|id| gates.get(id).map(|g| g.status == GateStatus::Open).unwrap_or(false)) {
+                        Some(id) => id,
+                        None => {
+                            let id = ops::open_gate(ws, "submit", &format!("LB probe (code) {} [auto]", job.exp), json!({"kind": "package", "exp": job.exp, "sha256": sha, "via": "auto", "kref": job.kref, "version": job.version}))?;
+                            job.submit_gate = Some(id.clone());
+                            save_job(ws, &job)?;
+                            id
+                        }
+                    }
                 }
                 SubmitAuth::NeedsGate(why) => {
                     let id = ops::open_gate(ws, "submit", &format!("Code submission {} (package {})", job.exp, &sha[..12]), json!({"kind": "package", "exp": job.exp, "sha256": sha, "kref": job.kref, "version": job.version, "projected_s": job.projected_s, "why": why}))?;
@@ -884,32 +1011,36 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>
             let kref = job.kref.clone().context("no package kernel")?;
             let version = job.version.context("the package kernel's version is unknown (push output had none)")?;
             let msg = format!("hk {} {}", job.exp, &sha[..12]);
-            kg.submit_code(&comp.competition, &kref, version, &code.output_file, &msg).await?;
-            ops::log_submission(ws, &job.exp, &gate, &job.via, &msg)?;
-            if !job.approved {
-                if let Some(g) = ops::gates(ws)?.get(&gate).cloned().filter(|g| g.status == GateStatus::Open) {
-                    ops::decide(ws, &g, GateStatus::Approved, json!({"kind": "package", "exp": job.exp, "via": "auto", "message": msg}))?;
-                }
-            }
-            let r = st.packages.entry(sha.clone()).or_insert_with(|| PkgRec { exp: job.exp.clone(), ..Default::default() });
-            r.submitted += 1;
-            r.projected_s = job.projected_s;
-            st.pending = Some(sha);
-            save_state(ws, &st)?;
-            job.message = Some(msg.clone());
-            job.submitted_at = Some(now());
-            job.stage = "poll".into();
+            // The gate and the marker are saved before the call: an error (or a crash) leaves
+            // them, and the next tick checks Kaggle's list before submitting again.
+            job.submitting_at = Some(now());
             save_job(ws, &job)?;
-            Ok(Some(format!("package {}: submitted ({msg})", job.exp)))
+            kg.submit_code(&comp.competition, &kref, version, &code.output_file, &msg).await?;
+            record_submitted(ws, &mut job, &mut st, &sha, &gate, &msg)
         }
         "poll" => {
             let msg = job.message.clone().context("poll without a message")?;
             let sha = job.package_sha.clone().unwrap_or_default();
             let subs = kg.submissions(&comp.competition).await?;
-            let Some(s) = subs.iter().find(|s| s.get("description").and_then(|d| d.as_str()) == Some(msg.as_str())) else {
+            let found = subs.iter().find(|s| s.get("description").and_then(|d| d.as_str()) == Some(msg.as_str()));
+            let mut st = load_state(ws);
+            // Never seen, or never scored, long past the rerun limit: the outcome is unknown;
+            // the pending slot is freed so later packages aren't blocked forever.
+            if found.map(|s| sub_state(s) == SubState::Pending).unwrap_or(true) && poll_expired(job.submitted_at, code.limit_s(), now()) {
+                if st.pending.as_deref() == Some(sha.as_str()) {
+                    st.pending = None;
+                    save_state(ws, &st)?;
+                }
+                let why = format!("submission {msg} {} after the {:.1} h rerun limit + {POLL_MARGIN_H} h; outcome unknown", if found.is_some() { "still pending" } else { "never appeared on Kaggle" }, code.limit_s() / 3600.0);
+                job.stage = "failed".into();
+                job.failure = Some(why.clone());
+                save_job(ws, &job)?;
+                ops::event(ws, "package_unknown", json!({"exp": job.exp, "sha": sha, "message": msg, "why": why}))?;
+                return Ok(Some(format!("package {}: {why}", job.exp)));
+            }
+            let Some(s) = found else {
                 return Ok(None);
             };
-            let mut st = load_state(ws);
             match sub_state(s) {
                 SubState::Pending => Ok(None),
                 SubState::Scored(lb) => {
@@ -1182,5 +1313,38 @@ esac
         assert!(kjobs::check_allowed(&a.iter().map(|s| s.as_str()).collect::<Vec<_>>()).is_ok());
         assert_eq!(wheel_reqs(&["sklearn".into(), "polars".into()], &["scikit-learn==1.5.2".into()]), vec!["scikit-learn==1.5.2".to_string(), "polars".to_string()]);
         assert_eq!(short_slug(&"x".repeat(40)).len(), 28);
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    #[test]
+    fn a_gone_kernel_is_permanent_only() {
+        assert!(status_says_gone(&Ok(KStatus::Unknown("404".into()))));
+        assert!(status_says_gone(&Err(kjobs::KError::Permanent("404 Client Error".into()).into())));
+        assert!(!status_says_gone(&Err(kjobs::KError::Transient("502".into()).into())));
+        assert!(!status_says_gone(&Ok(KStatus::Running)));
+        assert!(!status_says_gone(&Ok(KStatus::Complete)));
+    }
+
+    #[test]
+    fn gpu_billing_counts_from_the_push() {
+        let t = now();
+        let row = |status: PendingStatus, ts| PendingRec { ts, exp: "e1".into(), mode: "package".into(), kernel_ref: "u/k".into(), idea_id: None, status, ok: None, score: None, note: None, accel: None, timeout_s: None };
+        let rows = vec![row(PendingStatus::Pending, t - chrono::Duration::hours(2)), row(PendingStatus::Done, t - chrono::Duration::minutes(1))];
+        let s = push_elapsed_s(&rows, "e1", "package", "u/k", t).unwrap();
+        assert!((s - 7200.0).abs() < 1.0, "{s}");
+        assert!(push_elapsed_s(&rows, "e1", "wheels", "u/k", t).is_none());
+    }
+
+    #[test]
+    fn a_poll_gives_up_after_the_limit_and_margin() {
+        let t = now();
+        let limit = 9.0 * 3600.0;
+        assert!(!poll_expired(Some(t - chrono::Duration::hours(10)), limit, t));
+        assert!(poll_expired(Some(t - chrono::Duration::hours(16)), limit, t));
+        assert!(!poll_expired(None, limit, t));
     }
 }

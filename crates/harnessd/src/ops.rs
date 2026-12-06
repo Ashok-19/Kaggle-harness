@@ -658,6 +658,11 @@ async fn submit_file(ws: &Ws, kg: &Kaggle, comp: &Comp, exp: &str, gate: &str, f
     Ok(())
 }
 
+/// Has submissions.jsonl a row for gate `gate`? Pure.
+pub fn gate_submitted(logged: &[Value], gate: &str) -> bool {
+    logged.iter().any(|v| v.get("gate").and_then(|x| x.as_str()) == Some(gate))
+}
+
 async fn do_submit(ws: &Ws, g: &Gate, via: &str) -> Result<Value> {
     let comp = load_comp(ws)?;
     let exp = g.data["exp"].as_str().context("gate without exp")?.to_string();
@@ -672,6 +677,11 @@ async fn do_submit(ws: &Ws, g: &Gate, via: &str) -> Result<Value> {
             bail!("LB probes are blocked until the bank is re-verified after a data change ({})", d.reason);
         }
     }
+    // A gate submits at most once (a retry after an unclear error must not upload it again).
+    let logged: Vec<Value> = store::read_jsonl(&submissions_log(ws))?;
+    if gate_submitted(&logged, &g.id) {
+        return Err(SubmitRefused(format!("{} was already submitted (submissions.jsonl); not submitting it again", g.id)).into());
+    }
     submit_guard(ws, &format!("LB probe {exp}"), &g.id)?;
     let kg = Kaggle::new()?;
     let used = used_today(ws, &comp, Some(&kg)).await?;
@@ -682,10 +692,19 @@ async fn do_submit(ws: &Ws, g: &Gate, via: &str) -> Result<Value> {
     let msg = format!("hk {} {exp} holdout {}", ws.slug, holdout.map(|h| format!("{h:.5}")).unwrap_or("-".into()));
     submit_file(ws, &kg, &comp, &exp, &g.id, &file, &msg, via).await?;
     println!("submitted {exp}; waiting for the public score ...");
+    // Submitted: from here on a CLI error only means the LB score is unknown (never an Err,
+    // which would leave the gate open and invite a second upload).
     let mut lb = None;
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_secs(15)).await;
-        let subs = kg.submissions(&comp.competition).await?;
+        let subs = match kg.submissions(&comp.competition).await {
+            Ok(s) => s,
+            Err(e) if crate::kjobs::is_transient_err(&e) => continue,
+            Err(e) => {
+                println!("submitted {exp}; reading the score failed ({e:#})");
+                break;
+            }
+        };
         if let Some(s) = subs.iter().find(|s| s.get("description").and_then(|d| d.as_str()) == Some(msg.as_str())) {
             if let Some(score) = public_score(s) {
                 lb = Some(score);
@@ -1212,5 +1231,18 @@ mod s3_tests {
         assert!(c.allowed_sources.is_empty() && c.public_code_policy.is_none());
         let s: State = serde_json::from_value(json!({"phase": "explore", "champion": null, "next_exp_seq": 3, "split_sha": null})).unwrap();
         assert!(s.deadline_phase.is_none() && s.last_idle_notify.is_none());
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    #[test]
+    fn a_gate_is_submitted_once() {
+        let logged = vec![json!({"exp": "e1", "gate": "g0003", "via": "auto", "message": "m"}), json!({"exp": "e2", "message": "x"})];
+        assert!(gate_submitted(&logged, "g0003"));
+        assert!(!gate_submitted(&logged, "g0004"));
+        assert!(!gate_submitted(&[], "g0003"));
     }
 }

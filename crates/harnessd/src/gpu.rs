@@ -182,9 +182,29 @@ pub struct Use {
     pub package_h: f64,
 }
 
+/// How long past its reserved hours an open reservation still counts: older ones are abandoned
+/// (the kernel was never settled or cancelled) and expire.
+pub const RESERVE_EXPIRY_GRACE_H: f64 = 2.0;
+
 /// Open = a reserve row without a later settle/cancel for the same kernel (or exp+purpose).
 pub fn usage(rows: &[LedgerRec], week_start: DateTime<Utc>) -> BTreeMap<String, Use> {
-    let key = |r: &LedgerRec| format!("{}|{}|{}|{}", r.comp, r.exp, r.purpose, r.kref.clone().unwrap_or_default());
+    usage_at(rows, week_start, Utc::now())
+}
+
+/// Is an open reservation abandoned at `now`: older than its hours + 2 h, or made before this
+/// week began? Pure.
+pub fn reserve_expired(r: &LedgerRec, week_start: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    let life = CDuration::seconds(((r.reserved_h + RESERVE_EXPIRY_GRACE_H) * 3600.0) as i64);
+    r.ts < week_start || r.ts + life < now
+}
+
+/// `usage` at `now` (open reservations past `reserve_expired` don't count). Pure.
+pub fn usage_at(rows: &[LedgerRec], week_start: DateTime<Utc>, now: DateTime<Utc>) -> BTreeMap<String, Use> {
+    // A kernel's rows match by kernel ref (a `cancel` row doesn't carry the reserve's purpose).
+    let key = |r: &LedgerRec| match &r.kref {
+        Some(k) if !k.is_empty() => format!("{}|k|{k}", r.comp),
+        _ => format!("{}|{}|{}|", r.comp, r.exp, r.purpose),
+    };
     let mut open: BTreeMap<String, &LedgerRec> = BTreeMap::new();
     let mut out: BTreeMap<String, Use> = BTreeMap::new();
     for r in rows {
@@ -206,7 +226,7 @@ pub fn usage(rows: &[LedgerRec], week_start: DateTime<Utc>) -> BTreeMap<String, 
             _ => {}
         }
     }
-    for r in open.values() {
+    for r in open.values().filter(|r| !reserve_expired(r, week_start, now)) {
         out.entry(r.comp.clone()).or_default().open_h += r.reserved_h;
     }
     out
@@ -663,5 +683,35 @@ mod tests {
         assert_eq!(choose_accel(&c, "train", true, "comp-x"), Accel::T4x2, "pools only for package kernels");
         assert_eq!(choose_accel(&c, "package", true, "other-comp"), Accel::T4x2, "only that competition's");
         assert_eq!(choose_accel(&c, "package", true, "comp-x"), Accel::Pool("NvidiaH100".into()));
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    fn rec(kind: &str, kref: &str, h: f64, purpose: &str, ts: DateTime<Utc>) -> LedgerRec {
+        LedgerRec { ts, kind: kind.into(), comp: "a".into(), exp: "e1".into(), kref: Some(kref.into()), accel: "T4x2".into(), reserved_h: h, used_h: None, elapsed_h: None, quota_used_before: None, quota_used_after: None, purpose: purpose.into(), note: None }
+    }
+
+    #[test]
+    fn open_reservations_expire() {
+        let now = Utc::now();
+        let week = now - CDuration::days(3);
+        let rows = vec![
+            rec("reserve", "k1", 2.0, "train", now - CDuration::hours(5)),
+            rec("reserve", "k2", 2.0, "train", now - CDuration::hours(3)),
+            rec("reserve", "k3", 9.0, "train", now - CDuration::days(4)),
+        ];
+        let u = usage_at(&rows, week, now);
+        assert_eq!(u["a"].open_h, 2.0, "k1 is past 2 h + 2 h; k3 predates the week: {:?}", u["a"]);
+        assert!(reserve_expired(&rows[0], week, now) && !reserve_expired(&rows[1], week, now) && reserve_expired(&rows[2], week, now));
+    }
+
+    #[test]
+    fn cancel_closes_a_package_reservation() {
+        let now = Utc::now();
+        let rows = vec![rec("reserve", "k1", 1.0, "package", now), rec("cancel", "k1", 0.0, "", now)];
+        assert_eq!(usage_at(&rows, now - CDuration::days(1), now).get("a").map(|u| u.open_h).unwrap_or(0.0), 0.0);
     }
 }
