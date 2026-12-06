@@ -84,7 +84,9 @@ pub fn why_waiting(vm: &Vm, occ: Option<(&p::Occupancy, f64)>, slug: &str, now: 
         w.lines.push("Stopped: extra usage was billed on your Claude plan; clear the stop in Compute › Usage".into());
         w.you = true;
     }
-    let live = c.running || vm.activity.get(slug).is_some_and(|a| a.live);
+    // `running` only says the loop is up; a loop held by pacing or a slot is up too. Only a live
+    // run (a worker, a kernel) counts as working.
+    let live = vm.activity.get(slug).is_some_and(|a| a.live);
     if live {
         return (!w.lines.is_empty()).then_some(w);
     }
@@ -152,6 +154,11 @@ mod tests {
         v.idle.insert("t".into(), "no ideas queued".into());
         assert_eq!(why_waiting(&v, None, "t", now()), None, "a live run is not waiting");
         assert_eq!(why_waiting(&v, None, "nope", now()), None);
+        // The loop is up but held: that is waiting, not working.
+        let mut v = vm();
+        v.comps.iter_mut().for_each(|c| c.running = true);
+        v.idle.insert("t".into(), "usage pacing: seven-day usage 55% is above the pacing curve".into());
+        assert!(why_waiting(&v, None, "t", now()).is_some(), "a held loop says why");
     }
 
     #[test]
