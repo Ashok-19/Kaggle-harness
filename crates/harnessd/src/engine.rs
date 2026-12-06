@@ -820,6 +820,14 @@ async fn kill_tree(child: &mut Child) {
     let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
 }
 
+/// `<run_dir>/run.json`: what the transcript does not say (effort, engine), for the app's
+/// usage panel (`api/transcript.rs` RunStats). Best effort.
+pub fn write_run_json(spec: &WorkerSpec, engine: &str) {
+    let _ = std::fs::create_dir_all(&spec.run_dir);
+    let v = json!({"role": spec.role, "model": spec.model, "effort": spec.effort, "engine": engine, "resume": spec.resume.is_some()});
+    let _ = std::fs::write(spec.run_dir.join("run.json"), v.to_string());
+}
+
 pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
     // Zero extra spend (G07): once an overage stop is recorded, no Claude call starts.
     if let Some(o) = crate::usage::overage_stopped() {
@@ -837,7 +845,9 @@ pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
     // run had the process to itself (only such runs teach the model weights).
     let before = crate::usage::load_reading().map(|r| r.rate);
     let ticket = crate::charge::Ticket::begin();
-    let r = if crate::agent::engine_for(&spec.role) == "own" { crate::agent::run(spec).await } else { run_worker_inner(spec).await };
+    let engine = crate::agent::engine_for(&spec.role);
+    write_run_json(spec, engine);
+    let r = if engine == "own" { crate::agent::run(spec).await } else { run_worker_inner(spec).await };
     let solo = ticket.solo();
     drop(ticket);
     if let Ok(o) = &r {

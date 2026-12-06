@@ -75,7 +75,7 @@ mod transcript;
 mod widget;
 mod worker;
 
-pub use doc::{Card, Field, ItemContent, Link, Role, Tone};
+pub use doc::{Call, Card, Field, ItemContent, Link, Role, Section, Tone};
 pub use power::{PowerSettings, ReduceMotion};
 pub use selection::{CopyFormat, Pos, Selection};
 pub use stream::StreamBatcher;

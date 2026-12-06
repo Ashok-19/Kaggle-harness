@@ -537,6 +537,9 @@ pub struct App {
     pub transcript: hk_ui::Transcript,
     tapply: Applier,
     pub tslug: Option<String>,
+    /// The run the transcript shows, and its usage (the Live tab's run panel).
+    pub trun: String,
+    pub tstats: Option<hk_proto::RunStats>,
     /// The competition whose transcript the backend streams (only while Live is shown).
     pub watching: Option<String>,
     /// The experiment drawer fills the main area (Ctrl+Shift+E).
@@ -627,6 +630,8 @@ impl App {
             transcript,
             tapply: Applier::default(),
             tslug: None,
+            trun: String::new(),
+            tstats: None,
             watching: None,
             detail_wide: false,
             activity: false,
@@ -749,6 +754,12 @@ impl App {
             "service" => self.menu = Some(Menu::Service),
             "comp-menu" => self.menu = self.current_slug().map(Menu::Comp),
             "view" => self.sx.comp.view_menu = true,
+            // `run:<name>`: the Live tab's transcript on that run (screenshots).
+            "run" => {
+                let pick = crate::backend::RunPick::Run(arg.to_string());
+                self.sx.comp.pick = pick.clone();
+                self.send(Cmd::WatchRun(pick));
+            }
             "find" => {
                 self.sx.comp.find_open = true;
                 self.sx.comp.find_q = arg.to_string();
@@ -897,7 +908,7 @@ impl App {
             let v = self.layout.comps.get(&s).cloned().unwrap_or_default();
             self.sx.comp.tab = v.tab.as_deref().and_then(CompTab::parse).unwrap_or_default();
             self.sx.comp.progress = v.progress.as_deref().and_then(ProgressMode::parse).unwrap_or_default();
-            self.sx.comp.rail = v.rail;
+            self.sx.comp.rail = !v.panel_closed;
             // The ideas filter: lenient, an unknown value is Queued.
             self.sx.ideas.filter = v.ideas_filter.as_deref().and_then(crate::screens::ideas_model::IdeaFilter::parse).unwrap_or_default();
             self.sx.ideas.research = false;
@@ -1453,12 +1464,24 @@ impl App {
             }
             self.tapply.reset();
             self.tslug = Some(u.slug.clone());
+            self.tstats = None;
+        }
+        self.trun = u.run.clone();
+        if let Some(st) = u.stats {
+            self.tstats = Some(st);
         }
         self.tapply.apply(&mut self.transcript, u.ops);
         if !self.settings.general.follow_tail && u.reset {
             self.transcript.scroll_to_item(0);
         }
         crate::screens::on_transcript(self, &u.run, u.reset);
+    }
+
+    /// "Show more" answered: the full input or result of a call, if its run is still shown.
+    pub fn tool_full(&mut self, slug: &str, run: &str, id: String, out: bool, text: String) {
+        if self.tslug.as_deref() == Some(slug) && self.trun == run {
+            self.tapply.apply(&mut self.transcript, vec![crate::tmap::TOp::Full { id, out, text }]);
+        }
     }
 
     // ---------- update ----------
@@ -2101,6 +2124,13 @@ impl App {
                     if let (Some(e), Some(slug)) = (palette::exp_id(&id), self.current_slug()) {
                         self.focus_exp = Some(e.clone());
                         self.open_exp(&slug, &e);
+                    }
+                }
+                hk_ui::Link::Action(key) => {
+                    if let (Some((out, offset, id)), Some(slug)) = (crate::tmap::parse_more(&key), self.tslug.clone()) {
+                        let run = self.trun.clone();
+                        let g = crate::screens::Got::ToolFull { slug: slug.clone(), run: run.clone(), id: id.clone(), out };
+                        self.call(m::TRANSCRIPT_LINE, json!({"slug": slug, "run": run, "offset": offset, "tool_use_id": id}), "Show more", OnOk::Screen(g));
                     }
                 }
             },

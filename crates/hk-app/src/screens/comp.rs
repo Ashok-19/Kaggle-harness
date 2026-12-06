@@ -251,7 +251,7 @@ pub fn update(app: &mut App, msg: CMsg) -> Task<Msg> {
             app.sx.comp.rail = !app.sx.comp.rail;
             app.sx.comp.view_menu = false;
             if let Some(s) = app.current_slug() {
-                app.layout.comps.entry(s).or_default().rail = app.sx.comp.rail;
+                app.layout.comps.entry(s).or_default().panel_closed = !app.sx.comp.rail;
                 app.save_layout();
             }
             super::refresh(app);
@@ -524,6 +524,10 @@ fn live<'a>(app: &'a App, slug: &'a str, cp: &'a hk_proto::CompSummary) -> El<'a
     let mut col = column![head, container(body).width(Length::Fill).height(Length::Fill)];
     // Under the latest item: the task-stage card, then the live activity line and workers.
     let mut live = column![].spacing(6);
+    // What the shown run is doing between items (thinking, a tool running).
+    if let Some(pl) = app.tstats.as_ref().filter(|_| app.tslug.as_deref() == Some(slug)).and_then(cm::pulse_line) {
+        live = live.push(row![icon_c(Icon::CircleDot, 12.0, tk.accent), small(tk, pl).color(tk.muted)].spacing(6).align_y(Alignment::Center));
+    }
     if !app.sx.comp.focus {
         if let Some(st) = stage_vm(app, slug) {
             live = live.push(stage_card(app, slug, &st));
@@ -551,13 +555,81 @@ fn live<'a>(app: &'a App, slug: &'a str, cp: &'a hk_proto::CompSummary) -> El<'a
     }
 }
 
-/// Live's "Recent results" rail: the last experiments with score and status; a click opens
-/// the detail.
+/// Live's right panel: the shown run (model, effort, engine, context against its limit,
+/// tokens, turns, tool calls, times, the jail's limits), then the recent results (a click
+/// opens the detail). Redrawn only when the run's stats change: no clock of its own.
 fn rail<'a>(app: &'a App, slug: &'a str) -> El<'a> {
     let tk = &app.tk;
+    let mut col = column![row![label(tk, "Run"), spacer(), icon_btn_sm(tk, Icon::X, "Hide the panel".into(), Some(c(CMsg::Rail)))].align_y(Alignment::Center)].spacing(4);
+    let kv = |k: &'a str, v: String, t: String| -> El<'a> { tip(tk, row![small(tk, k).color(tk.muted), spacer(), num(tk, v).size(tk.small).color(tk.text)].align_y(Alignment::Center), t, iced::widget::tooltip::Position::Left) };
+    match app.tstats.as_ref().filter(|_| app.tslug.as_deref() == Some(slug)) {
+        None => col = col.push(small(tk, "Pick a run to see its usage.").color(tk.faint)),
+        Some(st) => {
+            let who = cm::run_who(&app.trun, &st.role);
+            let state = match (&st.ended, &st.pulse) {
+                (Some(e), _) => format!("finished {}", fmt::clock(e, app.settings.general.clock == "12h")),
+                (None, _) if app.vm.activity.get(slug).is_some_and(|a| a.live) || st.pulse.is_some() => "running".to_string(),
+                _ => "not running".to_string(),
+            };
+            col = col.push(text(format!("{who} · {state}")).font(medium(tk.ui)).size(tk.size).color(tk.text));
+            let mut sub = vec![if st.model.is_empty() { "model unknown".to_string() } else { cm::pretty_model(&st.model) }];
+            if let Some(e) = &st.effort {
+                sub.push(format!("effort {e}"));
+            }
+            sub.push(cm::engine_label(st.engine.as_deref()));
+            col = col.push(small(tk, sub.join(" · ")).color(tk.muted));
+            // Context.
+            let (frac, line) = cm::context_line(st);
+            let w = 216.0f32;
+            let f = frac.clamp(0.0, 1.0) as f32;
+            let bar_c = if frac >= 0.9 { tk.red } else if frac >= 0.7 { tk.amber } else { tk.accent };
+            let bar = container(container(Space::new()).width(w * f).height(6).style(theme::panel(bar_c, bar_c, 3.0))).width(w).height(6).style(theme::panel(tk.composer, tk.composer, 3.0));
+            col = col.push(Space::new().height(6));
+            col = col.push(row![label(tk, "Context"), spacer(), num(tk, format!("{}%", (frac * 100.0).round() as i64)).size(tk.small).color(tk.muted)].align_y(Alignment::Center));
+            col = col.push(tip(tk, bar, "Input + cache tokens of the latest request. Past the session limit the harness starts a fresh session from a checkpoint.".into(), iced::widget::tooltip::Position::Left));
+            col = col.push(small(tk, line).color(tk.muted));
+            if st.context_ceiling > 0 && st.context_ceiling < st.context_window {
+                col = col.push(small(tk, format!("model window {}", cm::tok(st.context_window))).color(tk.faint));
+            }
+            // Tokens.
+            col = col.push(Space::new().height(6));
+            col = col.push(label(tk, if st.final_totals { "Tokens" } else { "Tokens so far" }));
+            for (k, v, t) in cm::token_rows(st) {
+                col = col.push(kv(k, v, t));
+            }
+            // Activity.
+            col = col.push(Space::new().height(6));
+            col = col.push(label(tk, "Activity"));
+            col = col.push(kv("Turns", st.turns.to_string(), "Model requests".into()));
+            let calls = if st.tool_errors > 0 { format!("{} · {} failed", st.tool_calls, st.tool_errors) } else { st.tool_calls.to_string() };
+            col = col.push(kv("Tool calls", calls, "Tool calls and how many returned an error".into()));
+            if let Some(s0) = &st.started {
+                let tw = app.settings.general.clock == "12h";
+                let end = st.ended.as_deref().and_then(fmt::parse_ts).unwrap_or(app.now);
+                let took = match st.duration_ms {
+                    Some(ms) => fmt::span((ms / 1000) as i64),
+                    None => fmt::parse_ts(s0).map(|a| fmt::span((end - a).num_seconds())).unwrap_or_default(),
+                };
+                col = col.push(kv("Started", fmt::clock(s0, tw), fmt::utc(s0)));
+                col = col.push(kv(if st.ended.is_some() { "Took" } else { "Elapsed" }, took, "Updated when the run writes".into()));
+            }
+            if let Some(cost) = st.cost_usd {
+                col = col.push(kv("Cost", format!("${cost:.2}"), "API-equivalent cost Claude Code reports (the subscription covers it)".into()));
+            }
+            if !st.limits.trim().is_empty() {
+                col = col.push(Space::new().height(6));
+                col = col.push(label(tk, "Limits"));
+                col = col.push(small(tk, st.limits.trim().to_string()).color(tk.muted));
+            }
+        }
+    }
+    // Recent results.
     let prec = &app.settings.data.score_precision;
     let rows = cm::recent_results(app.sx.store.log(&DKey::Log(slug.into())), 10);
-    let mut col = column![row![label(tk, "Recent results"), spacer(), icon_btn_sm(tk, Icon::X, "Hide the rail".into(), Some(c(CMsg::Rail)))].align_y(Alignment::Center)].spacing(2);
+    col = col.push(Space::new().height(10));
+    col = col.push(hairline(tk));
+    col = col.push(Space::new().height(4));
+    col = col.push(label(tk, "Recent results"));
     if rows.is_empty() {
         col = col.push(small(tk, "No results yet."));
     }
@@ -572,7 +644,7 @@ fn rail<'a>(app: &'a App, slug: &'a str) -> El<'a> {
         let line = column![r, small(tk, format!("{} · {}", fmt::cap(&status), fmt::ago(&ts, app.now))).color(tk.faint)].spacing(0);
         col = col.push(button(line).width(Length::Fill).padding([5, 8]).style(theme::row_style(tk, false, false)).on_press(c(CMsg::OpenExp(slug.to_string(), exp))));
     }
-    container(scroll(tk, col.padding(pad(12.0, 8.0, 12.0, 8.0))).height(Length::Fill)).width(240).height(Length::Fill).into()
+    container(scroll(tk, col.padding(pad(12.0, 12.0, 12.0, 12.0))).height(Length::Fill)).width(256).height(Length::Fill).into()
 }
 
 /// One muted metadata line ("Champion 0.8436 (e0004) · LB 0.8014 · 6 experiments · resumed
@@ -615,7 +687,7 @@ fn header<'a>(app: &'a App, cs: &'a hk_proto::CompSummary) -> El<'a> {
     let cur = cm::run_label(&opts, &app.sx.comp.pick);
     let pinned = app.sx.comp.pick != crate::backend::RunPick::Live;
     let picker_tip = if pinned { format!("Showing {} (read-only) · pick Live to follow the running work", app.sx.comp.run.as_deref().unwrap_or("a past run")) } else { "Transcript: the live run, or a past experiment or role run (read-only)".to_string() };
-    r = r.push(tip(tk, crate::ui::dropdown(tk, opts.into_iter().map(|o| o.0).collect(), Some(cur), "Live", 176, |l| c(CMsg::PickRun(l))), picker_tip, iced::widget::tooltip::Position::Bottom));
+    r = r.push(tip(tk, crate::ui::dropdown(tk, opts.into_iter().map(|o| o.0).collect(), Some(cur), "Live", 260, |l| c(CMsg::PickRun(l))), picker_tip, iced::widget::tooltip::Position::Bottom));
     if app.sx.comp.find_open {
         let status = match app.sx.comp.find {
             Some((_, 0)) => "No match".to_string(),
@@ -632,7 +704,7 @@ fn header<'a>(app: &'a App, cs: &'a hk_proto::CompSummary) -> El<'a> {
     }
     r = r.push(icon_btn(tk, Icon::ArrowDown, km.tip("Next experiment, gate or error", "transcript.next"), Some(c(CMsg::NextStop)), false));
     r = r.push(icon_btn(tk, Icon::Copy, "Copy the last message · select text and Ctrl+C for more".into(), Some(c(CMsg::CopyLast)), false));
-    r = r.push(icon_btn(tk, Icon::PanelRight, "Recent results rail".into(), Some(c(CMsg::Rail)), app.sx.comp.rail));
+    r = r.push(icon_btn(tk, Icon::PanelRight, "Run panel: context, tokens, limits, recent results".into(), Some(c(CMsg::Rail)), app.sx.comp.rail));
     let verbose = app.sx.comp.tools_open;
     r = r.push(tip(tk, button(container(row![text(if verbose { "Verbose" } else { "Normal" }).font(medium(tk.ui)).size(tk.small).color(tk.muted), icon_c(Icon::ChevronDown, 12.0, tk.muted)].spacing(4).align_y(Alignment::Center)).center_y(Length::Fill)).height(28).padding([0, 8]).style(theme::ghost(tk, app.sx.comp.view_menu)).on_press(c(CMsg::ViewMenu(!app.sx.comp.view_menu))), "View: tool detail, what to show, recent results".into(), iced::widget::tooltip::Position::Bottom));
     let mut col = column![r].spacing(2);
@@ -668,7 +740,7 @@ fn view_menu<'a>(app: &'a App, slug: &str) -> El<'a> {
     let on = |b: u32| if hide & b == 0 { Some(Icon::Check) } else { None };
     let mut col = column![
         container(label(tk, "Tool activity")).padding(pad(4.0, 10.0, 2.0, 10.0)),
-        item((!verbose).then_some(Icon::Check), "Normal: one line per group".into(), None, c(CMsg::ToolsOpen(false))),
+        item((!verbose).then_some(Icon::Check), "Normal: a line per call, failures open".into(), None, c(CMsg::ToolsOpen(false))),
         item(verbose.then_some(Icon::Check), "Verbose: every call expanded".into(), None, c(CMsg::ToolsOpen(true))),
         container(hairline(tk)).padding([4, 0]),
         container(label(tk, "Show")).padding(pad(4.0, 10.0, 2.0, 10.0)),
@@ -677,7 +749,7 @@ fn view_menu<'a>(app: &'a App, slug: &str) -> El<'a> {
         item(on(hk_ui::Role::Tool as u32), "Tool lines".into(), None, c(CMsg::Hide(hk_ui::Role::Tool as u32))),
         item(on(hk_ui::Role::Card as u32), "Result cards".into(), None, c(CMsg::Hide(hk_ui::Role::Card as u32))),
         item((!app.sx.comp.focus).then_some(Icon::Check), "Task card and activity".into(), None, c(CMsg::Focus)),
-        item(app.sx.comp.rail.then_some(Icon::Check), "Recent results rail".into(), None, c(CMsg::Rail)),
+        item(app.sx.comp.rail.then_some(Icon::Check), "Run panel and recent results".into(), None, c(CMsg::Rail)),
     ]
     .spacing(0);
     // Exact-objective competitions: the objective (goal, bank, dead ends, shared tools).

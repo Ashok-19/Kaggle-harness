@@ -115,6 +115,13 @@ pub fn role_of(run: &str) -> (String, Option<String>) {
             return (r.into(), None);
         }
     }
+    // Any other role run: `<role>-<YYYYMMDD>-…` (adapter_author, prior_reader, interviewer…).
+    if let Some((r, rest)) = first.split_once('-') {
+        let date = rest.split('-').next().unwrap_or("");
+        if !r.is_empty() && r.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') && date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) {
+            return (r.into(), None);
+        }
+    }
     ("other".into(), None)
 }
 
@@ -474,5 +481,9 @@ mod tests {
         assert_eq!(role_of("strategist-20261128-060812").0, "strategist");
         assert_eq!(role_of("strategist_fresh-20261128-060812").0, "strategist_fresh");
         assert_eq!(role_of("auditor-1").0, "auditor");
+        assert_eq!(role_of("adapter_author-20261206-090715").0, "adapter_author");
+        assert_eq!(role_of("interviewer-20261130-171514768").0, "interviewer");
+        assert_eq!(role_of("kickoff").0, "other");
+        assert_eq!(role_of("x-y").0, "other");
     }
 }

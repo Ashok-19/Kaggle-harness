@@ -310,20 +310,35 @@ pub fn layout_blocks(blocks: Vec<Block>, p: &LayoutParams, y0: f32, first: u32) 
             b.decos.push(Deco::Text { buffer: chev, origin: Point::new(tw + s.px(6.0), y), color: s.muted });
             toggle = Some(Rectangle::new(Point::new(0.0, y), Size::new(tw + s.px(24.0), sz.height)));
             y += sz.height;
-            if let Some(d) = blocks.get(1) {
-                y += s.px(6.0);
-                let pad = (s.px(14.0), s.px(10.0));
-                let spec = body(s.mono_font, 13.0, 19.0, w - 2.0 * pad.0, s.muted);
-                let top = y;
-                let sz = b.put(d, spec, Point::new(pad.0, y + pad.1));
-                let h = sz.height + 2.0 * pad.1;
-                b.decos.insert(0, Deco::Rect {
-                    bounds: Rectangle::new(Point::new(0.0, top), Size::new(w, h)),
-                    color: s.code_bg,
-                    radius: s.px(8.0),
-                    border: None,
-                });
-                y += h;
+            // Tool detail boxes, with a caption over each (calls) and a "Show more" link under.
+            for d in blocks.iter().skip(1) {
+                match d.kind {
+                    BlockKind::ToolLabel => {
+                        y += s.px(8.0);
+                        let sz = b.put(d, body(s.body_font, 12.0, 18.0, w, s.muted), Point::new(0.0, y));
+                        y += sz.height;
+                    }
+                    BlockKind::ToolMore => {
+                        y += s.px(4.0);
+                        let sz = b.put(d, body(s.body_font, 13.0, 20.0, w, s.muted), Point::new(0.0, y));
+                        y += sz.height;
+                    }
+                    _ => {
+                        y += s.px(if matches!(blocks.get(1).map(|x| &x.kind), Some(BlockKind::ToolLabel)) { 2.0 } else { 6.0 });
+                        let pad = (s.px(14.0), s.px(10.0));
+                        let spec = body(s.mono_font, 13.0, 19.0, w - 2.0 * pad.0, s.muted);
+                        let top = y;
+                        let sz = b.put(d, spec, Point::new(pad.0, y + pad.1));
+                        let h = sz.height + 2.0 * pad.1;
+                        b.decos.insert(0, Deco::Rect {
+                            bounds: Rectangle::new(Point::new(0.0, top), Size::new(w, h)),
+                            color: s.code_bg,
+                            radius: s.px(8.0),
+                            border: None,
+                        });
+                        y += h;
+                    }
+                }
             }
         }
         Some(BlockKind::CardTitle { expandable, expanded }) => {
@@ -518,6 +533,14 @@ pub fn estimate(content: &ItemContent, expanded: bool, s: &Style, width: f32) ->
         ItemContent::User(t) => s.px(s.body_line) * lines(t, s.px(s.user_max_width - 36.0) / cw) + s.px(24.0),
         ItemContent::Tool { detail, .. } => {
             s.px(24.0) + if expanded { s.px(19.0) * lines(detail, per_line) + s.px(26.0) } else { 0.0 }
+        }
+        ItemContent::Call(c) => {
+            s.px(24.0)
+                + if expanded {
+                    c.sections.iter().map(|x| s.px(26.0 + 2.0) + s.px(19.0) * lines(&x.text, per_line) + s.px(20.0) + if x.more.is_some() { s.px(24.0) } else { 0.0 }).sum::<f32>()
+                } else {
+                    0.0
+                }
         }
         ItemContent::Card(c) => s.px(22.0) + if expanded { s.px(6.0 + 22.0) * c.fields.len() as f32 } else { 0.0 },
         ItemContent::Divider(_) => s.px(36.0),
@@ -801,6 +824,18 @@ mod tests {
         assert!(open.height > closed.height);
         let d = layout_item(&ItemContent::Divider("since you last looked".into()), false, &p);
         assert_eq!(d.segs[0].shaped.len(), 1);
+        let call = ItemContent::Call(crate::doc::Call {
+            name: "Read".into(),
+            summary: "a.py".into(),
+            note: None,
+            sections: vec![crate::doc::Section { label: "Result".into(), text: "1\n2\n3".into(), more: Some(("Show 40 more lines".into(), "k".into())) }],
+        });
+        let closed = layout_item(&call, false, &p);
+        let open = layout_item(&call, true, &p);
+        assert!(closed.toggle().is_some());
+        assert_eq!(open.segs[0].shaped.len(), 4, "one shaped block per block");
+        let est = estimate(&call, true, &p.style, 890.0);
+        assert!((est - (open.height + p.style.item_gap)).abs() < open.height * 0.35, "estimate {est} vs {}", open.height);
     }
 
     #[test]
