@@ -508,6 +508,7 @@ pub fn dispatchable(ws: &Ws, i: &Idea) -> bool {
     i.status == IdeaStatus::Queued
         && (i.source != IdeaSource::Research || !i.draft.research.as_ref().map(|m| crate::research::gate::blocked_by_gate(ws, m)).unwrap_or(false))
         && crate::nbinputs::held(ws, i).is_none()
+        && crate::xdata::held(ws, i).is_none()
 }
 
 /// Queued ideas that can be dispatched, in pick order (pick_next's order without the user

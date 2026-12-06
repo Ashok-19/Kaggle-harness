@@ -299,6 +299,32 @@ pub fn gate_vm_prec(g: &p::GateView, prec: &str) -> GateVm {
             }
             ("Notebook inputs", "Allow", "Run without")
         }
+        "external_data" => {
+            recap.push(format!(
+                "An agent ({}) proposes fetching \"{}\" ({}) from outside Kaggle: {}",
+                s(d, "by"),
+                s(d, "name"),
+                s(d, "kind").replace('_', " "),
+                s(d, "what")
+            ));
+            recap.push(format!("Why: {}", s(d, "why")));
+            let note = s(d, "licence_note");
+            recap.push(format!("Licence: {}{}. Check it against the competition's external-data rules.", s(d, "licence"), if note.is_empty() { String::new() } else { format!(" ({note})") }));
+            recap.push(format!(
+                "Fetch: a private Kaggle CPU kernel with internet on downloads about {:.1} GB, and its output goes on the allowed sources. Only ideas that name it use it. Don't fetch: those ideas run without it.",
+                d.get("est_gb").and_then(|x| x.as_f64()).unwrap_or(0.0)
+            ));
+            for u in d.get("urls").and_then(|x| x.as_array()).into_iter().flatten() {
+                evidence.push(s_val(u));
+            }
+            for k in ["licence_url", "code_url", "data_url"] {
+                let v = s(d, k);
+                if !v.is_empty() {
+                    evidence.push(format!("{}: {v}", k.replace('_', " ")));
+                }
+            }
+            ("External data", "Fetch", "Don't fetch")
+        }
         _ => ("Gate", "Approve", "Reject"),
     };
     if recap.is_empty() {
@@ -327,6 +353,7 @@ pub fn gate_vm_prec(g: &p::GateView, prec: &str) -> GateVm {
         "kickoff_help" => "Retry the kickoff?".into(),
         "direction_retire" => "Retire this preference?".into(),
         "notebook_inputs" => "Allow these public inputs for this competition?".into(),
+        "external_data" => "Fetch this external data and allow it for this competition?".into(),
         _ => "Approve?".into(),
     };
     GateVm {
@@ -574,4 +601,9 @@ mod tests {
         assert!((f - 0.5).abs() < 1e-3);
         assert_eq!(window_left("2026-11-29T01:00:00Z", "2026-11-29T02:00:00Z", now), Some(0.0));
     }
+}
+
+/// A JSON string value as plain text (anything else as its JSON). Pure.
+fn s_val(v: &serde_json::Value) -> String {
+    v.as_str().map(String::from).unwrap_or_else(|| v.to_string())
 }

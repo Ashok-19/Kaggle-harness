@@ -465,8 +465,13 @@ pub fn check_sources_harness(spec: &JobSpec, competition: &str, allowed: &[crate
 pub fn check_build_sources(spec: &JobSpec, competition: &str, allowed: &[crate::model::AllowedSource], user: &str, slug: &str, public: &[String]) -> Result<()> {
     let build = Regex::new(&format!(r"^{}/hk-{}-e\d{{4,}}-build$", regex::escape(user), regex::escape(slug))).expect("regex");
     let own = format!("{user}/hk-");
+    let xdata = Regex::new(&format!(r"^{}/hk-{}-xdata-[0-9a-f]{{8}}$", regex::escape(user), regex::escape(slug))).expect("regex");
     for k in &spec.kernel_sources {
         if build.is_match(k) {
+            continue;
+        }
+        // External data the user allowed (xdata.rs): downloads only, no harness secrets.
+        if xdata.is_match(k) && allowed.iter().any(|a| &a.reference == k && a.kind == crate::model::SourceKind::Kernel) {
             continue;
         }
         if k.starts_with(&own) {

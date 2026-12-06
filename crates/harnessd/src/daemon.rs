@@ -1978,6 +1978,18 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         println!("notebook inputs: {e:#}");
         ops::event(ws, "notebook_inputs_error", json!({"error": format!("{e:#}")}))?;
     }
+    // External data the user allowed: push its fetch kernel, collect finished ones (xdata.rs).
+    if crate::xdata::records(ws).values().any(|r| matches!(r.status.as_str(), "approved" | "fetching")) {
+        match crate::kjobs::Kaggle::new() {
+            Ok(kg) => {
+                if let Err(e) = crate::xdata::advance(ws, &kg).await {
+                    println!("external data: {e:#}");
+                    ops::event(ws, "xdata_error", json!({"error": format!("{e:#}")}))?;
+                }
+            }
+            Err(e) => println!("external data: {e:#}"),
+        }
+    }
     // No new worker while a kernel came back public or the data kernel is stopped: it could
     // not push, so it would only spend Claude and fail.
     if let Some(why) = dispatch_hold(ws, &comp) {

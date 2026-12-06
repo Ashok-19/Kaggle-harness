@@ -899,7 +899,7 @@ pub fn experimenter_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, parent: O
 /// The brief's deliverable lines: the kit contract, or the adapter's for an adapter competition.
 fn deliverable(ws: &Ws, comp: &Comp, exp: &str) -> String {
     // Public notebook inputs mounted in this experiment's kernels (nbinputs.rs).
-    let inputs = crate::step::load_meta(ws, exp).map(|m| crate::nbinputs::brief_section(ws, &m)).unwrap_or_default();
+    let inputs = crate::step::load_meta(ws, exp).map(|m| format!("{}{}", crate::nbinputs::brief_section(ws, &m), crate::xdata::brief_section(ws, &m))).unwrap_or_default();
     format!("{}{inputs}", deliverable_base(ws, comp, exp))
 }
 
@@ -988,7 +988,7 @@ pub fn strategist_brief_mode(ws: &Ws, comp: &Comp, reason: &str, mode: &str) -> 
         drift = blank_or(crate::drift::brief_block(ws)),
         prereg = if prereg.is_empty() { String::new() } else { format!("{prereg}\n\n") },
         facts = crate::facts::brief_section_ranked(ws, 15),
-        reads = format!("{}{}{}", crate::reads::brief_section(ws, 12), crate::discussions::brief_section(ws, 12), crate::prior_work::brief_section(ws, "strategist", 12)),
+        reads = format!("{}{}{}", crate::reads::brief_section(ws, 12), crate::discussions::brief_section(ws, 12), crate::prior_work::brief_section(ws, "strategist", 12)) + &crate::xdata::planner_section(ws),
         research = research_section(ws, &st),
     ))
 }
@@ -1095,7 +1095,7 @@ pub fn researcher_brief(ws: &Ws, comp: &Comp, q: &crate::research::memory::Quest
         memory = crate::research::memory::brief_section(ws, fam.as_deref(), st.deadline_phase.as_deref()),
         tombs = tombstones_text(ws, 8)?,
         facts = crate::facts::brief_section(ws, &[], 10),
-        reads = format!("{}{}{}", crate::reads::brief_section(ws, 8), crate::discussions::brief_section(ws, 8), crate::prior_work::brief_section(ws, "researcher", 8)),
+        reads = format!("{}{}{}", crate::reads::brief_section(ws, 8), crate::discussions::brief_section(ws, 8), crate::prior_work::brief_section(ws, "researcher", 8)) + &crate::xdata::planner_section(ws),
     ))
 }
 

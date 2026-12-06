@@ -96,9 +96,10 @@ pub fn listed_tools(role: &str) -> &'static [&'static str] {
             "read_note",
             "research_ask",
             "cv_change_propose",
+            "data_propose",
         ],
         // Research lane (docs/research-lane.md): ids only, no Bash and no Write.
-        "researcher" => &["kaggle_read", "read_note", "paper_search", "paper_read", "code_search", "analysis_run", "research_record", "idea_propose"],
+        "researcher" => &["kaggle_read", "read_note", "paper_search", "paper_read", "code_search", "analysis_run", "research_record", "idea_propose", "data_propose"],
         // Wave 2 (T5): the minimal set. Goal and plan are in its brief, and its built-ins are
         // Read and Grep (no code mode). cv_change_propose stays: the auditor is the one woken
         // on a transfer break (cv.rs, wave-2 V2/V3).
@@ -125,6 +126,7 @@ fn authorized(role: &str, tool: &str) -> bool {
 
 fn all_defs() -> Vec<Value> {
     vec![
+        crate::xdata::tool_def(),
         json!({
             "name": "goal_show",
             "description": "Show the competition goal: objective, current champion, frontier, gap and phase.",
@@ -816,6 +818,7 @@ fn run_tool(ctx: &ServerCtx, tool: &str, args: &Value) -> Result<(bool, String)>
         "tombstones_list" => tombstones_list(ctx, args),
         "profile_show" => profile_show(ctx),
         "idea_propose" => idea_propose(ctx, args),
+        "data_propose" => crate::xdata::propose(&ctx.ws, &ctx.role, args),
         "plan_diff_propose" => plan_diff_propose(ctx, args),
         "verdict_submit" => verdict_submit(ctx, args),
         "cv_change_propose" => cv_change_propose(ctx, args),
@@ -2351,7 +2354,7 @@ mod tests {
     fn tool_defs_s2_roles() {
         assert_eq!(
             names("strategist"),
-            ["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show", "idea_propose", "plan_diff_propose", "cv_change_propose", "kaggle_read", "read_note", "research_ask"]
+            ["data_propose", "goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show", "idea_propose", "plan_diff_propose", "cv_change_propose", "kaggle_read", "read_note", "research_ask"]
         );
         // Wave 2 (T5): the auditor's minimal set (its built-ins are Read and Grep).
         assert_eq!(names("auditor"), ["result_card", "cv_change_propose", "verdict_submit"]);

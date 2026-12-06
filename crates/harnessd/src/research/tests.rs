@@ -279,7 +279,7 @@ fn research_ask_and_researcher_tools() {
     assert!(!ok && m.contains("already open"), "3 open at most: {m}");
     // The researcher's surface: ids only, no Bash/Write, its own idea schema, WebFetch limited.
     let names: Vec<String> = crate::server::tool_defs("researcher").iter().map(|d| d["name"].as_str().unwrap().to_string()).collect();
-    assert_eq!(names, ["idea_propose", "kaggle_read", "read_note", "paper_search", "paper_read", "code_search", "analysis_run", "research_record"]);
+    assert_eq!(names, ["data_propose", "idea_propose", "kaggle_read", "read_note", "paper_search", "paper_read", "code_search", "analysis_run", "research_record"]);
     let ip = crate::server::tool_defs("researcher").into_iter().find(|d| d["name"] == "idea_propose").unwrap();
     let req = ip["inputSchema"]["properties"]["ideas"]["items"]["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect::<Vec<_>>();
     for f in ["lever", "gpu_hours", "ablation", "changes", "refs"] {

@@ -340,6 +340,10 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
         if g.kind == crate::nbinputs::GATE_KIND {
             crate::nbinputs::on_rejected(ws, &g)?;
         }
+        // External data declined: ideas that name it run without it (xdata.rs).
+        if g.kind == crate::xdata::GATE_KIND {
+            crate::xdata::on_rejected(ws, &g)?;
+        }
         if g.kind == "prior_work" {
             // Rejected prior work is not kept around to anchor anything.
             let _ = std::fs::remove_dir_all(crate::prior_work::dir(ws));
@@ -483,6 +487,12 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
             if !closed.is_empty() {
                 println!("closed {} (their inputs are now allowed)", closed.join(", "));
             }
+        }
+        // External data (xdata.rs): the next active tick pushes the fetch kernel.
+        "external_data" => {
+            crate::xdata::approve(ws, &g)?;
+            decide(ws, &g, GateStatus::Approved, g.data.clone())?;
+            println!("external data {} approved: it is fetched next", g.data["name"].as_str().unwrap_or("?"));
         }
         other => bail!("unknown gate kind {other}"),
     }

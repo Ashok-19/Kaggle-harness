@@ -653,6 +653,10 @@ impl Model {
                 (format!("forum synced: {} topics, {} comments ({} new or changed, {} digested){tail}", n("topics"), n("comments"), n("fetched"), n("digested")), false)
             }
             "discussions_digested" => (format!("forum: {} topic(s) digested", inner.get("topics").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0)), false),
+            "xdata_proposed" => (format!("external data {} proposed: waiting for you", s(inner, "name")), false),
+            "xdata_fetch_pushed" => (format!("fetching external data · {}", s(inner, "kref")), true),
+            "xdata_ready" => (format!("external data {} ready ({:.2} GB)", s(inner, "name"), inner.get("bytes").and_then(|x| x.as_f64()).unwrap_or(0.0) / 1e9), false),
+            "xdata_failed" => (format!("external data {} failed: {}", s(inner, "name"), first_line(&s(inner, "error"))), false),
             "paused" => ("paused".into(), false),
             "resumed" => ("resumed".into(), false),
             "governor_pause" => ("waiting: usage pacing".into(), false),

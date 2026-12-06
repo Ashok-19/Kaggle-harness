@@ -970,6 +970,17 @@ pub(crate) fn new_exp(ws: &Ws, idea: &str, parent: Option<&str>, idea_id: Option
             meta.public_inputs_note = note;
             from.extend(d.refs.iter().filter_map(|r| r.strip_prefix("rerun:")).map(String::from));
         }
+        // External data the idea names (xdata.rs), when fetched and allowed.
+        if let Some(d) = &draft {
+            let (x, note) = crate::xdata::for_idea(ws, d);
+            crate::nbinputs::merge(&mut meta.public_inputs, x);
+            if let Some(n) = note {
+                meta.public_inputs_note = Some(match meta.public_inputs_note.take() {
+                    Some(p) => format!("{p}; {n}"),
+                    None => n,
+                });
+            }
+        }
         let from: Vec<&str> = from.iter().map(String::as_str).collect();
         crate::nbinputs::merge(&mut meta.public_inputs, crate::nbinputs::of_exps(ws, &comp, &from));
     }
