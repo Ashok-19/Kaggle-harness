@@ -659,7 +659,7 @@ pub fn datasets_planner_section(ws: &Ws) -> String {
     }
     let mut s = format!("EARLIER-WORK DATASETS (your private Kaggle datasets, allowed): an idea attaches one by adding `{DATASET_REF}<ref>` to its refs.\n");
     for (r, t, gb) in ds {
-        s.push_str(&format!("- {r} ({gb:.2} GB): {t}\n"));
+        s.push_str(&format!("- `{DATASET_REF}{r}` ({gb:.2} GB): {t}\n"));
     }
     s
 }
