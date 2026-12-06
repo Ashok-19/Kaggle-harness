@@ -27,7 +27,10 @@ for f in (("build",) if OBJ else ("fit", "predict")):
 # A placeholder is not an experiment: a required function whose body only raises (or passes).
 def _stub(fn):
     body = [b for b in fn.body if not (isinstance(b, ast.Expr) and isinstance(getattr(b, "value", None), ast.Constant) and isinstance(b.value.value, str))]
-    return bool(body) and all(isinstance(b, (ast.Raise, ast.Pass)) for b in body)
+    # An objective build() that only passes writes no artifact and fails its verify plainly; one
+    # that only raises is the placeholder a worker leaves when it gives up.
+    kinds = (ast.Raise,) if OBJ else (ast.Raise, ast.Pass)
+    return bool(body) and all(isinstance(b, kinds) for b in body)
 for n in tree.body:
     if isinstance(n, ast.FunctionDef) and n.name in (("build",) if OBJ else ("fit", "predict")) and _stub(n):
         add(n, "%s() is a placeholder (it only raises or passes): write a working solution from the data card; missing local tools or data are not a reason to stop, the smoke kernel tests it on Kaggle" % n.name)
@@ -399,6 +402,7 @@ def build(out_dir, tasks=None):\n    \"\"\"copies the reference; the evaluator s
         let r = lint_obj("def build():\n    pass\n");
         assert!(r.problems.iter().any(|x| x.contains("out_dir")), "{:?}", r.problems);
         assert!(lint_obj("def build(out_dir):\n    pass\n").ok);
+        assert!(lint_obj("def build(out_dir):\n    raise NotImplementedError\n").problems.iter().any(|x| x.contains("placeholder")));
         assert!(lint_obj("def build(*a):\n    pass\n").ok);
     }
 

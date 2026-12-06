@@ -628,7 +628,7 @@ mod tests {
         let u = usage(&rows, t - CDuration::days(1));
         assert_eq!(u["a"], Use { used_h: 1.7, open_h: 3.0, package_h: 0.0 });
         assert_eq!(u["b"], Use { used_h: 0.5, open_h: 0.0, package_h: 0.5 });
-        assert!(usage(&rows, t + CDuration::days(1))["a"].used_h == 0.0, "last week's settles don't count");
+        assert!(usage(&rows, t + CDuration::days(1)).get("a").map(|u| u.used_h).unwrap_or(0.0) == 0.0, "last week's settles don't count");
     }
 
     /// Reconcile against `kaggle quota` (a fake CLI): a lone run learns the billing multiplier from

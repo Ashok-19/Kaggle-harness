@@ -147,7 +147,7 @@ fn research_gate_and_scoped_tombstones() {
     // External sources must be allowed.
     let mut ext = research_draft("curriculum pseudo-labeling on the test rows", Some("arXiv:2302.14013"), &["arXiv:2302.14013"]);
     ext.research.as_mut().unwrap().external = vec!["someone/big-weights".into()];
-    assert!(crate::ideas::add(&ws, ext, IdeaSource::Research).unwrap().unwrap_err().reason.contains("allowed_sources"));
+    assert!(crate::ideas::add(&ws, ext, IdeaSource::Research).unwrap().unwrap_err().reason.contains("allowed sources"));
     // A complete one passes.
     let ok = crate::ideas::add(&ws, research_draft("curriculum pseudo-labeling on the test rows", Some("arXiv:2302.14013"), &["arXiv:2302.14013"]), IdeaSource::Research).unwrap().unwrap();
     assert_eq!(ok.source, IdeaSource::Research);
