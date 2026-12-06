@@ -70,6 +70,9 @@ pub struct Lane {
     pub wait: Option<String>,
     #[serde(default)]
     pub wait_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// When this lane first waited for a Colab-only machine (the wait is capped).
+    #[serde(default)]
+    pub colab_wait_since: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub champion_at_dispatch: Option<String>,
     #[serde(default)]
@@ -160,6 +163,15 @@ impl Lane {
     pub fn harness_run(&self) -> bool {
         self.rerun_of().is_some() || self.reseed_of().is_some()
     }
+}
+
+/// A lane waits this long for a machine only Colab has (Colab off, blocked or over its cap),
+/// then tries Kaggle instead of waiting forever.
+pub const COLAB_WAIT_H: i64 = 6;
+
+/// The Colab-only wait is over. Pure.
+pub fn colab_wait_over(since: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> bool {
+    now - since >= chrono::Duration::hours(COLAB_WAIT_H)
 }
 
 pub fn lane_path(ws: &Ws, exp: &str) -> PathBuf {
@@ -910,13 +922,14 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                     ColabTry::NotNow(why) => {
                                         // A machine only Colab has can't fall back: wait for it.
                                         let kaggle_can = lane.colab_want.is_some() || matches!(lane.colab_req.as_ref().map(|m| m.accel.as_str()), Some("T4"));
-                                        if !kaggle_can && lane.colab_runs == 0 && !why.contains("declined") {
+                                        let since = *lane.colab_wait_since.get_or_insert_with(now);
+                                        if !kaggle_can && lane.colab_runs == 0 && !why.contains("declined") && !colab_wait_over(since, now()) {
                                             lane.wait = Some(format!("Colab: {why}"));
                                             lane.wait_until = Some(now() + chrono::Duration::minutes(30));
                                             save(ws, &lane)?;
                                             return Ok(());
                                         }
-                                        lane.wait = Some(format!("Colab: {why}; running on Kaggle"));
+                                        lane.wait = Some(if kaggle_can { format!("Colab: {why}; running on Kaggle") } else { format!("Colab unavailable for {COLAB_WAIT_H} h ({why}); trying Kaggle instead") });
                                     }
                                 }
                             }
@@ -1728,5 +1741,17 @@ def predict(model, features):
         assert!(matches!(gpu_plan(&g, &gpu::Need { cpu_ok: true, ..gpu_need }, torch, 0, 0), GpuPlan::Cpu(_)));
         assert!(rerun_matches(0.8001, 0.8, true) && !rerun_matches(0.81, 0.8, true) && !rerun_matches(0.8001, 0.8, false));
         assert!(gpu_brief_line(&Comp { gpu_hours_week: 5.0, ..Default::default() }, &gpu::Need { gpu: true, hours: 2.0, cpu_ok: false }).unwrap().contains("hk.DEVICE"));
+    }
+}
+
+#[cfg(test)]
+mod colab_wait_tests {
+    use super::*;
+
+    #[test]
+    fn a_colab_only_lane_stops_waiting_after_the_cap() {
+        let t0 = chrono::Utc::now();
+        assert!(!colab_wait_over(t0, t0 + chrono::Duration::hours(COLAB_WAIT_H - 1)));
+        assert!(colab_wait_over(t0, t0 + chrono::Duration::hours(COLAB_WAIT_H)));
     }
 }
