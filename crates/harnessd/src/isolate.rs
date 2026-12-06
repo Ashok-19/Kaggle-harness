@@ -159,7 +159,7 @@ pub async fn ensure(ws: &Ws, comp: &crate::model::Comp, kg: &Kaggle, split: &cra
         assemble(comp, split)?
     };
     let slug = crate::objective::kernel_slug(ws, &format!("data-{}", &sha[..8]));
-    let spec = JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: vec![], accel: Accel::Cpu, internet: false, docker_image: None };
+    let spec = JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: vec![], model_sources: vec![], accel: Accel::Cpu, internet: false, docker_image: None };
     let dir = ws.split_dir().join("data_kernel_push");
     crate::paths::ensure_dir(&dir)?;
     let Some(k) = kg.try_push_timed(&spec, &dir, DATA_TIMEOUT).await? else {

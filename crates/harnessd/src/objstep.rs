@@ -2045,7 +2045,7 @@ mod tests {
         let gov: &'static crate::sessions::Governor = Box::leak(Box::new(crate::sessions::Governor::new_in(d.path().join("sessions"), 2, 5)));
         let kg = Kaggle::with_bin("u", script.to_str().unwrap()).with_governor(gov);
         let comp = Comp { competition: "c".into(), ..Default::default() };
-        let spec = kjobs::JobSpec { slug: "hk-x-e1-build".into(), title: "t".into(), code: "print(1)".into(), competition_sources: vec![], dataset_sources: vec![], kernel_sources: vec![], accel: kjobs::Accel::Cpu, internet: false, docker_image: None };
+        let spec = kjobs::JobSpec { slug: "hk-x-e1-build".into(), title: "t".into(), code: "print(1)".into(), competition_sources: vec![], dataset_sources: vec![], kernel_sources: vec![], model_sources: vec![], accel: kjobs::Accel::Cpu, internet: false, docker_image: None };
         let dir = d.path().join("build");
         assert!(adopt_interrupted(&dir, &kg, &comp, crate::sessions::Kind::Cpu, Duration::from_secs(60)).await.is_none(), "no marker: push normally");
         mark_pushing(&dir, &kg, &spec, &["s1".to_string()]).unwrap();

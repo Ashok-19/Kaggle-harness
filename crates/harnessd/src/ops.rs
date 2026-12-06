@@ -336,6 +336,10 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
         if g.kind == "submit" {
             crate::package::reject_gate(ws, &g)?;
         }
+        // "Run without": the waiting ideas run without the notebook's inputs (nbinputs.rs).
+        if g.kind == crate::nbinputs::GATE_KIND {
+            crate::nbinputs::on_rejected(ws, &g)?;
+        }
         if g.kind == "prior_work" {
             // Rejected prior work is not kept around to anchor anything.
             let _ = std::fs::remove_dir_all(crate::prior_work::dir(ws));
@@ -468,6 +472,13 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
         // Research lane: L3 priors diff after the post-close sweep; licence user gate.
         "priors_diff" | "research_licence" => {
             crate::research::lane::apply_gate(ws, &g)?;
+        }
+        // A public notebook's inputs: approving puts them on the allowed sources, so the ideas
+        // reproducing it dispatch with them attached (nbinputs.rs).
+        "notebook_inputs" => {
+            crate::nbinputs::approve(ws, &g)?;
+            decide(ws, &g, GateStatus::Approved, g.data.clone())?;
+            println!("public inputs of {} allowed", g.data["notebook"].as_str().unwrap_or("?"));
         }
         other => bail!("unknown gate kind {other}"),
     }

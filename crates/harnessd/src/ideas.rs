@@ -478,7 +478,7 @@ fn prio(i: &Idea) -> u8 {
 pub fn pick_next(ws: &Ws, since_user: u32, now: DateTime<Utc>) -> Result<Option<Idea>> {
     let mut queued: Vec<Idea> = list(ws)?.into_iter().filter(|i| i.status == IdeaStatus::Queued).collect();
     queued.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.id.cmp(&b.id)));
-    if let Some(u) = queued.iter().find(|i| i.source == IdeaSource::User) {
+    if let Some(u) = queued.iter().find(|i| i.source == IdeaSource::User && dispatchable(ws, i)) {
         let urgent = u.deadline.map_or(false, |d| d - now <= Duration::hours(USER_URGENT_H));
         if since_user + 1 >= USER_SHARE_EVERY || urgent {
             return Ok(Some(u.clone()));
@@ -500,10 +500,14 @@ pub fn pick_next(ws: &Ws, since_user: u32, now: DateTime<Utc>) -> Result<Option<
 }
 
 /// Can this queued idea be dispatched at all? A research idea waits while its licence gate is
-/// undecided. Every picker (pick_next and the fallbacks in lanes::select / daemon quota) and the
-/// "queue low" count use this, so an idea that can't run never counts as work in hand.
+/// undecided; an idea that reproduces a public notebook waits while the notebook's inputs wait
+/// for the user's answer (`nbinputs::held`). Every picker (pick_next and the fallbacks in
+/// lanes::select / daemon quota) and the "queue low" count use this, so an idea that can't run
+/// never counts as work in hand.
 pub fn dispatchable(ws: &Ws, i: &Idea) -> bool {
-    i.status == IdeaStatus::Queued && (i.source != IdeaSource::Research || !i.draft.research.as_ref().map(|m| crate::research::gate::blocked_by_gate(ws, m)).unwrap_or(false))
+    i.status == IdeaStatus::Queued
+        && (i.source != IdeaSource::Research || !i.draft.research.as_ref().map(|m| crate::research::gate::blocked_by_gate(ws, m)).unwrap_or(false))
+        && crate::nbinputs::held(ws, i).is_none()
 }
 
 /// Queued ideas that can be dispatched, in pick order (pick_next's order without the user

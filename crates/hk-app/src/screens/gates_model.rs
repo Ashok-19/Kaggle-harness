@@ -279,6 +279,26 @@ pub fn gate_vm_prec(g: &p::GateView, prec: &str) -> GateVm {
             recap.push(format!("{}: {} held only on this machine cannot be re-verified on Kaggle after the data change, so they stay void.", s(d, "task"), crate::ui::plural(n, "banked artifact", "banked artifacts")));
             ("Local-only results void", "Acknowledge", "")
         }
+        // harnessd nbinputs.rs: a public notebook's datasets, notebook outputs or models.
+        "notebook_inputs" => {
+            let ins = d.get("inputs").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+            recap.push(format!(
+                "Ideas that reproduce the public notebook {} need {} it reads. Allow adds {} to this competition's allowed sources, and those experiments get {} attached.",
+                s(d, "notebook"),
+                crate::ui::plural(ins.len(), "public input", "public inputs"),
+                if ins.len() == 1 { "it" } else { "them" },
+                if ins.len() == 1 { "it" } else { "them" }
+            ));
+            recap.push("Run without: those ideas run on the competition data alone. They wait for your answer; other ideas keep running.".into());
+            if d.get("holdout").and_then(|x| x.as_bool()).unwrap_or(false) {
+                recap.push("A public input can contain the competition's own labels; then holdout scores of these experiments look better than they are.".into());
+            }
+            for i in &ins {
+                let kind = s(i, "kind_word");
+                evidence.push(format!("{} · {}", s(i, "ref"), if kind.is_empty() { s(i, "kind") } else { kind }));
+            }
+            ("Notebook inputs", "Allow", "Run without")
+        }
         _ => ("Gate", "Approve", "Reject"),
     };
     if recap.is_empty() {
@@ -306,6 +326,7 @@ pub fn gate_vm_prec(g: &p::GateView, prec: &str) -> GateVm {
         "loop_error" => "Retry the loop now?".into(),
         "kickoff_help" => "Retry the kickoff?".into(),
         "direction_retire" => "Retire this preference?".into(),
+        "notebook_inputs" => "Allow these public inputs for this competition?".into(),
         _ => "Approve?".into(),
     };
     GateVm {
@@ -402,6 +423,16 @@ mod tests {
 
     fn g(kind: &str, data: Value) -> p::GateView {
         p::GateView { slug: "t".into(), id: "g9".into(), kind: kind.into(), status: "open".into(), ts: "2026-11-29T00:00:00Z".into(), summary: "sum".into(), data, irreversible: kind == "submit" || kind == "final_pick", due: None, decided_via: None, pending: None, rev: "r".into() }
+    }
+
+    #[test]
+    fn notebook_inputs_card() {
+        let v = gate_vm(&g("notebook_inputs", json!({"notebook": "bob/casmi-top", "inputs": [{"ref": "x/pool", "kind": "dataset", "kind_word": "dataset"}, {"ref": "y/out", "kind": "kernel", "kind_word": "notebook output"}], "holdout": false})));
+        assert_eq!((v.head.as_str(), v.approve, v.reject), ("Notebook inputs", "Allow", "Run without"));
+        assert_eq!(v.question, "Allow these public inputs for this competition?");
+        assert!(v.recap[0].contains("bob/casmi-top") && v.recap[0].contains("2 public inputs"), "{:?}", v.recap);
+        assert_eq!(v.evidence, ["x/pool · dataset", "y/out · notebook output"]);
+        assert!(!v.recap.iter().any(|r| r.contains("labels")));
     }
 
     #[test]

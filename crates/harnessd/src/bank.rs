@@ -1376,6 +1376,7 @@ mod tests {
             exp: exp.into(), ts: now(), idea: idea.into(), parent: None, status: ExpStatus::Scored, holdout: Some(acc),
             pred_hash: None, runtime_s: None, kernel_ref: None, failure: None, notes: String::new(), usage: Usage::default(),
             debug_rounds: 0, spot_check: None, banked: true, champion: false, kit_sha: None, family: None,
+            public_inputs: vec![],
         };
         store::append_jsonl(&ws.ledger(), &row).unwrap();
         record(ws, &row).unwrap();
@@ -1533,6 +1534,7 @@ mod tests {
                 exp: e.into(), ts: now(), idea: "i".into(), parent: None, status: ExpStatus::Scored, holdout: Some(h),
                 pred_hash: None, runtime_s: None, kernel_ref: None, failure: None, notes: String::new(), usage: Usage::default(),
                 debug_rounds: 0, spot_check: None, banked: true, champion: false, kit_sha: None, family: None,
+                public_inputs: vec![],
             };
             record(&ws, &row).unwrap();
         }

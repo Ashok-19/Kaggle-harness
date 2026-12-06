@@ -250,6 +250,7 @@ mod tests {
             exp: exp.into(), ts, idea: String::new(), parent: None, status: crate::model::ExpStatus::Scored, holdout: Some(0.8), pred_hash: None, runtime_s: None,
             kernel_ref: None, failure: None, notes: String::new(), usage: crate::model::Usage::default(), debug_rounds: 0, spot_check: None,
             banked: false, champion: false, kit_sha: None, family: None,
+            public_inputs: vec![],
         };
         let rows = vec![row("e0001", t0 - chrono::Duration::hours(2)), row("e0005", t0 + chrono::Duration::minutes(5))];
         assert!(in_epoch(&rows, "e0001", None), "no epoch start: always");

@@ -93,6 +93,14 @@ pub struct CorpusEntry {
     pub competition_sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_sources: Vec<String>,
+    /// When the declared sources above were read from kernel-metadata.json. None: never read
+    /// (an index older than the metadata, or a pull without metadata), so empty lists mean
+    /// "unknown", not "no inputs".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources_at: Option<DateTime<Utc>>,
+    /// Failed attempts to read the sources of a notebook whose sources are unknown (nbinputs.rs).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sources_tries: u32,
     /// An identical copy (same code_sha) of this already-stored notebook: its code file and
     /// submission are not stored again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -316,8 +324,44 @@ fn upsert_code(ws: &Ws, idx: &mut Vec<CorpusEntry>, kref: &str, code: &str, sour
         e.kernel_sources = meta_sources(m, "kernel_sources");
         e.competition_sources = meta_sources(m, "competition_sources");
         e.model_sources = meta_sources(m, "model_sources");
+        e.sources_at = Some(now());
+        e.sources_tries = 0;
     }
     Ok(e.clone())
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Record a notebook's declared sources from its kernel-metadata.json (nbinputs.rs fetches them
+/// for entries cached before the index kept them). A non-object `meta` counts as a failed try.
+pub fn record_sources(ws: &Ws, kref: &str, meta: &Value) -> Result<CorpusEntry> {
+    let mut idx = index(ws)?;
+    let e = idx.iter_mut().find(|e| e.kref == kref).with_context(|| format!("{kref} is not in the corpus"))?;
+    if meta.is_object() {
+        e.dataset_sources = meta_sources(meta, "dataset_sources");
+        e.kernel_sources = meta_sources(meta, "kernel_sources");
+        e.competition_sources = meta_sources(meta, "competition_sources");
+        e.model_sources = meta_sources(meta, "model_sources");
+        e.sources_at = Some(now());
+        e.sources_tries = 0;
+    } else {
+        e.sources_tries += 1;
+    }
+    let out = e.clone();
+    save_index(ws, &idx)?;
+    Ok(out)
+}
+
+/// A failed attempt to read a notebook's sources.
+pub fn note_sources_failed(ws: &Ws, kref: &str) -> Result<()> {
+    let mut idx = index(ws)?;
+    if let Some(e) = idx.iter_mut().find(|e| e.kref == kref) {
+        e.sources_tries += 1;
+        save_index(ws, &idx)?;
+    }
+    Ok(())
 }
 
 fn jstr(v: &Value, k: &str) -> String {

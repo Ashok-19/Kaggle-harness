@@ -2186,6 +2186,7 @@ mod tests {
             champion,
             kit_sha: None,
             family: None,
+            public_inputs: vec![],
         }
     }
 

@@ -64,6 +64,7 @@ mod concurrency;
 mod colab_job;
 mod public_track;
 mod corpus;
+mod nbinputs;
 mod family;
 mod twins;
 mod refit;

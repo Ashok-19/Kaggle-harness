@@ -376,7 +376,7 @@ async fn step_kaggle(ws: &Ws, comp: &Comp, kg: &Kaggle, r: &mut Refit) -> Result
         _ => {
             let code = assemble_data(comp, &split, &vault, &added)?;
             let slug = crate::objective::kernel_slug(ws, &format!("refitdata-{}", &r.split_sha[..8.min(r.split_sha.len())]));
-            let spec = JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: vec![], accel: Accel::Cpu, internet: false, docker_image: None };
+            let spec = JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: vec![], model_sources: vec![], accel: Accel::Cpu, internet: false, docker_image: None };
             let dir = ws.split_dir().join("refit_data_push");
             crate::paths::ensure_dir(&dir)?;
             if let Some(k) = crate::kjobs::with_comp_key(&comp.competition, kg.try_push_timed(&spec, &dir, DATA_TIMEOUT)).await? {
@@ -399,7 +399,9 @@ async fn step_kaggle(ws: &Ws, comp: &Comp, kg: &Kaggle, r: &mut Refit) -> Result
             let sol = std::fs::read_to_string(ws.jobs_dir().join(&m).join("kernel_solution.py")).with_context(|| format!("{m}: kernel solution"))?;
             let code = kernel::assemble_refit(comp, &rsplit, &m, &sol, r.frozen.get(&m).cloned())?;
             let slug = crate::objective::kernel_slug(ws, &format!("{m}-refit"));
-            let spec = JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![], dataset_sources: vec![], kernel_sources: vec![r.data.kref.clone()], accel: Accel::Cpu, internet: false, docker_image: None };
+            let mut spec = JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![], dataset_sources: vec![], kernel_sources: vec![r.data.kref.clone()], model_sources: vec![], accel: Accel::Cpu, internet: false, docker_image: None };
+            // The member's public notebook inputs (nbinputs.rs), still on the allowlist.
+            crate::nbinputs::attach(&mut spec, &crate::nbinputs::of_exps(ws, comp, &[m.as_str()]));
             let build = ws.jobs_dir().join(&m).join("refit").join("build");
             crate::paths::ensure_dir(&build)?;
             match crate::kjobs::with_comp_key(&comp.competition, kg.try_push_timed(&spec, &build, Duration::from_secs(kernel::REFIT_TIMEOUT_S))).await? {

@@ -649,6 +649,9 @@ pub struct LedgerRow {
     /// Harness-computed family (`bucket/rephash`, family.rs). None for failed or harness rows.
     #[serde(default)]
     pub family: Option<String>,
+    /// Public inputs the experiment's kernels attached (`kind:ref`, nbinputs.rs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_inputs: Vec<String>,
 }
 
 /// exact_objective: `ledger_tasks.jsonl`, the ledger's per-task extension (one row per exp,
@@ -906,6 +909,26 @@ pub struct ExpMeta {
     /// exact_objective experiments: build/verify progress (so a restart can finish them).
     #[serde(default)]
     pub obj: Option<ObjMeta>,
+    /// Public inputs (datasets, notebook outputs, models) of a reproduced public notebook that
+    /// this experiment's kernels attach (nbinputs.rs). Kept for reruns, reseeds, debug rounds
+    /// and the package.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_inputs: Vec<PublicInput>,
+    /// Why some declared inputs of a referenced notebook are not attached (the user chose
+    /// "Run without"), for the brief.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_inputs_note: Option<String>,
+}
+
+/// One public input of a public notebook, attached to an experiment kernel (nbinputs.rs).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicInput {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub kind: SourceKind,
+    /// The public notebook that declared it.
+    #[serde(default)]
+    pub notebook: String,
 }
 
 /// One build candidate, from the build kernel's manifest.

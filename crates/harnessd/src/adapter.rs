@@ -216,7 +216,7 @@ pub fn write(ws: &Ws, comp: &Comp, src: &str) -> Result<std::result::Result<Stri
 fn spec(ws: &Ws, comp: &Comp, kg: &Kaggle, what: &str, code: String) -> JobSpec {
     let _ = kg;
     let slug = crate::objective::kernel_slug(ws, what);
-    JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: vec![], accel: Accel::Cpu, internet: false, docker_image: None }
+    JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: vec![], model_sources: vec![], accel: Accel::Cpu, internet: false, docker_image: None }
 }
 
 async fn run_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, what: &str, code: String) -> Result<String> {
@@ -673,7 +673,7 @@ pub async fn blend_start(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<crate::ban
     });
     let code = assemble_blend(&src, &cfg)?;
     let slug = crate::objective::kernel_slug(ws, &format!("adblend-{exp}"));
-    let spec = JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: vec![data.kref.clone()], accel: Accel::Cpu, internet: false, docker_image: None };
+    let spec = JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: vec![data.kref.clone()], model_sources: vec![], accel: Accel::Cpu, internet: false, docker_image: None };
     let push_dir = ws.jobs_dir().join(&exp).join("adapter_blend");
     crate::paths::ensure_dir(&push_dir)?;
     let Some(kref) = kg.try_push_timed(&spec, &push_dir, BLEND_TIMEOUT).await? else {
@@ -753,6 +753,8 @@ pub async fn blend_poll(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<crat
         idea: format!("{} (adapter combine, equal weights): {}", crate::bank::BLEND_IDEA, names("final")),
         started: job.pushed_at,
         notes: format!("cross-fitted on 2 halves of the holdout groups (half A chose {}, half B chose {}); holdout {score:.6}; vs best single {}: {}", names("half_a"), names("half_b"), job.best_single, check.detail),
+        // The package retrains the members: their public inputs (nbinputs.rs) come along.
+        public_inputs: crate::nbinputs::of_exps(ws, comp, &res["final"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>()).unwrap_or_default()),
         ..Default::default()
     };
     store::save_json(&ws.jobs_dir().join(&job.exp).join("meta.json"), &meta)?;

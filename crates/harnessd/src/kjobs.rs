@@ -87,6 +87,8 @@ pub struct JobSpec {
     pub competition_sources: Vec<String>,
     pub dataset_sources: Vec<String>,
     pub kernel_sources: Vec<String>,
+    /// Kaggle models (`owner/model/framework/variation[/version]`), written as `model_sources`.
+    pub model_sources: Vec<String>,
     pub accel: Accel,
     pub internet: bool,
     /// Pinned docker image (digest form) if known.
@@ -414,6 +416,11 @@ pub fn check_sources(spec: &JobSpec, competition: &str, allowed: &[crate::model:
             bail!("source refused: kernel '{k}' is not on the allowlist: allow it in the competition's Settings › Allowed sources");
         }
     }
+    for m in &spec.model_sources {
+        if !listed(m, &[SourceKind::Model]) {
+            bail!("source refused: model '{m}' is not on the allowlist: allow it in the competition's Settings › Allowed sources");
+        }
+    }
     Ok(())
 }
 
@@ -630,6 +637,9 @@ pub fn build_metadata(user: &str, spec: &JobSpec) -> Value {
         "competition_sources": spec.competition_sources,
         "kernel_sources": spec.kernel_sources,
     });
+    if !spec.model_sources.is_empty() {
+        m["model_sources"] = json!(spec.model_sources);
+    }
     if let Some(img) = &spec.docker_image {
         m["docker_image"] = Value::String(img.clone());
     }
@@ -2132,6 +2142,7 @@ mod tests {
             competition_sources: vec!["titanic".into()],
             dataset_sources: vec!["a/b".into()],
             kernel_sources: vec![],
+            model_sources: vec![],
             accel: Accel::T4x2,
             internet: false,
             docker_image: None,
@@ -2429,6 +2440,7 @@ mod tests {
             competition_sources: vec![],
             dataset_sources: vec![],
             kernel_sources: vec![],
+            model_sources: vec![],
             accel: Accel::Cpu,
             internet: false,
             docker_image: None,
@@ -2676,7 +2688,7 @@ mod audit_fix_tests {
 
     #[test]
     fn governor_key_prefers_the_explicit_key() {
-        let spec = JobSpec { slug: "hk-x-e1-f".into(), title: "t".into(), code: String::new(), competition_sources: vec![], dataset_sources: vec![], kernel_sources: vec![], accel: Accel::Cpu, internet: false, docker_image: None };
+        let spec = JobSpec { slug: "hk-x-e1-f".into(), title: "t".into(), code: String::new(), competition_sources: vec![], dataset_sources: vec![], kernel_sources: vec![], model_sources: vec![], accel: Accel::Cpu, internet: false, docker_image: None };
         assert_eq!(governor_key(None, &spec), "hk-x-e1-f", "old behaviour without a key");
         assert_eq!(governor_key(Some("comp-x".into()), &spec), "comp-x");
         let with = JobSpec { competition_sources: vec!["comp-y".into()], ..spec };
