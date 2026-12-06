@@ -486,8 +486,39 @@ pub fn pick_next(ws: &Ws, since_user: u32, now: DateTime<Utc>) -> Result<Option<
     }
     // Research ideas: never while a licence gate is undecided; otherwise their dispatch share by
     // phase is both reserved and capped (docs/research-lane.md "Slot shares").
-    queued.retain(|i| i.source != IdeaSource::Research || !i.draft.research.as_ref().map(|m| crate::research::gate::blocked_by_gate(ws, m)).unwrap_or(false));
+    queued.retain(|i| dispatchable(ws, i));
     let (share, r, n) = research_window(ws)?;
+    let (research, others) = ordered_parts(ws, queued);
+    if !research.is_empty() && crate::research::gate::research_due(r, n, share) {
+        return Ok(research.into_iter().next());
+    }
+    if let Some(o) = others.into_iter().next() {
+        return Ok(Some(o));
+    }
+    // Only research ideas left: run them rather than idle, except when the share is 0 (T-7d on).
+    Ok(if share > 0.0 { research.into_iter().next() } else { None })
+}
+
+/// Can this queued idea be dispatched at all? A research idea waits while its licence gate is
+/// undecided. Every picker (pick_next and the fallbacks in lanes::select / daemon quota) and the
+/// "queue low" count use this, so an idea that can't run never counts as work in hand.
+pub fn dispatchable(ws: &Ws, i: &Idea) -> bool {
+    i.status == IdeaStatus::Queued && (i.source != IdeaSource::Research || !i.draft.research.as_ref().map(|m| crate::research::gate::blocked_by_gate(ws, m)).unwrap_or(false))
+}
+
+/// Queued ideas that can be dispatched, in pick order (pick_next's order without the user
+/// share and research share choice): non-research first by family runs, priority, cost, age;
+/// then research by priority. Fallback pickers walk this list for the first idea they can use.
+pub fn dispatch_order(ws: &Ws) -> Result<Vec<Idea>> {
+    let mut queued: Vec<Idea> = list(ws)?.into_iter().filter(|i| dispatchable(ws, i)).collect();
+    queued.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.id.cmp(&b.id)));
+    let (research, mut others) = ordered_parts(ws, queued);
+    others.extend(research);
+    Ok(others)
+}
+
+/// Split queued ideas (oldest first) into (research, others), each in pick order.
+fn ordered_parts(ws: &Ws, queued: Vec<Idea>) -> (Vec<Idea>, Vec<Idea>) {
     let (mut research, mut others): (Vec<Idea>, Vec<Idea>) = queued.into_iter().partition(|i| i.source == IdeaSource::Research);
     research.sort_by_key(prio);
     // Stable sort: fewest informative runs on the idea's family first (famkey.rs: every family
@@ -509,14 +540,7 @@ pub fn pick_next(ws: &Ws, since_user: u32, now: DateTime<Utc>) -> Result<Option<
         let c = |i: &Idea| cost.get(&i.id).copied().unwrap_or_default();
         k(a).cmp(&k(b)).then_with(|| cost_cmp(c(a), c(b)))
     });
-    if !research.is_empty() && crate::research::gate::research_due(r, n, share) {
-        return Ok(research.into_iter().next());
-    }
-    if let Some(o) = others.into_iter().next() {
-        return Ok(Some(o));
-    }
-    // Only research ideas left: run them rather than idle, except when the share is 0 (T-7d on).
-    Ok(if share > 0.0 { research.into_iter().next() } else { None })
+    (research, others)
 }
 
 /// Ideas whose family key is one the imported prior work explored.
@@ -750,6 +774,33 @@ mod tests {
         assert!(r.reason.contains("dqi: compiler tweak"), "{}", r.reason);
         let idea = add(&ws, draft, IdeaSource::Worker).unwrap().unwrap();
         assert_eq!(family_runs(&ws, std::slice::from_ref(&idea)).get(&idea.id).copied(), Some(4), "same key as the gate, not 'unlabelled'");
+    }
+
+    #[test]
+    fn fallbacks_and_counts_skip_ideas_that_cannot_dispatch() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "dq".into(), root: d.path().to_path_buf() };
+        std::fs::create_dir_all(ws.jobs_dir()).unwrap();
+        crate::store::save_json(&ws.comp_json(), &crate::model::Comp { slug: "dq".into(), competition: "c".into(), ..Default::default() }).unwrap();
+        let mk = |id: &str, source: IdeaSource, gate: Option<&str>, prio: u8| Idea {
+            id: id.into(),
+            ts: Utc::now(),
+            source,
+            draft: IdeaDraft { text: format!("idea {id}"), priority: Some(prio), research: gate.map(|g| crate::research::memory::IdeaMeta { licence_gate: Some(g.into()), ..Default::default() }), ..Default::default() },
+            status: IdeaStatus::Queued,
+            deadline: None,
+            exp: None,
+            reason: None,
+        };
+        // A research idea behind an undecided licence gate, with the best priority.
+        for i in [mk("i1", IdeaSource::Research, Some("g404"), 1), mk("i2", IdeaSource::Strategist, None, 3), mk("i3", IdeaSource::Strategist, None, 2)] {
+            crate::store::append_jsonl(&ideas_path(&ws), &i).unwrap();
+        }
+        let all = list(&ws).unwrap();
+        assert!(!dispatchable(&ws, &all[0]) && dispatchable(&ws, &all[1]));
+        let order: Vec<String> = dispatch_order(&ws).unwrap().into_iter().map(|i| i.id).collect();
+        assert_eq!(order, ["i3", "i2"], "gated research idea left out; priority before age");
+        assert_eq!(pick_next(&ws, 0, Utc::now()).unwrap().map(|i| i.id).as_deref(), Some(order[0].as_str()), "same first pick as pick_next");
     }
 
     fn d(text: &str, mech: &str, test: &str) -> IdeaDraft {

@@ -987,7 +987,7 @@ pub fn build_contract(facts: &Facts, st: &KState) -> BTreeMap<String, Field> {
     c.insert("gpu_hours_week".into(), if tabular { d(json!(0.0), "tabular data: CPU kernels only") } else { Field::new(json!(10.0), Tag::Default, "non-tabular data: a third of the weekly Kaggle GPU quota") });
     // Code competitions: an unknown hidden test size is asked at kickoff (user decision 2026-11-29).
     if facts.get("code_competition").map(|x| x.value == json!(true)).unwrap_or(false) && !c.get("hidden_rows").map(|f| f.value.as_u64().unwrap_or(0) > 0).unwrap_or(false) {
-        c.insert("hidden_rows".into(), Field::new(Value::Null, Tag::Ask, "the pages don't say how many rows the hidden test has: answer the kickoff question or set it in kickoff.toml"));
+        c.insert("hidden_rows".into(), Field::new(Value::Null, Tag::Ask, "the pages don't say how many rows the hidden test has: answer the kickoff question or fill it in on the kickoff screen"));
     }
     let ext_default = match facts.s("external_data_rules").as_str() {
         "not_allowed" => Field::new(json!("none"), Tag::Fact, facts.get("external_data_rules").map(|f| f.evidence.clone()).unwrap_or_default()),
@@ -1040,7 +1040,7 @@ pub fn direction_texts(st: &KState) -> (Vec<String>, Vec<String>) {
     }
     let mut warn = vec![];
     if texts.len() > crate::directions::MAX_ACTIVE {
-        warn.push(format!("{} directions given; only the first {} are kept (edit kickoff.toml to choose)", texts.len(), crate::directions::MAX_ACTIVE));
+        warn.push(format!("{} directions given; only the first {} are kept (remove some on the kickoff screen to choose)", texts.len(), crate::directions::MAX_ACTIVE));
         texts.truncate(crate::directions::MAX_ACTIVE);
     }
     let mut toks = 0;
@@ -1213,7 +1213,15 @@ pub fn blockers(d: &Draft, facts: &Facts) -> Vec<String> {
     for k in req {
         match d.contract.get(*k) {
             Some(f) if f.tag != Tag::Ask && !f.value.is_null() => {}
-            _ => b.push(format!("{k} is unknown: set it in kickoff.toml (`e`)")),
+            _ => b.push(format!("{k} is unknown: fill it in on the kickoff screen")),
+        }
+    }
+    // A task the loop can't run must stop here, never fall back to binary in comp_from_draft.
+    if holdout {
+        if let Some(f) = d.contract.get("task").filter(|f| f.tag != Tag::Ask && !f.value.is_null()) {
+            if serde_json::from_value::<Task>(f.value.clone()).is_err() {
+                b.push(format!("task \"{}\" is not one the loop runs (binary, multiclass or regression): fix it on the kickoff screen", f.str()));
+            }
         }
     }
     // Code competitions: the contract must quote the pages, and the hidden test size is known.
@@ -1227,7 +1235,7 @@ pub fn blockers(d: &Draft, facts: &Facts) -> Vec<String> {
     }
     if let Some(cv) = cv_from_contract(&d.contract) {
         if let Err(e) = cv.check() {
-            b.push(format!("cv: {e} (set cv_time_col / cv_group_col in kickoff.toml)"));
+            b.push(format!("cv: {e} (set the time or group column on the kickoff screen)"));
         }
     }
     if holdout {
@@ -2741,6 +2749,9 @@ mod tests {
         d.contract.insert("cv_time_col".into(), Field::new(json!("date"), Tag::Answer, "r2q2"));
         assert!(!blockers(&d, &f).iter().any(|b| b.starts_with("cv:")));
         assert_eq!(comp_from_draft(&d).unwrap().cv.unwrap().time_col.as_deref(), Some("date"));
+        // A task the loop can't run blocks the approval (never a silent binary).
+        d.contract.insert("task".into(), Field::new(json!("multilabel"), Tag::Answer, "r2q3"));
+        assert!(blockers(&d, &f).iter().any(|b| b.starts_with("task \"multilabel\"")), "{:?}", blockers(&d, &f));
     }
 
     #[test]

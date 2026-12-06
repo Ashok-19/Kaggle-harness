@@ -904,7 +904,7 @@ fn strategist_trigger(ws: &Ws, st: &State) -> Result<Option<(String, bool)>> {
     if st.strategist_runs == 0 {
         return Ok(Some(("onboarding: first look at the competition".into(), false)));
     }
-    let queued = ideas::list(ws)?.into_iter().filter(|i| i.status == IdeaStatus::Queued).count();
+    let queued = ideas::list(ws)?.iter().filter(|i| ideas::dispatchable(ws, i)).count();
     let recent_empty = st.last_proposals == 0
         && st.last_strategist.map(|t| now() - t < CDuration::minutes(30)).unwrap_or(false);
     if queued < QUEUE_LOW && !recent_empty {
@@ -923,7 +923,7 @@ fn strategist_trigger(ws: &Ws, st: &State) -> Result<Option<(String, bool)>> {
     if let Some(r) = plan.review_at.as_deref() {
         if let Ok(d) = chrono::NaiveDate::parse_from_str(r.get(..10).unwrap_or(r), "%Y-%m-%d") {
             if now().date_naive() >= d && st.last_strategist.map(|t| t.date_naive() < d).unwrap_or(true) {
-                return Ok(Some((format!("plan review date {r}"), false)));
+                return Ok(Some((format!("plan review date {r}: judge the kill criterion \"{}\" against the ledger; if it is met, the bet failed: propose a new plan (plan_diff_propose) and ideas outside the old champion family", plan.kill_criterion), true)));
             }
         }
     }
@@ -1614,7 +1614,7 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
     // lanes; otherwise they run in the background (audit 30 Nov 2026: 2-3 min each, about 10%
     // of active time, inline before every dispatch).
     let lanes_n = crate::objective::cfg(comp)?.build_lanes.max(1) as usize;
-    let queued = ideas::list(ws)?.into_iter().filter(|i| i.status == IdeaStatus::Queued).count();
+    let queued = ideas::list(ws)?.iter().filter(|i| ideas::dispatchable(ws, i)).count();
     if queued >= lanes_n {
         spawn_planner(ws.clone(), comp.clone(), phase.to_string());
     } else if crate::daemon::slots_in_use().0 >= crate::daemon::slots_in_use().1 {
@@ -2591,8 +2591,7 @@ pub fn select_idea(ws: &Ws, comp: &Comp, st: &State, phase: &str) -> Result<Sele
     if !behind && !trap {
         return Ok(Selection::Run(base));
     }
-    let mut queued: Vec<Idea> = ideas::list(ws)?.into_iter().filter(|i| i.status == IdeaStatus::Queued).collect();
-    queued.sort_by(|a, b| a.draft.priority.unwrap_or(3).cmp(&b.draft.priority.unwrap_or(3)).then(a.ts.cmp(&b.ts)));
+    let queued: Vec<Idea> = ideas::dispatch_order(ws)?;
     let off_family = |i: &Idea| {
         let parent = i.draft.parent.as_deref().and_then(|p| an.get(p)).and_then(crate::family::info_of);
         idea_off_family(&i.draft, &champ, champ_label.as_deref(), st.ignore_family_labels, parent.as_ref())

@@ -510,9 +510,7 @@ pub fn select(ws: &Ws, comp: &Comp, st: &State, phase: &str) -> Result<Selection
     if ok(&first) {
         return Ok(Selection::Run(first));
     }
-    let mut queued: Vec<Idea> = crate::ideas::list(ws)?.into_iter().filter(|i| i.status == IdeaStatus::Queued && i.id != first.id).collect();
-    queued.sort_by(|a, b| a.draft.priority.unwrap_or(3).cmp(&b.draft.priority.unwrap_or(3)).then(a.ts.cmp(&b.ts)));
-    if let Some(i) = queued.into_iter().find(|i| ok(i)) {
+    if let Some(i) = crate::ideas::dispatch_order(ws)?.into_iter().find(|i| i.id != first.id && ok(i)) {
         return Ok(Selection::Run(i));
     }
     Ok(Selection::Idle(format!("every queued idea conflicts with a run in flight ({})", conflict(&first, &flying).unwrap_or_else(|| "the GPU lane is busy".into()))))
@@ -580,7 +578,7 @@ pub async fn dispatch(ws: &Ws, comp: &Comp, idea: &Idea) -> Result<String> {
         parent: parent.map(String::from),
         family_claim: idea.draft.family.clone(),
         gpu_need: gpu::need_of(&idea.draft),
-        colab_req: crate::colab::request_of(&idea.draft.refs),
+        colab_req: if colab_can_run(comp) { crate::colab::request_of(&idea.draft.refs) } else { None },
         champion_at_dispatch: champ,
         dispatched: Some(now()),
         owner_pid: std::process::id(),
@@ -683,12 +681,19 @@ fn fail_lane(ws: &Ws, lane: &mut Lane, meta: &ExpMeta, mode: Mode, kr: KernelRun
     save(ws, lane)
 }
 
+/// Can the Colab lane run this competition's experiments at all? Adapter competitions and
+/// code competitions (internet off) are Kaggle-only; `try_colab` refuses them, so an OOM retry
+/// there would only rerun the same Kaggle kernel.
+fn colab_can_run(comp: &Comp) -> bool {
+    comp.scorer != crate::model::ScorerType::Adapter && comp.code.is_none()
+}
+
 /// A kernel failed: resume the worker to debug (bounded), or end the experiment.
 fn kernel_failed(ws: &Ws, comp: &Comp, lane: &mut Lane, mode: Mode, kr: KernelRun) -> Result<()> {
     let meta = step::load_meta(ws, &lane.exp)?;
     // Out of memory on Kaggle: one retry on a Colab high-RAM machine (docs/colab.md).
     let was_kaggle = lane.full.as_ref().map(|p| !p.accel.starts_with("colab:")).unwrap_or(false);
-    if mode == Mode::Full && was_kaggle && !lane.colab_oom_retried && lane.reseed_of().is_none() && crate::colab::load_cfg().enabled && kjobs::is_oom(&format!("{}\n{}", kr.error, kr.log_tail)) {
+    if mode == Mode::Full && was_kaggle && !lane.colab_oom_retried && lane.reseed_of().is_none() && lane.colab_runs == 0 && colab_can_run(comp) && crate::colab::load_cfg().enabled && kjobs::is_oom(&format!("{}\n{}", kr.error, kr.log_tail)) {
         let gpu = lane.full.as_ref().map(|p| p.accel != "Cpu").unwrap_or(false);
         lane.colab_oom_retried = true;
         lane.colab_want = Some(if gpu { crate::colab::Machine { accel: "T4".into(), high_mem: true } } else { crate::colab::Machine::cpu_hm() });
