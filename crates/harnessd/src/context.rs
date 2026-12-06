@@ -183,6 +183,23 @@ pub fn plan_text(ws: &Ws) -> Result<String> {
 /// Stable competition context (contract digest). Cache-stable within a phase.
 pub fn contract_digest(comp: &Comp) -> String {
     let oos = if comp.out_of_scope.is_empty() { "none listed".into() } else { comp.out_of_scope.join("; ") };
+    if comp.scorer == crate::model::ScorerType::Adapter {
+        return format!(
+            "COMPETITION CONTRACT\n\
+             - Kaggle competition: `{}` | metric: {} ({}), scored by the pinned adapter\n\
+             - Data: only what the adapter's loaders give `fit`/`predict` (see the ADAPTER DATA CARD); never read competition files directly.\n\
+             - Holdout: {:.0}% of train units (whole groups), hidden from you and scored by the harness.\n\
+             - Kernel limits: CPU {:.0} h, GPU {:.0} h, internet off.\n\
+             - Out of scope: {}",
+            comp.competition,
+            comp.metric,
+            dir_word(comp.direction),
+            comp.holdout_frac * 100.0,
+            comp.code.as_ref().map(|c| c.cpu_limit_h).unwrap_or(9.0),
+            comp.code.as_ref().map(|c| c.gpu_limit_h).unwrap_or(9.0),
+            oos
+        );
+    }
     format!(
         "COMPETITION CONTRACT\n\
          - Kaggle competition: `{}` | task: {:?} | metric: {} ({})\n\
@@ -254,6 +271,9 @@ fn cell(s: &str, max: usize) -> String {
 
 /// Data card from `split/profile.json` and 3 rows of `work/_sample/train.csv`.
 pub fn data_card(ws: &Ws, comp: &Comp) -> String {
+    if comp.scorer == crate::model::ScorerType::Adapter {
+        return crate::adapter::card_text(ws).unwrap_or_else(|| "ADAPTER DATA CARD\n- (being built by the data kernel; experiments start once it is ready)\n".into());
+    }
     let p: Option<serde_json::Value> = std::fs::read_to_string(ws.split_dir().join("profile.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
     let mut out = String::from("DATA CARD (harness profile of the full data; holdout rows are hidden from you)\n");
     match &p {
@@ -444,7 +464,29 @@ pub fn system_prompt(ws: &Ws, comp: &Comp, role: &str) -> String {
         "researcher" => RESEARCHER_SYSTEM,
         _ => STRATEGIST_SYSTEM,
     };
+    let base = if role == "experimenter" && comp.scorer == crate::model::ScorerType::Adapter { adapter_experimenter(ws, base) } else { base.to_string() };
     format!("{}{}", base.trim_end(), stable_system_suffix(ws, comp, role))
+}
+
+/// The tabular kit bullets (`_sample/train.csv`, `import hk`, the fit/predict contract) do not
+/// hold in an adapter competition: replace them with the adapter's. Pure but for the path.
+fn adapter_experimenter(ws: &Ws, base: &str) -> String {
+    const TABULAR: &[&str] = &["- The real data lives on Kaggle.", "- Kit (`import hk`)", "- `fit(train, unlabeled)`", "- Optional for accuracy/F1", "- Smoke runs use a small subsample", "- Report internal CV with `hk.report"];
+    let extra = include_str!("../../../prompts/adapter_experimenter.md").replace("{intel}", &ws.root.join("intel").join("kernels").display().to_string());
+    let mut out = String::new();
+    for l in base.lines() {
+        if TABULAR.iter().any(|t| l.starts_with(t)) {
+            continue;
+        }
+        out.push_str(l);
+        out.push('\n');
+        if l.starts_with("- Your cwd is the competition's") {
+            out.push_str(extra.trim_end());
+            out.push('\n');
+        }
+    }
+    out.push_str("- Put internal CV numbers and surprises in your submit notes. They become new ideas.\n");
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -795,11 +837,7 @@ pub fn experimenter_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, parent: O
         "{plan}\n\n{goal}\n\n\
          BRIEF ({exp})\n\
          Idea to test: {idea}\n\n{card}\
-         Deliverable: write `{exp}/solution.py` (relative to your cwd) defining\n\
-         `fit(train, unlabeled)` → model and `predict(model, features)` → predictions, using `import hk` for\n\
-         columns, folds, metric and seeding (see the kit API in your instructions).\n\
-         The data card and environment in your instructions are current: do not re-inspect `_sample/` to learn the layout.\n\
-         Check it locally with `python3 _sample/run_local.py {exp}/solution.py` (small labelled sample, no holdout).\n\
+         {deliver}\n\
          When it runs cleanly, call the `experiment_submit` tool with notes: what you built, internal CV if\n\
          you measured it, and any observations or surprises (these feed the idea queue).\n\
          If experiment_submit returns lint problems, fix them and call it again.\n\
@@ -810,6 +848,11 @@ pub fn experimenter_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, parent: O
         limits = {
             let (n, l) = crate::limits::active_now(&crate::limits::load()?);
             crate::limits::brief_line(&n, &l)
+        },
+        deliver = if comp.scorer == crate::model::ScorerType::Adapter {
+            format!("Deliverable: write `{exp}/solution.py` (relative to your cwd) defining `fit(train, unlabeled)` → model and `predict(model, inputs)` → one prediction per unit, on what the adapter's loaders return (ADAPTER DATA CARD; source `_sample/adapter.py`). No `import hk` here.\nCheck it locally with `$HK_PY _sample/run_local.py {exp}/solution.py` when `_sample/data` exists, else `python3 -m py_compile {exp}/solution.py`.\nIf the idea names a public notebook, its source is in `{}`; anything it needs that the kernel cannot attach (other datasets, weights, internet): build the strongest version that runs without it and say what is missing in your notes. Never stop at a placeholder.", ws.root.join("intel").join("kernels").display())
+        } else {
+            format!("Deliverable: write `{exp}/solution.py` (relative to your cwd) defining\n`fit(train, unlabeled)` → model and `predict(model, features)` → predictions, using `import hk` for\ncolumns, folds, metric and seeding (see the kit API in your instructions).\nThe data card and environment in your instructions are current: do not re-inspect `_sample/` to learn the layout.\nCheck it locally with `python3 _sample/run_local.py {exp}/solution.py` (small labelled sample, no holdout).")
         },
         plan = plan_text(ws)?,
         goal = goal_block(ws, comp)?,

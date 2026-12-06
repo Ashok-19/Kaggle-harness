@@ -24,6 +24,13 @@ top = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
 for f in (("build",) if OBJ else ("fit", "predict")):
     if f not in top:
         out.append((0, "missing top-level def %s()" % f))
+# A placeholder is not an experiment: a required function whose body only raises (or passes).
+def _stub(fn):
+    body = [b for b in fn.body if not (isinstance(b, ast.Expr) and isinstance(getattr(b, "value", None), ast.Constant) and isinstance(b.value.value, str))]
+    return bool(body) and all(isinstance(b, (ast.Raise, ast.Pass)) for b in body)
+for n in tree.body:
+    if isinstance(n, ast.FunctionDef) and n.name in (("build",) if OBJ else ("fit", "predict")) and _stub(n):
+        add(n, "%s() is a placeholder (it only raises or passes): write a working solution from the data card; missing local tools or data are not a reason to stop, the smoke kernel tests it on Kaggle" % n.name)
 STR_BAD = [("HK_CONFIG", "references HK_CONFIG"), ("score_cell", "references the score cell"),
            ("hk_holdout", "references holdout files"), ("hk_split", "references split files"),
            ("holdout_labels", "references holdout labels")]
@@ -309,6 +316,8 @@ mod tests {
 
     #[test]
     fn syntax_and_missing_functions() {
+        let stub = lint("def fit(train, unlabeled):\n    \"\"\"todo\"\"\"\n    raise RuntimeError(\"blocked\")\ndef predict(m, f):\n    return [0]\n");
+        assert!(!stub.ok && stub.problems.iter().any(|p| p.contains("placeholder")), "{:?}", stub.problems);
         let r = lint("def fit(:\n  pass\n");
         assert!(!r.ok && r.problems[0].contains("syntax error"), "{:?}", r.problems);
         let r = lint("def fit(a, b):\n    pass\n");

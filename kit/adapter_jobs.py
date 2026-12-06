@@ -137,6 +137,77 @@ def run_split(ad):
     return dict(ok=True, mode="adapter_split", **stats)
 
 
+SAMPLE_FIT = 300
+SAMPLE_HOLD = 60
+SAMPLE_MAX_BYTES = 40 * 1024 * 1024
+
+
+def _describe(x, depth=0):
+    """What a loader returns, for the workers' data card: type, shape, columns, a few rows."""
+    d = {"type": type(x).__name__}
+    try:
+        if hasattr(x, "columns") and hasattr(x, "dtypes"):
+            d["shape"] = [int(v) for v in x.shape]
+            d["columns"] = [{"name": str(c), "dtype": str(t)} for c, t in list(x.dtypes.items())[:200]]
+            d["head"] = [{str(k): str(v)[:120] for k, v in r.items()} for r in x.head(3).to_dict("records")]
+        elif isinstance(x, dict):
+            d["keys"] = {str(k): _describe(v, depth + 1) for k, v in list(x.items())[:30]} if depth < 2 else [str(k) for k in list(x)[:30]]
+        elif isinstance(x, (list, tuple)):
+            d["len"] = len(x)
+            if x and depth < 2:
+                d["first"] = _describe(x[0], depth + 1)
+        elif hasattr(x, "shape"):
+            d["shape"] = [int(v) for v in x.shape]
+            d["dtype"] = str(getattr(x, "dtype", ""))
+        else:
+            d["repr"] = repr(x)[:200]
+    except Exception as e:  # noqa: BLE001
+        d["error"] = "%s: %s" % (type(e).__name__, e)
+    return d
+
+
+def _card_and_sample(ad, fit):
+    """A data card of what the loaders return, and a small local sample (fit units only: the
+    sample's "holdout" is more fit units, so no real holdout input ever leaves Kaggle)."""
+    import shutil
+    import tarfile
+    card = {}
+    for key, fn in (("fit", lambda: ad.load_fit(WORK)), ("holdout", lambda: ad.load_holdout(WORK)), ("test", lambda: ad.load_test(WORK))):
+        try:
+            v = fn()
+            if key == "fit":
+                card["fit"] = _describe(v)
+            else:
+                ids, inputs = v
+                card[key] = {"n": len(ids), "inputs": _describe(inputs)}
+        except Exception as e:  # noqa: BLE001
+            card[key] = {"error": "%s: %s" % (type(e).__name__, str(e)[:300])}
+    rnd = random.Random(7)
+    fs = sorted(fit)
+    rnd.shuffle(fs)
+    sfit, shold = fs[:SAMPLE_FIT], fs[SAMPLE_FIT:SAMPLE_FIT + SAMPLE_HOLD]
+    sd = os.path.join(WORK, "hk_sample_data")
+    try:
+        os.makedirs(sd, exist_ok=True)
+        ad.prepare(comp_root(), sd, sfit, shold)
+        with open(os.path.join(sd, DATA_MARKER), "w") as f:
+            json.dump({"n_fit": len(sfit), "n_holdout": len(shold), "sample": True}, f)
+        tgz = os.path.join(WORK, "hk_sample.tgz")
+        with tarfile.open(tgz, "w:gz") as t:
+            t.add(sd, arcname="data")
+        n = os.path.getsize(tgz)
+        if n > SAMPLE_MAX_BYTES:
+            os.remove(tgz)
+            card["sample"] = "not made: %.0f MB is over the cap (prepare() writes all of test)" % (n / 1e6)
+        else:
+            card["sample"] = {"n_fit": len(sfit), "n_holdout": len(shold), "bytes": n}
+    except Exception as e:  # noqa: BLE001
+        card["sample"] = "not made: %s: %s" % (type(e).__name__, str(e)[:300])
+    shutil.rmtree(sd, ignore_errors=True)
+    with open(os.path.join(WORK, "hk_adapter_card.json"), "w") as f:
+        json.dump(card, f, default=str)
+
+
 def run_data(ad):
     import base64
     import gzip
@@ -146,6 +217,7 @@ def run_data(ad):
     ad.prepare(comp_root(), WORK, fit, hold)
     with open(os.path.join(WORK, DATA_MARKER), "w") as f:
         json.dump({"n_fit": len(fit), "n_holdout": len(hold), "split_sha": hashlib.sha256(CFG["split_b64"].encode()).hexdigest()}, f)
+    _card_and_sample(ad, fit)
     return {"ok": True, "mode": "adapter_data", "n_fit": len(fit), "n_holdout": len(hold)}
 
 

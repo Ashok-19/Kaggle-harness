@@ -25,6 +25,7 @@ pub const TEMPLATE: &str = include_str!("../../../kit/adapter_template.py");
 pub const SELFTEST: &str = include_str!("../../../kit/adapter_selftest.py");
 pub const JOBS: &str = include_str!("../../../kit/adapter_jobs.py");
 pub const METRIC: &str = include_str!("../../../kit/adapter_metric.py");
+pub const LOCAL: &str = include_str!("../../../kit/adapter_local.py");
 pub const MAX_SOURCE: usize = 60_000;
 const KERNEL_TIMEOUT: Duration = Duration::from_secs(3600);
 const PROBE_OUTPUT: usize = 6000;
@@ -51,6 +52,81 @@ pub fn pinned(ws: &Ws, comp: &Comp) -> Result<String> {
         bail!("adapter.py changed since approval (sha {} vs pinned {}): a change needs a cv_change gate", &sha[..12], &cfg.sha[..12.min(cfg.sha.len())]);
     }
     Ok(src)
+}
+
+/// The workers' data card: what the adapter's loaders return (from the data kernel).
+pub fn local_card_path(ws: &Ws) -> std::path::PathBuf {
+    ws.split_dir().join("adapter_card.json")
+}
+
+/// Install what a worker needs to work on an adapter competition, from the data kernel's
+/// output: the data card, the pinned adapter source and the local runner in `_sample/`, and the
+/// small local sample (fit units only) in `_sample/data` when the kernel made one.
+pub fn install_local(ws: &Ws, comp: &Comp, out: &std::path::Path) -> Result<()> {
+    let card = out.join("hk_adapter_card.json");
+    if card.exists() {
+        std::fs::copy(&card, local_card_path(ws))?;
+    }
+    let sd = ws.sample_dir();
+    crate::paths::ensure_dir(&sd)?;
+    std::fs::write(sd.join("adapter.py"), pinned(ws, comp)?)?;
+    std::fs::write(sd.join("run_local.py"), LOCAL)?;
+    let tgz = out.join("hk_sample.tgz");
+    if tgz.exists() {
+        let _ = std::fs::remove_dir_all(sd.join("data"));
+        let st = std::process::Command::new("tar").arg("xzf").arg(&tgz).arg("-C").arg(&sd).arg("--no-same-owner").status()?;
+        if !st.success() {
+            bail!("could not unpack the local sample");
+        }
+    }
+    crate::ops::event(ws, "adapter_local_ready", json!({"card": card.exists(), "sample": sd.join("data").exists()}))?;
+    Ok(())
+}
+
+/// The data card for an adapter competition's briefs, from `local_card_path`. Pure but for the read.
+pub fn card_text(ws: &Ws) -> Option<String> {
+    let v: Value = store::load_json(&local_card_path(ws)).ok()?;
+    let mut out = String::from("ADAPTER DATA CARD (what your fit/predict receive; from the pinned adapter's loaders on the full data)\n");
+    let fmt = |d: &Value| -> String {
+        let mut t = d["type"].as_str().unwrap_or("?").to_string();
+        if let Some(sh) = d["shape"].as_array() {
+            t.push_str(&format!(" shape {}", sh.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("x")));
+        }
+        if let Some(n) = d["len"].as_u64() {
+            t.push_str(&format!(" len {n}"));
+        }
+        if let Some(cols) = d["columns"].as_array() {
+            t.push_str(&format!("; columns: {}", cols.iter().take(60).map(|c| format!("{} {}", c["name"].as_str().unwrap_or("?"), c["dtype"].as_str().unwrap_or("?"))).collect::<Vec<_>>().join(", ")));
+        }
+        if let Some(k) = d["keys"].as_object() {
+            t.push_str(&format!("; keys: {}", k.keys().cloned().collect::<Vec<_>>().join(", ")));
+        }
+        if let Some(f) = d.get("first").filter(|f| f.is_object()) {
+            t.push_str(&format!("; first item: {}", f["type"].as_str().unwrap_or("?")));
+        }
+        if let Some(h) = d["head"].as_array().and_then(|h| h.first()) {
+            t.push_str(&format!("\n  first row: {}", crate::store::tail(&h.to_string(), 900)));
+        }
+        if let Some(e) = d["error"].as_str() {
+            t.push_str(&format!(" (could not describe: {e})"));
+        }
+        t
+    };
+    out.push_str(&format!("- `train` (fit's first argument, labelled): {}\n", fmt(&v["fit"])));
+    for (k, what) in [("holdout", "holdout inputs (fit's second argument, and predict's input)"), ("test", "test inputs (predict's input on the full run)")] {
+        if let Some(e) = v[k]["error"].as_str() {
+            out.push_str(&format!("- {what}: could not be loaded ({e})\n"));
+        } else {
+            out.push_str(&format!("- {what}: {} units; {}\n", v[k]["n"], fmt(&v[k]["inputs"])));
+        }
+    }
+    out.push_str("- The adapter's source (loaders, `check_preds`, the metric) is at `_sample/adapter.py`: read it for the exact prediction format.\n");
+    if ws.sample_dir().join("data").exists() {
+        out.push_str("- Local sample: `_sample/data` (a few hundred fit units). Check with `$HK_PY _sample/run_local.py <exp>/solution.py`.\n");
+    } else {
+        out.push_str(&format!("- No local sample ({}): check syntax with `python3 -m py_compile <exp>/solution.py` and submit; the smoke kernel runs it on Kaggle.\n", v["sample"].as_str().unwrap_or("not made")));
+    }
+    Some(out)
 }
 
 /// A copy of the approved source, so an edit made by hand after approval can be undone.

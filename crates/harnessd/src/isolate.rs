@@ -46,6 +46,10 @@ pub struct DataKernel {
     /// Rounds of `MAX_FAILURES` tries used so far.
     #[serde(default)]
     pub rounds: u32,
+    /// Adapter competitions: the data kernel was pushed again once to get the workers' data
+    /// card and local sample (a kernel from before they existed has neither).
+    #[serde(default)]
+    pub card_repush: bool,
 }
 
 /// A stopped data kernel gets a new round after the cooldown, up to `MAX_ROUNDS`. Pure.
@@ -83,7 +87,15 @@ pub enum Data {
 pub async fn ensure(ws: &Ws, comp: &crate::model::Comp, kg: &Kaggle, split: &crate::kernel::Split) -> Result<Data> {
     let sha = split_sha(split);
     let mut rec = load(ws).filter(|d| d.split_sha == sha).unwrap_or_else(|| DataKernel { split_sha: sha.clone(), ..Default::default() });
+    let adapter = comp.scorer == crate::model::ScorerType::Adapter;
     match rec.status.as_str() {
+        "ready" if adapter && !crate::adapter::local_card_path(ws).exists() && !rec.card_repush => {
+            // Built before the data card existed: build once more (the card is what workers read).
+            rec.card_repush = true;
+            rec.status = String::new();
+            save(ws, &rec)?;
+            crate::ops::event(ws, "data_kernel_repush", serde_json::json!({"why": "workers' data card and local sample"}))?;
+        }
         "ready" => return Ok(Data::Ready(rec.kref)),
         "failed" if rec.failures >= MAX_FAILURES && retry_round_due(&rec, Utc::now()) => {
             rec.rounds += 1;
@@ -113,8 +125,9 @@ pub async fn ensure(ws: &Ws, comp: &crate::model::Comp, kg: &Kaggle, split: &cra
             let out = ws.split_dir().join("data_kernel_out");
             let _ = std::fs::remove_dir_all(&out);
             crate::paths::ensure_dir(&out)?;
-            let marker = if comp.scorer == crate::model::ScorerType::Adapter { "hk_adapter_data.json" } else { "hk_data_meta.json" };
-            let jo = kg.collect(&rec.kref, &out, DATA_TIMEOUT, &[marker]).await?;
+            let marker = if adapter { "hk_adapter_data.json" } else { "hk_data_meta.json" };
+            let allow: Vec<&str> = if adapter { vec![marker, "hk_adapter_card.json", "hk_sample.tgz"] } else { vec![marker] };
+            let jo = kg.collect(&rec.kref, &out, DATA_TIMEOUT, &allow).await?;
             // The data job's result is not an experiment's (no exp; mode "data"): read it as JSON.
             let res = data_result(&jo.log_text);
             let meta: Option<serde_json::Value> = store::load_json(&out.join(marker)).ok();
@@ -128,6 +141,11 @@ pub async fn ensure(ws: &Ws, comp: &crate::model::Comp, kg: &Kaggle, split: &cra
             rec.n_holdout = n;
             rec.error = None;
             save(ws, &rec)?;
+            if adapter {
+                if let Err(e) = crate::adapter::install_local(ws, comp, &out) {
+                    println!("adapter local sample: {e:#}");
+                }
+            }
             crate::ops::event(ws, "data_kernel_ready", serde_json::json!({"kref": rec.kref, "n_holdout": n}))?;
             return Ok(Data::Ready(rec.kref));
         }

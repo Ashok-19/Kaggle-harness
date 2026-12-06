@@ -1893,6 +1893,22 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         }
         return Ok(600);
     };
+    // Adapter competitions: no worker starts before its data card exists (what fit/predict
+    // receive); a worker without it works blind and gives up.
+    if comp.scorer == ScorerType::Adapter && !crate::adapter::local_card_path(ws).exists() {
+        let split = crate::step::load_split(ws)?;
+        match crate::isolate::ensure(ws, &comp, &crate::kjobs::Kaggle::new()?, &split).await {
+            Ok(crate::isolate::Data::Ready(_)) => {}
+            Ok(crate::isolate::Data::Building(why)) => {
+                waiting(ws, &format!("preparing the workers' data card and local sample ({why})"));
+                return Ok(120);
+            }
+            Err(e) => {
+                waiting(ws, &format!("the workers' data card could not be built yet: {e:#}"));
+                return Ok(600);
+            }
+        }
+    }
     match crate::lanes::dispatch(ws, &comp, &idea).await {
         Ok(exp) => {
             println!("{exp}: dispatched to a lane ({})", idea.id);
