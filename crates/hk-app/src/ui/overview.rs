@@ -298,8 +298,10 @@ pub fn view(app: &App) -> El<'_> {
     } else if comps.is_empty() {
         column![heading(tk, "Overview"), empty_state(tk, Icon::Flag, "No competitions yet. Start one from a Kaggle URL and your goals.", Some(("New competition", Msg::Nav(Route::Kickoff))))].spacing(24).into()
     } else {
-        let running = app.vm.comps.iter().filter(|c| c.running).count();
-        let sub = format!("{} · {} running", plural(comps.len(), "competition", "competitions"), running);
+        // Only a live run counts as working; a loop held by pacing or a slot is waiting.
+        let working = app.vm.comps.iter().filter(|c| app.vm.activity.get(&c.slug).is_some_and(|a| a.live)).count();
+        let waiting = app.vm.comps.iter().filter(|c| !app.vm.activity.get(&c.slug).is_some_and(|a| a.live) && crate::waiting::for_app(app, &c.slug).is_some()).count();
+        let sub = format!("{} · {} working{}", plural(comps.len(), "competition", "competitions"), working, if waiting > 0 { format!(" · {waiting} waiting") } else { String::new() });
         let mut col = column![column![heading(tk, "Overview"), small(tk, sub)].spacing(4), vgap(12.0)].spacing(0);
         if app.vm.conn != Conn::Connected {
             col = col.push(callout(tk, tk.warn, txt(tk, "Not connected to the service: these are the last values read.")));

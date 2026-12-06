@@ -1981,7 +1981,9 @@ async fn prior_work_cmd(cmd: PriorWorkCmd) -> Result<()> {
             let m = prior_work::import(&ws, &source)?;
             println!("copied {} text and code files ({:.1} MB) from {source}; reading them (an Opus run) ...", m.files, m.bytes as f64 / 1e6);
             println!("{}", prior_work::run_reader(&ws).await?);
-            println!("review with `hk prior-work list {slug}`, then `hk prior-work approve {slug}` to use them");
+            let n = prior_work::records(&ws).len();
+            let id = ops::open_gate(&ws, "prior_work", &format!("{n} claims read from the earlier work ({source}); approve to use them"), serde_json::json!({"source": source, "claims": n}))?;
+            println!("review and approve gate {id} in the app (Gates) or Slack to use them");
         }
         PriorWorkCmd::List { slug } => {
             let ws = paths::Ws::open(&slug)?;

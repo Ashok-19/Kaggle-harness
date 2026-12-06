@@ -1621,6 +1621,14 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     if !ws.split_dir().join("split.json").exists() && comp.scorer == ScorerType::Holdout {
         step::split(ws).await?;
     }
+    // An approved adapter stays the approved one: a hand edit is set aside, not a stuck loop.
+    if comp.scorer == ScorerType::Adapter && comp.adapter.is_some() {
+        match crate::adapter::keep_pin(ws, &comp) {
+            Ok(Some(note)) => ops::notify(&format!("{}: adapter restored", ws.slug), &note),
+            Ok(None) => {}
+            Err(e) => println!("adapter pin: {e:#}"),
+        }
+    }
     // Adapter competitions split only once you approved the adapter (it defines the units).
     if !ws.split_dir().join("split.json").exists() && comp.scorer == ScorerType::Adapter {
         if comp.adapter.is_none() {

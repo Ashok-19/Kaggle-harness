@@ -21,7 +21,8 @@
 //! carries a batch of promotions. Failures are `carrier_sync_failed` events, retried with
 //! backoff; the loop never waits on it. A version is used (attached to kernels, written on bank
 //! rows) only once Kaggle reports it ready and the read-back says private. A read-back that is
-//! not private disables the carrier (`safety`) until the user fixes it on kaggle.com.
+//! not private disables the carrier (`safety`) until the user fixes it on kaggle.com; each due
+//! sync re-checks and turns it back on once the dataset is private again.
 //!
 //! State: `objective/carrier.json` (`CarrierState`), the source of truth for what the latest
 //! ready version holds; bank rows record it in `carrier`.
@@ -82,8 +83,11 @@ pub struct CarrierState {
     pub last_error: Option<String>,
     /// Champions that need the carrier but are not in it, and why (no local copy, licence).
     pub not_carried: BTreeMap<String, String>,
-    /// Set when a read-back said the dataset is not private: never pushed or used again.
+    /// Set when a read-back said the dataset is not private: nothing is pushed or used until a
+    /// re-check (hourly) reads it private again.
     pub safety: Option<String>,
+    /// When privacy was last checked while `safety` is set.
+    pub safety_checked: Option<DateTime<Utc>>,
     pub versions_pushed: u32,
 }
 
@@ -141,9 +145,13 @@ pub fn mark_dirty(ws: &Ws, why: &str) -> Result<()> {
 }
 
 /// Seconds until a sync is due (0 = now), None when nothing is to do.
+pub const SAFETY_RECHECK_S: i64 = 3600;
+
 pub fn due_in(st: &CarrierState, now: DateTime<Utc>) -> Option<i64> {
     if st.safety.is_some() {
-        return None;
+        // Only the privacy re-check is due, hourly.
+        let at = st.safety_checked.map_or(now, |t| t + chrono::Duration::seconds(SAFETY_RECHECK_S));
+        return Some((at - now).num_seconds().max(0));
     }
     let d = st.dirty_since?;
     let at = (d + chrono::Duration::seconds(DEBOUNCE_S)).max(st.next_try.unwrap_or(d));
@@ -354,8 +362,11 @@ async fn wait_ready(kg: &Kaggle, dref: &str, v0: Option<u64>, opts: &SyncOpts) -
 }
 
 fn disable(ws: &Ws, dref: &str, why: &str) -> anyhow::Error {
-    let msg = format!("SAFETY: {dref} is not private ({why}); the carrier is disabled until you make it private on kaggle.com and clear `safety` in {}", state_path(ws).display());
-    let _ = update(ws, |st| st.safety = Some(msg.clone()));
+    let msg = format!("SAFETY: {dref} is not private ({why}); the carrier is off until you make it private on kaggle.com (the harness re-checks and turns it back on by itself)");
+    let _ = update(ws, |st| {
+        st.safety = Some(msg.clone());
+        st.safety_checked = Some(Utc::now());
+    });
     let _ = ops::event(ws, "carrier_not_private", json!({"dataset": dref, "why": why}));
     ops::notify(&format!("hk {}: champion carrier is NOT private", ws.slug), &msg);
     anyhow::anyhow!(msg)
@@ -392,10 +403,21 @@ pub fn record_bank(ws: &Ws) -> Result<Vec<String>> {
 /// record it (state, bank rows, event). Unchanged contents push nothing.
 pub async fn sync(ws: &Ws, comp: &Comp, kg: &Kaggle, opts: &SyncOpts) -> Result<Synced> {
     let st0 = load(ws)?;
-    if let Some(s) = &st0.safety {
-        bail!("{s}");
-    }
     let dref = kjobs::carrier_ref(kg.username(), &ws.slug);
+    if let Some(s) = &st0.safety {
+        // Re-checked on each due sync: once the user made it private again, the carrier is back.
+        if kg.dataset_is_private(&dref).await.unwrap_or(false) {
+            update(ws, |st| {
+                st.safety = None;
+                st.safety_checked = None;
+            })?;
+            ops::event(ws, "carrier_private_again", json!({"dataset": dref}))?;
+            ops::notify(&format!("hk {}: champion carrier is private again", ws.slug), "The carrier is back on.");
+        } else {
+            update(ws, |st| st.safety_checked = Some(Utc::now()))?;
+            bail!("{s}");
+        }
+    }
     let (wants, not) = plan(ws, comp)?;
     update(ws, |st| st.not_carried = not.clone())?;
     let keys = |v: Vec<(String, String)>| {
@@ -768,8 +790,16 @@ esac
         assert!(e.to_string().contains("SAFETY"), "{e:#}");
         assert_eq!(calls(d.path()).iter().filter(|l| l.starts_with("datasets version")).count(), 1, "no upload into a public dataset");
         assert!(load(&ws).unwrap().safety.is_some() && held(&ws, "b", &sb).is_none());
-        assert!(due_in(&load(&ws).unwrap(), Utc::now()).is_none());
+        assert!(due_in(&load(&ws).unwrap(), Utc::now()).unwrap() > SAFETY_RECHECK_S - 60, "only an hourly privacy re-check is due");
         assert!(crate::events::read_all::<Event>(&ws).iter().any(|e| e.kind == "carrier_not_private"));
+        // Still public on the re-check: stays off, nothing uploaded.
+        assert!(sync(&ws, &comp, &kg, &fast()).await.unwrap_err().to_string().contains("SAFETY"));
+        assert_eq!(calls(d.path()).iter().filter(|l| l.starts_with("datasets version")).count(), 1);
+        // Made private again: the carrier turns itself back on.
+        std::fs::remove_file(d.path().join("fx/ds/PUBLIC")).unwrap();
+        sync(&ws, &comp, &kg, &fast()).await.unwrap();
+        assert!(load(&ws).unwrap().safety.is_none());
+        assert!(crate::events::read_all::<Event>(&ws).iter().any(|e| e.kind == "carrier_private_again"));
     }
 
     /// What may not be exposed is never carried (build kernels read the whole carrier), a

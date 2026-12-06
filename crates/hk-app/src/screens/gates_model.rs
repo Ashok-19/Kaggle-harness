@@ -161,6 +161,10 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
         "mission" => ("Objective contract", "Approve", "Reject"),
         "adapter" => ("Competition adapter", "Approve and start", "Reject"),
         "adapter_help" => ("Adapter drafts failed", "Try again", "Leave it stopped"),
+        "prior_work" => {
+            recap.push(format!("{} claims were read from your earlier work ({}). They are marked old: the harness verifies before relying on them, and tries families the old work never touched first.", d.get("claims").and_then(|x| x.as_u64()).unwrap_or(0), s(d, "source")));
+            ("Earlier work", "Use it", "Discard")
+        }
         "kickoff" => {
             recap.push("Approving writes your directions and seed ideas and starts the loop.".into());
             ("Kickoff draft", "Approve", "Reject")
@@ -220,6 +224,7 @@ pub fn gate_vm(g: &p::GateView) -> GateVm {
         "audit_review" => "Acknowledge the audit finding?".into(),
         "adapter" => "Approve this adapter (data loading, holdout units and the metric) and start experimenting?".into(),
         "adapter_help" => "Let the harness draft the adapter again?".into(),
+        "prior_work" => "Use these claims from your earlier work?".into(),
         _ => "Approve?".into(),
     };
     GateVm {

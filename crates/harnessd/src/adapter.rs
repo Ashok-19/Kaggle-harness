@@ -53,6 +53,45 @@ pub fn pinned(ws: &Ws, comp: &Comp) -> Result<String> {
     Ok(src)
 }
 
+/// A copy of the approved source, so an edit made by hand after approval can be undone.
+pub fn pin_copy_path(ws: &Ws) -> std::path::PathBuf {
+    dir(ws).join("adapter.pinned.py")
+}
+
+/// Keep the approved adapter in force. When adapter.py no longer matches the pin (edited by hand
+/// after approval), the edit is set aside as `adapter.edited-<time>.py` and the approved copy is
+/// put back, so experiments keep running instead of failing on the pin. Returns the note to tell
+/// the user, if anything was restored. Also saves the copy for approvals made before it existed.
+pub fn keep_pin(ws: &Ws, comp: &Comp) -> Result<Option<String>> {
+    let Some(cfg) = comp.adapter.as_ref() else { return Ok(None) };
+    let copy = pin_copy_path(ws);
+    let cur = current(ws);
+    if cur.as_ref().is_some_and(|(_, sha)| *sha == cfg.sha) {
+        if !copy.exists() {
+            std::fs::write(&copy, &cur.unwrap().0)?;
+        }
+        return Ok(None);
+    }
+    let Ok(saved) = std::fs::read_to_string(&copy) else { return Ok(None) };
+    if store::sha256_hex(saved.as_bytes()) != cfg.sha {
+        return Ok(None);
+    }
+    let aside = match &cur {
+        Some((src, _)) => {
+            let p = dir(ws).join(format!("adapter.edited-{}.py", Utc::now().format("%Y%m%dT%H%M%S")));
+            std::fs::write(&p, src)?;
+            Some(p)
+        }
+        None => None,
+    };
+    std::fs::write(source_path(ws), &saved)?;
+    crate::ops::event(ws, "adapter_restored", json!({"sha": cfg.sha, "aside": aside.as_ref().map(|p| p.display().to_string())}))?;
+    Ok(Some(match aside {
+        Some(p) => format!("adapter.py was changed after you approved it, so the approved version is back in place and experiments keep running. The edit is kept as {}; changing the approved adapter means a new CV epoch.", p.file_name().and_then(|f| f.to_str()).unwrap_or("?")),
+        None => "adapter.py went missing after you approved it; the approved version is back in place.".into(),
+    }))
+}
+
 /// Save a new adapter source (the author's `adapter_write`): compile-checked under the local
 /// limits, size-capped, never while an approved adapter is pinned (that needs a cv_change).
 pub fn write(ws: &Ws, comp: &Comp, src: &str) -> Result<std::result::Result<String, String>> {
@@ -283,6 +322,7 @@ pub fn approve(ws: &Ws, g: &crate::model::Gate) -> Result<()> {
         decomposable: py_const(&src, "DECOMPOSABLE").map(|v| v != "False").unwrap_or(true),
     });
     store::save_json(&ws.comp_json(), &c)?;
+    std::fs::write(pin_copy_path(ws), &src)?;
     crate::ops::event(ws, "adapter_approved", json!({"sha": c.adapter.as_ref().map(|a| a.sha.clone())}))?;
     Ok(())
 }
@@ -585,6 +625,30 @@ mod tests {
         // A run that never really started is retried after half an hour, without using a try.
         let err = |ago_s: i64| json!({"n": 1, "ts": (now - chrono::Duration::seconds(3 * AUTO_AUTHOR_GAP_S)).to_rfc3339(), "err_ts": (now - chrono::Duration::seconds(ago_s)).to_rfc3339()});
         assert!(!auto_author_due(Some(&err(60)), now) && auto_author_due(Some(&err(AUTO_AUTHOR_ERR_GAP_S)), now));
+    }
+
+    #[test]
+    fn a_hand_edit_after_approval_is_set_aside_and_the_approved_adapter_restored() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "a".into(), root: d.path().join("a") };
+        std::fs::create_dir_all(dir(&ws)).unwrap();
+        let good = "DIRECTION = 'max'\n";
+        std::fs::write(source_path(&ws), good).unwrap();
+        let sha = store::sha256_hex(good.as_bytes());
+        let comp = Comp { adapter: Some(AdapterCfg { sha: sha.clone(), ..Default::default() }), ..Default::default() };
+        // Matching: nothing to do; the copy is saved for an approval made before it existed.
+        assert_eq!(keep_pin(&ws, &comp).unwrap(), None);
+        assert!(pin_copy_path(&ws).exists());
+        // Edited by hand: the approved source is back, the edit kept aside.
+        std::fs::write(source_path(&ws), "DIRECTION = 'min'\n").unwrap();
+        let note = keep_pin(&ws, &comp).unwrap().unwrap();
+        assert!(note.contains("approved version is back"), "{note}");
+        assert_eq!(current(&ws).unwrap().1, sha);
+        let aside: Vec<_> = std::fs::read_dir(dir(&ws)).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("adapter.edited-")).collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(std::fs::read_to_string(aside[0].path()).unwrap(), "DIRECTION = 'min'\n");
+        // Not approved: never touched.
+        assert_eq!(keep_pin(&ws, &Comp::default()).unwrap(), None);
     }
 
     /// A toy text-classification adapter: units grouped by prompt, accuracy by uid.

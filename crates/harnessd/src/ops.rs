@@ -336,6 +336,10 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
         if g.kind == "submit" {
             crate::package::reject_gate(ws, &g)?;
         }
+        if g.kind == "prior_work" {
+            // Rejected prior work is not kept around to anchor anything.
+            let _ = std::fs::remove_dir_all(crate::prior_work::dir(ws));
+        }
         println!("rejected {id}");
         return Ok(());
     }
@@ -411,6 +415,12 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
             let _ = std::fs::remove_file(crate::adapter::auto_author_path(ws));
             decide(ws, &g, GateStatus::Approved, g.data.clone())?;
             println!("the adapter author gets {} more tries", crate::adapter::AUTO_AUTHOR_MAX);
+        }
+        // Imported prior work, read into claims: approving puts them in use.
+        "prior_work" => {
+            let n = crate::prior_work::approve(ws)?;
+            decide(ws, &g, GateStatus::Approved, g.data.clone())?;
+            println!("{n} prior-work claims in use");
         }
         // A user direction the auditor says was violated: acknowledged by the user.
         "direction_drift" => decide(ws, &g, GateStatus::Approved, g.data.clone())?,
