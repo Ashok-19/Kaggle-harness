@@ -72,12 +72,19 @@ pub async fn run_adapter_author(ws: &Ws, note: &str) -> Result<String> {
     let brief = crate::adapter::author_brief(ws, &comp, &files, &pages, note);
     let r = run_role(ws, &comp, "adapter_author", "", brief).await?;
     let st: Option<serde_json::Value> = crate::store::load_json(&crate::adapter::dir(ws).join("selftest.json")).ok();
+    // A passing self-test of the final source opens the approval gate (app + Slack) by itself.
+    let gate = match crate::adapter::gate_if_ready(ws, &comp) {
+        Ok(Some(id)) => format!("\nadapter gate {id} opened: approve it in the app or on Slack"),
+        Ok(None) => String::new(),
+        Err(e) => format!("\nadapter gate not opened: {e:#}"),
+    };
     Ok(format!(
-        "adapter author: {} ({} turns){}\n{}",
+        "adapter author: {} ({} turns){}\n{}{}",
         r.outcome.subtype,
         r.outcome.usage.turns,
         official.map(|k| format!("; official metric {k}")).unwrap_or_default(),
-        st.map(|s| crate::adapter::report_text(&s["result"])).unwrap_or_else(|| "no self-test ran".into())
+        st.map(|s| crate::adapter::report_text(&s["result"])).unwrap_or_else(|| "no self-test ran".into()),
+        gate
     ))
 }
 
@@ -1271,6 +1278,48 @@ fn planner_busy(slug: &str) -> bool {
 }
 
 /// One discussion-watcher pass per competition at a time, off the tick.
+/// An adapter competition without an approved adapter: open the gate if a passing self-test
+/// is waiting for one, wait while a gate is open, otherwise draft the adapter in the background
+/// (a few automatic tries, two hours apart). Nothing here needs the user until the gate opens.
+fn adapter_pending(ws: &Ws, comp: &Comp) {
+    match crate::adapter::gate_if_ready(ws, comp) {
+        Ok(Some(id)) => return println!("adapter gate {id} opened: waiting for your approval"),
+        Err(e) => println!("adapter gate: {e:#}"),
+        Ok(None) => {}
+    }
+    if let Some(id) = crate::adapter::open_adapter_gate(ws) {
+        return println!("waiting for your approval of adapter gate {id}");
+    }
+    if planner_busy(&format!("adapter:{}", ws.slug)) {
+        return println!("adapter author running");
+    }
+    let path = crate::adapter::auto_author_path(ws);
+    let rec: Option<serde_json::Value> = crate::store::load_json(&path).ok();
+    if !crate::adapter::auto_author_due(rec.as_ref(), chrono::Utc::now()) {
+        return println!("adapter: automatic drafts used up or spaced out; `hk adapter draft {}` runs one now", ws.slug);
+    }
+    let Some(guard) = PlannerGuard::take(&format!("adapter:{}", ws.slug)) else { return };
+    let n = rec.as_ref().and_then(|r| r["n"].as_u64()).unwrap_or(0) + 1;
+    let _ = crate::store::save_json(&path, &json!({"n": n, "ts": chrono::Utc::now()}));
+    // A retry tells the author why the last version did not get through.
+    let note = match crate::store::load_json::<serde_json::Value>(&crate::adapter::dir(ws).join("selftest.json")) {
+        Ok(st) if n > 1 => format!("An earlier draft did not reach a passing self-test or was rejected. Last self-test:\n{}", crate::adapter::report_text(&st["result"])),
+        _ => String::new(),
+    };
+    println!("adapter: drafting it now (automatic try {n} of {})", crate::adapter::AUTO_AUTHOR_MAX);
+    let ws = ws.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        match run_adapter_author(&ws, &note).await {
+            Ok(t) => println!("{t}"),
+            Err(e) => {
+                println!("adapter author: {e:#}");
+                let _ = ops::event(&ws, "adapter_author_error", json!({"error": format!("{e:#}")}));
+            }
+        }
+    });
+}
+
 fn spawn_discussions(ws: Ws, comp: Comp) {
     let Some(guard) = PlannerGuard::take(&format!("discussions:{}", ws.slug)) else { return };
     tokio::spawn(async move {
@@ -1469,8 +1518,8 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     // Adapter competitions split only once you approved the adapter (it defines the units).
     if !ws.split_dir().join("split.json").exists() && comp.scorer == ScorerType::Adapter {
         if comp.adapter.is_none() {
-            println!("waiting for the adapter (`hk adapter draft {}`, then approve its gate)", ws.slug);
-            return Ok(1800);
+            adapter_pending(ws, &comp);
+            return Ok(600);
         }
         step::split(ws).await?;
     }

@@ -217,6 +217,43 @@ pub fn open_gate(ws: &Ws, comp: &Comp) -> Result<String> {
     crate::ops::open_gate(ws, "adapter", &summary, json!({"sha": sha, "selftest": st["result"], "evaluation_quote": quote, "official_metric": official, "path": source_path(ws).display().to_string()}))
 }
 
+/// Open the approval gate by itself once a passing self-test covers the current source and no
+/// gate was opened for that version yet (open, approved or rejected). `open_gate` notifies the
+/// app and Slack. Returns the new gate's id.
+pub fn gate_if_ready(ws: &Ws, comp: &Comp) -> Result<Option<String>> {
+    let Some((_, sha)) = current(ws) else { return Ok(None) };
+    let Ok(st) = store::load_json::<Value>(&dir(ws).join("selftest.json")) else { return Ok(None) };
+    if !selftest_covers(&st, &sha) || crate::ops::gates(ws)?.values().any(|g| g.kind == "adapter" && g.data["sha"].as_str() == Some(sha.as_str())) {
+        return Ok(None);
+    }
+    open_gate(ws, comp).map(Some)
+}
+
+/// The self-test record passed on exactly this source. Pure.
+pub fn selftest_covers(st: &Value, sha: &str) -> bool {
+    st["sha"].as_str() == Some(sha) && st["result"]["ok"].as_bool().unwrap_or(false)
+}
+
+/// The open adapter gate, if any.
+pub fn open_adapter_gate(ws: &Ws) -> Option<String> {
+    crate::ops::gates(ws).ok()?.values().find(|g| g.kind == "adapter" && g.status == crate::model::GateStatus::Open).map(|g| g.id.clone())
+}
+
+/// Automatic author runs: at most `AUTO_AUTHOR_MAX`, `AUTO_AUTHOR_GAP_S` apart. Returns the
+/// note for the next run, or None when it is not due. Pure.
+pub const AUTO_AUTHOR_MAX: u64 = 3;
+pub const AUTO_AUTHOR_GAP_S: i64 = 2 * 3600;
+pub fn auto_author_due(record: Option<&Value>, now: chrono::DateTime<Utc>) -> bool {
+    let Some(r) = record else { return true };
+    let n = r["n"].as_u64().unwrap_or(0);
+    let last = r["ts"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.timestamp()).unwrap_or(0);
+    n < AUTO_AUTHOR_MAX && now.timestamp() - last >= AUTO_AUTHOR_GAP_S
+}
+
+pub fn auto_author_path(ws: &Ws) -> std::path::PathBuf {
+    dir(ws).join("auto_author.json")
+}
+
 /// Approving the gate pins the sha the gate showed (a later edit voids it).
 pub fn approve(ws: &Ws, g: &crate::model::Gate) -> Result<()> {
     let sha = g.data["sha"].as_str().context("gate without sha")?.to_string();
@@ -524,6 +561,20 @@ pub async fn blend_poll(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<crat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate_opens_only_on_a_passing_selftest_of_this_source_and_drafts_are_capped() {
+        let st = json!({"sha": "abc", "result": {"ok": true}});
+        assert!(selftest_covers(&st, "abc"));
+        assert!(!selftest_covers(&st, "def"), "another version of adapter.py");
+        assert!(!selftest_covers(&json!({"sha": "abc", "result": {"ok": false}}), "abc"));
+        let now = Utc::now();
+        assert!(auto_author_due(None, now));
+        let rec = |n: u64, ago_s: i64| json!({"n": n, "ts": (now - chrono::Duration::seconds(ago_s)).to_rfc3339()});
+        assert!(!auto_author_due(Some(&rec(1, 60)), now), "two hours apart");
+        assert!(auto_author_due(Some(&rec(1, AUTO_AUTHOR_GAP_S)), now));
+        assert!(!auto_author_due(Some(&rec(AUTO_AUTHOR_MAX, 10 * AUTO_AUTHOR_GAP_S)), now), "capped");
+    }
 
     /// A toy text-classification adapter: units grouped by prompt, accuracy by uid.
     const TOY: &str = r#"
