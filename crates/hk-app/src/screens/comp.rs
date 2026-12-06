@@ -913,7 +913,7 @@ pub fn gate_box<'a>(app: &'a App, v: &super::gates_model::GateVm, more: usize) -
         r = r.push(icon_c(Icon::Clock, 14.0, tk.muted));
         r = r.push(small(tk, super::gates_model::pending_text(dec, *deferred, secs)).color(tk.text2));
         r = r.push(spacer());
-        r = r.push(secondary_btn(tk, "Undo", Some(Msg::Act("undo".into()))));
+        r = r.push(secondary_btn(tk, "Undo", Some(super::inbox::undo_msg(v))));
     } else {
         if let Some((t, tip_s)) = super::gates_model::due_line(v, app.now, app.settings.general.clock == "12h") {
             r = r.push(tip(tk, row![icon_c(Icon::Clock, 14.0, tk.muted), num(tk, t).size(tk.small).color(tk.muted)].spacing(6).align_y(Alignment::Center), tip_s, iced::widget::tooltip::Position::Top));
@@ -923,16 +923,20 @@ pub fn gate_box<'a>(app: &'a App, v: &super::gates_model::GateVm, more: usize) -
         let (yes, no) = if v.kind == "plan_diff" { (g(GMsg::Plan(v.slug.clone(), v.id.clone(), true)), g(GMsg::Plan(v.slug.clone(), v.id.clone(), false))) } else { (g(GMsg::Decide(v.slug.clone(), v.id.clone(), true)), g(GMsg::Decide(v.slug.clone(), v.id.clone(), false))) };
         let busy = app.sx.deciding.contains(&(v.slug.clone(), v.id.clone()));
         let no_b = secondary_btn(tk, v.reject, can.then_some(no));
-        let yes_b = primary_btn(tk, if busy { "Sending…" } else { v.approve }, can.then_some(yes));
+        let yes_b = primary_btn(tk, if busy { "Sending…" } else { v.approve }, (can && super::gates_model::approve_blocked(v, app.now).is_none()).then_some(yes));
         if v.irreversible {
             // Final picks and LB submits are reviewed in full in Needs you (refits, choices,
             // the vault): never one click from a strip.
             r = r.push(text_btn(tk, "Review ›", Some(g(GMsg::Review(v.slug.clone(), v.id.clone())))));
         } else if can {
-            r = r.push(no_b);
+            if !v.reject.is_empty() {
+                r = r.push(no_b);
+            }
             r = r.push(yes_b);
         } else {
-            r = r.push(tip(tk, no_b, why.into(), iced::widget::tooltip::Position::Top));
+            if !v.reject.is_empty() {
+                r = r.push(tip(tk, no_b, why.into(), iced::widget::tooltip::Position::Top));
+            }
             r = r.push(tip(tk, yes_b, why.into(), iced::widget::tooltip::Position::Top));
         }
     }

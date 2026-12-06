@@ -81,6 +81,11 @@ pub fn pause(api: &Arc<Api>, pp: p::PauseParams, paused: bool) -> R<p::PauseResu
     }
     let mut done = vec![];
     for s in &slugs {
+        // All: only those that change. An auth pause stays an auth pause (it resumes by itself
+        // after login), and the result lists exactly what an undo has to reverse.
+        if pp.all && api.ws(s).ok().and_then(|w| crate::context::load_state(&w).ok()).is_some_and(|st| st.paused == paused) {
+            continue;
+        }
         let ws = if paused { api.ws(s)? } else { api.ws_mut(s)? };
         crate::ops::set_paused(&ws, paused).map_err(ApiErr::from)?;
         let _ = crate::ops::event(&ws, "pause_via", json!({"via": "app", "paused": paused}));

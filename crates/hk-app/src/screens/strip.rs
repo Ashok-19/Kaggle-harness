@@ -43,7 +43,7 @@ fn actions<'a>(app: &'a App, v: &GateVm) -> El<'a> {
     let tk = &app.tk;
     if let Some((dec, until, deferred)) = &v.pending {
         let secs = fmt::secs_until(until, app.now).unwrap_or(0).max(0);
-        return row![small(tk, gm::pending_text(dec, *deferred, secs)).color(tk.text2), secondary_btn(tk, "Undo", Some(Msg::Act("undo".into())))].spacing(8).align_y(Alignment::Center).into();
+        return row![small(tk, gm::pending_text(dec, *deferred, secs)).color(tk.text2), secondary_btn(tk, "Undo", Some(super::inbox::undo_msg(v)))].spacing(8).align_y(Alignment::Center).into();
     }
     let mut r = row![].spacing(8).align_y(Alignment::Center);
     let busy = app.sx.deciding.contains(&(v.slug.clone(), v.id.clone()));
@@ -72,19 +72,48 @@ fn strip_row<'a>(app: &'a App, v: GateVm, show_slug: bool) -> El<'a> {
     container(row![container(left).width(Length::Fill).clip(true), actions(app, &v)].spacing(12).align_y(Alignment::Center)).padding([6, 12]).width(Length::Fill).into()
 }
 
-/// The Overview's "Needs your decision" card (None when nothing waits).
+/// One alert or waiting kickoff in the Overview's strip: "Titanic: broken · why   [Open]".
+fn note_row<'a>(app: &'a App, severe: bool, text_s: String, detail: String, action: Option<(&'static str, Msg)>) -> El<'a> {
+    let tk = &app.tk;
+    let ic = icon_c(if severe { Icon::CircleX } else { Icon::CircleAlert }, 14.0, if severe { tk.red } else { tk.warn });
+    let left = row![ic, txt(tk, text_s).font(medium(tk.ui)), small(tk, if detail.is_empty() { String::new() } else { format!("· {}", super::clip(&detail, 90)) })].spacing(6).align_y(Alignment::Center);
+    let mut r = row![container(left).width(Length::Fill).clip(true)].spacing(12).align_y(Alignment::Center);
+    if let Some((w, m)) = action {
+        r = r.push(text_btn(tk, format!("{w} ›"), Some(m)));
+    }
+    container(r).padding([6, 12]).width(Length::Fill).into()
+}
+
+/// The Overview's "Needs you" card: decisions, then alerts and kickoffs waiting on you (None
+/// when nothing waits, so "All clear" never shows beside a non-zero badge).
 pub fn overview(app: &App) -> Option<El<'_>> {
     let tk = &app.tk;
     let gates = super::needs::gates(app, None);
-    if gates.is_empty() {
+    let alerts = super::needs::alerts(app);
+    let kicks = super::needs::kickoffs_waiting(app);
+    let n = gates.len() + alerts.len() + kicks.len();
+    if n == 0 {
         return None;
     }
-    let mut col = column![container(row![label(tk, "Needs your decision"), num(tk, gates.len().to_string()).size(tk.label).color(tk.muted)].spacing(6)).padding(pad(10.0, 12.0, 2.0, 12.0))].spacing(0);
+    let title = if alerts.is_empty() && kicks.is_empty() { "Needs your decision" } else { "Needs you" };
+    let mut col = column![container(row![label(tk, title), num(tk, n.to_string()).size(tk.label).color(tk.muted)].spacing(6)).padding(pad(10.0, 12.0, 2.0, 12.0))].spacing(0);
+    let prec = app.settings.data.score_precision.as_str();
+    let mut shown = 0;
     for gv in gates.iter().take(OVERVIEW_ROWS) {
-        col = col.push(strip_row(app, gm::gate_vm(gv), true));
+        col = col.push(strip_row(app, gm::gate_vm_prec(gv, prec), true));
+        shown += 1;
     }
-    if gates.len() > OVERVIEW_ROWS {
-        col = col.push(container(row![spacer(), text_btn(tk, format!("See all {} in Needs you ›", gates.len()), Some(Msg::Nav(crate::app::Route::NeedsYou)))]).padding(pad(0.0, 8.0, 6.0, 8.0)));
+    for a in alerts.into_iter().take(OVERVIEW_ROWS.saturating_sub(shown)) {
+        col = col.push(note_row(app, a.severe, a.text, a.detail, a.action));
+        shown += 1;
+    }
+    for k in kicks.into_iter().take(OVERVIEW_ROWS.saturating_sub(shown)) {
+        let name = app.vm.comp(&k.slug).map(|c| c.name.clone()).unwrap_or_else(|| k.slug.clone());
+        col = col.push(note_row(app, false, format!("{name}: kickoff"), super::needs::kickoff_todo(k), Some(("Open", Msg::Nav(crate::app::Route::Comp(k.slug.clone()))))));
+        shown += 1;
+    }
+    if n > shown {
+        col = col.push(container(row![spacer(), text_btn(tk, format!("See all {n} in Needs you ›"), Some(Msg::Nav(crate::app::Route::NeedsYou)))]).padding(pad(0.0, 8.0, 6.0, 8.0)));
     }
     Some(container(col.padding(pad(0.0, 0.0, 6.0, 0.0))).width(Length::Fill).style(theme::card(tk)).into())
 }

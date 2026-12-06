@@ -241,6 +241,8 @@ pub enum Tone {
 pub enum Undo {
     Call { method: String, params: Value, label: String },
     Gate { token: String },
+    /// Several calls (Pause all undone: resume exactly the competitions it paused).
+    Many { calls: Vec<(String, Value)>, label: String },
 }
 
 #[derive(Clone, Debug)]
@@ -273,6 +275,9 @@ pub enum OnOk {
     CopyManifest,
     Git(String),
     Gate(String),
+    /// Pause all (true) / Resume all (false): the undo reverses only the competitions the
+    /// service reports it changed (`PauseResult::slugs`).
+    PauseAll(bool),
     /// Results/compute/records data (crate::data): stored in `App::r`.
     Data(crate::data::Key),
     /// Kickoff, competition, inbox, ideas and plan screens (crate::screens::got).
@@ -434,6 +439,8 @@ pub enum Msg {
     Cheatsheet(bool),
     // toasts and dialogs
     ToastUndo(u64),
+    /// Undo one gate's held decision (slug, id, its undo token): the card's own Undo.
+    GateUndo(String, String, String),
     ToastClose(u64),
     /// The pointer entered (true) or left a toast.
     ToastHover(u64, bool),
@@ -567,6 +574,8 @@ pub struct App {
     /// The title bar's Pause all was clicked once at this time: a second click within
     /// [`crate::ui::shell::PAUSE_ARM_S`] pauses every competition.
     pub pause_armed: Option<Instant>,
+    /// Gates the user just undid (slug, id) → when: their reopening is not a new-gate ping.
+    pub undone_gates: HashMap<(String, String), Instant>,
     pub size: Size,
     pub first_run: bool,
     pub custom_socket: bool,
@@ -658,6 +667,7 @@ impl App {
             drag: None,
             now: chrono::Utc::now(),
             pause_armed: None,
+            undone_gates: HashMap::new(),
             size: Size::new(1600.0, 960.0),
             first_run,
             custom_socket: args.socket.is_some(),
@@ -887,6 +897,18 @@ impl App {
     }
 
     /// `app.focus`: report focus only when notifications should be skipped while focused.
+    /// Undo a gate's decision by its own token (a card's Undo, or the toast that carries it).
+    /// The toast with the same token goes, and the gate's reopening does not ping.
+    pub fn undo_gate(&mut self, token: String, key: Option<(String, String)>) -> Task<Msg> {
+        self.toasts.retain(|t| t.undo.as_ref() != Some(&Undo::Gate { token: token.clone() }));
+        let key = key.or_else(|| self.vm.gates.iter().find(|g| g.pending.as_ref().is_some_and(|p| p.token == token)).map(|g| (g.slug.clone(), g.id.clone())));
+        if let Some(k) = key {
+            self.undone_gates.insert(k, Instant::now());
+        }
+        self.call(m::GATE_UNDO, json!({"token": token}), "Undo", OnOk::Toast("Decision undone".into()));
+        Task::none()
+    }
+
     fn focus_report(&self) -> bool {
         self.focused && !self.minimized && self.settings.notifications.only_unfocused
     }
@@ -921,7 +943,7 @@ impl App {
             }
             // The first visit lands on Progress; after that, the tab you left it on.
             let v = self.layout.comps.get(&s).cloned().unwrap_or_default();
-            self.sx.comp.tab = v.tab.as_deref().and_then(CompTab::parse).unwrap_or_default();
+            self.sx.comp.tab = v.tab.as_deref().and_then(CompTab::parse).or_else(|| CompTab::parse(&self.settings.general.default_view)).unwrap_or_default();
             self.sx.comp.progress = v.progress.as_deref().and_then(ProgressMode::parse).unwrap_or_default();
             self.sx.comp.rail = !v.panel_closed;
             // The ideas filter: lenient, an unknown value is Queued.
@@ -1397,6 +1419,11 @@ impl App {
                     OnOk::Silent | OnOk::ErrorsOnly => {}
                     OnOk::Toast(t) => self.toast(t, Tone::Ok),
                     OnOk::Undoable(t, u) => self.toast_undo(t, Tone::Ok, Some(u)),
+                    OnOk::PauseAll(paused) => {
+                        let slugs: Vec<String> = serde_json::from_value::<hk_proto::PauseResult>(v).map(|r| r.slugs).unwrap_or_default();
+                        let (text, undo) = pause_all_undo(paused, &slugs);
+                        self.toast_undo(text, Tone::Ok, undo);
+                    }
                     OnOk::CopyManifest => {
                         let text = v.get("manifest").and_then(|m| m.as_str()).unwrap_or_default().to_string();
                         self.toast("Slack manifest copied: paste it at api.slack.com/apps → Create New App → From a manifest", Tone::Ok);
@@ -1427,7 +1454,12 @@ impl App {
         let mut tasks = vec![];
         for n in ns {
             match n {
-                Notice::Ping { slug, summary, .. } => {
+                Notice::Ping { slug, gate, summary } => {
+                    // A gate the user just undid reopens: that is not news.
+                    self.undone_gates.retain(|_, t| t.elapsed() < Duration::from_secs(UNDONE_QUIET_S));
+                    if self.undone_gates.remove(&(slug.clone(), gate)).is_some() {
+                        continue;
+                    }
                     let snoozed = self.vm.comp(&slug).and_then(|c| c.meta.snooze_until.clone()).and_then(|u| crate::fmt::secs_until(&u, chrono::Utc::now())).map(|s| s > 0).unwrap_or(false);
                     if !self.focused && !snoozed {
                         if let Some(id) = self.win {
@@ -1455,6 +1487,9 @@ impl App {
                     if self.focused {
                         self.toast(format!("{slug}: new champion {exp}"), Tone::Ok);
                     }
+                }
+                Notice::GateFailed { slug, gate, error } => {
+                    self.toast(gate_failed_text(&slug, &gate, &error), Tone::Err);
                 }
                 Notice::Resynced => {}
             }
@@ -1793,12 +1828,12 @@ impl App {
             Msg::ResumeAll => {
                 self.menu = None;
                 self.pause_armed = None;
-                self.call(m::COMP_RESUME, json!({"all": true}), "Resume all", OnOk::Undoable("Every competition resumed".into(), Undo::Call { method: m::COMP_PAUSE.into(), params: json!({"all": true}), label: "Pause all".into() }));
+                self.call(m::COMP_RESUME, json!({"all": true}), "Resume all", OnOk::PauseAll(false));
             }
             Msg::PauseAll => {
                 self.menu = None;
                 self.pause_armed = None;
-                self.call(m::COMP_PAUSE, json!({"all": true}), "Pause all", OnOk::Undoable("Every competition paused".into(), Undo::Call { method: m::COMP_RESUME.into(), params: json!({"all": true}), label: "Resume all".into() }));
+                self.call(m::COMP_PAUSE, json!({"all": true}), "Pause all", OnOk::PauseAll(true));
             }
             Msg::Pin(slug, on) => {
                 self.menu = None;
@@ -1807,7 +1842,9 @@ impl App {
             }
             Msg::Archive(slug, on) => {
                 self.menu = None;
-                let undo = Undo::Call { method: m::COMP_ARCHIVE.into(), params: json!({"slug": slug, "on": !on}), label: "archive".into() };
+                // Archiving pauses a running competition: undoing it resumes only that one.
+                let was_running = self.vm.comp(&slug).is_some_and(|c| c.activity != "paused");
+                let undo = archive_undo(&slug, on, was_running);
                 self.call(m::COMP_ARCHIVE, json!({"slug": slug, "on": on}), format!("Archive {slug}"), OnOk::Undoable(format!("{slug} {}", if on { "archived (read-only)" } else { "unarchived" }), undo));
                 if on && self.current_slug().as_deref() == Some(&slug) {
                     self.go(Route::Overview, true);
@@ -1979,11 +2016,19 @@ impl App {
                     let t = self.toasts.remove(i);
                     match t.undo {
                         Some(Undo::Call { method, params, label }) => self.call(&method, params, format!("Undo {label}"), OnOk::Toast("Undone".into())),
-                        Some(Undo::Gate { token }) => self.call(m::GATE_UNDO, json!({"token": token}), "Undo", OnOk::Toast("Decision undone".into())),
+                        Some(Undo::Gate { token }) => return self.undo_gate(token, None),
+                        Some(Undo::Many { calls, label }) => {
+                            let n = calls.len();
+                            for (i, (method, params)) in calls.into_iter().enumerate() {
+                                let on_ok = if i + 1 == n { OnOk::Toast("Undone".into()) } else { OnOk::ErrorsOnly };
+                                self.call(&method, params, format!("Undo {label}"), on_ok);
+                            }
+                        }
                         None => {}
                     }
                 }
             }
+            Msg::GateUndo(slug, id, token) => return self.undo_gate(token, Some((slug, id))),
             Msg::ToastClose(id) => self.toasts.retain(|t| t.id != id),
             Msg::ToastHover(id, on) => {
                 if let Some(t) = self.toasts.iter_mut().find(|t| t.id == id) {
@@ -2358,6 +2403,37 @@ impl App {
 }
 
 /// The animation clock: `window::frames()` (one function so a test can identify the recipe).
+/// How long a gate the user undid stays quiet when it reopens (no new-gate ping).
+pub const UNDONE_QUIET_S: u64 = 120;
+
+/// The toast after Pause all / Resume all, and its undo: only the competitions that changed.
+pub fn pause_all_undo(paused: bool, slugs: &[String]) -> (String, Option<Undo>) {
+    let verb = if paused { "paused" } else { "resumed" };
+    if slugs.is_empty() {
+        return (format!("Nothing to do: every competition was already {verb}"), None);
+    }
+    let back = if paused { m::COMP_RESUME } else { m::COMP_PAUSE };
+    let calls = slugs.iter().map(|s| (back.to_string(), json!({"slug": s}))).collect();
+    let label = if paused { "Pause all" } else { "Resume all" };
+    (format!("{} {verb}: {}", crate::ui::plural(slugs.len(), "competition", "competitions"), slugs.join(", ")), Some(Undo::Many { calls, label: label.into() }))
+}
+
+/// Undo of Archive / Unarchive: unarchive, and resume it too when archiving paused it.
+pub fn archive_undo(slug: &str, on: bool, was_running: bool) -> Undo {
+    let un = (m::COMP_ARCHIVE.to_string(), json!({"slug": slug, "on": !on}));
+    if on && was_running {
+        Undo::Many { calls: vec![un, (m::COMP_RESUME.to_string(), json!({"slug": slug}))], label: "archive".into() }
+    } else {
+        Undo::Call { method: un.0, params: un.1, label: "archive".into() }
+    }
+}
+
+/// `gate.failed`: a held approval was applied and failed; the gate is open again.
+pub fn gate_failed_text(slug: &str, gate: &str, error: &str) -> String {
+    let e = crate::fmt::first_line(error);
+    format!("{slug} {gate}: approved, but it failed: {}; the gate is open again", if e.is_empty() { "no error text" } else { e.as_str() })
+}
+
 pub fn frames_sub() -> Subscription<Msg> {
     window::frames().map(|_| Msg::Frame)
 }
@@ -2579,6 +2655,27 @@ pub fn start_backend(cfg: backend::Config, instance: Option<std::os::unix::net::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_undo_reverses_only_what_changed() {
+        let (text, undo) = pause_all_undo(true, &["a".into(), "c".into()]);
+        assert_eq!(text, "2 competitions paused: a, c");
+        let Some(Undo::Many { calls, .. }) = undo else { panic!("{undo:?}") };
+        assert_eq!(calls, vec![(m::COMP_RESUME.to_string(), json!({"slug": "a"})), (m::COMP_RESUME.to_string(), json!({"slug": "c"}))]);
+        let (_, undo) = pause_all_undo(false, &["b".into()]);
+        assert!(matches!(undo, Some(Undo::Many { calls, .. }) if calls == vec![(m::COMP_PAUSE.to_string(), json!({"slug": "b"}))]));
+        let (text, undo) = pause_all_undo(true, &[]);
+        assert!(undo.is_none() && text.contains("already paused"));
+        // Archive: resume on undo only when archiving paused it.
+        assert!(matches!(archive_undo("t", true, true), Undo::Many { calls, .. } if calls.len() == 2 && calls[1].0 == m::COMP_RESUME));
+        assert!(matches!(archive_undo("t", true, false), Undo::Call { params, .. } if params == json!({"slug": "t", "on": false})));
+        assert!(matches!(archive_undo("t", false, false), Undo::Call { params, .. } if params == json!({"slug": "t", "on": true})));
+    }
+
+    #[test]
+    fn failed_gate_says_it_reopened() {
+        assert_eq!(gate_failed_text("t", "g3", "kaggle submit: 400 bad csv"), "t g3: approved, but it failed: kaggle submit: 400 bad csv; the gate is open again");
+    }
 
     #[test]
     fn setup_is_done_once_the_service_has_competitions() {

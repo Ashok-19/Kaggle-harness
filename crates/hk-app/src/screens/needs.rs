@@ -60,6 +60,9 @@ pub fn alerts(app: &App) -> Vec<Alert> {
         } else if c.errors_24h >= ERRORS_ALERT {
             v.push(Alert { slug: Some(c.slug.clone()), text: format!("{}: {} errors in 24 h", c.name, c.errors_24h), detail: "Repeated failures: the event log and the jobs say which.".into(), action: open.clone(), severe: false });
         }
+        if let Some(a) = loop_alert(app.vm.status.as_ref(), c) {
+            v.push(Alert { action: open.clone(), ..a });
+        }
         if let Some(idle) = idle_alert(app, c) {
             // Why it waits, when the app knows; the gate to open when one waits for you.
             let w = crate::waiting::for_app(app, &c.slug);
@@ -76,6 +79,18 @@ pub fn alerts(app: &App) -> Vec<Alert> {
         }
     }
     v
+}
+
+/// The competition's loop is failing (`error`) or waiting out a restart after a crash
+/// (`backoff`): its last error, and when it retries.
+pub fn loop_alert(status: Option<&p::ServiceStatus>, c: &p::CompSummary) -> Option<Alert> {
+    let l = status?.loops.iter().find(|l| l.slug == c.slug && matches!(l.state.as_str(), "error" | "backoff"))?;
+    let what = if l.state == "error" { "the loop is failing" } else { "the loop crashed and waits to restart" };
+    let mut detail = l.last_error.as_deref().map(crate::fmt::first_line).filter(|e| !e.trim().is_empty()).unwrap_or_else(|| "No error text was recorded.".into());
+    if let Some(s) = l.restart_in_s {
+        detail = format!("{detail} · retries in {}", crate::fmt::span(s as i64));
+    }
+    Some(Alert { slug: Some(c.slug.clone()), text: format!("{}: {what}", c.name), detail, action: None, severe: true })
 }
 
 /// What a kickoff waiting on you needs, as one instruction (from `waiting_for`).
@@ -115,6 +130,24 @@ pub fn count(app: &App) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failing_loops_are_alerts() {
+        let c = p::CompSummary { slug: "t".into(), name: "Titanic".into(), ..Default::default() };
+        let mut st = p::ServiceStatus { loops: vec![p::LoopStatus { slug: "t".into(), state: "running".into(), ..Default::default() }], ..Default::default() };
+        assert!(loop_alert(Some(&st), &c).is_none());
+        st.loops[0].state = "backoff".into();
+        st.loops[0].last_error = Some("kaggle push: 500\ntrace".into());
+        st.loops[0].restart_in_s = Some(120);
+        let a = loop_alert(Some(&st), &c).unwrap();
+        assert!(a.severe && a.text.contains("crashed"));
+        assert_eq!(a.detail, "kaggle push: 500 · retries in 2m");
+        st.loops[0].state = "error".into();
+        st.loops[0].last_error = None;
+        st.loops[0].restart_in_s = None;
+        assert_eq!(loop_alert(Some(&st), &c).unwrap().detail, "No error text was recorded.");
+        assert!(loop_alert(None, &c).is_none());
+    }
 
     #[test]
     fn kickoff_todo_says_what_to_do() {

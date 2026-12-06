@@ -20,6 +20,9 @@ pub struct Waiting {
     pub you: bool,
     /// The gate waiting for the user: (slug, gate id), to open it.
     pub gate: Option<(String, String)>,
+    /// Paused for an expired login: which one ("claude" | "kaggle"; "" when the service did
+    /// not say). The action is the login button.
+    pub auth: Option<String>,
 }
 
 impl Waiting {
@@ -29,11 +32,20 @@ impl Waiting {
     }
 }
 
-/// Why a pause happened, as a sentence: (text, the user must act).
-pub fn pause_text(reason: Option<&str>) -> (String, bool) {
+/// Why a pause happened, as a sentence: (text, the user must act). `which` is the login an
+/// auth pause waits for (`CompSummary::auth_which`); the service resumes it by itself once the
+/// login works again (serve.rs auth_task).
+pub fn pause_text(reason: Option<&str>, which: Option<&str>) -> (String, bool) {
     match reason {
         Some("user") | None => ("Paused by you: nothing new starts until you resume".into(), true),
-        Some("auth") => ("Paused: Claude needs you to sign in again (run `claude` in a terminal and log in), then resume".into(), true),
+        Some("auth") => (
+            match which {
+                Some("kaggle") => "Paused: Kaggle needs you to log in again (Setup › Kaggle); it resumes by itself once the login works".into(),
+                Some("claude") => "Paused: Claude needs you to log in again; it resumes by itself once the login works".into(),
+                _ => "Paused: a login expired (Claude or Kaggle); log in again and it resumes by itself".into(),
+            },
+            true,
+        ),
         Some("overage") => ("Paused: extra usage was billed on your Claude plan; check your usage, then resume".into(), true),
         Some(r) => (format!("Paused: {}", crate::fmt::plain(r)), true),
     }
@@ -66,8 +78,11 @@ pub fn why_waiting(vm: &Vm, occ: Option<(&p::Occupancy, f64)>, slug: &str, now: 
         w.gate = Some((g.slug.clone(), g.id.clone()));
     }
     if c.activity == "paused" {
-        let (t, _) = pause_text(c.pause_reason.as_deref());
+        let (t, _) = pause_text(c.pause_reason.as_deref(), c.auth_which.as_deref());
         w.lines.push(t);
+        if c.pause_reason.as_deref() == Some("auth") {
+            w.auth = Some(c.auth_which.clone().unwrap_or_default());
+        }
         w.you = true;
         return Some(w);
     }
@@ -113,6 +128,16 @@ pub fn why_waiting(vm: &Vm, occ: Option<(&p::Occupancy, f64)>, slug: &str, now: 
     (!w.lines.is_empty()).then_some(w)
 }
 
+/// Held by Claude usage limits rather than working: no live run, and the overage stop, usage
+/// pacing, or the loop's own idle reason says usage. The sidebar's limits dot.
+pub fn limit_waiting(vm: &Vm, slug: &str, now: DateTime<Utc>) -> bool {
+    if vm.activity.get(slug).is_some_and(|a| a.live) {
+        return false;
+    }
+    let usage = vm.usage.as_ref().is_some_and(|u| u.overage_stop.is_some() || matches!(compute::pace(u, now), Pace::Wait { .. }));
+    usage || vm.idle.get(slug).is_some_and(|w| w.starts_with("usage pacing"))
+}
+
 /// [`why_waiting`] with what the app has (the last occupancy answer, if any).
 pub fn for_app(app: &crate::app::App, slug: &str) -> Option<Waiting> {
     let occ = (app.r.occ.read_at > 0.0).then_some((&app.r.occ.last, app.r.occ.read_at));
@@ -128,7 +153,12 @@ pub fn action(w: &Waiting, slug: &str, paused_by_user: bool) -> Option<(&'static
     if paused_by_user {
         return Some(("Resume", Msg::Pause(slug.to_string(), false)));
     }
-    None
+    match w.auth.as_deref() {
+        Some("kaggle") => Some(("Kaggle setup", Msg::Nav(crate::app::Route::Setup))),
+        Some("claude") => Some(("Log in to Claude", Msg::ClaudeLogin)),
+        Some(_) => Some(("Open setup", Msg::Nav(crate::app::Route::Setup))),
+        None => None,
+    }
 }
 
 #[cfg(test)]
@@ -186,10 +216,42 @@ mod tests {
         assert!(w.you);
         assert_eq!(w.gate, Some(("t".into(), "g1".into())));
         assert_eq!(w.lines[0], "Waiting for you: LB probe");
-        assert!(w.lines[1].starts_with("Paused: Claude needs you to sign in again"));
-        assert_eq!(pause_text(Some("user")).0, "Paused by you: nothing new starts until you resume");
-        assert!(pause_text(Some("overage")).0.contains("extra usage"));
-        assert_eq!(pause_text(Some("disk_full")).0, "Paused: disk full");
+        assert!(w.lines[1].starts_with("Paused: a login expired"), "{}", w.lines[1]);
+        assert_eq!(w.auth.as_deref(), Some(""));
+        assert_eq!(pause_text(Some("user"), None).0, "Paused by you: nothing new starts until you resume");
+        assert!(pause_text(Some("overage"), None).0.contains("extra usage"));
+        assert_eq!(pause_text(Some("disk_full"), None).0, "Paused: disk full");
+    }
+
+    #[test]
+    fn auth_pause_names_the_login() {
+        let mut v = vm();
+        v.comps[0].activity = "paused".into();
+        v.comps[0].pause_reason = Some("auth".into());
+        for (which, head, button) in [("claude", "Paused: Claude needs you to log in again", "Log in to Claude"), ("kaggle", "Paused: Kaggle needs you to log in again", "Kaggle setup")] {
+            v.comps[0].auth_which = Some(which.into());
+            let w = why_waiting(&v, None, "t", now()).unwrap();
+            assert!(w.lines[0].starts_with(head), "{}", w.lines[0]);
+            assert!(w.lines[0].contains("resumes by itself"));
+            assert!(!w.lines[0].contains('`'), "no CLI instructions: {}", w.lines[0]);
+            assert_eq!(action(&w, "t", false).map(|a| a.0), Some(button));
+        }
+        // A user pause is not a login pause.
+        v.comps[0].pause_reason = Some("user".into());
+        let w = why_waiting(&v, None, "t", now()).unwrap();
+        assert!(w.auth.is_none());
+        assert_eq!(action(&w, "t", true).map(|a| a.0), Some("Resume"));
+    }
+
+    #[test]
+    fn limits_dot_follows_the_wait() {
+        let mut v = vm();
+        assert!(!limit_waiting(&v, "t", now()));
+        v.idle.insert("t".into(), "usage pacing: seven-day usage 80% reached the harness's share 80%".into());
+        assert!(limit_waiting(&v, "t", now()));
+        assert_eq!(v.dot_at(&v.comps[0].clone(), now()), crate::model::Dot::LimitPaused);
+        v.activity.insert("t".into(), Activity { text: "x".into(), ts: String::new(), live: true });
+        assert!(!limit_waiting(&v, "t", now()), "a live run is working");
     }
 
     #[test]

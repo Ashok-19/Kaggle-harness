@@ -758,6 +758,12 @@ pub fn decide(app: &mut App, slug: &str, id: &str, approve: bool) {
         app.toast("Approve the kickoff here: tick the fields that need you, then Approve", Tone::Info);
         return;
     }
+    // An acknowledgement has no reject: R acknowledges too (gates_model::acknowledgement).
+    let approve = approve || gv.as_ref().is_some_and(|g| gates_model::acknowledgement(&g.kind));
+    if let Some(why) = gv.as_ref().filter(|_| approve).and_then(|g| gates_model::approve_blocked(&gates_model::gate_vm(g), app.now)) {
+        app.toast(why, Tone::Info);
+        return;
+    }
     app.sx.deciding.insert(key);
     let (method, verb) = if approve { (m::GATE_APPROVE, "Approved") } else { (m::GATE_REJECT, "Rejected") };
     let mut params = json!({"slug": slug, "id": id, "via": "app"});

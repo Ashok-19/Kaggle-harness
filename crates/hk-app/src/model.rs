@@ -223,6 +223,12 @@ impl Vm {
 
     /// The status dot of a competition.
     pub fn dot(&self, c: &p::CompSummary) -> Dot {
+        self.dot_at(c, chrono::Utc::now())
+    }
+
+    /// [`Vm::dot`] at `now`. The loop states never say "limit": the limits dot comes from the
+    /// same reading as the "why it waits" line (`waiting::limit_waiting`).
+    pub fn dot_at(&self, c: &p::CompSummary, now: chrono::DateTime<chrono::Utc>) -> Dot {
         if c.broken.is_some() || c.activity == "broken" {
             return Dot::Broken;
         }
@@ -235,8 +241,7 @@ impl Vm {
         if self.open_gates(&c.slug) > 0 {
             return Dot::Gate;
         }
-        let limit_paused = self.status.as_ref().and_then(|s| s.loops.iter().find(|l| l.slug == c.slug)).map(|l| l.state.contains("limit") || l.state.contains("usage")).unwrap_or(false);
-        if limit_paused {
+        if crate::waiting::limit_waiting(self, &c.slug, now) {
             return Dot::LimitPaused;
         }
         if c.running || self.activity.get(&c.slug).map(|a| a.live).unwrap_or(false) {
@@ -336,6 +341,8 @@ pub enum Notice {
     Ping { slug: String, gate: String, summary: String },
     OpDone { op_id: String, method: String, ok: bool, text: String, result: Option<Value> },
     NewChampion { slug: String, exp: String },
+    /// A held approval was applied and failed (`gate.failed`): the gate is open again.
+    GateFailed { slug: String, gate: String, error: String },
     Resynced,
 }
 
@@ -484,6 +491,12 @@ impl Model {
                         self.vm.gates.retain(|x| !(x.slug == slug && x.id == id));
                     }
                     kinds::GATE_UNDONE if s(d, "how") == "reopened" => {}
+                    kinds::GATE_FAILED => {
+                        if let Some(g) = self.vm.gates.iter_mut().find(|x| x.slug == slug && x.id == id) {
+                            g.pending = None;
+                        }
+                        r.notices.push(Notice::GateFailed { slug: slug.clone(), gate: id, error: s(d, "error") });
+                    }
                     kinds::GATE_PENDING => {
                         if let Some(g) = self.vm.gates.iter_mut().find(|x| x.slug == slug && x.id == id) {
                             g.pending = Some(p::PendingUndo { token: String::new(), until: s(d, "until"), decision: s(d, "decision"), deferred: true });

@@ -291,7 +291,7 @@ fn comp_row<'a>(app: &'a App, c: &'a hk_proto::CompSummary, idx: Option<usize>) 
     let mut line = row![tip(tk, status_icon(app, dot), dot.label().to_string(), iced::widget::tooltip::Position::Right), name].spacing(10).align_y(Alignment::Center);
     // Quiet marks, then the score right-aligned in muted tabular figures.
     if let Some(cd) = c.veto_due.as_deref().and_then(|d| fmt::countdown(d, now)).filter(|s| s != "due") {
-        line = line.push(tip(tk, row![icon_c(Icon::Clock, 12.0, tk.muted), num(tk, cd).size(tk.label).color(tk.muted)].spacing(3).align_y(Alignment::Center), "A plan change applies when this runs out: veto it in the Plan pane".into(), iced::widget::tooltip::Position::Bottom));
+        line = line.push(tip(tk, row![icon_c(Icon::Clock, 12.0, tk.muted), num(tk, cd).size(tk.label).color(tk.muted)].spacing(3).align_y(Alignment::Center), "A plan change applies when this runs out: veto it in Needs you or the Ideas & Plan tab".into(), iced::widget::tooltip::Position::Bottom));
     }
     if let Some((lbl, tone)) = c.deadline.as_deref().and_then(|d| fmt::deadline_chip(d, now)) {
         let (fg, t) = match tone {

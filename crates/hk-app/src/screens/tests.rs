@@ -255,7 +255,7 @@ fn inbox_keys_undo_and_read_only() {
     let mut t = T::new();
     t.set_vm(|vm| {
         vm.comps = vec![comp("titanic"), comp("s5")];
-        vm.gates = vec![gate("titanic", "g002", "submit", "2026-11-29T01:00:00Z"), gate("s5", "g001", "direction_drift", "2026-11-29T02:00:00Z")];
+        vm.gates = vec![gate("titanic", "g002", "submit", "2026-11-29T01:00:00Z"), gate("s5", "g001", "cv_change", "2026-11-29T02:00:00Z")];
     });
     t.app.go(Route::NeedsYou, true);
     t.calls();
@@ -1374,4 +1374,74 @@ fn final_pick_refit_choice() {
     // Final picks are never approved from a strip: Review only.
     let _ = crate::screens::strip::overview(&t.app);
     assert!(gm::gate_vm(&t.app.vm.gates[0]).irreversible);
+}
+
+#[test]
+fn card_undo_uses_its_own_token_and_reopen_is_quiet() {
+    let mut t = T::new();
+    let mut held = gate("titanic", "g004", "submit", "2026-11-29T01:00:00Z");
+    held.pending = Some(p::PendingUndo { token: "tok-g004".into(), until: "2099-01-01T00:00:00Z".into(), decision: "approve".into(), deferred: true });
+    let h2 = held.clone();
+    t.set_vm(|vm| {
+        vm.comps = vec![comp("titanic")];
+        vm.gates = vec![h2];
+    });
+    // A newer, unrelated undo toast must not be the one undone.
+    t.app.toast_undo("other", crate::app::Tone::Ok, Some(crate::app::Undo::Gate { token: "tok-other".into() }));
+    t.calls();
+    let v = gates_model::gate_vm(&held);
+    let _ = t.app.update(inbox::undo_msg(&v));
+    let (_, p) = t.only(m::GATE_UNDO);
+    assert_eq!(p["token"], "tok-g004");
+    assert!(t.toast_has("other"), "the other toast stays");
+    // The gate reopens: no new-gate toast for it.
+    t.app.focused = true;
+    let _ = t.app.update(Msg::Backend(Update::Notices(vec![crate::model::Notice::Ping { slug: "titanic".into(), gate: "g004".into(), summary: "LB probe".into() }])));
+    assert!(!t.toast_has("titanic: LB probe"));
+    // gate.failed: an error toast that says the gate is open again.
+    let _ = t.app.update(Msg::Backend(Update::Notices(vec![crate::model::Notice::GateFailed { slug: "titanic".into(), gate: "g004".into(), error: "kaggle: 400".into() }])));
+    assert!(t.toast_has("approved, but it failed: kaggle: 400; the gate is open again"));
+}
+
+#[test]
+fn acknowledgements_never_reject_and_late_picks_never_approve() {
+    let mut t = T::new();
+    let mut late = gate("titanic", "g009", "final_pick", "2026-11-29T01:00:00Z");
+    late.due = Some("2000-01-01T00:00:00Z".into());
+    t.set_vm(|vm| {
+        vm.comps = vec![comp("titanic")];
+        vm.gates = vec![gate("titanic", "g008", "audit_review", "2026-11-29T01:00:00Z"), late];
+    });
+    t.calls();
+    t.s(SMsg::G(GMsg::Decide("titanic".into(), "g008".into(), false)));
+    let (_, p) = t.only(m::GATE_APPROVE);
+    assert_eq!(p["id"], "g008");
+    t.s(SMsg::G(GMsg::Decide("titanic".into(), "g009".into(), true)));
+    assert!(t.calls().iter().all(|c| c.1 != m::GATE_APPROVE));
+    assert!(t.toast_has("deadline has passed"));
+}
+
+#[test]
+fn pause_all_undo_resumes_only_what_it_paused() {
+    let mut t = T::new();
+    t.set_vm(|vm| vm.comps = vec![comp("a"), comp("b")]);
+    t.calls();
+    let _ = t.app.update(Msg::PauseAll);
+    let (req, _) = t.only(m::COMP_PAUSE);
+    t.answer(req, m::COMP_PAUSE, Ok(json!({"ok": true, "paused": true, "slugs": ["b"]})));
+    let id = t.app.toasts.iter().find(|x| x.undo.is_some()).unwrap().id;
+    let _ = t.app.update(Msg::ToastUndo(id));
+    let (_, p) = t.only(m::COMP_RESUME);
+    assert_eq!(p, json!({"slug": "b"}));
+}
+
+#[test]
+fn all_clear_only_when_nothing_needs_you() {
+    let mut t = T::new();
+    t.set_vm(|vm| vm.comps = vec![comp("a")]);
+    assert_eq!(needs::count(&t.app), 0);
+    assert!(strip::overview(&t.app).is_none());
+    t.set_vm(|vm| vm.comps[0].broken = Some("comp.json: bad".into()));
+    assert!(needs::count(&t.app) > 0);
+    assert!(strip::overview(&t.app).is_some(), "an alert is listed, not All clear");
 }

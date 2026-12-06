@@ -401,17 +401,17 @@ pub fn check_sources(spec: &JobSpec, competition: &str, allowed: &[crate::model:
     let listed = |r: &str, kinds: &[SourceKind]| allowed.iter().any(|a| a.reference == r && kinds.contains(&a.kind));
     for c in &spec.competition_sources {
         if c != competition && !listed(c, &[SourceKind::Competition]) {
-            bail!("source refused: competition '{c}' is not on the allowlist (`hk comp allow`)");
+            bail!("source refused: competition '{c}' is not on the allowlist: allow it in the competition's Settings › Allowed sources");
         }
     }
     for d in &spec.dataset_sources {
         if !listed(d, &[SourceKind::Dataset, SourceKind::Model]) {
-            bail!("source refused: dataset '{d}' is not on the allowlist (`hk comp allow`)");
+            bail!("source refused: dataset '{d}' is not on the allowlist: allow it in the competition's Settings › Allowed sources");
         }
     }
     for k in &spec.kernel_sources {
         if !listed(k, &[SourceKind::Kernel]) {
-            bail!("source refused: kernel '{k}' is not on the allowlist (`hk comp allow`)");
+            bail!("source refused: kernel '{k}' is not on the allowlist: allow it in the competition's Settings › Allowed sources");
         }
     }
     Ok(())

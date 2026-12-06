@@ -212,7 +212,7 @@ fn line<'a>(app: &'a App, c: &'a hk_proto::CompSummary, open: bool) -> El<'a> {
             Some(lb) => ("LB", lb),
             None => ("holdout", ch.holdout),
         };
-        r = r.push(tip(tk, row![small(tk, k), num(tk, fmt::score(v, prec)).size(tk.small)].spacing(4).align_y(Alignment::Center), format!("Champion {} · holdout {}", ch.exp, ch.holdout), iced::widget::tooltip::Position::Bottom));
+        r = r.push(tip(tk, row![small(tk, k), num(tk, fmt::score(v, prec)).size(tk.small)].spacing(4).align_y(Alignment::Center), format!("Champion {} · holdout {}", ch.exp, fmt::score(ch.holdout, prec)), iced::widget::tooltip::Position::Bottom));
     }
     if let Some((g, what)) = gap(app, c) {
         let seen = app.layout.comps.get(&c.slug).and_then(|v| v.gap_seen);
@@ -262,7 +262,7 @@ fn card<'a>(app: &'a App, c: &'a hk_proto::CompSummary) -> El<'a> {
     let per_day = series.map(|d| d.count_since(now, 86400.0));
     let g = gap(app, c);
     let stats = row![
-        stat(tk, "Champion", champ.map(|ch| fmt::score(ch.holdout, prec)).unwrap_or_else(|| "—".into()), champ.map(|ch| format!("{} · holdout {}", ch.exp, ch.holdout))),
+        stat(tk, "Champion", champ.map(|ch| fmt::score(ch.holdout, prec)).unwrap_or_else(|| "—".into()), champ.map(|ch| format!("{} · holdout {}", ch.exp, fmt::score(ch.holdout, prec)))),
         stat(tk, "LB", champ.and_then(|ch| ch.lb).map(|v| fmt::score(v, prec)).unwrap_or_else(|| "—".into()), None),
         stat(tk, if g.is_some_and(|x| x.1 == "to target") { "Gap to target" } else { "Gap to top 3" }, g.map(|x| fmt::score(x.0, prec)).unwrap_or_else(|| "—".into()), Some("In the metric's direction; when the public top 3 is degenerate (e.g. 1.0000), the gap to your target".into())),
         stat(tk, "Experiments", c.experiments.to_string(), None),
@@ -311,9 +311,11 @@ pub fn view(app: &App) -> El<'_> {
             col = col.push(c);
             col = col.push(vgap(12.0));
         }
+        // "All clear" only when the Needs-you badge is zero too (alerts, kickoffs, gates).
         match crate::screens::strip::overview(app) {
             Some(st) => col = col.push(st),
-            None => col = col.push(crate::screens::strip::all_clear(app)),
+            None if crate::screens::needs::count(app) == 0 => col = col.push(crate::screens::strip::all_clear(app)),
+            None => {}
         }
         col = col.push(vgap(16.0));
         col = col.push(hairline(tk));

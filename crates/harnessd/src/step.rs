@@ -78,7 +78,7 @@ fn record_job(ws: &Ws, exp: Option<&str>, kind: &str, kernel_ref: &str, status: 
 pub fn load_split(ws: &Ws) -> Result<Split> {
     let p = ws.split_dir().join("split.json");
     if !p.exists() {
-        bail!("no split yet: run `hk split {}` first", ws.slug);
+        bail!("no split yet for {}: build it with Actions › Rebuild the split", ws.slug);
     }
     store::load_json(&p)
 }
@@ -87,7 +87,7 @@ pub fn load_split(ws: &Ws) -> Result<Split> {
 pub async fn split(ws: &Ws) -> Result<()> {
     let comp = ops::load_comp(ws)?;
     if !comp.approved {
-        bail!("the mission gate is not approved yet (`hk gate list {}`)", ws.slug);
+        bail!("the mission gate of {} is not approved yet: approve it on the Gates screen (Needs you)", ws.slug);
     }
     let kg = Kaggle::new()?;
     // Entry check first: a competition we have not joined can't be submitted to.
