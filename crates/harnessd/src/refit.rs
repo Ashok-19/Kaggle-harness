@@ -552,8 +552,8 @@ pub fn report(ws: &Ws, comp: &Comp, r: &mut Refit) -> Result<()> {
             Some("done") => (
                 format!("hk {}: refit of final pick {e} is ready", ws.slug),
                 format!(
-                    "Vault: as-is {} vs refit {} (P refit loses {:.2}, test agreement {:.3}). Recommendation: {} ({}). Nothing is submitted until you approve gate {}; to submit the refit choose it first: `hk gate choose {} {} {e} refit`.",
-                    v["asis_vault"], v["refit_vault"], v["p_refit_loses"].as_f64().unwrap_or(f64::NAN), v["test_corr"].as_f64().unwrap_or(f64::NAN),
+                    "Vault: as-is {} vs refit {} (P refit loses {:.2}, test agreement {:.3}). Recommendation: {} ({}). Nothing is submitted until you approve gate {}; to submit the refit instead, choose 'refit' on that gate in the app ({} · {} · {e}).",
+                    v["asis_vault"].as_f64().map(|x| format!("{x:.5}")).unwrap_or_else(|| "n/a".into()), v["refit_vault"].as_f64().map(|x| format!("{x:.5}")).unwrap_or_else(|| "n/a".into()), v["p_refit_loses"].as_f64().unwrap_or(f64::NAN), v["test_corr"].as_f64().unwrap_or(f64::NAN),
                     v["recommend"].as_str().unwrap_or("asis"), v["why"].as_str().unwrap_or(""), r.gate, ws.slug, r.gate
                 ),
             ),

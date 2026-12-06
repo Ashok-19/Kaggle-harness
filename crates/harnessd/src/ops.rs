@@ -896,7 +896,7 @@ pub async fn entry_check(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<()> {
         }
         Err(e) if crate::kjobs::is_not_entered(&format!("{e:#}")) => {
             let msg = format!(
-                "You have not entered '{c}' or not accepted its rules. Join and accept the rules at https://www.kaggle.com/competitions/{c}/rules (the harness never does this for you), then run the harness again.",
+                "You have not entered '{c}' or not accepted its rules. Join and accept the rules at https://www.kaggle.com/competitions/{c}/rules (the harness never does this for you). The harness checks again by itself and carries on once you have joined.",
                 c = comp.competition
             );
             event(ws, "not_entered", json!({"error": format!("{e:#}")}))?;

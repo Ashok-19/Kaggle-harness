@@ -596,7 +596,7 @@ impl Supervisor {
                     e.next_start = Some(now + self.backoff(e.panics));
                     emits.push((slug.clone(), "loop_panic".into(), json!({"panics": e.panics, "error": why, "retry_s": self.backoff(e.panics).as_secs()})));
                     if e.panics == self.cfg.panic_ping_at {
-                        pings.push((format!("hk {slug}: loop crashed {} times", e.panics), format!("The loop panicked again ({why}). The supervisor keeps restarting it with backoff; see `hk service logs {slug}`.")));
+                        pings.push((format!("hk {slug}: loop crashed {} times", e.panics), format!("The loop panicked again ({why}). The supervisor keeps restarting it with backoff; the service log in the app shows the details.")));
                     }
                     e.last_error = Some(why);
                 }
@@ -673,7 +673,7 @@ impl Supervisor {
         }
         for (slug, idle) in pings {
             self.emit("loop_stalled", Some(&slug), json!({"idle_s": idle}));
-            (self.pinger)(&format!("hk {slug}: loop stalled"), &format!("No loop activity for {:.1} h while the laptop was awake. `hk service logs {slug}` shows where it is stuck.", idle as f64 / 3600.0));
+            (self.pinger)(&format!("hk {slug}: loop stalled"), &format!("No loop activity for {:.1} h while the laptop was awake. The competition's Activity sheet in the app shows where it is stuck.", idle as f64 / 3600.0));
         }
     }
 
@@ -1245,7 +1245,7 @@ pub async fn main_cli(hold: bool) -> Result<()> {
     }
     let failed: Vec<String> = checks.iter().filter(|c| c.level == crate::doctor::Lvl::Fail).map(|c| format!("{}: {}", c.name, c.detail)).collect();
     if !failed.is_empty() {
-        (sup.pinger)("hk: doctor check failed", &format!("The supervisor started, but: {}. Run `hk doctor`.", failed.join("; ")));
+        (sup.pinger)("hk: doctor check failed", &format!("The supervisor started, but: {}. The app's Setup screen shows the checks.", failed.join("; ")));
     }
     *sup.doctor.lock().unwrap() = checks;
 

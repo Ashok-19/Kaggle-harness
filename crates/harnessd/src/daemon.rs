@@ -1289,24 +1289,54 @@ fn planner_busy(slug: &str) -> bool {
 }
 
 /// One discussion-watcher pass per competition at a time, off the tick.
+/// Say why the loop is waiting: printed, and an `idle` event (the app's activity line) whenever
+/// the reason changes, so a wait is never only in a log nobody reads.
+/// A wait that is not on the user and lasts this long is pinged once (the stall watchdog only
+/// sees the tick heartbeat, which a waiting loop keeps beating).
+const WAIT_PING_S: i64 = 12 * 3600;
+
+fn waiting(ws: &Ws, why: &str) {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (String, chrono::DateTime<chrono::Utc>, bool)>>> = std::sync::OnceLock::new();
+    println!("{why}");
+    let mut m = LAST.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let now = now();
+    match m.get_mut(&ws.slug) {
+        Some((w, since, pinged)) if w == why => {
+            if should_ping_wait(why, (now - *since).num_seconds(), *pinged) {
+                *pinged = true;
+                ops::notify(&format!("hk {}: still waiting", ws.slug), &format!("For {} h: {why}. Nothing needs you yet; this is a heads-up that it is not moving.", (now - *since).num_hours()));
+            }
+        }
+        _ => {
+            m.insert(ws.slug.clone(), (why.to_string(), now, false));
+            let _ = ops::event(ws, "idle", json!({"why": why}));
+        }
+    }
+}
+
+/// Ping a long wait once, unless it waits on the user (that has its own gate notice). Pure.
+fn should_ping_wait(why: &str, for_s: i64, pinged: bool) -> bool {
+    !pinged && for_s >= WAIT_PING_S && !why.contains("your approval") && !why.contains("your answer")
+}
+
 /// An adapter competition without an approved adapter: open the gate if a passing self-test
 /// is waiting for one, wait while a gate is open, otherwise draft the adapter in the background
 /// (a few automatic tries, two hours apart). Nothing here needs the user until the gate opens.
 fn adapter_pending(ws: &Ws, comp: &Comp) {
     match crate::adapter::gate_if_ready(ws, comp) {
-        Ok(Some(id)) => return println!("adapter gate {id} opened: waiting for your approval"),
+        Ok(Some(id)) => return waiting(ws, &format!("waiting for your approval of the adapter (gate {id})")),
         Err(e) => println!("adapter gate: {e:#}"),
         Ok(None) => {}
     }
     if let Some(id) = crate::adapter::open_adapter_gate(ws) {
-        return println!("waiting for your approval of adapter gate {id}");
+        return waiting(ws, &format!("waiting for your approval of the adapter (gate {id})"));
     }
     if planner_busy(&format!("adapter:{}", ws.slug)) {
-        return println!("adapter author running");
+        return waiting(ws, "drafting the adapter");
     }
     // A usage pause waits here too: a draft started now would stop at once.
     if let Some((_, why)) = context::load_state(ws).ok().and_then(|st| governor_pause(&st)) {
-        return println!("adapter: drafting waits for Claude usage ({why})");
+        return waiting(ws, &format!("the adapter draft waits for Claude usage: {why}"));
     }
     let path = crate::adapter::auto_author_path(ws);
     let rec: Option<Value> = crate::store::load_json(&path).ok();
@@ -1315,7 +1345,7 @@ fn adapter_pending(ws: &Ws, comp: &Comp) {
         return;
     }
     if !crate::adapter::auto_author_due(rec.as_ref(), chrono::Utc::now()) {
-        return println!("adapter: the next automatic draft is due later");
+        return waiting(ws, "the last adapter draft failed; the next try starts soon");
     }
     let Some(guard) = PlannerGuard::take(&format!("adapter:{}", ws.slug)) else { return };
     let n = rec.as_ref().and_then(|r| r["n"].as_u64()).unwrap_or(0);
@@ -1356,7 +1386,7 @@ fn adapter_help_gate(ws: &Ws, rec: Option<&Value>) {
     let round = rec.and_then(|r| r["ts"].as_str()).unwrap_or("").to_string();
     let asked = ops::gates(ws).map(|gs| gs.values().any(|g| g.kind == "adapter_help" && g.data["round"].as_str() == Some(round.as_str()))).unwrap_or(false);
     if asked {
-        return println!("adapter: automatic drafts used up; waiting for your answer to the adapter_help gate");
+        return waiting(ws, "the adapter drafts failed: waiting for your answer (adapter help gate)");
     }
     let last = crate::store::load_json::<Value>(&crate::adapter::dir(ws).join("selftest.json")).map(|st| crate::adapter::report_text(&st["result"])).unwrap_or_else(|_| "no self-test ran".into());
     let summary = format!(
@@ -1514,7 +1544,7 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
         ops::event(ws, "idle", json!({"why": "queue empty"}))?;
         if should_notify_idle(st.last_idle_notify, now()) {
             context::update_state(ws, |s| s.last_idle_notify = Some(now()))?;
-            ops::notify(&format!("hk {}: idle", ws.slug), "The idea queue is empty and the strategist found nothing new. Add an idea with `hk idea`.");
+            ops::notify(&format!("hk {}: idle", ws.slug), "The idea queue is empty and the strategist found nothing new. It looks again in 30 min; you can also add an idea in the app.");
         }
         return Ok(600);
     };
@@ -1851,7 +1881,7 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         ops::event(ws, "idle", json!({"why": "queue empty"}))?;
         if should_notify_idle(st.last_idle_notify, now()) {
             context::update_state(ws, |s| s.last_idle_notify = Some(now()))?;
-            ops::notify(&format!("hk {}: idle", ws.slug), "The idea queue is empty and the strategist found nothing new. Add an idea with `hk idea`.");
+            ops::notify(&format!("hk {}: idle", ws.slug), "The idea queue is empty and the strategist found nothing new. It looks again in 30 min; you can also add an idea in the app.");
         }
         return Ok(600);
     };
@@ -2927,6 +2957,14 @@ mod tests {
         assert!((transfer_ratio(&[tp(0.80, 0.78), tp(0.82, 0.79)]) - 0.5).abs() < 1e-9);
         assert!((lb_noise(&[], 0.8) - 0.004).abs() < 1e-12);
         assert!(lb_noise(&[tp(0.8, 0.79), tp(0.81, 0.795), tp(0.82, 0.812)], 0.81) > 1e-4);
+    }
+
+    #[test]
+    fn long_waits_ping_once_unless_they_wait_on_the_user() {
+        assert!(should_ping_wait("the adapter draft waits for Claude usage: over the curve", WAIT_PING_S, false));
+        assert!(!should_ping_wait("the adapter draft waits for Claude usage: over the curve", WAIT_PING_S - 1, false));
+        assert!(!should_ping_wait("the adapter draft waits for Claude usage: over the curve", WAIT_PING_S, true));
+        assert!(!should_ping_wait("waiting for your approval of the adapter (gate g002)", 10 * WAIT_PING_S, false));
     }
 
     #[test]

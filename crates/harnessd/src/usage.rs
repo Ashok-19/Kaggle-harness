@@ -410,7 +410,7 @@ pub fn governor_wait_in(home: &std::path::Path, fallback: Option<&crate::model::
         return Some((left, why));
     }
     if let Some(o) = overage_stopped_in(home) {
-        return Some((1800, format!("dispatch stopped: extra usage (overage) was in use at {} — clear it with `hk usage clear-overage` once billing is off", o.get("ts").and_then(|t| t.as_str()).unwrap_or("?"))));
+        return Some((1800, format!("dispatch stopped: extra usage (overage) was in use at {} — press 'Clear overage stop' in the app (Compute › Claude usage) once billing is off", o.get("ts").and_then(|t| t.as_str()).unwrap_or("?"))));
     }
     let rl = load_reading_in(home).map(|r| r.rate).or_else(|| fallback.cloned())?;
     if limit_reached(&rl) {
@@ -480,7 +480,7 @@ fn notify_overage(source: &str) {
     crate::ops::notify_level(
         crate::slackfmt::Level::Ping,
         "hk: STOPPED — extra usage (overage) is being billed",
-        &format!("A Claude call ({source}) ran on extra usage. Every dispatch is stopped and the worker was killed. Turn extra usage off in your Claude account, then run `hk usage clear-overage`."),
+        &format!("A Claude call ({source}) ran on extra usage. Every dispatch is stopped and the worker was killed. Turn extra usage off in your Claude account, then press 'Clear overage stop' in the app (Compute › Claude usage)."),
     );
 }
 
