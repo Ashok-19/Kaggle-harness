@@ -1,0 +1,30 @@
+## 0.1.43
+
+- **External data lane.** The strategist and researcher can propose open datasets from outside Kaggle, such as Zenodo, GNPS, MassBank, Hugging Face or GitHub releases.
+  - Code refuses http links, unknown or proprietary licences, NIST libraries and anything over 9 GB.
+  - Each proposal is a "Fetch / Don't fetch" card showing the licence, the links and why.
+  - On Fetch, a private Kaggle CPU kernel with internet on downloads it. Redirects must stay https, archives are unpacked safely, and a manifest is checked.
+  - The downloaded data goes on the competition's allowed sources and is never replaced. Only ideas that name it (`xdata:<name>`) get it attached, and their brief lists where the files are.
+- **The discussion knowledge base is complete after every pass.**
+  - The watcher used to read only the first 20 topics; it now walks every page of the competition forum. CASMI has 237 topics; the harness knew 28.
+  - Every new, changed or pinned topic is saved to a local archive (no usernames), and edited posts and comments are read again.
+  - Everything waiting is digested in the same pass, instead of 24 KB every hour. A pass runs every 30 minutes.
+  - The activity line says "knowledge base up to date", or what is still waiting and why.
+  - Only forum news from the last 48 h reaches Slack, never the backlog.
+- **Pausing a competition stops its running agents at once.** This works from the app, Slack or the CLI. An experimenter cut off this way goes back to the queue and resumes from its checkpoint.
+- **The holdout must track the leaderboard, for every scorer.** CASMI's adapter scorer had no holdout-to-LB check at all.
+  - After each LB score, the probes of the current split are compared. Their LB/holdout ratios must agree within 1.3x, and no run may beat another on the holdout but lose to it on the LB by more than the LB's noise.
+  - When that fails, you are notified once per split, the auditor is woken and may propose a CV change, and every brief says the validation is broken.
+  - Every brief shows the ratio and the champion's expected LB.
+- **Earlier work is used in full.**
+  - The strategist and researcher see every imported claim, not 12 of 63. Rules come first, then dead ends, then facts with numbers.
+  - Workers get every rule and every dead end.
+  - An idea that repeats an earlier dead end is refused, unless it names that dead end and says what is different. Your own ideas are never refused.
+- **Forum rulings reach everyone.** Host-pinned rulings and data issues never age out of briefs, and experimenters now get them too.
+- **Long public notebooks can run.** An idea can give its expected runtime. Above 1 hour it skips the 30-minute smoke and gets a timeout of up to the competition's notebook limit (9 h for CASMI).
+- **Fixes from the CASMI run:**
+  - When the Kaggle CLI couldn't read Kaggle's reply to a push ("Expecting value"), the harness counted it as a permanent error and retried every 80 seconds without logging anything. It is now treated as temporary, retries wait 10 minutes, and each one is logged.
+  - When a reseed reproduces its champion exactly, the champion's other reseeds are dropped and that family is not reseeded again.
+  - A kernel's runtime now comes from its own log. A 30-minute timeout no longer shows as "FAILED (5s)".
+  - Adapter runs now pass the spot check on their prediction hash; before, every run reported the spot check as "missing".
+  - Adapter packages now train on every labelled unit, holdout included. For CASMI that adds 911 structures to the library.
