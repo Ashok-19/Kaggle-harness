@@ -479,6 +479,10 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
             crate::nbinputs::approve(ws, &g)?;
             decide(ws, &g, GateStatus::Approved, g.data.clone())?;
             println!("public inputs of {} allowed", g.data["notebook"].as_str().unwrap_or("?"));
+            let closed = crate::nbinputs::supersede_covered(ws, &g.id)?;
+            if !closed.is_empty() {
+                println!("closed {} (their inputs are now allowed)", closed.join(", "));
+            }
         }
         other => bail!("unknown gate kind {other}"),
     }

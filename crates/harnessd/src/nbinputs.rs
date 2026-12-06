@@ -198,7 +198,7 @@ pub fn assess(d: &IdeaDraft, comp: &Comp, idx: &[CorpusEntry], gates: &BTreeMap<
         // "Run without" or an allow taken back later are not asked again). Only inputs never
         // asked about open a new gate.
         let asked = |r: &str| -> Option<(String, GateStatus)> {
-            let mut gs: Vec<&Gate> = gates.values().filter(|g| g.kind == GATE_KIND && g.data["notebook"].as_str() == Some(e.kref.as_str()) && gate_inputs(g).iter().any(|(x, _)| x == r)).collect();
+            let mut gs: Vec<&Gate> = gates.values().filter(|g| g.kind == GATE_KIND && !is_superseded(g) && g.data["notebook"].as_str() == Some(e.kref.as_str()) && gate_inputs(g).iter().any(|(x, _)| x == r)).collect();
             gs.sort_by_key(|g| (g.status != GateStatus::Open, std::cmp::Reverse(g.ts)));
             gs.first().map(|g| (g.id.clone(), g.status))
         };
@@ -410,7 +410,7 @@ pub fn open_gates(ws: &Ws, queued: &[Idea]) -> Result<()> {
     }
     for (key, (n, ideas)) in by_key {
         // Opened meanwhile (the API or another pass): never a second gate for the same set.
-        if gates.values().any(|g| g.kind == GATE_KIND && g.data["key"].as_str() == Some(key.as_str())) {
+        if gates.values().any(|g| g.kind == GATE_KIND && !is_superseded(g) && g.data["key"].as_str() == Some(key.as_str())) {
             continue;
         }
         let list = n.missing.iter().map(|(r, k)| format!("{r} ({})", kind_word(*k))).collect::<Vec<_>>().join(", ");
@@ -449,6 +449,41 @@ pub fn approve(ws: &Ws, g: &Gate) -> Result<()> {
         ops::allow_source(ws, AllowedSource { reference: r, kind: k, licence: format!("public input of {nb}"), note: format!("public input of {nb}, allowed on {}", g.id) })?;
     }
     Ok(())
+}
+
+/// Closed by the harness, not answered by the user (`supersede_covered`). Pure.
+fn is_superseded(g: &Gate) -> bool {
+    g.data.get("superseded").is_some_and(|v| !v.is_null())
+}
+
+/// After `approved` put its inputs on the allowlist: every other open `notebook_inputs` gate
+/// that lists an input now allowed is closed as superseded, so no input is asked about twice.
+/// Inputs of a closed gate that are still not allowed are asked about again on the next
+/// `open_gates`, in a smaller card. Returns the closed gate ids.
+pub fn supersede_covered(ws: &Ws, approved: &str) -> Result<Vec<String>> {
+    let comp = ops::load_comp(ws)?;
+    let mut closed = vec![];
+    for g in ops::gates(ws)?.into_values().filter(|g| g.kind == GATE_KIND && g.status == GateStatus::Open && g.id != approved) {
+        let inputs = gate_inputs(&g);
+        let covered = inputs.iter().filter(|(r, k)| allowed(&comp, r, *k)).count();
+        if covered == 0 {
+            continue;
+        }
+        let why = if covered == inputs.len() {
+            format!("covered by {approved}: all its inputs are allowed")
+        } else {
+            format!("covered in part by {approved}: the {} input(s) still not allowed are asked about in a new card", inputs.len() - covered)
+        };
+        let mut data = g.data.clone();
+        data["superseded"] = json!(why);
+        data["by"] = json!("harness");
+        ops::decide(ws, &g, GateStatus::Rejected, data)?;
+        closed.push(g.id.clone());
+    }
+    if !closed.is_empty() {
+        ops::event(ws, "notebook_inputs_superseded", json!({"by": approved, "gates": closed}))?;
+    }
+    Ok(closed)
 }
 
 /// Reject: the waiting ideas run without the inputs; each idea records it (its brief says so
@@ -623,6 +658,45 @@ mod tests {
         let (inputs, note) = for_idea(&ws, &a.draft);
         assert_eq!(inputs.len(), 2);
         assert!(note.unwrap().contains("no longer on the allowed sources"));
+    }
+
+    #[tokio::test]
+    async fn approving_one_card_closes_the_others_it_covers_and_reasks_only_the_rest() {
+        let d = tempfile::tempdir().unwrap();
+        let idx = vec![
+            with_sources(entry("bob/top", Some(1)), &["x/pool", "x/extra"], &[], &[], &[]),
+            with_sources(entry("eve/second", Some(2)), &["x/pool"], &[], &[], &[]),
+            with_sources(entry("ann/third", Some(3)), &["x/pool", "z/own"], &[], &[], &[]),
+        ];
+        let ws = ws_with(d.path(), &idx);
+        let a = idea("i0001", "Port bob/top");
+        let b = idea("i0002", "Port eve/second");
+        let c = idea("i0003", "Port ann/third");
+        for i in [&a, &b, &c] {
+            crate::store::append_jsonl(&crate::ideas::ideas_path(&ws), i).unwrap();
+        }
+        open_gates(&ws, &[a.clone(), b.clone(), c.clone()]).unwrap();
+        assert_eq!(nb_gates(&ws).len(), 3);
+        let top = nb_gates(&ws).into_iter().find(|g| g.data["notebook"] == "bob/top").unwrap();
+        ops::gate_decide(&ws, &top.id, true).await.unwrap();
+        let gs = nb_gates(&ws);
+        let open: Vec<&Gate> = gs.iter().filter(|g| g.status == GateStatus::Open).collect();
+        assert!(open.is_empty(), "both other cards listed x/pool, now allowed: closed");
+        assert!(gs.iter().filter(|g| g.id != top.id).all(|g| is_superseded(g) && g.data["by"] == "harness"));
+        // Fully covered: the idea runs, and its brief does not say "you chose to run without".
+        assert!(held(&ws, &b).is_none());
+        let (inputs, note) = for_idea(&ws, &b.draft);
+        assert_eq!(inputs.len(), 1);
+        assert!(note.is_none(), "{note:?}");
+        // Partly covered: only the input still not allowed is asked again, in a new card.
+        assert!(held(&ws, &c).is_some());
+        open_gates(&ws, &[a.clone(), b.clone(), c.clone()]).unwrap();
+        let open: Vec<Gate> = nb_gates(&ws).into_iter().filter(|g| g.status == GateStatus::Open).collect();
+        assert_eq!(open.len(), 1);
+        assert_eq!(gate_inputs(&open[0]), vec![("z/own".to_string(), SourceKind::Dataset)]);
+        assert_eq!(open[0].data["notebook"], "ann/third");
+        // A superseded card never runs its ideas "without": nothing was declined.
+        assert!(crate::ideas::get(&ws, "i0002").unwrap().unwrap().reason.unwrap_or_default().is_empty());
     }
 
     #[tokio::test]
