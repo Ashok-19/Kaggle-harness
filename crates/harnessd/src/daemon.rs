@@ -14,6 +14,7 @@ use crate::server::{self, ServerCtx};
 use crate::step;
 use crate::store;
 use anyhow::{bail, Result};
+use serde_json::Value;
 use chrono::Duration as CDuration;
 use serde_json::json;
 use std::path::PathBuf;
@@ -56,6 +57,11 @@ const ADAPTER_SYSTEM: &str = "You write competition adapters for a Kaggle harnes
 /// Draft or revise the competition adapter (`hk adapter draft`): fetch the official metric
 /// notebook when there is one, then run the author until its self-test passes or it stops.
 pub async fn run_adapter_author(ws: &Ws, note: &str) -> Result<String> {
+    Ok(adapter_author_run(ws, note).await?.0)
+}
+
+/// The author run; the flag says it really tried (not stopped by the usage limit at once).
+async fn adapter_author_run(ws: &Ws, note: &str) -> Result<(String, bool)> {
     let comp = ops::load_comp(ws)?;
     let kg = crate::kjobs::Kaggle::new()?;
     let official = crate::adapter::fetch_official_metric(ws, &comp, &kg).await.unwrap_or(None);
@@ -78,13 +84,18 @@ pub async fn run_adapter_author(ws: &Ws, note: &str) -> Result<String> {
         Ok(None) => String::new(),
         Err(e) => format!("\nadapter gate not opened: {e:#}"),
     };
-    Ok(format!(
-        "adapter author: {} ({} turns){}\n{}{}",
-        r.outcome.subtype,
-        r.outcome.usage.turns,
-        official.map(|k| format!("; official metric {k}")).unwrap_or_default(),
-        st.map(|s| crate::adapter::report_text(&s["result"])).unwrap_or_else(|| "no self-test ran".into()),
-        gate
+    let limited = r.outcome.usage_limited || crate::usage::limit_text(&r.outcome.result_text);
+    let tried = !limited && r.outcome.usage.turns > 1;
+    Ok((
+        format!(
+            "adapter author: {} ({} turns){}\n{}{}",
+            r.outcome.subtype,
+            r.outcome.usage.turns,
+            official.map(|k| format!("; official metric {k}")).unwrap_or_default(),
+            st.map(|s| crate::adapter::report_text(&s["result"])).unwrap_or_else(|| "no self-test ran".into()),
+            gate
+        ),
+        tried,
     ))
 }
 
@@ -1293,31 +1304,96 @@ fn adapter_pending(ws: &Ws, comp: &Comp) {
     if planner_busy(&format!("adapter:{}", ws.slug)) {
         return println!("adapter author running");
     }
+    // A usage pause waits here too: a draft started now would stop at once.
+    if let Some((_, why)) = context::load_state(ws).ok().and_then(|st| governor_pause(&st)) {
+        return println!("adapter: drafting waits for Claude usage ({why})");
+    }
     let path = crate::adapter::auto_author_path(ws);
-    let rec: Option<serde_json::Value> = crate::store::load_json(&path).ok();
+    let rec: Option<Value> = crate::store::load_json(&path).ok();
+    if crate::adapter::auto_author_exhausted(rec.as_ref()) {
+        adapter_help_gate(ws, rec.as_ref());
+        return;
+    }
     if !crate::adapter::auto_author_due(rec.as_ref(), chrono::Utc::now()) {
-        return println!("adapter: automatic drafts used up or spaced out; `hk adapter draft {}` runs one now", ws.slug);
+        return println!("adapter: the next automatic draft is due later");
     }
     let Some(guard) = PlannerGuard::take(&format!("adapter:{}", ws.slug)) else { return };
-    let n = rec.as_ref().and_then(|r| r["n"].as_u64()).unwrap_or(0) + 1;
-    let _ = crate::store::save_json(&path, &json!({"n": n, "ts": chrono::Utc::now()}));
+    let n = rec.as_ref().and_then(|r| r["n"].as_u64()).unwrap_or(0);
     // A retry tells the author why the last version did not get through.
-    let note = match crate::store::load_json::<serde_json::Value>(&crate::adapter::dir(ws).join("selftest.json")) {
-        Ok(st) if n > 1 => format!("An earlier draft did not reach a passing self-test or was rejected. Last self-test:\n{}", crate::adapter::report_text(&st["result"])),
+    let note = match crate::store::load_json::<Value>(&crate::adapter::dir(ws).join("selftest.json")) {
+        Ok(st) if n > 0 => format!("An earlier draft did not reach a passing self-test or was rejected. Last self-test:\n{}", crate::adapter::report_text(&st["result"])),
         _ => String::new(),
     };
-    println!("adapter: drafting it now (automatic try {n} of {})", crate::adapter::AUTO_AUTHOR_MAX);
+    println!("adapter: drafting it now (automatic try {} of {})", n + 1, crate::adapter::AUTO_AUTHOR_MAX);
+    let _ = ops::event(ws, "adapter_drafting", json!({"try": n + 1, "of": crate::adapter::AUTO_AUTHOR_MAX}));
     let ws = ws.clone();
     tokio::spawn(async move {
         let _guard = guard;
-        match run_adapter_author(&ws, &note).await {
-            Ok(t) => println!("{t}"),
+        let mut rec = crate::store::load_json::<Value>(&path).unwrap_or_else(|_| json!({"n": 0}));
+        match adapter_author_run(&ws, &note).await {
+            Ok((t, tried)) => {
+                println!("{t}");
+                if tried {
+                    rec["n"] = json!(n + 1);
+                    rec["ts"] = json!(chrono::Utc::now());
+                } else {
+                    rec["err_ts"] = json!(chrono::Utc::now());
+                }
+            }
             Err(e) => {
                 println!("adapter author: {e:#}");
+                rec["err_ts"] = json!(chrono::Utc::now());
                 let _ = ops::event(&ws, "adapter_author_error", json!({"error": format!("{e:#}")}));
             }
         }
+        let _ = crate::store::save_json(&path, &rec);
     });
+}
+
+/// Every automatic draft failed: ask the user once (app + Slack). Approving gives the author
+/// another round of tries; the gate shows the last self-test.
+fn adapter_help_gate(ws: &Ws, rec: Option<&Value>) {
+    let round = rec.and_then(|r| r["ts"].as_str()).unwrap_or("").to_string();
+    let asked = ops::gates(ws).map(|gs| gs.values().any(|g| g.kind == "adapter_help" && g.data["round"].as_str() == Some(round.as_str()))).unwrap_or(false);
+    if asked {
+        return println!("adapter: automatic drafts used up; waiting for your answer to the adapter_help gate");
+    }
+    let last = crate::store::load_json::<Value>(&crate::adapter::dir(ws).join("selftest.json")).map(|st| crate::adapter::report_text(&st["result"])).unwrap_or_else(|_| "no self-test ran".into());
+    let summary = format!(
+        "The adapter for {} did not pass its self-test after {} automatic drafts. Approve to let the harness try {} more times; reject to leave it stopped. Last self-test: {}",
+        ws.slug,
+        crate::adapter::AUTO_AUTHOR_MAX,
+        crate::adapter::AUTO_AUTHOR_MAX,
+        crate::kickoff::clip(&last, 600)
+    );
+    match ops::open_gate(ws, "adapter_help", &summary, json!({"round": round})) {
+        Ok(id) => println!("adapter: drafts used up, asked you in gate {id}"),
+        Err(e) => println!("adapter_help gate: {e:#}"),
+    }
+}
+
+/// Harness errors in a row before an idea is set aside. The queue is oldest first, so an idea
+/// whose error repeats (a parent without solution.py, say) would otherwise be picked again every
+/// 30 s and block every idea behind it.
+const IDEA_ERROR_MAX: u64 = 3;
+
+/// Requeue an idea after a harness error, or retire it (with one notice) once the error repeated
+/// `IDEA_ERROR_MAX` times.
+fn requeue_or_retire(ws: &Ws, id: &str, err: &str) -> Result<()> {
+    let path = ws.root.join("idea_errors.json");
+    let mut m: serde_json::Map<String, Value> = store::load_json(&path).unwrap_or_default();
+    let n = m.get(id).and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+    if n >= IDEA_ERROR_MAX {
+        m.remove(id);
+        store::save_json(&path, &m)?;
+        ideas::set_status(ws, id, IdeaStatus::Rejected, None, Some(&format!("set aside after {n} harness errors in a row: {}", crate::kickoff::clip(err, 300))))?;
+        ops::event(ws, "idea_set_aside", json!({"idea": id, "errors": n, "error": err}))?;
+        ops::notify(&format!("hk {}: idea {id} set aside", ws.slug), &format!("It failed {n} times in a row with the same harness error, so the queue moves on without it: {}", crate::kickoff::clip(err, 300)));
+        return Ok(());
+    }
+    m.insert(id.to_string(), json!(n));
+    store::save_json(&path, &m)?;
+    ideas::set_status(ws, id, IdeaStatus::Queued, None, Some(&format!("harness error {n} of {IDEA_ERROR_MAX}, requeued: {err}")))
 }
 
 fn spawn_discussions(ws: Ws, comp: Comp) {
@@ -1469,7 +1545,7 @@ async fn tick_objective(ws: &Ws, comp: &Comp, phase: &str) -> Result<u64> {
                 None => false,
             };
             if !in_flight {
-                ideas::set_status(ws, &idea.id, IdeaStatus::Queued, None, Some(&format!("harness error, requeued: {e:#}")))?;
+                requeue_or_retire(ws, &idea.id, &format!("{e:#}"))?;
             }
             ops::event(ws, "step_error", json!({"idea": idea.id, "exp": exp, "error": format!("{e:#}")}))?;
             return Ok(STEP_ERROR_S);
@@ -1787,7 +1863,7 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         Err(e) => {
             let exp = ideas::get(ws, &idea.id)?.and_then(|i| i.exp);
             if exp.as_deref().map(|x| !crate::lanes::is_lane(ws, x)).unwrap_or(true) {
-                ideas::set_status(ws, &idea.id, IdeaStatus::Queued, None, Some(&format!("harness error, requeued: {e:#}")))?;
+                requeue_or_retire(ws, &idea.id, &format!("{e:#}"))?;
             }
             ops::event(ws, "step_error", json!({"idea": idea.id, "exp": exp, "error": format!("{e:#}")}))?;
             Ok(STEP_ERROR_S)
@@ -2851,6 +2927,22 @@ mod tests {
         assert!((transfer_ratio(&[tp(0.80, 0.78), tp(0.82, 0.79)]) - 0.5).abs() < 1e-9);
         assert!((lb_noise(&[], 0.8) - 0.004).abs() < 1e-12);
         assert!(lb_noise(&[tp(0.8, 0.79), tp(0.81, 0.795), tp(0.82, 0.812)], 0.81) > 1e-4);
+    }
+
+    #[test]
+    fn an_idea_that_keeps_failing_is_set_aside() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "t".into(), root: d.path().to_path_buf() };
+        let draft = IdeaDraft { text: "x".into(), mechanism: "because the data has this property here".into(), test: "holdout gain above noise".into(), ..Default::default() };
+        let id = ideas::add(&ws, draft, IdeaSource::User).unwrap().unwrap().id;
+        for n in 1..IDEA_ERROR_MAX {
+            requeue_or_retire(&ws, &id, "parent has no solution.py").unwrap();
+            assert_eq!(ideas::get(&ws, &id).unwrap().unwrap().status, IdeaStatus::Queued, "requeued after {n}");
+        }
+        requeue_or_retire(&ws, &id, "parent has no solution.py").unwrap();
+        let i = ideas::get(&ws, &id).unwrap().unwrap();
+        assert_eq!(i.status, IdeaStatus::Rejected);
+        assert!(i.reason.unwrap().contains("set aside after 3"));
     }
 
     #[test]

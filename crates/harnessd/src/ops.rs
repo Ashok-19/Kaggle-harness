@@ -406,6 +406,12 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
             decide(ws, &g, GateStatus::Approved, g.data.clone())?;
             println!("adapter approved and pinned");
         }
+        // Every automatic adapter draft failed: approving gives the author a new round of tries.
+        "adapter_help" => {
+            let _ = std::fs::remove_file(crate::adapter::auto_author_path(ws));
+            decide(ws, &g, GateStatus::Approved, g.data.clone())?;
+            println!("the adapter author gets {} more tries", crate::adapter::AUTO_AUTHOR_MAX);
+        }
         // A user direction the auditor says was violated: acknowledged by the user.
         "direction_drift" => decide(ws, &g, GateStatus::Approved, g.data.clone())?,
         // Research lane: L3 priors diff after the post-close sweep; licence user gate.

@@ -243,11 +243,18 @@ pub fn open_adapter_gate(ws: &Ws) -> Option<String> {
 /// note for the next run, or None when it is not due. Pure.
 pub const AUTO_AUTHOR_MAX: u64 = 3;
 pub const AUTO_AUTHOR_GAP_S: i64 = 2 * 3600;
+/// A run that failed before it really tried (usage limit, Kaggle or service error) is not
+/// counted; it is retried after `AUTO_AUTHOR_ERR_GAP_S`.
+pub const AUTO_AUTHOR_ERR_GAP_S: i64 = 30 * 60;
 pub fn auto_author_due(record: Option<&Value>, now: chrono::DateTime<Utc>) -> bool {
     let Some(r) = record else { return true };
-    let n = r["n"].as_u64().unwrap_or(0);
-    let last = r["ts"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.timestamp()).unwrap_or(0);
-    n < AUTO_AUTHOR_MAX && now.timestamp() - last >= AUTO_AUTHOR_GAP_S
+    let t = |k: &str| r[k].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.timestamp()).unwrap_or(0);
+    !auto_author_exhausted(Some(r)) && now.timestamp() - t("ts") >= AUTO_AUTHOR_GAP_S && now.timestamp() - t("err_ts") >= AUTO_AUTHOR_ERR_GAP_S
+}
+
+/// Every automatic draft was used. Pure.
+pub fn auto_author_exhausted(record: Option<&Value>) -> bool {
+    record.and_then(|r| r["n"].as_u64()).unwrap_or(0) >= AUTO_AUTHOR_MAX
 }
 
 pub fn auto_author_path(ws: &Ws) -> std::path::PathBuf {
@@ -574,6 +581,10 @@ mod tests {
         assert!(!auto_author_due(Some(&rec(1, 60)), now), "two hours apart");
         assert!(auto_author_due(Some(&rec(1, AUTO_AUTHOR_GAP_S)), now));
         assert!(!auto_author_due(Some(&rec(AUTO_AUTHOR_MAX, 10 * AUTO_AUTHOR_GAP_S)), now), "capped");
+        assert!(auto_author_exhausted(Some(&rec(AUTO_AUTHOR_MAX, 0))) && !auto_author_exhausted(Some(&rec(1, 0))) && !auto_author_exhausted(None));
+        // A run that never really started is retried after half an hour, without using a try.
+        let err = |ago_s: i64| json!({"n": 1, "ts": (now - chrono::Duration::seconds(3 * AUTO_AUTHOR_GAP_S)).to_rfc3339(), "err_ts": (now - chrono::Duration::seconds(ago_s)).to_rfc3339()});
+        assert!(!auto_author_due(Some(&err(60)), now) && auto_author_due(Some(&err(AUTO_AUTHOR_ERR_GAP_S)), now));
     }
 
     /// A toy text-classification adapter: units grouped by prompt, accuracy by uid.
