@@ -618,6 +618,9 @@ pub(crate) fn kernel_gone(ws: &Ws, kref: &str, s: &KStatus, default_timeout_s: u
 /// Label isolation (isolate.rs): a kernel that had no holdout labels reports no holdout score;
 /// the harness scores its predictions here, against the labels only it holds. A run that
 /// reports a score itself (a kernel from before isolation) is left as it is.
+/// Harness-side scoring attempts before a finished run counts as failed.
+const SCORE_TRIES: u32 = 5;
+
 pub(crate) fn score_locally(ws: &Ws, mode: Mode, out: &Path, result: Option<&mut kernel::HkResult>) -> Result<()> {
     let Some(r) = result else { return Ok(()) };
     if r.holdout_score.is_some() || !r.ok {
@@ -736,8 +739,22 @@ pub(crate) async fn poll_exp_kernel(ws: &Ws, kg: &Kaggle, exp: &str, mode: Mode,
     };
     if ok {
         if let Err(e) = score_locally(ws, mode, &out, result.as_mut()) {
+            // The kernel did its part; a failure here is the harness's (its interpreter, the
+            // adapter metric). Retry on later ticks instead of blaming the worker, and keep the
+            // metric's own output (it runs next to the labels) out of the worker's prompt.
+            let tries_f = job_dir.join("score_errors");
+            let tries = std::fs::read_to_string(&tries_f).ok().and_then(|t| t.trim().parse::<u32>().ok()).unwrap_or(0) + 1;
+            let _ = std::fs::write(&tries_f, tries.to_string());
+            ops::event(ws, "score_error", json!({"exp": exp, "mode": mode.as_str(), "try": tries, "error": store::tail(&format!("{e:#}"), 400)}))?;
+            if tries < SCORE_TRIES {
+                println!("  {exp}: {slot} finished but the harness could not score it yet (try {tries}/{SCORE_TRIES}): {e:#}");
+                if tries == 1 {
+                    ops::notify(&format!("hk {}: scoring {exp} failed on the harness side", ws.slug), &format!("The run itself finished. The harness retries scoring on the next ticks: {}", store::tail(&format!("{e:#}"), 300)));
+                }
+                return Ok(Poll::Running);
+            }
             ok = false;
-            error = format!("{e:#}");
+            error = format!("the harness could not score this run after {SCORE_TRIES} tries (a harness fault, not your code); the run is retried");
         }
     }
     let score = result.as_ref().and_then(|r| r.holdout_score);
