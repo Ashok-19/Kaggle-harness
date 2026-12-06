@@ -1799,16 +1799,58 @@ impl Kaggle {
     /// One topic: rows of a topics list as data (id, title, comment count, votes, post date).
     /// Read-only (`topics list`). Pinned topics lead page 1 in every sort.
     pub async fn topic_rows(&self, competition: &str, sort: &str) -> Result<Vec<TopicRow>> {
+        Ok(self.topic_rows_page(competition, sort, None).await?.0)
+    }
+
+    /// One page (20 topics) of a competition's topic list, and the next page's token (None on
+    /// the last page). Read-only.
+    pub async fn topic_rows_page(&self, competition: &str, sort: &str, token: Option<&str>) -> Result<(Vec<TopicRow>, Option<String>)> {
         if !valid_comp_slug(competition) {
             bail!("invalid competition slug");
         }
-        let out = self.exec(&["competitions", "topics", "list", competition, "-s", sort, "-p", "1", "--format", "json"]).await?;
-        Ok(json_array(&out, "topics")?
+        let mut args = vec!["competitions", "topics", "list", competition, "-s", sort];
+        match token {
+            Some(t) if t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=')) && !t.is_empty() => args.extend(["--page-token", t]),
+            Some(t) => bail!("unexpected page token {t:?}"),
+            None => args.extend(["-p", "1"]),
+        }
+        args.extend(["--format", "json"]);
+        let out = self.exec(&args).await?;
+        let rows = match parse_json_output(&out.stdout)? {
+            Some(Value::Array(a)) => a,
+            // An empty last page may print no JSON list at all.
+            None if !out.stdout.contains("Next Page Token") => vec![],
+            _ => bail!("topics: no JSON list in CLI output: {}", tail(out.stdout.trim(), 200)),
+        };
+        let rows = rows
             .iter()
             .filter_map(|t| {
                 Some(TopicRow { id: t.get("id")?.as_u64()?, title: jstr(t, "title"), comments: jnum(t, "commentCount").max(0) as u64, votes: jnum(t, "votes"), post_date: jstr(t, "postDate") })
             })
-            .collect())
+            .collect();
+        Ok((rows, next_page_token(&out.stdout)))
+    }
+
+    /// Every topic of a competition, newest first: all pages of the `new` list (at most
+    /// `max_pages`). Errs when a page fails, so a partial list is never taken as complete.
+    pub async fn topic_rows_all(&self, competition: &str, max_pages: usize) -> Result<Vec<TopicRow>> {
+        let mut all: Vec<TopicRow> = vec![];
+        let mut token: Option<String> = None;
+        for _ in 0..max_pages {
+            let (rows, next) = self.topic_rows_page(competition, "new", token.as_deref()).await?;
+            let before = all.len();
+            for r in rows {
+                if !all.iter().any(|x| x.id == r.id) {
+                    all.push(r);
+                }
+            }
+            // A page that adds nothing new ends the walk (a token that loops is never followed).
+            if all.len() == before || next.is_none() || next == token {
+                return Ok(all);
+            }
+            token = next;
+        }
+        Ok(all)
     }
 
     /// A whole topic: the opening post (only the table format carries it) and every comment with
@@ -2053,6 +2095,11 @@ pub struct TopicDoc {
     pub comment_count: u64,
     pub post: String,
     pub comments: Vec<TopicComment>,
+}
+
+/// The `Next Page Token = N` line the CLI prints after a page that has more. Pure.
+pub fn next_page_token(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|l| l.trim().strip_prefix("Next Page Token =")).map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
 
 /// The opening post from `topics show` table output: after the header block, up to the

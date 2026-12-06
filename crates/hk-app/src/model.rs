@@ -644,6 +644,15 @@ impl Model {
             "submitted" => (format!("submitted {exp}"), false),
             "exp_stopped" => (format!("{exp} stopped by you{}", if inner.get("requeued").and_then(|x| x.as_bool()).unwrap_or(false) { "; its idea is back in the queue" } else { "" }), false),
             "lb_score" => (format!("LB score for {exp}: {}", inner.get("lb").and_then(|x| x.as_f64()).map(|x| format!("{x:.5}")).unwrap_or_default()), false),
+            "discussions_synced" => {
+                let n = |k: &str| inner.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+                let tail = match inner.get("stopped").and_then(|x| x.as_str()) {
+                    Some(w) if !w.is_empty() => format!(" · {} waiting: {w}", n("pending")),
+                    _ => " · knowledge base up to date".into(),
+                };
+                (format!("forum synced: {} topics, {} comments ({} new or changed, {} digested){tail}", n("topics"), n("comments"), n("fetched"), n("digested")), false)
+            }
+            "discussions_digested" => (format!("forum: {} topic(s) digested", inner.get("topics").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0)), false),
             "paused" => ("paused".into(), false),
             "resumed" => ("resumed".into(), false),
             "governor_pause" => ("waiting: usage pacing".into(), false),
