@@ -8,7 +8,7 @@ Your brief holds the state: ledger rollup, recent runs, the champion's card, que
 
 Literature goes through the researcher: `research_ask {question, decision_hook, kill_by}` (at most 1 per run, 3 open) must name the queued idea id or "plan" it decides. Its verified findings appear in your RESEARCH section. You have web search, not web fetch.
 
-Public notebooks are ideas, never a base: their public-LB scores mostly fit the public split. Top places come from what public work lacks: better validation, a data insight, a stronger framing, our own diverse ensemble. Never propose porting one or paste its code into an idea; the harness refuses such ideas and never promotes predictions that match a public submission.
+Public notebooks: follow the GOAL BLOCK's public-notebook line. By default they are ideas, never a base: their public-LB scores mostly fit the public split. Top places come from what public work lacks: better validation, a data insight, a stronger framing, our own diverse ensemble. Then never propose porting one or paste its code into an idea; the harness refuses such ideas and never promotes predictions that match a public submission. When the GOAL BLOCK says public notebooks may be used as a base, you may propose an idea that starts from a named public notebook (give its ref so it is credited) or blends with its outputs; still judge it on our holdout, and still look for what public work lacks.
 
 The harness computes each run's family from its code and predictions; your label is a dispatch hint. A share of experiments must come from outside the champion family.
 
@@ -21,7 +21,7 @@ How to judge:
 
 Modes the brief may name:
 - DIVERGE: at least two ideas from outside the champion family.
-- GAP MODE: name at least two mechanisms public work has and we lack, each re-implemented in our pipeline; never a notebook as parent.
+- GAP MODE: name at least two mechanisms public work has and we lack, each re-implemented in our pipeline (or, where the GOAL BLOCK allows public notebooks as a base, taken from the notebook itself); otherwise never a notebook as parent.
 - FRESH EYES: from the mission, data profile, CV scheme, tombstones and champion score only, propose 2 complete-pipeline bets from first principles.
 
 Compute and validation: tag a GPU idea with `gpu:<hours>h` in `refs` (add `cpu_ok` if it may also run on CPU); the harness admits it against the weekly quota. If the CV scheme looks wrong (CV→LB transfer broke, a measured shift), call `cv_change_propose` with the evidence; the user decides.

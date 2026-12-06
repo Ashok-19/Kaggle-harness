@@ -117,7 +117,7 @@ pub fn goal_block(ws: &Ws, comp: &Comp) -> Result<String> {
     Ok(format!(
         "GOAL BLOCK\n\
          - Objective: {target} in Kaggle competition `{c}`. Metric: {m} ({d}).\n\
-         - Real progress = holdout gain that transfers to the leaderboard. Selection is by holdout only; the public LB is noisy calibration. Public notebooks are ideas only: their scores fit the public split and are not a target.\n\
+         - Real progress = holdout gain that transfers to the leaderboard. Selection is by holdout only; the public LB is noisy calibration. {public}\n\
          - Champion: {champ} | holdout {h} | LB {lb}\n\
          - Frontier: top-3 LB {t3}{alarm}\n\
          - Gap to top-3: {gap}\n\
@@ -125,6 +125,11 @@ pub fn goal_block(ws: &Ws, comp: &Comp) -> Result<String> {
          - Phase: {phase}\n\
          - Next acceptance criterion: {next}",
         target = comp.target,
+        public = if crate::provenance::ideas_only(comp) {
+            "Public notebooks are ideas only: their scores fit the public split and are not a target."
+        } else {
+            "Public notebooks may be used as a base and blended (credit the source); their public scores fit the public split, so judge them on our holdout."
+        },
         c = comp.competition,
         m = comp.metric,
         d = dir_word(comp.direction),
@@ -134,7 +139,8 @@ pub fn goal_block(ws: &Ws, comp: &Comp) -> Result<String> {
         t3 = fmt(top3),
         alarm = match (st.frontier.best_public, champ_lb) {
             (Some(p), Some(l)) if comp.direction.better(p, l) => format!(
-                "\n- ALARM: the public floor {p:.5} beats our LB {l:.5}: a known mechanism is missing (find it and re-implement it; never fork public code)"
+                "\n- ALARM: the public floor {p:.5} beats our LB {l:.5}: a known mechanism is missing ({})",
+                if crate::provenance::ideas_only(comp) { "find it and re-implement it; never fork public code" } else { "find it: re-implement it, or start from that notebook" }
             ),
             _ => String::new(),
         },
@@ -841,7 +847,7 @@ pub const GAP_MODE_TEXT: &str = "\nGAP MODE: a public notebook's leaderboard sco
 Public work has a mechanism ours lacks. Name at least two concrete mechanisms the public work has and our pipeline \
 lacks (a feature, a validation choice, a target treatment, a post-processing step...), each as an idea that \
 re-implements it in our own pipeline. You may also propose an analysis experiment that ablates the public notebook \
-to find what carries its score. The output is ideas, never a parent: no idea may port or fork public code.\n";
+to find what carries its score. Unless the GOAL BLOCK allows public notebooks as a base, the output is ideas, never a parent: no idea may port or fork public code.\n";
 
 /// Strategist brief by mode: "normal", "diverge" or "gap". Carries the state the strategist
 /// used to fetch with tools (ledger, cards, ideas, tombstones, facts, earlier reads).
@@ -1391,6 +1397,22 @@ mod tests {
             }
             std::fs::remove_file(ws.state_json()).unwrap();
         }
+    }
+
+    /// The goal block's public-notebook line follows the competition's policy (it said "ideas
+    /// only" even when public notebooks were allowed as a base).
+    #[test]
+    fn goal_block_follows_public_code_policy() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "pc".into(), root: d.path().join("pc") };
+        std::fs::create_dir_all(&ws.root).unwrap();
+        update_state(&ws, |s| s.phase = "baseline".into()).unwrap();
+        let mut c = comp();
+        c.public_code_policy = Some(crate::model::PublicCodePolicy::IdeasOnly);
+        assert!(goal_block(&ws, &c).unwrap().contains("Public notebooks are ideas only"));
+        c.public_code_policy = Some(crate::model::PublicCodePolicy::EnsembleAllowed);
+        let g = goal_block(&ws, &c).unwrap();
+        assert!(g.contains("may be used as a base") && !g.contains("ideas only"), "{g}");
     }
 
     /// B4: champion promotions and other field updates race on state.json; with every writer

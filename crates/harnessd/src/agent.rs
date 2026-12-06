@@ -1732,6 +1732,37 @@ mod tests {
         assert!(o.result_text.contains("12"));
     }
 
+    /// Live: a role whose cwd is its run dir under the hidden home (the strategist, adapter
+    /// author and prior reader in production). 0.1.28 failed this with bwrap "Can't chdir".
+    #[tokio::test]
+    #[ignore]
+    async fn live_own_loop_run_dir_cwd() {
+        live_caps();
+        let home = crate::paths::home_dir();
+        let d = tempfile::Builder::new().prefix(".hk-live-").tempdir_in(&home).unwrap();
+        let mut s = spec(d.path());
+        s.model = "haiku".into();
+        s.effort = "low".into();
+        s.tools = vec!["Bash".into(), "Read".into()];
+        s.max_turns = 6;
+        s.timeout = Duration::from_secs(300);
+        s.hook_exe = test_hk_exe();
+        s.hidden = vec![home.clone()];
+        s.readonly = crate::paths::home_ro_allowlist();
+        s.run_dir = d.path().join("runs/r1");
+        s.cwd = s.run_dir.clone();
+        std::fs::create_dir_all(&s.run_dir).unwrap();
+        s.prompt = "Run Bash `pwd` and reply with what it printed.".into();
+        let o = match run(&s).await {
+            Ok(o) => o,
+            Err(e) => panic!("{e:#}\nclaude.log: {}\nstderr.log: {}", std::fs::read_to_string(s.run_dir.join("claude.log")).unwrap_or_default(), std::fs::read_to_string(s.run_dir.join("stderr.log")).unwrap_or_default()),
+        };
+        let t = std::fs::read_to_string(s.run_dir.join("transcript.jsonl")).unwrap_or_default();
+        eprintln!("subtype={} text={:?}", o.subtype, o.result_text);
+        assert_eq!(o.subtype, "success", "{t}");
+        assert!(t.contains(&*s.run_dir.to_string_lossy()), "pwd is the run dir: {t}");
+    }
+
     /// Live: a web search inside one call, then its blocks replayed into the next call.
     #[tokio::test]
     #[ignore]

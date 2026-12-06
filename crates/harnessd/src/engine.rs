@@ -417,8 +417,10 @@ pub fn jail_args(spec: &WorkerSpec, own: bool) -> Vec<String> {
     for r in &spec.readonly {
         mounts.push(Mount::RoBind(r.clone()));
     }
+    // The run dir, read-only: it is the cwd of roles without a work dir (strategist, adapter
+    // author, prior reader), and it lives under the hidden home, so --chdir fails without it.
+    mounts.push(Mount::RoBind(spec.run_dir.clone()));
     if !own {
-        mounts.push(Mount::RoBind(spec.run_dir.clone()));
         // Bind the socket itself when it exists (so a socket that lives in a hidden dir does not
         // re-expose its siblings); otherwise its parent dir.
         if spec.socket.exists() || spec.socket.parent().is_none() {
@@ -1211,6 +1213,30 @@ mod tests {
         let (_, a) = build_command(&r, "SID");
         let j = a.join(" ");
         assert!(j.contains("--resume OLD") && !j.contains("--session-id"));
+    }
+
+    /// Own engine: a role whose cwd is its run dir under the hidden home (strategist, adapter
+    /// author, prior reader) gets the run dir bound read-only after the home is hidden, so
+    /// bwrap's --chdir finds it (0.1.28 bug: "Can't chdir").
+    #[test]
+    fn own_jail_binds_run_dir_cwd() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let run = home.join("hk/comps/x/runs/r1");
+        std::fs::create_dir_all(&run).unwrap();
+        let mut s = spec(&["Bash"], &[]);
+        s.hidden = vec![home.clone()];
+        s.writable = vec![];
+        s.readonly = vec![];
+        s.run_dir = run.clone();
+        s.cwd = run.clone();
+        let a = jail_args(&s, true);
+        let pos = |needle: &str| a.windows(3).position(|w| w.join(" ") == needle);
+        let r = run.to_string_lossy();
+        let hide = pos(&format!("--tmpfs {} --ro-bind", home.to_string_lossy())).or_else(|| a.windows(2).position(|w| w[0] == "--tmpfs" && w[1] == home.to_string_lossy()));
+        let bind = pos(&format!("--ro-bind {r} {r}")).expect("run dir bound in the own jail");
+        assert!(hide.is_some_and(|h| h < bind), "home hidden before the run dir is bound: {a:?}");
+        assert!(a.windows(2).any(|w| w[0] == "--chdir" && w[1] == r));
     }
 
     #[test]
