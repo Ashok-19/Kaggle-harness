@@ -329,7 +329,7 @@ fn limits_usage_types_round_trip() {
     // An older service's reply (no adaptive block) still parses.
     let old: LimitsStatus = serde_json::from_str(r#"{"scopes":[]}"#).unwrap();
     assert!(old.adaptive.is_none());
-    rt(UsageView { cfg: UsageCfg { seven_day_share: 0.65, five_hour_cap: 0.8, floor: 0.03, windows: vec![] }, reading: Some(UsageReading { status: "allowed".into(), five_hour: Some(0.2), seven_day: Some(0.4), resets_at: Some(1), seven_day_resets_at: None }), decision: Some("go".into()), rev: "r".into(), reading_ts: Some("2026-11-29T00:00:00Z".into()), overage_stop: None });
+    rt(UsageView { cfg: UsageCfg { seven_day_share: 0.65, five_hour_cap: 0.8, floor: 0.03, windows: vec![] }, reading: Some(UsageReading { status: "allowed".into(), five_hour: Some(0.2), seven_day: Some(0.4), resets_at: Some(1), seven_day_resets_at: None }), decision: Some("go".into()), rev: "r".into(), reading_ts: Some("2026-11-29T00:00:00Z".into()), overage_stop: None, stale: true, source: Some("get_usage".into()), refresh_error: Some("x".into()) });
     rt(UsageSetParams { seven_day_share: Some(0.7), five_hour_cap: None, clear_overage: true, m: m() });
     rt(TokensParams { slug: "t".into(), save_baseline: true, check: true });
     rt(TokensReport { report: json!({}), text: "t".into(), baseline_saved: false, regressions: Some(vec![]) });
