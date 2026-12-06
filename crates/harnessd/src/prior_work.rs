@@ -102,7 +102,8 @@ pub fn enabled(ws: &Ws) -> bool {
 /// Imported earlier work that was never answered gets its "Earlier work" gate (an import made
 /// before the gate existed, or one whose gate was lost): unapproved claims are otherwise ignored
 /// forever with nothing asking the user. A rejected import is deleted, so this never reopens one.
-/// Returns the new gate's id. Opening a card uses no compute, so it runs even while paused.
+/// Returns the new gate's id. Called from the service's periodic pass (wire::periodic), which
+/// visits paused competitions too: a card uses no compute.
 pub fn ensure_gate(ws: &Ws) -> Result<Option<String>> {
     let m = meta(ws);
     if m.approved || !records_path(ws).exists() {

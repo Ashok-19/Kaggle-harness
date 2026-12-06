@@ -347,8 +347,17 @@ pub fn stop_owner() {
 }
 
 /// One competition's periodic jobs: the daily digest and the hourly push.
-async fn periodic(slug: &str) {
+/// `active`: the loop runs. Paused competitions only get the cards that need the user (no
+/// compute, no digest, no push).
+async fn periodic(slug: &str, active: bool) {
     if let Ok(ws) = Ws::open(slug) {
+        // Earlier work imported but never answered: its card, even while paused.
+        if let Err(e) = crate::prior_work::ensure_gate(&ws) {
+            println!("{slug}: prior work gate: {e:#}");
+        }
+        if !active {
+            return;
+        }
         if notify::configured() && !notify::quiet_now() && digest::due(&ws, chrono::Local::now()) {
             if let (Some(c), Ok(m)) = (Client::load(), digest::build_msg(&ws, chrono::Utc::now())) {
                 if c.post_msg(&m, None).await.is_ok() {
@@ -369,7 +378,7 @@ async fn periodic(slug: &str) {
 pub async fn background(slug: String) {
     start_owner();
     loop {
-        periodic(&slug).await;
+        periodic(&slug, true).await;
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
 }
@@ -377,11 +386,11 @@ pub async fn background(slug: String) {
 /// The supervisor's one timer loop over all its competitions (`slugs()` is asked every
 /// round): digests and hourly pushes, plus the Slack input owner. Replaces `background(slug)`
 /// under `hk serve`. Ends when `stop` turns true.
-pub async fn timers_all(slugs: impl Fn() -> Vec<String> + Send + 'static, mut stop: tokio::sync::watch::Receiver<bool>) {
+pub async fn timers_all(slugs: impl Fn() -> Vec<(String, bool)> + Send + 'static, mut stop: tokio::sync::watch::Receiver<bool>) {
     start_owner();
     loop {
-        for slug in slugs() {
-            periodic(&slug).await;
+        for (slug, active) in slugs() {
+            periodic(&slug, active).await;
         }
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}

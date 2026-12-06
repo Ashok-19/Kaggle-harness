@@ -492,6 +492,12 @@ impl Supervisor {
         self.desired.lock().unwrap().iter().filter(|(_, a)| **a == Activity::Active).map(|(s, _)| s.clone()).collect()
     }
 
+    /// Every competition the user still has a say in (active or paused, not closed or broken),
+    /// with whether its loop is active. Paused ones get cards (no compute), nothing else.
+    pub fn open_slugs(&self) -> Vec<(String, bool)> {
+        self.desired.lock().unwrap().iter().filter(|(_, a)| matches!(a, Activity::Active | Activity::Paused)).map(|(s, a)| (s.clone(), *a == Activity::Active)).collect()
+    }
+
     pub fn running_slugs(&self) -> Vec<String> {
         self.loops.lock().unwrap().iter().filter(|(_, e)| e.running()).map(|(s, _)| s.clone()).collect()
     }
@@ -1291,7 +1297,7 @@ pub async fn main_cli(hold: bool) -> Result<()> {
         }),
         tokio::spawn({
             let s = sup.clone();
-            crate::wire::timers_all(move || if s.held() { vec![] } else { s.active_slugs() }, stop_rx.clone())
+            crate::wire::timers_all(move || if s.held() { vec![] } else { s.open_slugs() }, stop_rx.clone())
         }),
     ];
     let main = tokio::spawn({

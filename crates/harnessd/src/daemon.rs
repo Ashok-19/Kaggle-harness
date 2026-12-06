@@ -1739,10 +1739,6 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     }
     // G05: a paused competition does nothing at all (no entry check, reconcile, probe or plan
     // auto-apply), so the check comes first.
-    // Earlier work imported but never answered: its card opens even while paused (no compute).
-    if let Err(e) = crate::prior_work::ensure_gate(ws) {
-        println!("prior work gate: {e:#}");
-    }
     if context::load_state(ws)?.paused {
         println!("paused (`hk comp resume {}`)", ws.slug);
         return Ok(300);
