@@ -524,8 +524,10 @@ pub async fn fetch_live() -> Result<crate::model::RateLimit> {
     // An empty working dir of its own (no project files, no CLAUDE.md).
     let cwd = paths::runtime_dir().join("usage-probe");
     paths::ensure_dir(&cwd)?;
+    // No model call is made; the cheapest role's model only keeps the CLI's startup light.
+    let model = crate::roles::resolve("digester", None).cfg.model;
     let mut child = tokio::process::Command::new("claude")
-        .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", "", "--model", "haiku", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", ""])
+        .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", "", "--model", &model, "--no-session-persistence", "--strict-mcp-config", "--setting-sources", ""])
         .current_dir(&cwd)
         .env_clear()
         .envs(crate::engine::worker_env())
