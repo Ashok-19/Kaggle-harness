@@ -1986,6 +1986,14 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         println!("notebook inputs: {e:#}");
         ops::event(ws, "notebook_inputs_error", json!({"error": format!("{e:#}")}))?;
     }
+    // The earlier work's private datasets that its claims cite: one card offering them.
+    if crate::prior_work::enabled(ws) && !ops::gates(ws)?.values().any(|g| g.kind == crate::prior_work::DATASETS_GATE) {
+        if let Ok(kg) = crate::kjobs::Kaggle::new() {
+            if let Err(e) = crate::prior_work::ensure_datasets_gate(ws, kg.username()) {
+                println!("earlier-work datasets: {e:#}");
+            }
+        }
+    }
     // External data the user allowed: push its fetch kernel, collect finished ones (xdata.rs).
     if crate::xdata::records(ws).values().any(|r| matches!(r.status.as_str(), "approved" | "fetching")) {
         match crate::kjobs::Kaggle::new() {

@@ -498,6 +498,12 @@ pub async fn gate_decide(ws: &Ws, id: &str, approve: bool) -> Result<()> {
             decide(ws, &g, GateStatus::Approved, g.data.clone())?;
             println!("external data {} approved: it is fetched next", g.data["name"].as_str().unwrap_or("?"));
         }
+        // The earlier work's private datasets: allowed; ideas attach them by name.
+        "prior_datasets" => {
+            let n = crate::prior_work::approve_datasets(ws, &g)?;
+            decide(ws, &g, GateStatus::Approved, g.data.clone())?;
+            println!("{n} earlier-work dataset(s) allowed");
+        }
         other => bail!("unknown gate kind {other}"),
     }
     Ok(())

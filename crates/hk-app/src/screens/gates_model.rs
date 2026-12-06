@@ -325,6 +325,14 @@ pub fn gate_vm_prec(g: &p::GateView, prec: &str) -> GateVm {
             }
             ("External data", "Fetch", "Don't fetch")
         }
+        "prior_datasets" => {
+            recap.push(format!("The earlier work stored its heavy artefacts as your own private Kaggle datasets ({:.1} GB in all). Its claims cite the ones below.", d.get("gb").and_then(|x| x.as_f64()).unwrap_or(0.0)));
+            recap.push("Allow: they go on this competition's allowed sources, and ideas that name one get it attached. Don't allow: ideas run without them.".into());
+            for i in d.get("inputs").and_then(|x| x.as_array()).into_iter().flatten() {
+                evidence.push(format!("{} · {:.2} GB · {}", s(i, "ref"), i.get("gb").and_then(|x| x.as_f64()).unwrap_or(0.0), s(i, "title")));
+            }
+            ("Earlier-work datasets", "Allow", "Don't allow")
+        }
         _ => ("Gate", "Approve", "Reject"),
     };
     if recap.is_empty() {
@@ -354,6 +362,7 @@ pub fn gate_vm_prec(g: &p::GateView, prec: &str) -> GateVm {
         "direction_retire" => "Retire this preference?".into(),
         "notebook_inputs" => "Allow these public inputs for this competition?".into(),
         "external_data" => "Fetch this external data and allow it for this competition?".into(),
+        "prior_datasets" => "Allow your earlier-work datasets for this competition?".into(),
         _ => "Approve?".into(),
     };
     GateVm {

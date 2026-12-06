@@ -981,6 +981,9 @@ pub(crate) fn new_exp(ws: &Ws, idea: &str, parent: Option<&str>, idea_id: Option
                 });
             }
         }
+        if let Some(d) = &draft {
+            crate::nbinputs::merge(&mut meta.public_inputs, crate::prior_work::for_idea(ws, d));
+        }
         let from: Vec<&str> = from.iter().map(String::as_str).collect();
         crate::nbinputs::merge(&mut meta.public_inputs, crate::nbinputs::of_exps(ws, &comp, &from));
     }
