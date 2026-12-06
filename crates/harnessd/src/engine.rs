@@ -835,19 +835,17 @@ pub async fn run_worker(spec: &WorkerSpec) -> Result<WorkerOutcome> {
     }
     // Token accounting (charge.rs): the account-wide reading before the run, and whether the
     // run had the process to itself (only such runs teach the model weights).
-    let before = crate::usage::load_reading().map(|r| r.rate);
+    // A live `get_usage` reading is not on the same scale as a run's own event (rounding):
+    // no window delta against it.
+    let before = crate::usage::load_reading().filter(|r| r.source != "get_usage").map(|r| r.rate);
     let ticket = crate::charge::Ticket::begin();
     let r = if crate::agent::engine_for(&spec.role) == "own" { crate::agent::run(spec).await } else { run_worker_inner(spec).await };
     let solo = ticket.solo();
     drop(ticket);
     if let Ok(o) = &r {
         crate::charge::record_run(spec, o, before.as_ref(), solo);
-        // Every reading feeds the account-wide governor (lanes, kickoff, research included).
-        if let Some(rl) = &o.rate_limit {
-            if let Err(e) = crate::usage::save_reading(rl, &spec.role) {
-                eprintln!("usage reading not saved: {e:#}");
-            }
-        }
+        // Readings are saved when their event arrives (both engines), stamped with that time:
+        // a save here at the end would stamp old data as new and hide a fresher live reading.
     }
     r
 }
@@ -1016,6 +1014,10 @@ async fn run_worker_inner(spec: &WorkerSpec) -> Result<WorkerOutcome> {
             }
             (Some("rate_limit_event"), _) => {
                 if let Some(rl) = parse_rate_limit(&ev) {
+                    // Every reading feeds the account-wide governor (lanes, kickoff, research).
+                    if let Err(e) = crate::usage::save_reading(&rl, &spec.role) {
+                        eprintln!("usage reading not saved: {e:#}");
+                    }
                     if crate::usage::limit_reached(&rl) {
                         out.usage_limited = true;
                     }

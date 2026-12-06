@@ -163,6 +163,8 @@ methods! {
     // Usage.
     USAGE_GET = "usage.get": Read,
     USAGE_SET = "usage.set": Write,
+    // A live check of Claude usage through `claude` (uses your login; no model call).
+    USAGE_REFRESH = "usage.refresh": Write,
     TOKENS_REPORT = "tokens.report": Read,
     // Colab lane.
     COLAB_STATUS = "colab.status": Read,

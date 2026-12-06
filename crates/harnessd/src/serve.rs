@@ -1263,6 +1263,12 @@ pub async fn main_cli(hold: bool) -> Result<()> {
         tokio::spawn(upkeep_task(sup.clone(), stop_rx.clone())),
         // The adaptive controller: parks until a local scope runs (no ticks while idle).
         tokio::spawn(crate::adaptive::task(stop_rx.clone())),
+        // Claude usage: a live reading from `claude` (get_usage) when the stored one is stale,
+        // the app watches, or pacing holds work (docs: usage.rs refresh_due).
+        tokio::spawn({
+            let s = sup.clone();
+            crate::usage::refresh_loop(move || s.wake_all())
+        }),
         tokio::spawn({
             let s = sup.clone();
             crate::wire::timers_all(move || if s.held() { vec![] } else { s.active_slugs() }, stop_rx.clone())

@@ -3297,6 +3297,15 @@ pub struct UsageView {
     /// happened. Cleared by `usage.set {clear_overage: true}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overage_stop: Option<String>,
+    /// The reading describes a window that has already reset: its numbers are out of date.
+    #[serde(default)]
+    pub stale: bool,
+    /// Where the reading came from: "get_usage" (a live check) or the role whose run reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The last live check's error, if it failed (the older reading stays).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

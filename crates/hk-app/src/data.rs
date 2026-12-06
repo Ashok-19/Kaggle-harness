@@ -357,6 +357,8 @@ pub enum RMsg {
     Poll,
     UsageEdit(&'static str, String),
     UsageSave,
+    /// `usage.refresh`: a live check of Claude usage now.
+    UsageReload,
     TokensSlug(String),
     /// `colab.set_enabled`: turn the Colab lane on or off.
     ColabEnable(bool),
@@ -1601,6 +1603,9 @@ impl App {
                     "Usage pacing saved".to_string(),
                     None,
                 );
+            }
+            RMsg::UsageReload => {
+                self.write(m::USAGE_REFRESH, json!({}), "Claude usage reloaded".to_string(), None);
             }
             RMsg::TokensSlug(s) => {
                 self.r.tokens_slug = Some(s.clone());

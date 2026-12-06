@@ -702,14 +702,45 @@ fn usage<'a>(app: &'a App) -> El<'a> {
         app.now,
     );
     let elapsed = compute::week_elapsed(rd.and_then(|x| x.seven_day_resets_at), app.now);
+    // A reset in the past means the reading is out of date: say so, never "resets in 0s".
     let reset = |at: Option<i64>| {
         at.and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-            .map(|t| format!("resets in {}", fmt::span((t - app.now).num_seconds())))
+            .map(|t| {
+                let s = (t - app.now).num_seconds();
+                if s > 0 { format!("resets in {}", fmt::span(s)) } else { "reset since this reading".into() }
+            })
             .unwrap_or_default()
     };
     let can = app.vm.can_write();
     let e = &app.r.usage_edit;
+    let asof = match (&u.reading_ts, u.source.as_deref()) {
+        (Some(ts), src) => format!(
+            "as of {}{}",
+            fmt::ago(ts, app.now),
+            match src {
+                Some("get_usage") => " · live check".to_string(),
+                Some(r) if !r.is_empty() => format!(" · from a {r} run"),
+                _ => String::new(),
+            }
+        ),
+        (None, _) => "no reading yet".into(),
+    };
+    let head = row![
+        small(tk, asof).color(if u.stale { tk.warn } else { tk.muted }),
+        secondary_btn(tk, "Reload", can.then(|| r(RMsg::UsageReload))),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    let mut notes = column![].spacing(4);
+    if u.stale {
+        notes = notes.push(small(tk, "Out of date: a usage window has reset since this reading. Reload for the current numbers.").color(tk.warn));
+    }
+    if let Some(e) = &u.refresh_error {
+        notes = notes.push(small(tk, format!("Last live check failed: {}", crate::screens::clip(e, 160))).color(tk.red));
+    }
     let meters_col = column![
+        head,
+        notes,
         row![
             small(tk, "5 hours").width(70),
             bar(

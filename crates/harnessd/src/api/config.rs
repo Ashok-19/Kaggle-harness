@@ -714,7 +714,32 @@ pub fn usage_get(api: &Arc<Api>) -> R<p::UsageView> {
     let rl = acct.as_ref().map(|r| r.rate.clone()).or_else(|| latest_rate(api));
     let decision = rl.as_ref().map(|rl| crate::usage::describe(&crate::usage::Windows::from_rate_limit(rl), &cfg, chrono::Utc::now()));
     let overage_stop = crate::store::load_json::<Value>(&api.home.join("overage_stop.json")).ok().map(|v| v["ts"].as_str().unwrap_or("?").to_string());
-    Ok(p::UsageView { cfg: conv(&cfg)?, reading: rl.as_ref().map(conv).transpose()?, decision, rev: super::rev_file(&usage_path(&api.home)), reading_ts: acct.map(|r| super::ts_s(&r.ts)), overage_stop })
+    let now = chrono::Utc::now();
+    let stale = rl.as_ref().is_some_and(|r| crate::usage::reading_stale(r, now));
+    if api.mode == super::Mode::Live {
+        crate::usage::refresher().mark_watched();
+    }
+    Ok(p::UsageView {
+        cfg: conv(&cfg)?,
+        reading: rl.as_ref().map(conv).transpose()?,
+        decision,
+        rev: super::rev_file(&usage_path(&api.home)),
+        reading_ts: acct.as_ref().map(|r| super::ts_s(&r.ts)),
+        overage_stop,
+        stale,
+        source: acct.map(|r| r.source),
+        refresh_error: crate::usage::refresher().last_error(),
+    })
+}
+
+/// `usage.refresh`: a live check through `claude` now (shared with the service's loop; at most
+/// one a minute), then the same view as `usage.get`. A failure is an error; the old reading stays.
+pub async fn usage_refresh(api: &Arc<Api>) -> R<p::UsageView> {
+    if api.mode == super::Mode::Live {
+        crate::usage::refresher().refresh().await.map_err(|e| bad(format!("usage check failed: {e:#}")))?;
+        api.sup.wake_all();
+    }
+    usage_get(api)
 }
 
 pub async fn usage_set(api: &Arc<Api>, pp: p::UsageSetParams) -> R<p::UsageView> {

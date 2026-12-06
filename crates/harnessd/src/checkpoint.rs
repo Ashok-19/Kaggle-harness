@@ -19,17 +19,19 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// Context ceilings (tokens of the last call's full input) per role.
-pub const EXPERIMENTER_CEILING: u64 = 80_000;
-pub const STRATEGIST_CEILING: u64 = 120_000;
-pub const AUDITOR_CEILING: u64 = 80_000;
-/// Researcher: peak context at most 60k (docs/research-lane.md "Budgets per run").
-pub const RESEARCHER_CEILING: u64 = 60_000;
+/// Context ceilings (tokens of the last call's full input) per role. One ceiling for every role:
+/// 300k (the user's call, 6 Dec 2026: restarts at 80-150k cost more time than the extra tokens).
+/// The models' windows are 1M, so this leaves room for the restart itself.
+pub const CONTEXT_CEILING: u64 = 300_000;
+pub const EXPERIMENTER_CEILING: u64 = CONTEXT_CEILING;
+pub const STRATEGIST_CEILING: u64 = CONTEXT_CEILING;
+pub const AUDITOR_CEILING: u64 = CONTEXT_CEILING;
+pub const RESEARCHER_CEILING: u64 = CONTEXT_CEILING;
 /// Resume only below both limits; otherwise restart fresh from a checkpoint.
 pub const RESUME_MAX_AGE: Duration = Duration::from_secs(50 * 60);
 pub const RESUME_MAX_CONTEXT: u64 = 40_000;
 
-pub const READER_CEILING: u64 = 150_000;
+pub const READER_CEILING: u64 = CONTEXT_CEILING;
 
 pub fn ceiling(role: &str) -> u64 {
     match role {
@@ -331,7 +333,7 @@ mod tests {
         assert!(should_resume(Duration::from_secs(10 * 60), 20_000));
         assert!(!should_resume(Duration::from_secs(55 * 60), 20_000));
         assert!(!should_resume(Duration::from_secs(60), 45_000));
-        assert!(over_ceiling("experimenter", 80_001) && !over_ceiling("strategist", 100_000) && over_ceiling("strategist", 130_000));
+        assert!(over_ceiling("experimenter", 300_001) && !over_ceiling("experimenter", 290_000) && !over_ceiling("strategist", 299_000) && over_ceiling("prior_reader", 300_001));
     }
 
     #[test]

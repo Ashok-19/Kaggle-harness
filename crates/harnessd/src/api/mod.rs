@@ -466,6 +466,7 @@ impl Api {
             m::LIMITS_STATUS if self.mode == Mode::Mock => to_v(p::LimitsStatus::default()),
             m::LIMITS_STATUS => to_v(actions::limits_status().await),
             m::USAGE_GET => Ok(to_v(config::usage_get(api)?)?),
+            m::USAGE_REFRESH => Ok(to_v(config::usage_refresh(api).await?)?),
             m::USAGE_SET => with!(p::UsageSetParams, config::usage_set),
             m::TOKENS_REPORT => sync!(p::TokensParams, views::tokens_report),
             m::COLAB_STATUS => to_v(colab_api::status(api)?),

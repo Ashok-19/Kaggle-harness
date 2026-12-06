@@ -494,9 +494,227 @@ pub fn clear_overage_stop() -> Result<bool> {
     Ok(true)
 }
 
+// ---------- live reading from the CLI (`get_usage`) ----------
+
+/// Parse `claude`'s `get_usage` control response (Claude Code's SDK protocol) into a reading.
+/// Percentages become fractions; ISO reset times become unix seconds. Extra-usage fields are
+/// ignored (a misread one must never trip the overage stop). Pure.
+pub fn parse_get_usage(resp: &Value) -> Result<crate::model::RateLimit> {
+    if resp["rate_limits_available"] == false {
+        bail!("this account reports no rate limits");
+    }
+    let rl = &resp["rate_limits"];
+    let win = |k: &str| -> Result<(f64, Option<i64>, bool)> {
+        let w = &rl[k];
+        let u = w["utilization_precise"].as_f64().or_else(|| w["utilization"].as_f64()).ok_or_else(|| anyhow::anyhow!("no {k} utilization in the reply"))?;
+        let reset = w["resets_at"].as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok()).map(|t| t.timestamp());
+        let locked = !w["locked_reason"].is_null() || u >= 100.0;
+        Ok((u / 100.0, reset, locked))
+    };
+    let (f, fr, fl) = win("five_hour")?;
+    let (s, sr, sl) = win("seven_day")?;
+    Ok(crate::model::RateLimit { status: if fl || sl { "rejected".into() } else { "allowed".into() }, five_hour: Some(f), seven_day: Some(s), resets_at: fr, seven_day_resets_at: sr })
+}
+
+/// Ask the installed `claude` for the account's live usage: an SDK `get_usage` control request
+/// (no model call, no tools, no session saved). Fails fast on an error reply or an early exit.
+pub async fn fetch_live() -> Result<crate::model::RateLimit> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    // An empty working dir of its own (no project files, no CLAUDE.md).
+    let cwd = paths::runtime_dir().join("usage-probe");
+    paths::ensure_dir(&cwd)?;
+    let mut child = tokio::process::Command::new("claude")
+        .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", "", "--model", "haiku", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", ""])
+        .current_dir(&cwd)
+        .env_clear()
+        .envs(crate::engine::worker_env())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("could not start claude: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("no stdin"))?;
+    stdin.write_all(b"{\"type\":\"control_request\",\"request_id\":\"hk-usage\",\"request\":{\"subtype\":\"get_usage\"}}\n").await?;
+    stdin.flush().await?;
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?).lines();
+    let read = async {
+        while let Some(l) = lines.next_line().await? {
+            let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+            if v["type"] != "control_response" || v["response"]["request_id"] != "hk-usage" {
+                continue;
+            }
+            let r = &v["response"];
+            if r["subtype"] != "success" {
+                bail!("claude refused get_usage: {}", r["error"].as_str().unwrap_or("unknown error"));
+            }
+            return parse_get_usage(&r["response"]);
+        }
+        bail!("claude exited before answering get_usage")
+    };
+    let out = tokio::time::timeout(std::time::Duration::from_secs(30), read).await;
+    drop(stdin);
+    let _ = child.start_kill();
+    match out {
+        Ok(r) => r,
+        Err(_) => bail!("claude did not answer get_usage within 30 s"),
+    }
+}
+
+type Sub = Box<dyn Fn() + Send + Sync>;
+
+fn subs() -> &'static std::sync::Mutex<Vec<Sub>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<Vec<Sub>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// Called after each live reading is saved (the app's bus publishes `usage.changed`).
+pub fn subscribe(f: Sub) {
+    subs().lock().unwrap_or_else(|e| e.into_inner()).push(f);
+}
+
+/// One shared refresher: a single probe in flight, at least `MIN_GAP_S` between probes, and
+/// "unsupported" remembered for the service's life (a `claude` without `get_usage`).
+pub struct Refresher {
+    inflight: tokio::sync::Mutex<()>,
+    last_try: std::sync::Mutex<Option<std::time::Instant>>,
+    unsupported: std::sync::Mutex<Option<String>>,
+    watched: std::sync::Mutex<Option<std::time::Instant>>,
+    last_error: std::sync::Mutex<Option<String>>,
+}
+
+pub const MIN_GAP_S: u64 = 60;
+
+pub fn refresher() -> &'static Refresher {
+    static R: std::sync::OnceLock<Refresher> = std::sync::OnceLock::new();
+    R.get_or_init(|| Refresher { inflight: Default::default(), last_try: Default::default(), unsupported: Default::default(), watched: Default::default(), last_error: Default::default() })
+}
+
+impl Refresher {
+    /// The app is showing usage (it calls `usage.get`): keep the reading fresh while it does.
+    pub fn mark_watched(&self) {
+        *self.watched.lock().unwrap() = Some(std::time::Instant::now());
+    }
+
+    pub fn watched_recently(&self) -> bool {
+        self.watched.lock().unwrap().is_some_and(|t| t.elapsed().as_secs() < 180)
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().unwrap().clone()
+    }
+
+    /// Probe now unless one ran in the last `MIN_GAP_S` s (then the current reading stands).
+    /// A failure never stops work (no auth or overage stop); it is kept as `last_error`.
+    pub async fn refresh(&self) -> Result<()> {
+        if let Some(u) = self.unsupported.lock().unwrap().clone() {
+            bail!("{u}");
+        }
+        let _g = self.inflight.lock().await;
+        if self.last_try.lock().unwrap().is_some_and(|t| t.elapsed().as_secs() < MIN_GAP_S) {
+            return match self.last_error() {
+                Some(e) => Err(anyhow::anyhow!("{e}")),
+                None => Ok(()),
+            };
+        }
+        *self.last_try.lock().unwrap() = Some(std::time::Instant::now());
+        match fetch_live().await {
+            Ok(rl) => {
+                *self.last_error.lock().unwrap() = None;
+                save_reading(&rl, "get_usage")?;
+                for f in subs().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    f();
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if msg.contains("Unsupported control request") {
+                    *self.unsupported.lock().unwrap() = Some(format!("this claude version has no get_usage: {msg}"));
+                }
+                *self.last_error.lock().unwrap() = Some(msg.clone());
+                bail!("{msg}")
+            }
+        }
+    }
+}
+
+/// Seconds since the stored reading was taken (None: no reading).
+pub fn reading_age_s(now: DateTime<Utc>) -> Option<i64> {
+    load_reading().map(|r| (now - r.ts).num_seconds())
+}
+
+/// Is a reading stale: a window it describes has already reset? Pure.
+pub fn reading_stale(rl: &crate::model::RateLimit, now: DateTime<Utc>) -> bool {
+    let n = now.timestamp();
+    [rl.resets_at, rl.seven_day_resets_at].into_iter().flatten().any(|r| r <= n)
+}
+
+/// Should the background loop probe now? While the app watches: every 2 min; while the
+/// governor holds work: every 10 min; otherwise every 30 min; at once when a window reset. Pure.
+pub fn refresh_due(age_s: Option<i64>, stale: bool, watched: bool, holding: bool) -> bool {
+    let Some(age) = age_s else { return true };
+    stale || (watched && age >= 120) || (holding && age >= 600) || age >= 1800
+}
+
+/// The service's refresh loop (every 60 s it checks [`refresh_due`]). `wake` runs when a new
+/// reading lifts or sets a pacing hold, so loops re-check at once.
+pub async fn refresh_loop(wake: impl Fn() + Send + 'static) {
+    // Tests never start the real `claude`.
+    if cfg!(test) {
+        return std::future::pending().await;
+    }
+    loop {
+        let now = Utc::now();
+        let stale = load_reading().map(|r| reading_stale(&r.rate, now)).unwrap_or(true);
+        let holding = governor_wait(None, now).is_some();
+        if refresh_due(reading_age_s(now), stale, refresher().watched_recently(), holding) {
+            if refresher().refresh().await.is_ok() && holding != governor_wait(None, Utc::now()).is_some() {
+                wake();
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn get_usage_reply_parses() {
+        let r = serde_json::json!({"rate_limits_available": true, "rate_limits": {
+            "five_hour": {"utilization_precise": 74.5, "resets_at": "2026-12-06T15:00:00Z", "locked_reason": null},
+            "seven_day": {"utilization_precise": 62.0, "resets_at": "2026-12-10T09:00:00+00:00", "locked_reason": null}}});
+        let rl = parse_get_usage(&r).unwrap();
+        assert_eq!(rl.status, "allowed");
+        assert!((rl.five_hour.unwrap() - 0.745).abs() < 1e-9 && (rl.seven_day.unwrap() - 0.62).abs() < 1e-9);
+        assert_eq!(rl.resets_at, Some(DateTime::parse_from_rfc3339("2026-12-06T15:00:00Z").unwrap().timestamp()));
+        // A locked window or a full one reads as rejected; no limits at all is an error.
+        let mut l = r.clone();
+        l["rate_limits"]["five_hour"]["locked_reason"] = "limit".into();
+        assert_eq!(parse_get_usage(&l).unwrap().status, "rejected");
+        let mut full = r.clone();
+        full["rate_limits"]["seven_day"]["utilization_precise"] = 100.0.into();
+        assert_eq!(parse_get_usage(&full).unwrap().status, "rejected");
+        assert!(parse_get_usage(&serde_json::json!({"rate_limits_available": false})).is_err());
+        assert!(parse_get_usage(&serde_json::json!({"rate_limits": {}})).is_err());
+    }
+
+    #[test]
+    fn stale_readings_and_refresh_policy() {
+        let now = DateTime::from_timestamp(RESET, 0).unwrap();
+        let rl = |five: i64, seven: i64| crate::model::RateLimit { status: "allowed".into(), five_hour: Some(0.5), seven_day: Some(0.5), resets_at: Some(five), seven_day_resets_at: Some(seven) };
+        assert!(!reading_stale(&rl(RESET + HOUR, RESET + 9 * HOUR), now));
+        assert!(reading_stale(&rl(RESET - 1, RESET + 9 * HOUR), now));
+        assert!(refresh_due(None, false, false, false));
+        assert!(refresh_due(Some(5), true, false, false));
+        assert!(refresh_due(Some(120), false, true, false) && !refresh_due(Some(119), false, true, false));
+        assert!(refresh_due(Some(600), false, false, true) && !refresh_due(Some(599), false, false, true));
+        assert!(refresh_due(Some(1800), false, false, false) && !refresh_due(Some(1799), false, false, false));
+    }
 
     const RESET: i64 = 1_796_176_800;
     const START: i64 = RESET - SEVEN_DAY_SECS;

@@ -49,7 +49,7 @@ WebFetch moves away from the strategist, so all fetched text sits in this one ro
 | Code searches | ≤ 4 |
 | Kaggle reads | ≤ 6 |
 | Turns | ≤ 25 |
-| Peak context | ≤ 60k |
+| Peak context | ≤ 300k (the shared context ceiling) |
 | Total tool output | ≤ 30k |
 
 ### End-of-run contract (checked by the daemon)

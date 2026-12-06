@@ -55,7 +55,7 @@ This design comes from an Opus review (2026-11-28) that measured our real worker
    - Deterministic regexes strip known kernel noise.
    - The goal is injected at session start only on resume or compaction.
 5. **A context ceiling the harness owns.**
-   - The engine tracks context per call. Over the ceiling (experimenter about 80k, strategist about 120k), it stops at a tool boundary and restarts fresh from a checkpoint the harness writes itself. The checkpoint holds:
+   - The engine tracks context per call. Over the ceiling (300k tokens for every role), it stops at a tool boundary and restarts fresh from a checkpoint the harness writes itself. The checkpoint holds:
      - files with their shas
      - the submit and lint history and the local `HK_REPORT` lines
      - the debug chain (each error signature, then the diff stat of the attempted fix)

@@ -175,6 +175,12 @@ pub fn register_global(bus: &Arc<Bus>) {
                 b.publish(topics::KICKOFF, kind, Some(slug), data.clone());
             });
         }));
+        // A live Claude usage reading was saved: the app re-reads `usage.get`.
+        crate::usage::subscribe(Box::new(|| {
+            each_bus(|b| {
+                b.publish(topics::USAGE, kinds::USAGE_CHANGED, None, serde_json::json!({"reading": true}));
+            });
+        }));
         // Adaptive controller transitions (only those: never one per sample).
         crate::adaptive::subscribe(Box::new(|data| {
             each_bus(|b| {

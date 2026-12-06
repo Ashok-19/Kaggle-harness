@@ -367,6 +367,8 @@ pub enum Msg {
     ResizeWindow(window::Direction),
     SystemDark(bool),
     Tick,
+    /// Re-read the Claude usage every 2 min while the window shows, so the daemon keeps it live.
+    UsagePoll,
     Nav(Route),
     Back,
     Forward,
@@ -1642,6 +1644,7 @@ impl App {
                     self.apply_settings();
                 }
             }
+            Msg::UsagePoll => self.send(Cmd::Refresh(Fetch::Usage)),
             Msg::Tick => {
                 self.now = chrono::Utc::now();
                 let now = Instant::now();
@@ -2245,6 +2248,9 @@ impl App {
                 _ => None,
             }));
         }
+        if !self.minimized {
+            subs.push(iced::time::every(USAGE_POLL).map(|_| Msg::UsagePoll));
+        }
         if let Some(d) = self.tick_every() {
             subs.push(iced::time::every(d).map(|_| Msg::Tick));
         }
@@ -2287,6 +2293,9 @@ impl App {
 pub fn frames_sub() -> Subscription<Msg> {
     window::frames().map(|_| Msg::Frame)
 }
+
+/// How often the app re-reads the Claude usage (the daemon checks it live while it is read).
+const USAGE_POLL: Duration = Duration::from_secs(120);
 
 /// The running spinner's clock.
 pub fn spin_sub() -> Subscription<Msg> {
