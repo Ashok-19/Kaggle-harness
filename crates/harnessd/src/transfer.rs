@@ -142,6 +142,68 @@ pub fn goal_line(ws: &Ws, comp: &Comp, champ_holdout: Option<f64>) -> String {
     }
 }
 
+/// Per-stratum holdout means of a run (adapter labels that carry `novelty` or `strata`):
+/// stratum -> (units, mean score). None without unit scores or strata.
+pub fn strata_scores(ws: &Ws, exp: &str) -> Option<std::collections::BTreeMap<String, (usize, f64)>> {
+    let units: std::collections::BTreeMap<String, f64> = store::load_json(&ws.jobs_dir().join(exp).join("full").join("out").join("hk_unit_scores.json")).ok()?;
+    let labels: serde_json::Map<String, serde_json::Value> = store::load_json(&ws.split_dir().join("holdout_labels.json")).ok()?;
+    let mut acc: std::collections::BTreeMap<String, (usize, f64)> = Default::default();
+    for (u, v) in &units {
+        let Some(l) = labels.get(u) else { continue };
+        let Some(k) = l.get("novelty").or_else(|| l.get("strata")).and_then(|x| x.as_str()) else { continue };
+        let e = acc.entry(k.to_string()).or_default();
+        e.0 += 1;
+        e.1 += v;
+    }
+    if acc.len() < 2 {
+        return None;
+    }
+    Some(acc.into_iter().map(|(k, (n, s))| (k, (n, s / n as f64))).collect())
+}
+
+/// Per-stratum LB weights fitted to the probes (least squares through the origin, weights >= 0):
+/// with one probe and one scoring stratum, that stratum's weight is LB / its mean. Pure.
+pub fn stratum_weights(probes: &[(std::collections::BTreeMap<String, (usize, f64)>, f64)]) -> std::collections::BTreeMap<String, f64> {
+    let mut out = std::collections::BTreeMap::new();
+    if probes.is_empty() {
+        return out;
+    }
+    let keys: Vec<String> = probes[0].0.keys().cloned().collect();
+    // Strata that score above zero in some probe; the others get no weight we can measure.
+    let live: Vec<&String> = keys.iter().filter(|k| probes.iter().any(|(m, _)| m.get(*k).map(|x| x.1 > 1e-9).unwrap_or(false))).collect();
+    if live.len() == 1 {
+        let k = live[0];
+        let (num, den) = probes.iter().fold((0.0, 0.0), |(a, b), (m, lb)| {
+            let x = m.get(k).map(|x| x.1).unwrap_or(0.0);
+            (a + x * lb, b + x * x)
+        });
+        if den > 0.0 {
+            out.insert(k.clone(), num / den);
+        }
+    }
+    out
+}
+
+/// The goal-block line on validation strata: the champion's score per stratum, and what the
+/// LB probes say each stratum is worth.
+pub fn strata_line(ws: &Ws, champ: Option<&str>) -> String {
+    let Some(exp) = champ else { return String::new() };
+    let Some(sc) = strata_scores(ws, exp) else { return String::new() };
+    let parts: Vec<String> = sc.iter().map(|(k, (n, m))| format!("{k} {m:.4} ({n} units)")).collect();
+    let st = crate::context::load_state(ws).ok();
+    let probes: Vec<_> = st.map(|st| epoch_points(ws, &st)).unwrap_or_default().into_iter().filter_map(|t| Some((strata_scores(ws, &t.exp)?, t.lb))).collect();
+    let w = stratum_weights(&probes);
+    let wl = if w.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " LB probes so far fit LB ≈ {}: the holdout's pool mix is not the test's mix, so a gain counts on the LB by its stratum's weight; a stratum where the champion scores ~0 is where the LB headroom is, and test strata the holdout cannot simulate are not measured at all.",
+            w.iter().map(|(k, v)| format!("{v:.3} × {k}")).collect::<Vec<_>>().join(" + ")
+        )
+    };
+    format!("Champion's holdout by stratum: {}.{wl}", parts.join(", "))
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Flag {
     #[serde(default)]
@@ -189,6 +251,14 @@ mod tests {
 
     fn tp(e: &str, h: f64, lb: f64) -> TransferPoint {
         TransferPoint { exp: e.into(), holdout: h, lb, ts: chrono::Utc::now() }
+    }
+
+    #[test]
+    fn a_single_scoring_stratum_gets_the_lb_weight() {
+        let m: std::collections::BTreeMap<String, (usize, f64)> = [("library".to_string(), (316, 0.8988)), ("unseen".to_string(), (428, 0.0))].into_iter().collect();
+        let w = stratum_weights(&[(m, 0.147)]);
+        assert_eq!(w.len(), 1);
+        assert!((w["library"] - 0.1636).abs() < 0.001, "{w:?}");
     }
 
     #[test]

@@ -1589,7 +1589,8 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
         ops::event(ws, "promotion_stale", json!({"exp": exp, "compared_with": champ.as_ref().map(|c| &c.exp)}))?;
     }
 
-    let card = json!({
+    let by_stratum: Option<serde_json::Map<String, serde_json::Value>> = crate::transfer::strata_scores(ws, exp).map(|m| m.into_iter().map(|(k, (n, v))| (k, json!({"units": n, "mean": v}))).collect());
+    let mut card = json!({
         "exp": exp,
         "idea": meta.idea,
         "idea_id": meta.idea_id,
@@ -1644,6 +1645,9 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
         "debug_rounds": meta.debug_rounds,
         "log_tail": store::tail(&kr.log_tail, 1500),
     });
+    if let Some(m) = by_stratum {
+        card["holdout_by_stratum"] = serde_json::Value::Object(m);
+    }
     store::save_json(&ws.cards_dir().join(format!("{exp}.json")), &card)?;
     // Facts: close the idea's pre-registered test from harness numbers; freeze a new champion's
     // modules into the component library so children import instead of rewriting.

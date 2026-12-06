@@ -122,7 +122,7 @@ pub fn goal_block(ws: &Ws, comp: &Comp) -> Result<String> {
          - Frontier: top-3 LB {t3}{alarm}\n\
          - Gap to top-3: {gap}\n\
          - CV→LB transfer: {transfer}\n\
-         - {proportional}\n\
+         - {proportional}{strata}\n\
          - Phase: {phase}\n\
          - Next acceptance criterion: {next}",
         target = comp.target,
@@ -147,6 +147,7 @@ pub fn goal_block(ws: &Ws, comp: &Comp) -> Result<String> {
         },
         phase = st.phase,
         proportional = crate::transfer::goal_line(ws, comp, champ_holdout),
+        strata = Some(crate::transfer::strata_line(ws, st.champion.as_ref().map(|c| c.exp.as_str()))).filter(|s| !s.is_empty()).map(|s| format!("\n- {s}")).unwrap_or_default(),
     ))
 }
 
