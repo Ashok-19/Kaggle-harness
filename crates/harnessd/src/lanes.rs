@@ -73,6 +73,10 @@ pub struct Lane {
     /// When this lane first waited for a Colab-only machine (the wait is capped).
     #[serde(default)]
     pub colab_wait_since: Option<chrono::DateTime<chrono::Utc>>,
+    /// The smoke ran into its timeout without crashing: a long run (a multi-hour public
+    /// notebook). Its full run gets the competition's notebook limit.
+    #[serde(default)]
+    pub long_run: bool,
     #[serde(default)]
     pub champion_at_dispatch: Option<String>,
     #[serde(default)]
@@ -1021,8 +1025,8 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                 Stage::Smoke => {
                     let split = split.as_ref().context("no split")?;
                     match lane.smoke.clone() {
-                        None if idea_runtime_h(ws, &lane).map(|h| h > kernel::LONG_RUN_H).unwrap_or(false) => {
-                            let h = idea_runtime_h(ws, &lane).unwrap_or_default();
+                        None if run_hours(ws, &lane).map(|h| h > kernel::LONG_RUN_H).unwrap_or(false) => {
+                            let h = run_hours(ws, &lane).unwrap_or_default();
                             ops::event(ws, "smoke_skipped", json!({"exp": exp, "runtime_h": h, "timeout_s": kernel::full_timeout_for(comp, Some(h))}))?;
                             println!("  {exp}: expected runtime {h:.1} h: no smoke, straight to the full run");
                             lane.stage = Stage::Full;
@@ -1058,6 +1062,15 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                     let mut meta = step::load_meta(ws, &exp)?;
                                     meta.smoke_score = kr.result.as_ref().and_then(|r| r.holdout_score);
                                     step::save_meta_pub(ws, &meta)?;
+                                    lane.stage = Stage::Full;
+                                    lane.full = None;
+                                    save(ws, &lane)?;
+                                } else if smoke_timed_out(&kr, p.timeout_s) && !lane.long_run {
+                                    // Ran the whole smoke budget without crashing: too long for a
+                                    // smoke, not broken. Straight to a full run sized to it.
+                                    lane.long_run = true;
+                                    ops::event(ws, "smoke_timeout_long_run", json!({"exp": exp, "ran_s": kr.elapsed_s, "timeout_s": p.timeout_s, "full_timeout_s": kernel::full_timeout_for(comp, run_hours(ws, &lane))}))?;
+                                    println!("  {exp}: smoke ran its full {} min without crashing: a long run, straight to the full run", p.timeout_s / 60);
                                     lane.stage = Stage::Full;
                                     lane.full = None;
                                     save(ws, &lane)?;
@@ -1119,7 +1132,7 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                     save(ws, &lane)?;
                                     return Ok(());
                                 }
-                                GpuPlan::Cpu(_) => (Accel::Cpu, kernel::full_timeout_for(comp, idea_runtime_h(ws, &lane)), 0.0),
+                                GpuPlan::Cpu(_) => (Accel::Cpu, kernel::full_timeout_for(comp, run_hours(ws, &lane)), 0.0),
                                 GpuPlan::Gpu(_) => {
                                     if all(ws)?.iter().any(|l| l.exp != exp && l.on_gpu()) {
                                         // GPU overflow: the Kaggle GPU lane is busy, try Colab.
@@ -1161,7 +1174,7 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                         }
                                         gpu::Admission::Refuse(why) if lane.gpu_need.cpu_ok => {
                                             lane.wait = Some(format!("{why}; cpu_ok: running on CPU"));
-                                            (Accel::Cpu, kernel::full_timeout_for(comp, idea_runtime_h(ws, &lane)), 0.0)
+                                            (Accel::Cpu, kernel::full_timeout_for(comp, run_hours(ws, &lane)), 0.0)
                                         }
                                         gpu::Admission::Refuse(why) => {
                                             let meta = step::load_meta(ws, &exp)?;
@@ -1284,6 +1297,37 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
         }
     }
     Ok(out)
+}
+
+/// The experimenter's line on its run's time limits.
+pub fn runtime_line(ws: &Ws, comp: &Comp, exp: &str) -> String {
+    let lane = load(ws, exp).unwrap_or_else(|_| Lane { exp: exp.into(), ..Default::default() });
+    let h = run_hours(ws, &lane);
+    let full = kernel::full_timeout_for(comp, h) as f64 / 3600.0;
+    if h.map(|h| h > kernel::LONG_RUN_H).unwrap_or(false) {
+        format!("Time: this is a long run: no smoke, and the full kernel may run {full:.1} h on Kaggle CPU. Use that time for the real pipeline; a time-out fallback to a simpler method only measures the fallback.")
+    } else {
+        format!("Time: the smoke kernel (a subset) gets {} min and the full kernel {full:.1} h on Kaggle CPU. If the method needs hours, say so: an idea's runtime_h gets it a longer run.", kernel::SMOKE_TIMEOUT_S / 60)
+    }
+}
+
+/// A smoke the platform cancelled at its timeout after running (nearly) all of it. Pure.
+pub fn smoke_timed_out(kr: &step::KernelRun, timeout_s: u64) -> bool {
+    kr.error.contains("Cancelled") && kr.elapsed_s >= 0.8 * timeout_s as f64
+}
+
+/// Full-run hours for the timeout: the idea's declared runtime, else the notebook limit for a
+/// lane whose smoke timed out.
+fn run_hours(ws: &Ws, lane: &Lane) -> Option<f64> {
+    idea_runtime_h(ws, lane).or(lane.long_run.then_some(12.0)).or_else(|| reproduces_public_notebook(ws, &lane.exp).then_some(12.0))
+}
+
+/// Does this experiment run a public notebook's pipeline (it attached that notebook's inputs) in
+/// a code competition? Such notebooks are built to use the notebook time limit: a 30-minute
+/// smoke or a 3-hour run only measures their time-out fallback.
+fn reproduces_public_notebook(ws: &Ws, exp: &str) -> bool {
+    let code = crate::ops::load_comp(ws).map(|c| c.code.is_some()).unwrap_or(false);
+    code && step::load_meta(ws, exp).map(|m| m.public_inputs.iter().any(|i| !i.notebook.is_empty() && !i.notebook.starts_with("xdata:") && !i.notebook.starts_with("prior:"))).unwrap_or(false)
 }
 
 /// The expected full-run CPU hours of the lane's idea (None for reruns and unknown ideas).
@@ -1506,6 +1550,14 @@ pub fn room(ws: &Ws, comp: &Comp) -> Result<std::result::Result<(), (u64, String
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_smoke_cancelled_at_its_timeout_is_a_long_run_not_a_failure() {
+        let kr = |err: &str, ran: f64| KernelRun { ok: false, result: None, error: err.into(), log_tail: String::new(), log_text: String::new(), kernel_ref: "k".into(), out_dir: std::path::PathBuf::new(), elapsed_s: ran };
+        assert!(smoke_timed_out(&kr("kernel ended with status Cancelled", 1790.0), 1800));
+        assert!(!smoke_timed_out(&kr("kernel ended with status Cancelled", 5.0), 1800), "cancelled early: not a timeout");
+        assert!(!smoke_timed_out(&kr("ValueError: bad", 1790.0), 1800), "a crash is a crash");
+    }
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
