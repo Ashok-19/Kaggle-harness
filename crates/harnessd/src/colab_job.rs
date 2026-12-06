@@ -276,7 +276,7 @@ pub struct StartReq<'a> {
 pub async fn reserve(req: StartReq<'_>) -> Result<std::result::Result<String, String>> {
     colab::validate(&req.machine)?;
     let cfg = colab::load_cfg();
-    if blocked_path().exists() {
+    if blocked_path().exists() && !unblock_if_gone().await {
         return Ok(Err(format!("the Colab lane is blocked: {}", std::fs::read_to_string(blocked_path()).unwrap_or_default().trim())));
     }
     // The balance read is outside the lock (a network call); the check-and-take is inside.
@@ -372,6 +372,37 @@ fn fail(j: &mut Job, error: String, retryable: bool) -> Result<State> {
     Ok(State::Failed { error, retryable })
 }
 
+/// The lane was blocked by a stray VM: unblock once none of the VMs it named is listed any more
+/// (you stopped it, or Colab reclaimed it). Re-checked at most every 10 min.
+async fn unblock_if_gone() -> bool {
+    let Ok(b) = crate::store::load_json::<Value>(&blocked_path()) else { return false };
+    let ts = b["ts"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&Utc));
+    let checked = b["checked"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&Utc));
+    if checked.or(ts).map(|t| Utc::now() - t < CDuration::minutes(10)).unwrap_or(false) {
+        return false;
+    }
+    let Ok(listed) = sessions().await else { return false };
+    let left: Vec<String> = b["left"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    if stray_gone(&left, &unknowns(&listed)) {
+        let _ = std::fs::remove_file(blocked_path());
+        crate::ops::notify("hk: Colab lane unblocked", "The stray Colab VM is gone, so the Colab lane runs again.");
+        return true;
+    }
+    let mut b = b;
+    b["checked"] = json!(Utc::now());
+    let _ = crate::store::save_json(&blocked_path(), &b);
+    false
+}
+
+/// None of the stray VMs is listed now. An old block without the list waits for every unnamed
+/// VM to be gone. Pure.
+pub fn stray_gone(left: &[String], unknown_now: &[String]) -> bool {
+    if left.is_empty() {
+        return unknown_now.is_empty();
+    }
+    !left.iter().any(|e| unknown_now.contains(e))
+}
+
 fn unknowns(s: &[colab::SessionLine]) -> Vec<String> {
     let mut v: Vec<String> = s.iter().filter(|x| !colab::is_ours(&x.name)).map(|x| x.endpoint.clone()).collect();
     v.sort();
@@ -427,8 +458,8 @@ pub async fn advance(session: &str, out_dir: &Path) -> Result<State> {
                 }
                 let left: Vec<&String> = fresh.iter().filter(|e| !released.contains(e)).collect();
                 if !left.is_empty() {
-                    let msg = format!("a Colab VM ({}) appeared without a harness name during `colab new` for {} and could not be released; stop it in Colab (it may be billing). The lane is blocked until colab/blocked.json is removed.", left.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "), j.session);
-                    crate::store::save_json(&blocked_path(), &json!({"why": msg, "ts": Utc::now()}))?;
+                    let msg = format!("a Colab VM ({}) appeared without a harness name during `colab new` for {} and could not be released; stop it in Colab (it may be billing). The Colab lane waits until that VM is gone and then unblocks by itself.", left.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "), j.session);
+                    crate::store::save_json(&blocked_path(), &json!({"why": msg, "ts": Utc::now(), "left": left}))?;
                     crate::ops::notify("hk: Colab VM needs your attention", &msg);
                 } else {
                     crate::ops::notify("hk: Colab VM released", &format!("`colab new` for {} failed but Colab had assigned a VM ({}); the harness released it.", j.session, released.join(", ")));
@@ -776,6 +807,15 @@ pub async fn status_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lane_unblocks_once_the_stray_vm_is_gone() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!stray_gone(&v(&["ep-1"]), &v(&["ep-1", "ep-2"])));
+        assert!(stray_gone(&v(&["ep-1"]), &v(&["ep-2"])), "another unnamed VM is not ours to wait for");
+        assert!(!stray_gone(&[], &v(&["ep-2"])), "an old block without the list waits for every unnamed VM");
+        assert!(stray_gone(&[], &[]));
+    }
 
     /// A fake `colab` (google-colab-cli's surface as the harness uses it), state in files.
     fn fake_colab(d: &Path) -> PathBuf {
