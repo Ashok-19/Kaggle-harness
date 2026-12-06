@@ -71,10 +71,17 @@ def load_adapter():
 
 
 def comp_root():
+    """The competition's directory: the one named after it (Kaggle mounts it at
+    /kaggle/input/competitions/<slug>, older images at /kaggle/input/<slug>), else the first
+    directory with files. Attached public inputs (datasets/, notebooks/) never pass for it."""
+    want = str(CFG.get("competition") or "").lower()
+    first = None
     for d, _dirs, files in sorted(os.walk(ROOT)):
-        if files and d != ROOT:
+        if want and os.path.basename(d).lower() == want:
             return d
-    return ROOT
+        if files and d != ROOT and first is None and not any(p in d.split(os.sep) for p in ("datasets", "notebooks", "models")):
+            first = d
+    return first or ROOT
 
 
 def data_root():

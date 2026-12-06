@@ -293,8 +293,10 @@ pub fn labels(inputs: &[PublicInput]) -> Vec<String> {
     inputs.iter().map(|i| format!("{}:{}", kind_word(i.kind).replace(' ', "_"), i.reference)).collect()
 }
 
-/// Where Kaggle mounts an input in a kernel: the classic `/kaggle/input/<slug>` first, then the
-/// newer owner-qualified layout. Models add `<framework>/<variation>/<version>` below. Pure.
+/// Where Kaggle mounts an input in a kernel: the owner-qualified layout first (verified on a real
+/// kernel, 6 Dec 2026: all 23 datasets at `/kaggle/input/datasets/<owner>/<slug>`, the notebook
+/// output at `/kaggle/input/notebooks/<owner>/<slug>`, none at `/kaggle/input/<slug>`), then
+/// the classic path older images use. Models add `<framework>/<variation>/<version>`. Pure.
 pub fn mount_paths(i: &PublicInput) -> Vec<String> {
     let parts: Vec<&str> = i.reference.split('/').collect();
     let (owner, slug) = match parts.as_slice() {
@@ -303,12 +305,12 @@ pub fn mount_paths(i: &PublicInput) -> Vec<String> {
         [] => ("", ""),
     };
     match i.kind {
-        SourceKind::Dataset => vec![format!("/kaggle/input/{slug}"), format!("/kaggle/input/datasets/{owner}/{slug}")],
-        SourceKind::Kernel => vec![format!("/kaggle/input/{slug}"), format!("/kaggle/input/notebooks/{owner}/{slug}")],
+        SourceKind::Dataset => vec![format!("/kaggle/input/datasets/{owner}/{slug}"), format!("/kaggle/input/{slug}")],
+        SourceKind::Kernel => vec![format!("/kaggle/input/notebooks/{owner}/{slug}"), format!("/kaggle/input/{slug}")],
         SourceKind::Model => {
             let rest = parts.get(2..).map(|r| r.join("/")).unwrap_or_default();
             let tail = if rest.is_empty() { String::new() } else { format!("/{rest}") };
-            vec![format!("/kaggle/input/{slug}{tail}"), format!("/kaggle/input/models/{owner}/{slug}{tail}")]
+            vec![format!("/kaggle/input/models/{owner}/{slug}{tail}"), format!("/kaggle/input/{slug}{tail}")]
         }
         SourceKind::Competition => vec![format!("/kaggle/input/{}", i.reference), format!("/kaggle/input/competitions/{}", i.reference)],
     }
@@ -347,7 +349,7 @@ pub fn brief_section(ws: &Ws, meta: &ExpMeta) -> String {
         s.push_str(":\n");
         for i in &meta.public_inputs {
             let p = mount_paths(i);
-            s.push_str(&format!("- {} {} → `{}/` (on newer Kaggle images `{}/`)\n", kind_word(i.kind), i.reference, p[0], p[1]));
+            s.push_str(&format!("- {} {} → `{}/` (older Kaggle images: `{}/`)\n", kind_word(i.kind), i.reference, p[0], p[1]));
         }
         s.push_str(
             "Read them with these literal paths (check which of the two exists with os.path.isdir); the lint allows exactly these paths and nothing else under /kaggle/input.\n\
@@ -518,9 +520,9 @@ mod tests {
         assert_eq!(d, vec![("x/pool".into(), SourceKind::Dataset), ("y/train-out".into(), SourceKind::Kernel), ("g/model/pytorch/base/1".into(), SourceKind::Model), ("other-comp".into(), SourceKind::Competition)]);
         assert_eq!(gate_key("a/nb-one", &d), gate_key("a/nb-one", &d.iter().rev().cloned().collect::<Vec<_>>()), "order-free");
         let p = mount_paths(&PublicInput { reference: "g/model/pytorch/base/1".into(), kind: SourceKind::Model, notebook: String::new() });
-        assert_eq!(p[0], "/kaggle/input/model/pytorch/base/1");
+        assert_eq!(p[0], "/kaggle/input/models/g/model/pytorch/base/1");
         let p = mount_paths(&PublicInput { reference: "x/pool".into(), kind: SourceKind::Dataset, notebook: String::new() });
-        assert_eq!(p, ["/kaggle/input/pool", "/kaggle/input/datasets/x/pool"]);
+        assert_eq!(p, ["/kaggle/input/datasets/x/pool", "/kaggle/input/pool"]);
     }
 
     fn ws_with(dir: &std::path::Path, idx: &[CorpusEntry]) -> Ws {

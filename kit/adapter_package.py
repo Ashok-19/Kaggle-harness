@@ -74,7 +74,7 @@ def comp_root():
     for d, _dirs, files in sorted(os.walk(ROOT)):
         if "wheels" in d.split(os.sep):
             continue
-        if os.path.basename(d) == str(CFG.get("competition")):
+        if os.path.basename(d).lower() == str(CFG.get("competition")).lower():
             return d
         if files and d != ROOT and first is None:
             first = d
