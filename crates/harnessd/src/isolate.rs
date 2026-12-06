@@ -22,6 +22,10 @@ use std::time::Duration;
 pub const ISOLATE_JOB: &str = include_str!("../../../kit/isolate_job.py");
 const DATA_TIMEOUT: Duration = Duration::from_secs(3600);
 const MAX_FAILURES: u32 = 2;
+/// After `MAX_FAILURES` the data kernel cools down, then gets a new round of tries (a Kaggle
+/// outage or a full session queue heals by itself); after `MAX_ROUNDS` it stays stopped.
+const COOLDOWN_H: i64 = 6;
+const MAX_ROUNDS: u32 = 3;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct DataKernel {
@@ -37,6 +41,16 @@ pub struct DataKernel {
     pub error: Option<String>,
     #[serde(default)]
     pub n_holdout: Option<u64>,
+    #[serde(default)]
+    pub failed_at: Option<DateTime<Utc>>,
+    /// Rounds of `MAX_FAILURES` tries used so far.
+    #[serde(default)]
+    pub rounds: u32,
+}
+
+/// A stopped data kernel gets a new round after the cooldown, up to `MAX_ROUNDS`. Pure.
+pub fn retry_round_due(rec: &DataKernel, now: DateTime<Utc>) -> bool {
+    rec.rounds + 1 < MAX_ROUNDS && rec.failed_at.map(|t| now - t >= chrono::Duration::hours(COOLDOWN_H)).unwrap_or(true)
 }
 
 fn record_path(ws: &Ws) -> std::path::PathBuf {
@@ -71,8 +85,16 @@ pub async fn ensure(ws: &Ws, comp: &crate::model::Comp, kg: &Kaggle, split: &cra
     let mut rec = load(ws).filter(|d| d.split_sha == sha).unwrap_or_else(|| DataKernel { split_sha: sha.clone(), ..Default::default() });
     match rec.status.as_str() {
         "ready" => return Ok(Data::Ready(rec.kref)),
+        "failed" if rec.failures >= MAX_FAILURES && retry_round_due(&rec, Utc::now()) => {
+            rec.rounds += 1;
+            rec.failures = 0;
+            rec.status = String::new();
+            save(ws, &rec)?;
+            crate::ops::event(ws, "data_kernel_retry", serde_json::json!({"round": rec.rounds + 1}))?;
+        }
         "failed" if rec.failures >= MAX_FAILURES => {
-            bail!("the label-isolation data kernel failed {} times ({}); experiments stay stopped until it is fixed (delete {} to retry)", rec.failures, rec.error.clone().unwrap_or_default(), record_path(ws).display())
+            let when = if rec.rounds + 1 < MAX_ROUNDS { format!("it tries again {COOLDOWN_H} h after the last failure") } else { "every automatic retry is used; a new split or a fixed adapter starts it again".into() };
+            bail!("the label-isolation data kernel failed {} times ({}); experiments wait: {when}", rec.failures, rec.error.clone().unwrap_or_default())
         }
         "pending" => {
             let s = match kg.status(&rec.kref).await {
@@ -141,6 +163,7 @@ pub fn data_result(log: &str) -> Option<serde_json::Value> {
 fn fail(ws: &Ws, rec: &mut DataKernel, why: String) -> Result<Data> {
     rec.failures += 1;
     rec.status = "failed".into();
+    rec.failed_at = Some(Utc::now());
     rec.error = Some(why.clone());
     save(ws, rec)?;
     crate::ops::event(ws, "data_kernel_failed", serde_json::json!({"kref": rec.kref, "failures": rec.failures, "error": why}))?;
@@ -197,5 +220,20 @@ mod tests {
         assert!(crate::kernel::parse_result(log).is_none(), "the typed experiment result can't read it");
         assert_eq!(super::data_result(log).unwrap()["n_holdout"], 180);
         assert_eq!(super::data_result("HK_RESULT {\"ok\": false, \"mode\": \"adapter_data\", \"error\": \"boom\"}").unwrap()["error"], "boom");
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_data_kernel_gets_new_rounds_after_a_cooldown() {
+        let now = Utc::now();
+        let rec = |rounds: u32, ago_h: i64| DataKernel { status: "failed".into(), failures: MAX_FAILURES, rounds, failed_at: Some(now - chrono::Duration::hours(ago_h)), ..Default::default() };
+        assert!(!retry_round_due(&rec(0, 1), now), "cooling down");
+        assert!(retry_round_due(&rec(0, COOLDOWN_H), now));
+        assert!(retry_round_due(&rec(MAX_ROUNDS - 2, COOLDOWN_H), now));
+        assert!(!retry_round_due(&rec(MAX_ROUNDS - 1, 10 * COOLDOWN_H), now), "every round used");
     }
 }
