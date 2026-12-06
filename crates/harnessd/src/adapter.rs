@@ -843,6 +843,23 @@ def baseline_preds(lab, uids): return ["gpt" for _ in uids]
         let dw = d.path().join("data_input").join("hk-data");
         let r = result(&py(&assemble_job(&comp, TOY, "data", json!({"split_b64": crate::kernel::split_b64_pub(&split).unwrap()}), None).unwrap(), &d.path().join("comp_input"), &dw));
         assert_eq!(r["ok"], true, "{r}");
+        // The workers' data card and the local sample (fit units only), then the local runner.
+        let card: Value = serde_json::from_str(&std::fs::read_to_string(dw.join("hk_adapter_card.json")).unwrap()).unwrap();
+        assert!(card["fit"]["columns"].as_array().is_some_and(|c| !c.is_empty()), "{card}");
+        assert!(card["holdout"]["n"].as_u64().unwrap() > 0 && card["sample"]["n_fit"].as_u64().is_some(), "{card}");
+        assert!(!dw.join("hk_sample_data").exists(), "the unpacked sample is not left in the output");
+        let local = d.path().join("local");
+        std::fs::create_dir_all(&local).unwrap();
+        assert!(std::process::Command::new("tar").arg("xzf").arg(dw.join("hk_sample.tgz")).arg("-C").arg(&local).status().unwrap().success());
+        let held: std::collections::HashSet<String> = split.holdout_ids.iter().cloned().collect();
+        let sample_hold = std::fs::read_to_string(local.join("data").join("holdout.csv")).unwrap_or_default();
+        assert!(sample_hold.lines().skip(1).all(|l| !held.contains(l.split(',').next().unwrap_or(""))), "no real holdout unit in the local sample");
+        std::fs::write(local.join("adapter.py"), TOY).unwrap();
+        std::fs::write(local.join("run_local.py"), LOCAL).unwrap();
+        std::fs::write(local.join("sol.py"), "def fit(train, unlabeled):\n    return None\ndef predict(m, x):\n    return [t.split()[0] for t in x['text']]\n").unwrap();
+        let o = std::process::Command::new("python3").arg(local.join("run_local.py")).arg(local.join("sol.py")).output().unwrap();
+        let so = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && so.contains("\"ok\": true"), "{so}{}", String::from_utf8_lossy(&o.stderr));
         // Experiment: only the data output is mounted; a red-team solution looks for labels.
         let sol = r#"
 import os
