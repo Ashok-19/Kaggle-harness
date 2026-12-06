@@ -618,11 +618,18 @@ pub fn adapter_output_file(src: &str, code: &CodeCfg) -> std::result::Result<Str
     }
 }
 
-/// The units an adapter package trains on: the split's fit side (fold ≥ 0), exactly what the
-/// champion's full run trained on — as the tabular package ships the full run's model (fit
-/// rows only), not a refit on fit + holdout. Pure.
+/// The units an adapter package trains on: every labelled unit, the fit side (fold ≥ 0) and
+/// the holdout (open and vault). Selection is over when a package is built, so the holdout's
+/// labels only add training data; for retrieval and library methods each held-out structure is
+/// one more candidate the hidden test can match. Gap rows of a time split (-2) stay out. Pure.
 pub fn adapter_fit_uids(split: &kernel::Split) -> Vec<String> {
-    split.folds.iter().filter(|(_, f)| **f >= 0).map(|(u, _)| u.clone()).collect()
+    let mut v: Vec<String> = split.folds.iter().filter(|(_, f)| **f >= 0).map(|(u, _)| u.clone()).collect();
+    for u in &split.holdout_ids {
+        if !split.folds.contains_key(u) {
+            v.push(u.clone());
+        }
+    }
+    v
 }
 
 /// The adapter package notebook's config. Deterministic for the same members, contract and split.
@@ -1174,6 +1181,19 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Option<String>
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn adapter_package_trains_on_fit_and_holdout_but_not_gap_rows() {
+        let split = kernel::Split {
+            holdout_ids: vec!["h1".into(), "h2".into()],
+            folds: [("f1".to_string(), 0), ("f2".to_string(), 3), ("g1".to_string(), -2)].into_iter().collect(),
+            seed: 1,
+            extra: Default::default(),
+        };
+        let mut u = adapter_fit_uids(&split);
+        u.sort();
+        assert_eq!(u, vec!["f1", "f2", "h1", "h2"]);
+    }
     use super::*;
 
     fn cfg() -> CodeCfg {

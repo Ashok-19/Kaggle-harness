@@ -422,7 +422,7 @@ pub fn open_gates(ws: &Ws, queued: &[Idea]) -> Result<()> {
             "inputs": n.missing.iter().map(|(r, k)| json!({"ref": r, "kind": k, "kind_word": kind_word(*k)})).collect::<Vec<Value>>(),
             "ideas": ideas,
             "code": corpus::kernels_dir(ws).join(format!("{}.txt", n.name)).display().to_string(),
-            "holdout": comp.scorer == ScorerType::Holdout,
+            "holdout": comp.scorer != ScorerType::LbOnly,
         });
         ops::open_gate(ws, GATE_KIND, &summary, data)?;
         gates = ops::gates(ws)?;

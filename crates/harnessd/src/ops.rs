@@ -1060,6 +1060,11 @@ pub fn record_lb(ws: &Ws, exp: &str, holdout: Option<f64>, lb: f64) -> Result<()
             event(ws, "lbtrust_error", json!({"exp": exp, "error": format!("{e:#}")}))?;
         }
     }
+    if holdout.is_some() {
+        if let Err(e) = crate::transfer::on_lb(ws, exp) {
+            event(ws, "transfer_error", json!({"exp": exp, "error": format!("{e:#}")}))?;
+        }
+    }
     fire(ws, &Happening::LbScore { exp: exp.into(), holdout, lb });
     println!("{exp}: LB {lb:.5}{}", holdout.map(|h| format!(" (holdout {h:.5})")).unwrap_or_default());
     Ok(())

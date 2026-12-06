@@ -1054,6 +1054,10 @@ async fn deadlines(ws: &Ws, comp: &Comp) -> Result<String> {
     if let Some(exp) = crate::lbtrust::take_wake(ws)? {
         wake_auditor(ws, &exp, "transfer break");
     }
+    // Any scorer: the holdout stopped tracking the LB (transfer.rs).
+    if let Some(exp) = crate::transfer::take_wake(ws)? {
+        wake_auditor(ws, &exp, "transfer break: the holdout is not proportional to the LB");
+    }
     if phase == "endgame" {
         if let Some(fd) = fd {
             final_pick(ws, comp, fd).await?;

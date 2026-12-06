@@ -65,6 +65,7 @@ mod colab_job;
 mod public_track;
 mod corpus;
 mod nbinputs;
+mod transfer;
 mod xdata;
 mod family;
 mod twins;

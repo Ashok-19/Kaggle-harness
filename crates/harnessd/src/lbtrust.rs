@@ -357,7 +357,7 @@ pub fn take_wake(ws: &Ws) -> Result<Option<String>> {
 /// refused while the model is on and no break is confirmed. Pure apart from the reads.
 pub fn guard_cv_change(ws: &Ws, comp: &Comp, why: &str, by: &str) -> Result<()> {
     let cites = why.to_lowercase().contains("transfer");
-    if by == "auditor" && cites && model_on(comp) && !break_confirmed(ws) {
+    if by == "auditor" && cites && model_on(comp) && !break_confirmed(ws) && !crate::transfer::not_proportional(ws) {
         bail!("no transfer break is confirmed in this split epoch (two consecutive promotions with LB z <= {BREAK_Z} and joint probability <= {BREAK_P}); see lbtrust.jsonl. A CV change for another reason must say that reason.");
     }
     Ok(())
