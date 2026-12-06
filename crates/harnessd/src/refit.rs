@@ -379,7 +379,7 @@ async fn step_kaggle(ws: &Ws, comp: &Comp, kg: &Kaggle, r: &mut Refit) -> Result
             let spec = JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: vec![], accel: Accel::Cpu, internet: false, docker_image: None };
             let dir = ws.split_dir().join("refit_data_push");
             crate::paths::ensure_dir(&dir)?;
-            if let Some(k) = kg.try_push_timed(&spec, &dir, DATA_TIMEOUT).await? {
+            if let Some(k) = crate::kjobs::with_comp_key(&comp.competition, kg.try_push_timed(&spec, &dir, DATA_TIMEOUT)).await? {
                 r.data = Job { kref: k.clone(), status: "pending".into(), pushed_at: Some(Utc::now()), ..r.data.clone() };
                 ops::event(ws, "refit_data_pushed", json!({"kref": k}))?;
             }
@@ -402,7 +402,7 @@ async fn step_kaggle(ws: &Ws, comp: &Comp, kg: &Kaggle, r: &mut Refit) -> Result
             let spec = JobSpec { slug: slug.clone(), title: slug, code, competition_sources: vec![], dataset_sources: vec![], kernel_sources: vec![r.data.kref.clone()], accel: Accel::Cpu, internet: false, docker_image: None };
             let build = ws.jobs_dir().join(&m).join("refit").join("build");
             crate::paths::ensure_dir(&build)?;
-            match kg.try_push_timed(&spec, &build, Duration::from_secs(kernel::REFIT_TIMEOUT_S)).await? {
+            match crate::kjobs::with_comp_key(&comp.competition, kg.try_push_timed(&spec, &build, Duration::from_secs(kernel::REFIT_TIMEOUT_S))).await? {
                 Some(k) => {
                     j = Job { kref: k.clone(), status: "pending".into(), pushed_at: Some(Utc::now()), ..j };
                     ops::event(ws, "refit_pushed", json!({"exp": m, "kref": k}))?;

@@ -58,6 +58,25 @@ impl Accel {
     }
 }
 
+tokio::task_local! {
+    /// The session governor's fair-share key (the competition ref) for pushes made inside
+    /// `with_comp_key`. A task-local rather than a JobSpec field, so every spec literal stays
+    /// valid; set by callers whose spec mounts no competition (isolated experiments, refit data
+    /// jobs, wheels kernels), which were keyed by their kernel slug before.
+    static COMP_KEY: String;
+}
+
+/// Run `fut` with `key` (the competition ref) as the governor key of every push inside it.
+pub async fn with_comp_key<F: std::future::Future>(key: &str, fut: F) -> F::Output {
+    COMP_KEY.scope(key.to_string(), fut).await
+}
+
+/// The governor key of a push: the explicit key, else the first competition source, else the
+/// kernel slug. Pure.
+pub fn governor_key(explicit: Option<String>, spec: &JobSpec) -> String {
+    explicit.filter(|k| !k.is_empty()).or_else(|| spec.competition_sources.first().cloned()).unwrap_or_else(|| spec.slug.clone())
+}
+
 #[derive(Clone, Debug)]
 pub struct JobSpec {
     /// Kernel slug (without username), e.g. "hk-titanic-e0003-full". Lowercase, <= 50 chars.
@@ -179,12 +198,11 @@ pub async fn reap_sessions() -> Vec<String> {
                 unknown.lock().unwrap_or_else(|e| e.into_inner()).remove(&k);
                 freed.push(k);
             }
-            Ok(KStatus::Unknown(_)) => {
+            Err(e) if is_transient_err(&e) => {}
+            // Unknown, or a non-transient error (404 / 403 / unreadable): 3 rounds → freed.
+            Ok(KStatus::Unknown(_)) | Err(_) => {
                 let mut m = unknown.lock().unwrap_or_else(|e| e.into_inner());
-                let n = m.entry(k.clone()).or_insert(0);
-                *n += 1;
-                if *n >= 3 {
-                    m.remove(&k);
+                if reap_count(&mut m, &k) {
                     kg.gov().release(&k);
                     freed.push(k);
                 }
@@ -192,10 +210,36 @@ pub async fn reap_sessions() -> Vec<String> {
             Ok(_) => {
                 unknown.lock().unwrap_or_else(|e| e.into_inner()).remove(&k);
             }
-            Err(_) => {}
         }
     }
     freed
+}
+
+/// One more round in which Kaggle did not know `k`; true (and forgotten) at the 3rd. Pure.
+pub fn reap_count(m: &mut std::collections::HashMap<String, u32>, k: &str) -> bool {
+    let n = m.entry(k.to_string()).or_insert(0);
+    *n += 1;
+    if *n >= 3 {
+        m.remove(k);
+        return true;
+    }
+    false
+}
+
+/// A local download refused for a local reason (the free-disk floor or the harness-home cap):
+/// nothing is wrong with the kernel; wait for disk space and try again.
+#[derive(Debug)]
+pub struct DiskRefused(pub String);
+impl std::fmt::Display for DiskRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for DiskRefused {}
+
+/// Was a download refused for lack of local disk (retry later, never a kernel failure)?
+pub fn is_disk_refusal(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<DiskRefused>().is_some())
 }
 
 /// A capacity refusal or no free session right now: requeue, never a failure.
@@ -545,6 +589,18 @@ pub fn log_json_to_text(raw: &str) -> String {
     entries.into_iter().map(|e| e.1).collect()
 }
 
+/// CLI output without progress-bar noise: each line is what a terminal would show (the last
+/// non-blank part after a `\r`), and bar/percentage lines and blank lines are dropped. Pure.
+pub fn strip_progress(text: &str) -> String {
+    static BAR: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let bar = BAR.get_or_init(|| Regex::new(r"(?i)^\s*\d{1,3}(?:\.\d+)?%|\d%\||[\x{2580}-\x{259f}#]{3,}|\d\s*(?:it|[kmg]?i?b)/s\b").unwrap());
+    text.split('\n')
+        .map(|l| l.rsplit('\r').find(|seg| !seg.trim().is_empty()).unwrap_or(""))
+        .filter(|l| !l.trim().is_empty() && !bar.is_match(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Last `max` bytes of `s`, cut on a char boundary.
 pub fn tail(s: &str, max: usize) -> String {
     if s.len() <= max {
@@ -740,7 +796,9 @@ pub fn local_download(kind: &str, expected: Option<u64>, dest: &Path) -> Result<
     let home = crate::paths::hk_home();
     let (free, total) = crate::limits::fs_space(dest).or_else(|| crate::limits::fs_space(&home)).unwrap_or((u64::MAX / 4, u64::MAX / 4));
     let used = if dest.starts_with(&home) { home_used_cached(&home) } else { 0 };
-    crate::limits::download_ok(&b, kind, want, cap_mb, free, total, used).map_err(|e| anyhow!(e))?;
+    // Nothing known to be wanted: no free-disk floor check (RLIMIT_FSIZE still holds the cap).
+    let free = if want == 0 { u64::MAX } else { free };
+    crate::limits::download_ok(&b, kind, want, cap_mb, free, total, used).map_err(|e| if want > cap_mb * 1024 * 1024 { anyhow!(e) } else { anyhow::Error::new(DiskRefused(e)) })?;
     Ok(cap_mb * 1024 * 1024)
 }
 
@@ -921,7 +979,7 @@ impl Kaggle {
             }
         }
         let combined = format!("{}\n{}", stderr.trim(), stdout.trim());
-        let msg = tail(combined.trim(), 600);
+        let msg = tail(strip_progress(&combined).trim(), 600);
         match classify_failure(&combined) {
             FailClass::Transient => Err(KError::Transient(msg)),
             FailClass::Permanent => Err(KError::Permanent(msg)),
@@ -964,7 +1022,7 @@ impl Kaggle {
             }
         }
         // A session of the shared (cross-process) governor, before anything reaches Kaggle.
-        let comp = spec.competition_sources.first().cloned().unwrap_or_else(|| spec.slug.clone());
+        let comp = governor_key(COMP_KEY.try_with(|k| k.clone()).ok(), spec);
         let kind = spec.accel.session_kind();
         // Inside a daemon tick a push never waits for a session (`NoSlot`, retried next tick).
         let nowait = nowait.or(crate::daemon::in_tick().then_some(0));
@@ -1463,7 +1521,7 @@ impl Kaggle {
             .await?;
         let text = format!("{}\n{}", out.stdout, out.stderr).to_lowercase();
         if text.contains("could not submit") || text.contains("submission failed") {
-            bail!("submit rejected: {}", tail(text.trim(), 300));
+            bail!("submit rejected: {}", tail(strip_progress(&text).trim(), 300));
         }
         Ok(())
     }
@@ -1479,7 +1537,7 @@ impl Kaggle {
         let out = self.exec_with(&argv, Duration::from_secs(300), Retry::SafeOnly).await?;
         let text = format!("{}\n{}", out.stdout, out.stderr).to_lowercase();
         if text.contains("could not submit") || text.contains("submission failed") {
-            bail!("submit rejected: {}", tail(text.trim(), 300));
+            bail!("submit rejected: {}", tail(strip_progress(&text).trim(), 300));
         }
         Ok(())
     }
@@ -2574,5 +2632,52 @@ esac
         assert!(is_transfer(&["kernels", "push", "-p", "x"]) && is_transfer(&["datasets", "version"]));
         assert!(!is_transfer(&["kernels", "status", "u/k"]) && !is_transfer(&["kernels", "list"]));
         assert!(std::ptr::eq(governor(), governor()));
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    #[test]
+    fn strip_progress_drops_bars_and_carriage_returns() {
+        let t = "Uploading\r 10%|##        | 1.0M/10M [00:01<00:09, 1.2MB/s]\r100%|##########| 10M/10M [00:05<00:00, 2.0MB/s]\n400 Client Error: Bad Request\n\n  45%\nSubmission failed: wrong columns";
+        let s = strip_progress(t);
+        assert_eq!(s, "400 Client Error: Bad Request\nSubmission failed: wrong columns", "{s:?}");
+        assert_eq!(strip_progress("plain error"), "plain error");
+    }
+
+    #[test]
+    fn governor_key_prefers_the_explicit_key() {
+        let spec = JobSpec { slug: "hk-x-e1-f".into(), title: "t".into(), code: String::new(), competition_sources: vec![], dataset_sources: vec![], kernel_sources: vec![], accel: Accel::Cpu, internet: false, docker_image: None };
+        assert_eq!(governor_key(None, &spec), "hk-x-e1-f", "old behaviour without a key");
+        assert_eq!(governor_key(Some("comp-x".into()), &spec), "comp-x");
+        let with = JobSpec { competition_sources: vec!["comp-y".into()], ..spec };
+        assert_eq!(governor_key(None, &with), "comp-y");
+        assert_eq!(governor_key(Some(String::new()), &with), "comp-y");
+    }
+
+    #[tokio::test]
+    async fn comp_key_scope_is_seen_inside_only() {
+        assert!(COMP_KEY.try_with(|k| k.clone()).is_err());
+        let k = with_comp_key("comp-z", async { COMP_KEY.try_with(|k| k.clone()).ok() }).await;
+        assert_eq!(k.as_deref(), Some("comp-z"));
+    }
+
+    #[test]
+    fn reaper_frees_after_three_unknown_or_error_rounds() {
+        let mut m = std::collections::HashMap::new();
+        assert!(!reap_count(&mut m, "u/k"));
+        assert!(!reap_count(&mut m, "u/k"));
+        assert!(reap_count(&mut m, "u/k"));
+        assert!(!m.contains_key("u/k"));
+    }
+
+    #[test]
+    fn disk_refusal_survives_context() {
+        let e = anyhow::Error::new(DiskRefused("download refused (kernel_output): floor".into())).context("collect u/k");
+        assert!(is_disk_refusal(&e));
+        assert!(!is_disk_refusal(&anyhow!("download refused: over the cap")));
+        assert!(!is_transient_err(&e));
     }
 }

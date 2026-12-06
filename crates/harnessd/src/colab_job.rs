@@ -108,6 +108,10 @@ pub struct Job {
     /// Endpoints of unnamed sessions just before `colab new` (to spot an orphaned assign).
     #[serde(default)]
     pub unknown_before: Vec<String>,
+    /// Collect rounds that left an allowed output unfetched (the VM stays up until all are
+    /// fetched or COLLECT_TRIES rounds failed).
+    #[serde(default)]
+    pub collect_tries: u32,
 }
 
 /// What the lane sees.
@@ -326,6 +330,7 @@ pub async fn reserve(req: StartReq<'_>) -> Result<std::result::Result<String, St
         last_poll: None,
         new_started: None,
         unknown_before: vec![],
+        collect_tries: 0,
     };
     save(&job)?;
     colab::record(&LedgerRec { ts: now, kind: LedgerKind::Reserve, comp: req.slug.into(), exp: req.exp.into(), session: session.clone(), machine: req.machine.key(), cu: reserve_cu, hours: Some(hours), note: None })?;
@@ -517,7 +522,14 @@ pub async fn advance(session: &str, out_dir: &Path) -> Result<State> {
             let now = Utc::now();
             let started = j.assigned_at.unwrap_or(j.created);
             let elapsed_h = (now - started).num_seconds() as f64 / 3600.0;
-            if now - started > CDuration::seconds(j.timeout_s as i64) + CDuration::minutes(GRACE_MIN) || elapsed_h * j.rate > j.reserve_cu {
+            let past = now - started > CDuration::seconds(j.timeout_s as i64) + CDuration::minutes(GRACE_MIN) || elapsed_h * j.rate > j.reserve_cu;
+            // Finished, with outputs still being fetched: one last round, then the VM stops.
+            if past && j.collect_tries > 0 {
+                if let Some(st) = j.last_poll.clone().filter(|p| !p["done"].is_null()) {
+                    return collect(&mut j, &st, out_dir, true).await;
+                }
+            }
+            if past {
                 stop_vm(&j.session).await;
                 j.ended_at = Some(now);
                 let why = format!("watchdog: past the time or CU reservation ({elapsed_h:.2} h, {:.2} of {:.2} CU); the VM was stopped", elapsed_h * j.rate, j.reserve_cu);
@@ -539,7 +551,7 @@ pub async fn advance(session: &str, out_dir: &Path) -> Result<State> {
             if st["done"].is_null() {
                 return Ok(State::Running(format!("running on Colab {} ({elapsed_h:.2} h)", j.machine.key())));
             }
-            collect(&mut j, &st, out_dir).await
+            collect(&mut j, &st, out_dir, false).await
         }
     }
 }
@@ -613,7 +625,17 @@ async fn gone_or_running(j: &mut Job, _out: &Path, why: &str) -> Result<State> {
     }
 }
 
-async fn collect(j: &mut Job, st: &Value, out_dir: &Path) -> Result<State> {
+/// Collect rounds with an output left unfetched before the VM is stopped anyway.
+pub const COLLECT_TRIES: u32 = 5;
+
+/// After a collect round with `missing` outputs unfetched (round `tries`): stop the VM now?
+/// Only with everything fetched, after COLLECT_TRIES rounds, or past the time limit. Pure.
+pub fn stop_after_collect(missing: usize, tries: u32, past_deadline: bool) -> bool {
+    missing == 0 || tries >= COLLECT_TRIES || past_deadline
+}
+
+/// `past_deadline`: past the time limit + grace (the last round: the VM is stopped after it).
+async fn collect(j: &mut Job, st: &Value, out_dir: &Path, past_deadline: bool) -> Result<State> {
     crate::paths::ensure_dir(out_dir)?;
     // The log tail through exec (the full log can be large; HK_RESULT is near its end).
     let tailpy = work_dir(&j.session).join("tail.py");
@@ -625,28 +647,54 @@ async fn collect(j: &mut Job, st: &Value, out_dir: &Path) -> Result<State> {
     std::fs::write(out_dir.join("hk.log"), &log)?;
     let sizes = st["files"].as_object().cloned().unwrap_or_default();
     let mut fetched = vec![];
+    let mut missing: Vec<String> = vec![];
     for name in j.allow.iter().chain(std::iter::once(&"hk_env.json".to_string())) {
         let Some(bytes) = sizes.get(name).and_then(|v| v.as_u64()) else { continue };
         let dest = out_dir.join(name);
+        // Fetched in an earlier round.
+        if std::fs::metadata(&dest).map(|m| m.len() == bytes).unwrap_or(false) {
+            fetched.push(name.clone());
+            continue;
+        }
         if let Some(p) = dest.parent() {
             crate::paths::ensure_dir(p)?;
         }
         if let Err(e) = crate::kjobs::local_download("artifact", Some(bytes), &dest) {
-            println!("  {}: {name} not fetched: {e:#}", j.exp);
+            println!("  {}: {name} not fetched yet: {e:#}", j.exp);
+            missing.push(format!("{name}: {e:#}"));
             continue;
         }
         let remote = format!("/kaggle/working/{name}");
         let d = dest.to_string_lossy().to_string();
-        if cli(&["download", "-s", &j.session, &remote, &d], Duration::from_secs(600)).await.map(|o| o.ok).unwrap_or(false) {
-            fetched.push(name.clone());
+        match cli(&["download", "-s", &j.session, &remote, &d], Duration::from_secs(600)).await {
+            Ok(o) if o.ok => fetched.push(name.clone()),
+            Ok(o) => missing.push(format!("{name}: download failed: {}", crate::store::tail(&o.stdout, 200))),
+            Err(e) => missing.push(format!("{name}: download failed: {e:#}")),
         }
+    }
+    if !missing.is_empty() {
+        j.collect_tries += 1;
+        let why = format!("outputs not fetched (round {} of {COLLECT_TRIES}): {}", j.collect_tries, missing.join("; "));
+        if !stop_after_collect(missing.len(), j.collect_tries, past_deadline) {
+            // The VM keeps the outputs: try again next tick (within the grace window).
+            j.error = Some(crate::store::tail(&why, 600));
+            save(j)?;
+            return Ok(State::Running(format!("finished; {why}")));
+        }
+        event(&j.slug, "colab_outputs_lost", json!({"session": j.session, "exp": j.exp, "tries": j.collect_tries, "missing": missing}));
+        println!("  {}: stopping the VM with outputs unfetched: {why}", j.exp);
     }
     stop_vm(&j.session).await;
     j.ended_at = Some(Utc::now());
     j.phase = Phase::Stopped;
     let done = &st["done"];
-    j.error = done["error"].as_str().map(String::from);
-    settle(j, &format!("done: exit {:?}; fetched {}", done["exit"].as_i64(), fetched.join(", ")))?;
+    let lost = (!missing.is_empty()).then(|| format!("outputs not fetched after {} rounds: {}", j.collect_tries, missing.join("; ")));
+    j.error = match (done["error"].as_str(), &lost) {
+        (Some(e), Some(l)) => Some(format!("{e}; {l}")),
+        (Some(e), None) => Some(e.to_string()),
+        (None, l) => l.clone(),
+    };
+    settle(j, &format!("done: exit {:?}; fetched {}{}", done["exit"].as_i64(), fetched.join(", "), lost.as_deref().map(|l| format!("; {l}")).unwrap_or_default()))?;
     save(j)?;
     event(&j.slug, "colab_settle", json!({"session": j.session, "exp": j.exp, "machine": j.machine.key(), "exit": done["exit"], "fetched": fetched}));
     Ok(done_state(j, out_dir))
@@ -923,5 +971,19 @@ esac
         assert!(endpoint_matches("m-hm-ase1b0-2hldmfpbigcjj", &Machine::cpu_hm()));
         assert!(!endpoint_matches("m-s-abc", &Machine::cpu_hm()));
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    #[test]
+    fn vm_stops_only_when_outputs_are_fetched_or_tries_run_out() {
+        assert!(stop_after_collect(0, 0, false), "all fetched");
+        assert!(!stop_after_collect(1, 1, false), "retry next tick");
+        assert!(!stop_after_collect(2, COLLECT_TRIES - 1, false));
+        assert!(stop_after_collect(1, COLLECT_TRIES, false), "gave up after N rounds");
+        assert!(stop_after_collect(1, 1, true), "past the time limit");
     }
 }

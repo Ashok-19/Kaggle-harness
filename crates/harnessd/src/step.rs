@@ -523,7 +523,7 @@ pub(crate) async fn push_exp_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &S
     }
     store::save_json(&marker, &json!({"ts": now(), "kref": kref_guess, "key": key, "code_sha": code_sha}))?;
     println!("  {exp}: {} kernel {} pushing ({}) ...", mode.as_str(), spec.slug, accel.label());
-    let (kref, version) = match kg.push_timed_versioned(&spec, &build, Duration::from_secs(timeout_s)).await {
+    let (kref, version) = match kjobs::with_comp_key(&comp.competition, kg.push_timed_versioned(&spec, &build, Duration::from_secs(timeout_s))).await {
         Ok(x) => x,
         Err(e) if kjobs::is_transient_err(&e) && !kjobs::definitely_unprocessed(&format!("{e:#}")) => {
             // Unclear: the push may have reached Kaggle. Is our code there now?
@@ -705,6 +705,15 @@ pub(crate) async fn poll_exp_kernel(ws: &Ws, kg: &Kaggle, exp: &str, mode: Mode,
             if block {
                 return Err(e);
             }
+            return Ok(Poll::Running);
+        }
+        // A local reason (the free-disk floor / home cap): the kernel is fine and its outputs
+        // wait on Kaggle. Keep the pending row; the next tick tries again.
+        Err(e) if kjobs::is_disk_refusal(&e) => {
+            if block {
+                return Err(e);
+            }
+            println!("  {exp}: {slot} finished; waiting for disk space to collect it: {e:#}");
             return Ok(Poll::Running);
         }
         Err(e) => {
