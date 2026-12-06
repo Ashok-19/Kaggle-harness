@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import random
+import sys
 import time
 import traceback
 import types
@@ -229,20 +230,21 @@ def run_data(ad):
     return {"ok": True, "mode": "adapter_data", "n_fit": len(fit), "n_holdout": len(hold)}
 
 
-def _seed_everything(seed):
-    """Seed what a solution usually draws from; reseeds of a champion differ by `seed_offset`."""
+def seed_all(seed):
+    """The run's seed for every RNG the solution may use (the package notebook seeds the same)."""
     os.environ["HK_SEED"] = str(seed)
     random.seed(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
     try:
         import numpy as np
         np.random.seed(seed % (2 ** 32))
-    except Exception:  # noqa: BLE001
+    except ImportError:
         pass
-    try:
-        import torch
-        torch.manual_seed(seed)
-    except Exception:  # noqa: BLE001
-        pass
+    if "torch" in sys.modules:
+        try:
+            sys.modules["torch"].manual_seed(seed)
+        except Exception:
+            pass
 
 
 def run_experiment(ad):
@@ -267,7 +269,7 @@ def run_experiment(ad):
         elif hasattr(hx, "__len__") and len(hx) == len(huids):
             hx = hx.iloc[keep].reset_index(drop=True) if hasattr(hx, "iloc") else [hx[i] for i in keep]
             huids = sub
-    _seed_everything(int(CFG.get("seed", 42)) + int(CFG.get("seed_offset", 0) or 0))
+    seed_all(int(CFG.get("seed", 0)) + int(CFG.get("seed_offset", 0) or 0))
     t0 = time.time()
     model = sol.fit(train, hx)
     res["fit_s"] = round(time.time() - t0, 2)

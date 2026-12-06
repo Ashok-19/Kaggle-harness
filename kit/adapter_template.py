@@ -12,6 +12,12 @@ Where each function runs:
 - the harness's metric step, never next to worker code: `load_labels`, `load_preds`,
   `unit_scores`, `aggregate`, `score`.
 
+Code competitions: the submission notebook (kit/adapter_package.py) runs `prepare` (every fit
+unit, no holdout), `load_fit`, `load_test`, the solution's fit/predict, `check_preds` and
+`to_submission` on Kaggle's rerun, where the hidden test replaces the visible one. `prepare`,
+`load_test` and `to_submission` must therefore work on whatever test the competition directory
+holds, with an empty `holdout_uids`.
+
 Keep it plain: pandas, numpy, pyarrow and the standard library. No network, no writes outside the
 directories given.
 """
@@ -29,6 +35,7 @@ HAS_LABELS = True               # False: no labels anywhere, the competition run
 DECOMPOSABLE = True             # the metric is the aggregate of per-unit scores
 EXTERNAL = []                   # external data sources the solutions may use (for overlap reports)
 EVALUATION_QUOTE = ""           # the evaluation page's sentence defining the metric, verbatim
+SUBMISSION_FILE = "submission.csv"  # optional: the file `to_submission` writes, as the competition names it
 
 
 # ---------------------------------------------------------------- units and keys (harness kernels)
