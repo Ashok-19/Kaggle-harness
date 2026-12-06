@@ -1454,6 +1454,41 @@ async fn worker_stop_signals_a_fake_scope_and_requeues() {
     assert_eq!(mock.dispatch("worker.stop", json!({"slug": "ws1", "exp": "e0001", "confirm": true})).await.unwrap_err().code, p::codes::NOT_ALLOWED);
 }
 
+#[tokio::test]
+async fn exp_stop_confirms_frees_the_lane_and_is_a_no_op_when_finished() {
+    let seen: Arc<Mutex<Vec<String>>> = Default::default();
+    let s2 = seen.clone();
+    let sig: more::Signaller = Arc::new(move |unit: &str| {
+        s2.lock().unwrap().push(unit.to_string());
+        Ok(())
+    });
+    let t = setup_signal(&["xs1"], sig);
+    let w = ws(&t, "xs1");
+    let idea = crate::ideas::add(&w, IdeaDraft { text: "a wider learning rate sweep for the booster".into(), ..Default::default() }, IdeaSource::User).unwrap().unwrap();
+    crate::ideas::set_status(&w, &idea.id, IdeaStatus::Running, Some("e0001"), None).unwrap();
+    crate::store::save_json(&w.jobs_dir().join("e0001").join("meta.json").tap_dir(), &ExpMeta { exp: "e0001".into(), idea_id: Some(idea.id.clone()), ..Default::default() }).unwrap();
+    crate::lanes::save(&w, &crate::lanes::Lane { exp: "e0001".into(), idea_id: Some(idea.id.clone()), stage: crate::lanes::Stage::Smoke, kind: "worker".into(), ..Default::default() }).unwrap();
+    // Needs confirmation first; nothing changes.
+    assert_eq!(code(&t, "exp.stop", json!({"slug": "xs1", "exp": "e0001"})).await, p::codes::NEEDS_CONFIRMATION);
+    assert!(crate::expstop::stopped(&w, "e0001").is_none());
+    assert_eq!(crate::lanes::in_flight(&w).unwrap().len(), 1);
+    let r: p::ExpStopped = serde_json::from_value(ok(&t, "exp.stop", json!({"slug": "xs1", "exp": "e0001", "confirm": true})).await).unwrap();
+    assert!(r.stopped && r.requeued, "{r:?}");
+    assert_eq!((r.stage.as_deref(), r.idea.as_deref()), (Some("smoke"), Some(idea.id.as_str())));
+    assert!(crate::lanes::in_flight(&w).unwrap().is_empty());
+    assert_eq!(crate::ideas::get(&w, &idea.id).unwrap().unwrap().status, IdeaStatus::Queued);
+    assert!(crate::store::read_jsonl::<LedgerRow>(&w.ledger()).unwrap_or_default().is_empty());
+    assert!(seen.lock().unwrap().is_empty(), "no live worker run: nothing to signal");
+    // Again, or an unknown experiment: a harmless no-op with a reason (no confirmation asked).
+    let again: p::ExpStopped = serde_json::from_value(ok(&t, "exp.stop", json!({"slug": "xs1", "exp": "e0001"})).await).unwrap();
+    assert!(!again.stopped && again.message.contains("already stopped"), "{again:?}");
+    let none: p::ExpStopped = serde_json::from_value(ok(&t, "exp.stop", json!({"slug": "xs1", "exp": "e0042", "confirm": true})).await).unwrap();
+    assert!(!none.stopped && !none.message.is_empty());
+    assert_eq!(code(&t, "exp.stop", json!({"slug": "xs1", "exp": "../x", "confirm": true})).await, p::codes::INVALID_PARAMS);
+    let mock = Api::new(t.api.sup.clone(), Mode::Mock, cfg(&t.home));
+    assert_eq!(mock.dispatch("exp.stop", json!({"slug": "xs1", "exp": "e0001", "confirm": true})).await.unwrap_err().code, p::codes::NOT_ALLOWED);
+}
+
 trait TapDir {
     fn tap_dir(self) -> Self;
 }

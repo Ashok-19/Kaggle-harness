@@ -367,6 +367,19 @@ async fn stop_vm(session: &str) {
     let _ = cli(&["stop", "-s", session], Duration::from_secs(120)).await;
 }
 
+/// Its experiment was stopped by the user: stop the VM and settle the job (no retry).
+pub async fn cancel(session: &str, why: &str) {
+    stop_vm(session).await;
+    let Ok(mut j) = load(session) else { return };
+    if !j.phase.active() {
+        return;
+    }
+    j.ended_at = Some(Utc::now());
+    if fail(&mut j, why.to_string(), false).is_ok() {
+        event(&j.slug, "colab_cancelled", json!({"session": j.session, "exp": j.exp, "why": why}));
+    }
+}
+
 fn fail(j: &mut Job, error: String, retryable: bool) -> Result<State> {
     j.phase = Phase::Failed;
     j.error = Some(error.clone());

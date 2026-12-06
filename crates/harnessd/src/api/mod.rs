@@ -419,6 +419,7 @@ impl Api {
             m::EXP_DIFF => sync!(p::ExpDiffParams, views::exp_diff),
             m::EXP_STAGES => sync!(p::ExpParams, more::exp_stages),
             m::WORKER_STOP => sync!(p::WorkerStopParams, more::worker_stop),
+            m::EXP_STOP => sync!(p::ExpStopParams, more::exp_stop),
             m::RESEARCH_QUESTIONS => sync!(p::ResearchParams, more::research_questions),
             m::RESEARCH_PAPERS => sync!(p::ResearchParams, more::research_papers),
             m::RESEARCH_CLAIMS => sync!(p::ResearchParams, more::research_claims),

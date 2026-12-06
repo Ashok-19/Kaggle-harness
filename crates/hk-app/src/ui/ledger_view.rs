@@ -411,11 +411,15 @@ fn detail<'a>(app: &'a App, slug: &'a str, exp: &'a str) -> El<'a> {
     );
     let km = &app.keymap;
     let name = app.vm.comp(slug).map(|c| c.name.clone()).unwrap_or_else(|| slug.to_string());
+    // A running experiment can be stopped from here (the service confirms first).
+    let running = matches!(app.r.got.get(&ek), Some(Got::Exp(d)) if d.row.status.as_deref() == Some("running"));
+    let stop: El<'_> = if running { crate::screens::comp::stop_exp_btn(app, slug, exp) } else { Space::new().into() };
     let head = row![
         section(tk, exp),
         small(tk, format!("· {name}")),
         spacer(),
         tabs,
+        stop,
         text_btn(tk, "Transcript ›", Some(crate::screens::c(crate::screens::CMsg::ShowRun(slug.to_string(), exp.to_string())))),
         icon_btn(tk, Icon::Refresh, "Reload".into(), Some(r(RMsg::Refresh(ek.clone()))), false),
         icon_btn(tk, if app.detail_wide { Icon::Minimize } else { Icon::Maximize }, km.tip(if app.detail_wide { "Narrow the drawer" } else { "Widen the drawer" }, "pane.expand"), Some(Msg::PaneExpand), app.detail_wide),

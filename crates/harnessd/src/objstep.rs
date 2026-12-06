@@ -307,6 +307,10 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: Strin
             ops::event(ws, "init_violation", json!({"exp": exp, "violation": v}))?;
             return Ok(WorkerEnd::Failed(step::base_row_pub(meta, ExpStatus::WorkerFailed, Some(format!("fail-closed init check: {v}")))));
         }
+        // Stopped by the user (exp.stop): the experiment is closed elsewhere, no debug round.
+        if crate::expstop::stopped(ws, &exp).is_some() {
+            return Ok(WorkerEnd::Failed(step::base_row_pub(meta, ExpStatus::WorkerFailed, Some(crate::expstop::NOTE.into()))));
+        }
         // Stopped by the user (worker.stop): no debug round.
         if let Some(req) = crate::stages::stop_requested(ws, &exp) {
             ops::event(ws, "worker_stopped", json!({"exp": exp, "requeue": req.requeue, "via": req.via}))?;
@@ -1189,6 +1193,19 @@ fn spawn_worker_round(ws: &Ws, comp: &Comp, exp: &str, lock: step::ExpLockGuard)
     worker_tasks().lock().unwrap().insert(format!("{}/{exp}", ws.root.display()), h);
 }
 
+/// Drop this experiment's background worker round (a user stop): its claude process is killed
+/// on drop and the experiment's lock is released.
+pub fn abort_worker_task(ws: &Ws, exp: &str) -> bool {
+    match worker_tasks().lock().unwrap().remove(&format!("{}/{exp}", ws.root.display())) {
+        Some(h) => {
+            let live = !h.is_finished();
+            h.abort();
+            live
+        }
+        None => false,
+    }
+}
+
 /// Wait for this competition's background worker rounds (`hk run --once`).
 pub async fn join_worker_tasks(ws: &Ws) {
     let prefix = format!("{}/", ws.root.display());
@@ -1271,6 +1288,11 @@ pub async fn drive(ws: &Ws, comp: &Comp, kg: &Kaggle, exp: &str, block: bool) ->
     let Some(l) = step::try_lock_exp_pub(ws, exp)? else { return Ok(None) };
     let mut lock = Some(l);
     loop {
+        // Stopped by the user (expstop.rs): closed, no row, the idea requeued.
+        if crate::expstop::stopped(ws, exp).is_some() {
+            crate::expstop::settle(ws, exp)?;
+            return Ok(None);
+        }
         let mut meta = step::load_meta(ws, exp)?;
         let ob = meta.obj.clone().context("not an objective experiment")?;
         match ob.stage.as_str() {
@@ -1835,6 +1857,10 @@ fn commit(ws: &Ws, comp: &Comp, mut row: LedgerRow, meta: &ExpMeta, trow: Option
     let c = step::commit_row(ws, row, meta.idea_id.as_deref())?;
     if c.appended {
         store::append_jsonl(&obj::ledger_tasks_path(ws), &trow)?;
+    } else if crate::expstop::stopped(ws, &meta.exp).is_some() {
+        // Stopped by the user mid-step: no row, and the idea is not closed (the next drive
+        // settles the stop and requeues it).
+        bail!("{}: stopped by you; no ledger row", meta.exp);
     }
     Ok(c)
 }

@@ -298,6 +298,8 @@ pub enum CMsg {
     StopOp(String),
     /// `worker.stop` for a live run: (slug, run).
     StopWorker(String, String),
+    /// `exp.stop` for a running experiment at any stage: (slug, exp).
+    StopExp(String, String),
     CopyLast,
     OpenExp(String, String),
     Bottom,
@@ -417,6 +419,8 @@ pub enum Got {
     IdeaAdded(String),
     /// A write that changed these reads: toast, re-read.
     Wrote(String, Vec<DKey>),
+    /// `exp.stop`: the service's own line (stopped, or why there was nothing to stop): (slug, exp).
+    ExpStopped(String, String),
     /// A gate decision from these screens (undo toast).
     Decided(String, String, String),
     /// `gate.choose` on a final-pick gate: (slug, gate, toast text).
@@ -666,6 +670,23 @@ pub fn got(app: &mut App, g: Got, label: String, method: String, params: Value, 
                 want(app, k);
             }
         }
+        Got::ExpStopped(slug, exp) => {
+            match serde_json::from_value::<hk_proto::ExpStopped>(v) {
+                Ok(r) if r.stopped => app.toast(if r.message.is_empty() { format!("Stopped {exp}") } else { r.message }, Tone::Ok),
+                Ok(r) => app.toast(if r.message.is_empty() { format!("{exp} is not running: nothing to stop") } else { r.message }, Tone::Info),
+                Err(_) => app.toast(format!("Stop {exp} sent"), Tone::Ok),
+            }
+            for k in [DKey::Runs(slug.clone()), DKey::Stages(slug.clone(), exp.clone()), DKey::Exp(slug.clone(), exp.clone()), DKey::Ideas(slug.clone())] {
+                if app.sx.store.vals.contains_key(&k) || matches!(k, DKey::Runs(_)) {
+                    want(app, k);
+                }
+            }
+            // The experiment drawer, if it shows this one, reads it again (no longer running).
+            if app.r.detail.as_ref().is_some_and(|(s, e)| s == &slug && e == &exp) {
+                app.want(crate::data::Key::Exp(slug.clone(), exp));
+            }
+            app.send(crate::backend::Cmd::Refresh(crate::model::Fetch::Ideas(slug)));
+        }
         Got::Chose(slug, id, text) => {
             app.sx.deciding.remove(&(slug.clone(), id.clone()));
             app.sx.gate_note = None;
@@ -702,6 +723,10 @@ fn reread_for(app: &mut App, g: &Got) {
             }
         }
         Got::IdeaAdded(s) => want(app, DKey::Ideas(s.clone())),
+        Got::ExpStopped(s, e) => {
+            want(app, DKey::Runs(s.clone()));
+            want(app, DKey::Stages(s.clone(), e.clone()));
+        }
         _ => {}
     }
     app.send(crate::backend::Cmd::Refresh(crate::model::Fetch::Gates));

@@ -250,6 +250,8 @@ pub mod kinds {
     pub const EXP_STAGE: &str = "exp.stage";
     /// `data`: [`super::WorkerStopped`].
     pub const WORKER_STOPPED: &str = "worker.stopped";
+    /// `data`: [`super::ExpStopped`] (only when something was stopped).
+    pub const EXP_STOPPED: &str = "exp.stopped";
     pub const RESEARCH_CHANGED: &str = "research.changed";
     /// `data`: [`super::KickoffProgress`] (topic `kickoff`).
     pub const KICKOFF_PROGRESS: &str = "kickoff.progress";
@@ -2263,6 +2265,38 @@ pub struct WorkerStopped {
     pub idea: Option<String>,
     #[serde(default)]
     pub requeue: bool,
+}
+
+/// `exp.stop`: stop a running experiment at any stage. Its worker is stopped, its open kernel
+/// rows are closed, its lane is freed, no ledger row is written and its idea is requeued (never
+/// counted against it). Needs `confirm: true` (answers needs_confirmation first). An experiment
+/// that is not running is a no-op: `stopped: false` and `message` says why (no confirmation).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExpStopParams {
+    pub slug: String,
+    pub exp: String,
+    #[serde(flatten)]
+    pub m: Mutation,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExpStopped {
+    pub ok: bool,
+    pub slug: String,
+    pub exp: String,
+    /// False when there was nothing to stop.
+    pub stopped: bool,
+    /// The stage it was in ("worker", "smoke", "full", "build", "verify", …).
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub idea: Option<String>,
+    /// The idea went back to the queue.
+    #[serde(default)]
+    pub requeued: bool,
+    /// One plain line for the user.
+    #[serde(default)]
+    pub message: String,
 }
 
 // =============================================================================================
