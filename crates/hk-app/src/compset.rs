@@ -240,7 +240,7 @@ pub fn patch(s: &p::CompSettings, edits: &BTreeMap<String, String>) -> Result<p:
                         }
                         rp.effort = Some(v.clone());
                     }
-                    "max_turns" if d.max_turns.is_some() && !d.fixed_turns => rp.max_turns = Some(int(k, v, 1, 2000)?),
+                    "max_turns" if d.max_turns.is_some() && !d.fixed_turns => rp.max_turns = Some(int(k, v, 1, 10_000)?),
                     "inherit" => rp.inherit = v == "true",
                     _ => return Err(format!("unknown setting {k}")),
                 }

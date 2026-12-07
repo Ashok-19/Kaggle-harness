@@ -138,7 +138,7 @@ fn research_gate_and_scoped_tombstones() {
     d.test = "holdout gain above noise".into();
     let m = d.research.as_mut().unwrap();
     m.lever = "MAGIC".into();
-    m.gpu_hours = 20.0;
+    m.gpu_hours = 40.0;
     m.ablation = "short".into();
     let r = crate::ideas::add(&ws, d, IdeaSource::Research).unwrap().unwrap_err();
     for want in ["lever", "gpu_hours", "ablation", "seed σ"] {
@@ -178,19 +178,6 @@ fn research_gate_and_scoped_tombstones() {
 }
 
 #[test]
-fn explore_half_of_research_ideas_change_lever_or_family() {
-    let (_d, ws) = ws();
-    cached_paper(&ws, "arXiv:2302.14013", None);
-    record(&ws, "arXiv:2302.14013").unwrap();
-    let mut a = research_draft("tweak the learning rate schedule of the champion booster model", None, &["arXiv:2302.14013"]);
-    a.research.as_mut().unwrap().changes = "none".into();
-    let r = crate::ideas::add(&ws, a.clone(), IdeaSource::Research).unwrap().unwrap_err();
-    assert!(r.reason.contains("at least half"), "{}", r.reason);
-    assert!(crate::ideas::add(&ws, research_draft("pseudo-label the unlabeled test rows once", None, &["arXiv:2302.14013"]), IdeaSource::Research).unwrap().is_ok());
-    assert!(crate::ideas::add(&ws, a, IdeaSource::Research).unwrap().is_ok(), "1 of 2 changes neither: allowed");
-}
-
-#[test]
 fn pick_next_honours_the_research_share() {
     let (_d, ws) = ws();
     cached_paper(&ws, "arXiv:2302.14013", None);
@@ -216,14 +203,20 @@ fn pick_next_honours_the_research_share() {
     let r = picks.iter().filter(|x| **x).count();
     assert!((3..=5).contains(&r), "{r} research picks: {picks:?}");
     assert!(picks[0], "a research idea is due first");
-    // From T-7d: none.
+    // From T-7d: no reserved slots; at equal priority the other ideas go first.
     st.deadline_phase = Some("converge".into());
     crate::store::save_json(&ws.state_json(), &st).unwrap();
     for _ in 0..4 {
         let i = crate::ideas::pick_next(&ws, 0, chrono::Utc::now()).unwrap().unwrap();
-        assert_ne!(i.source, IdeaSource::Research, "0% research share from T-7d");
+        assert_ne!(i.source, IdeaSource::Research, "no reserved research share from T-7d");
         crate::ideas::set_status(&ws, &i.id, IdeaStatus::Done, None, None).unwrap();
     }
+    // The share is a floor, not a cap: a higher-priority research idea still goes first.
+    let mut d = research_draft("research idea zulu zulu zulu from the paper", None, &["arXiv:2302.14013"]);
+    d.mechanism = "research mechanism zulu2 zulu3 transfers here".into();
+    d.priority = Some(1);
+    let top = crate::ideas::add(&ws, d, IdeaSource::Research).unwrap().unwrap();
+    assert_eq!(crate::ideas::pick_next(&ws, 0, chrono::Utc::now()).unwrap().unwrap().id, top.id);
 }
 
 #[test]
@@ -267,16 +260,27 @@ fn research_ask_and_researcher_tools() {
     assert!(!ok && m.contains("kill_by"), "{m}");
     let (ok, m) = ask(&ctx, json!({"question": "Which semi-supervised methods fit tiny tabular data?", "decision_hook": "plan", "kill_by": "48h"}));
     assert!(ok && m.contains("q0001"), "{m}");
-    let (ok, m) = ask(&ctx, json!({"question": "Which ensembling methods fit tiny tabular data best?", "decision_hook": "plan", "kill_by": "48h"}));
-    assert!(!ok && m.contains("one research question per strategist run"), "1 per run: {m}");
-    for (n, q) in ["Do stacking schemes with hill climbing win on small binary problems?", "What target encodings survive group shift in practice?"].iter().enumerate() {
+    // Several asks per run (up to lane::ASKS_PER_RUN), and up to lane::MAX_OPEN open.
+    let (ok, m) = ask(&ctx, json!({"question": "Do stacked ensembles of boosted trees beat single models on ranking metrics?", "decision_hook": "plan", "kill_by": "48h"}));
+    assert!(ok, "a second ask in the same run: {m}");
+    let qs = [
+        "Do stacking schemes with hill climbing win on small binary problems?",
+        "What target encodings survive group shift in practice?",
+        "Which feature selection methods hold up under heavy class imbalance?",
+        "Does monotone constraint tuning help gradient boosting on ordinal targets?",
+        "Which calibration methods keep ranking metrics intact for gradient boosting?",
+        "How should missing value indicators interact with tree split finding here?",
+        "Which augmentation schemes are proven for small tabular regression tasks?",
+        "What learning rate schedules suit tabular transformers on few rows?",
+    ];
+    for (n, q) in qs.iter().enumerate() {
         let c = crate::server::ServerCtx::new(ws.clone(), comp.clone(), "strategist", "");
         let (ok, m) = ask(&c, json!({"question": q, "decision_hook": "plan", "kill_by": "3d"}));
         assert!(ok, "{n}: {m}");
     }
     let c = crate::server::ServerCtx::new(ws.clone(), comp.clone(), "strategist", "");
     let (ok, m) = ask(&c, json!({"question": "Is there a paper on calibrating tiny tabular classifiers?", "decision_hook": "plan", "kill_by": "3d"}));
-    assert!(!ok && m.contains("already open"), "3 open at most: {m}");
+    assert!(!ok && m.contains("already open"), "{} open at most: {m}", crate::research::lane::MAX_OPEN);
     // The researcher's surface: ids only, no Bash/Write, its own idea schema, WebFetch limited.
     let names: Vec<String> = crate::server::tool_defs("researcher").iter().map(|d| d["name"].as_str().unwrap().to_string()).collect();
     assert_eq!(names, ["data_propose", "idea_propose", "kaggle_read", "read_note", "paper_search", "paper_read", "code_search", "analysis_run", "research_record"]);
@@ -286,10 +290,12 @@ fn research_ask_and_researcher_tools() {
         assert!(req.contains(&f.to_string()), "{f}");
     }
     assert!(crate::server::tool_defs("strategist").iter().any(|d| d["name"] == "research_ask"));
-    assert!(!crate::server::tool_defs("strategist").iter().any(|d| d["name"] == "paper_read"));
+    assert!(crate::server::tool_defs("strategist").iter().any(|d| d["name"] == "paper_read"), "reading papers is never withheld");
     let r = crate::server::ServerCtx::new(ws.clone(), comp.clone(), "researcher", "");
-    let deny = crate::server::hook_pretool(&r, &json!({"session_id": "s", "tool_name": "WebFetch", "tool_input": {"url": "https://evil.example/x"}}));
-    assert_eq!(deny["decision"], "deny");
+    let any = crate::server::hook_pretool(&r, &json!({"session_id": "s", "tool_name": "WebFetch", "tool_input": {"url": "https://blog.example/x"}}));
+    assert_eq!(any["decision"], "allow", "any https page");
+    let plain = crate::server::hook_pretool(&r, &json!({"session_id": "s", "tool_name": "WebFetch", "tool_input": {"url": "http://blog.example/x"}}));
+    assert_eq!(plain["decision"], "deny", "https only");
     let allow = crate::server::hook_pretool(&r, &json!({"session_id": "s", "tool_name": "WebFetch", "tool_input": {"url": "https://arxiv.org/abs/2306.05685"}}));
     assert_eq!(allow["decision"], "allow");
     let (ok, m) = crate::server::dispatch(&r, "paper_read", &json!({"id": "arXiv:1"}));

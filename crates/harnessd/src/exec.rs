@@ -16,14 +16,15 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Bash output kept in the context (the same 8,000 characters as BASH_MAX_OUTPUT_LENGTH today).
-pub const BASH_CAP: usize = 8000;
+/// Bash output kept in the context (the same 30,000 characters as mcp::WORKER_ENV_EXTRA's
+/// BASH_MAX_OUTPUT_LENGTH); the rest spills to a file under SPILL_DIR.
+pub const BASH_CAP: usize = 30_000;
 /// Read: lines per call when no limit is given, characters per line, characters per reply.
 pub const READ_LINES: usize = 2000;
 pub const READ_LINE_CHARS: usize = 2000;
 pub const READ_CAP: usize = 60_000;
 /// Glob/Grep: entries per reply.
-pub const LIST_CAP: usize = 200;
+pub const LIST_CAP: usize = 1000;
 pub const GREP_DEFAULT: usize = 1000;
 pub const GREP_MAX: usize = 20_000;
 /// Where full outputs go when the reply is cut (the jail's own /tmp, kept for the run).
@@ -739,7 +740,7 @@ mod tests {
         assert_eq!(r["ok"], false);
         let t = r["text"].as_str().unwrap();
         assert!(t.contains("hi") && t.contains("err") && t.contains("exit code 3"), "{t}");
-        let r = bash(d.path(), "python3 -c 'print(\"x\"*20000)'", Duration::from_secs(10), 2, false);
+        let r = bash(d.path(), "python3 -c 'print(\"x\"*80000)'", Duration::from_secs(10), 2, false);
         let t = r["text"].as_str().unwrap();
         assert!(t.chars().count() < BASH_CAP + 200 && t.contains("characters cut"), "{}", t.len());
         let t0 = Instant::now();

@@ -12,7 +12,7 @@ use regex::Regex;
 use std::path::Path;
 use std::sync::OnceLock;
 
-pub const SECTION_CHARS: usize = 6000;
+pub const SECTION_CHARS: usize = 25_000;
 const PDF_MAX: u64 = 40 << 20;
 
 fn re(p: &str) -> Regex {
@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn long_sections_come_in_parts() {
-        let long: String = (0..400).map(|i| format!("Line {i} of a long results section with numbers 0.{i}.\n")).collect();
+        let long: String = (0..1200).map(|i| format!("Line {i} of a long results section with numbers 0.{i}.\n")).collect();
         let d = PaperDoc { key: "arXiv:1".into(), version: Some(2), sections: vec![("3 Results".into(), long)], ..Default::default() };
         let p1 = render_section(&d, "3", 1).unwrap();
         assert!(p1.contains("[part 1 of") && p1.contains("part=2"), "{}", &p1[..200]);

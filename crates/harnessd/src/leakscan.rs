@@ -389,6 +389,8 @@ async fn push(ws: &Ws, kg: &Kaggle, batch: &[Rec]) -> Result<()> {
                         x.kref = k.clone();
                         x.pushed_at = Some(Utc::now());
                         x.tries += 1;
+                        // An earlier refused push's error is history once this one is running.
+                        x.error = None;
                     }
                 }
             })?;

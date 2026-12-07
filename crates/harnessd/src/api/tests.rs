@@ -311,8 +311,8 @@ async fn roles_are_checked_against_the_catalogue() {
     // Unknown models (no substring matches), unsupported efforts, out-of-range turns, fast mode.
     assert!(err(set(json!({"experimenter": {"model": "opus-ish"}}))).await.1.contains("unknown model"));
     assert!(err(set(json!({"experimenter": {"model": "claude-opus-4-6", "effort": "xhigh"}}))).await.1.contains("doesn't take effort xhigh"));
-    assert!(err(set(json!({"auditor": {"max_turns": 0}}))).await.1.contains("1–2000"));
-    assert!(err(set(json!({"auditor": {"max_turns": 2500}}))).await.1.contains("1–2000"), "refused, not clamped");
+    assert!(err(set(json!({"auditor": {"max_turns": 0}}))).await.1.contains("1–10000"));
+    assert!(err(set(json!({"auditor": {"max_turns": 10_001}}))).await.1.contains("1–10000"), "refused, not clamped");
     assert!(err(set(json!({"digester": {"max_turns": 9}}))).await.1.contains("fixed"));
     assert!(err(set(json!({"strategist": {"fast": true}}))).await.1.contains("zero extra spend"));
     assert!(err(set(json!({"interviewer": {"model": "haiku"}}))).await.1.contains("global"));
@@ -1554,7 +1554,7 @@ async fn research_methods_caps_toggle_and_rev() {
     let w = ws(&t, "rs");
     crate::research::memory::new_question(&w, "Onboarding priors for this tabular competition, which apply?", "plan", None, "onboarding").unwrap();
     let qs: p::ResearchQuestions = serde_json::from_value(ok(&t, "research.questions", json!({"slug": "rs"})).await).unwrap();
-    assert_eq!((qs.open, qs.max_open, qs.enabled), (1, 3, true));
+    assert_eq!((qs.open, qs.max_open, qs.enabled), (1, crate::research::lane::MAX_OPEN as u32, true));
     assert_eq!(qs.questions[0].asked_by, "harness");
     // research.ask: needs a hook, respects the caps and duplicates.
     assert_eq!(code(&t, "research.ask", json!({"slug": "rs", "question": "Which released code beats the GBDT on small tabular data?", "decision_hook": ""})).await, p::codes::INVALID_PARAMS);
@@ -1563,7 +1563,18 @@ async fn research_methods_caps_toggle_and_rev() {
     assert_eq!((a.question.asked_by.as_str(), a.question.trigger.as_str(), a.question.status.as_str()), ("user", "ask", "open"));
     assert_eq!(code(&t, "research.ask", json!({"slug": "rs", "question": "Which released code beats the GBDT on small tabular data?", "decision_hook": "plan"})).await, p::codes::INVALID_PARAMS, "duplicate");
     ok(&t, "research.ask", json!({"slug": "rs", "question": "Does pseudo-labelling the test set help a rule-based champion here?", "decision_hook": "plan"})).await;
-    let e = call(&t, "research.ask", json!({"slug": "rs", "question": "Would a stacked logistic layer over three model families transfer to the LB?", "decision_hook": "plan"})).await.unwrap_err();
+    for q in [
+        "Would a stacked logistic layer over three model families transfer to the LB?",
+        "Which target encodings survive a group shift between folds and test?",
+        "Do monotone constraints help boosting on ordinal targets in practice?",
+        "Which calibration methods keep ranking metrics intact for boosted trees?",
+        "How should missing value indicators interact with tree split finding?",
+        "Which augmentation schemes are proven for small tabular regression?",
+        "What learning rate schedules suit tabular transformers on few rows?",
+    ] {
+        ok(&t, "research.ask", json!({"slug": "rs", "question": q, "decision_hook": "plan"})).await;
+    }
+    let e = call(&t, "research.ask", json!({"slug": "rs", "question": "Is there a paper on calibrating tiny tabular classifiers well?", "decision_hook": "plan"})).await.unwrap_err();
     assert!(e.msg.contains("already open"), "{}", e.msg);
     assert_eq!(code(&t, "research.ask", json!({"slug": "rs", "question": "Would a stacked logistic layer over three model families transfer?", "decision_hook": "plan", "kill_by": "2020-01-01"})).await, p::codes::INVALID_PARAMS);
     // Toggle: off is one click, on needs confirmation; expect_rev is checked.
@@ -1574,7 +1585,7 @@ async fn research_methods_caps_toggle_and_rev() {
     let on: p::ResearchToggled = serde_json::from_value(ok(&t, "research.toggle", json!({"slug": "rs", "on": true, "expect_rev": off.rev, "confirm": true})).await).unwrap();
     assert!(on.enabled);
     let rep: p::ResearchReport = serde_json::from_value(ok(&t, "research.report", json!({"slug": "rs"})).await).unwrap();
-    assert!(rep.enabled && rep.questions_open == 3 && rep.toggles.len() == 2 && rep.text.contains("research lane: rs"));
+    assert!(rep.enabled && rep.questions_open == crate::research::lane::MAX_OPEN as u32 && rep.toggles.len() == 2 && rep.text.contains("research lane: rs"));
     assert!(rep.by_source.iter().any(|s| s.source == "research"));
     let pp: p::ResearchPapers = serde_json::from_value(ok(&t, "research.papers", json!({"slug": "rs"})).await).unwrap();
     assert!(pp.papers.is_empty());

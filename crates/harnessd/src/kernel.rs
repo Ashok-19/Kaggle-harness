@@ -220,19 +220,21 @@ impl RunOpts {
 
 /// Kernel timeouts of holdout runs (the kit's budget follows from them).
 pub const SMOKE_TIMEOUT_S: u64 = 30 * 60;
-pub const FULL_TIMEOUT_S: u64 = 3 * 3600;
+/// Margin under Kaggle's session limit so a kernel ends and saves its output before Kaggle
+/// kills the session.
+pub const LIMIT_MARGIN_S: u64 = 15 * 60;
+/// Full CPU runs get Kaggle's whole CPU notebook session (`gpu::SESSION_MAX_H`, 12 h) less the
+/// margin. GPU runs are timed by the GPU admission in gpu.rs (reservations ≤ `gpu::RESERVE_MAX_H`).
+pub const FULL_TIMEOUT_S: u64 = (crate::gpu::SESSION_MAX_H * 3600.0) as u64 - LIMIT_MARGIN_S;
 /// Ideas expected to run longer than this (hours) skip smoke: a 30-minute smoke can never
 /// finish them, and their full run fails early on a crash anyway.
 pub const LONG_RUN_H: f64 = 1.0;
 
-/// The full-run timeout for an idea's expected runtime: 25% headroom, at least the default,
-/// at most the competition's notebook limit (9 h when unknown) less 15 minutes.
-pub fn full_timeout_for(comp: &Comp, runtime_h: Option<f64>) -> u64 {
-    let cap_h = comp.code.as_ref().map(|c| c.cpu_limit_h).filter(|h| *h > 0.0).unwrap_or(9.0).min(12.0) - 0.25;
-    match runtime_h.filter(|h| h.is_finite() && *h > 0.0) {
-        Some(h) => ((h * 1.25).min(cap_h) * 3600.0).max(FULL_TIMEOUT_S as f64) as u64,
-        None => FULL_TIMEOUT_S,
-    }
+/// The full-run timeout for an idea's expected runtime: never handicapped, every full CPU run
+/// gets Kaggle's whole session (FULL_TIMEOUT_S); the runtime hint no longer shortens it. (The
+/// competition's own rerun limit is the package's concern, not the build kernel's.)
+pub fn full_timeout_for(_comp: &Comp, _runtime_h: Option<f64>) -> u64 {
+    FULL_TIMEOUT_S
 }
 
 pub fn kit_sha() -> String {
@@ -348,8 +350,9 @@ _hk_main(_hk_sol, _hk_load_err)
     ))
 }
 
-/// Endgame refit kernels: 1.25 × a full run's timeout (more rows, the same solution).
-pub const REFIT_TIMEOUT_S: u64 = FULL_TIMEOUT_S * 5 / 4;
+/// Endgame refit kernels: the whole Kaggle CPU session too (a full run already has it, and a
+/// session can't run longer).
+pub const REFIT_TIMEOUT_S: u64 = FULL_TIMEOUT_S;
 
 /// An endgame refit kernel (docs/mechanics.md §6, `refit.rs`): the full run's exact kernel
 /// solution in refit mode, on the refit split (the vault rows are its holdout; the added open
@@ -1212,8 +1215,11 @@ def predict(model, features):
         assert!(r.fit_s.is_some() && r.predict_s.is_some() && r.peak_ram_mb.unwrap() > 10.0, "{r:?}");
         assert_eq!(r.device.as_deref(), Some("cpu"));
         assert!(log.contains("\"scheme\": \"time\""), "{log}");
-        // The budget follows the 3 h timeout: 0.85 × 10800 − 540 s predict reserve.
-        assert_eq!(r.time_budget_s, Some((0.85 * 10800.0 - 540.0f64).floor()));
+        // The budget follows the full timeout (Kaggle's 12 h CPU session less 15 min):
+        // 0.85 × timeout − 5% predict reserve.
+        assert_eq!(FULL_TIMEOUT_S, 12 * 3600 - 15 * 60);
+        let full = FULL_TIMEOUT_S as f64;
+        assert_eq!(r.time_budget_s, Some((0.85 * full - 0.05 * full).floor()));
 
         // group: whole stores held out; group-disjoint folds.
         let c = ts_comp(CvSpec { scheme: Scheme::StratifiedGroup, group_col: Some("store".into()), ..Default::default() });

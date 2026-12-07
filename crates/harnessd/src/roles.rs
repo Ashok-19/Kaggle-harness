@@ -131,6 +131,9 @@ pub fn kickoff_role(label: &str) -> &'static str {
     if label == "interviewer" { "interviewer" } else { "kickoff_helper" }
 }
 
+/// Largest max-turns a user setting may take (the built-in defaults go up to 3000).
+pub const MAX_TURNS_SETTING: u32 = 10_000;
+
 /// Check one role patch for a scope (`comp`: a competition's override, else the global
 /// defaults). `current` is the role in force, used to check an effort against the model.
 pub fn validate(role: &str, p: &RolePatch, comp: bool, current: &RoleCfg) -> Result<(), String> {
@@ -167,8 +170,8 @@ pub fn validate(role: &str, p: &RolePatch, comp: bool, current: &RoleCfg) -> Res
         if d.max_turns.is_none() {
             return Err(format!("{} has no turn setting", d.label));
         }
-        if !(1..=2000).contains(&t) {
-            return Err(format!("{} max turns: 1–2000, not {t}", d.label));
+        if !(1..=MAX_TURNS_SETTING).contains(&t) {
+            return Err(format!("{} max turns: 1–{MAX_TURNS_SETTING}, not {t}", d.label));
         }
     }
     Ok(())
@@ -386,8 +389,8 @@ mod tests {
         let c: Roles = serde_json::from_value(serde_json::json!({"experimenter": {"model": "sonnet", "effort": "high", "max_turns": 60}})).unwrap();
         let g = Global::default();
         assert_eq!(resolve_with("experimenter", Some(&c), &g).cfg, RoleCfg { model: "sonnet".into(), effort: "high".into(), max_turns: 60 });
-        assert_eq!(resolve_with("strategist", Some(&c), &g).cfg, RoleCfg { model: "opus".into(), effort: "high".into(), max_turns: 150 });
-        assert_eq!(resolve_with("auditor", Some(&c), &g).cfg, RoleCfg { model: "sonnet".into(), effort: "medium".into(), max_turns: 100 });
+        assert_eq!(resolve_with("strategist", Some(&c), &g).cfg, RoleCfg { model: "opus".into(), effort: "high".into(), max_turns: 1500 });
+        assert_eq!(resolve_with("auditor", Some(&c), &g).cfg, RoleCfg { model: "sonnet".into(), effort: "medium".into(), max_turns: 1500 });
         // It serializes back in the same shape.
         assert_eq!(serde_json::to_value(&c).unwrap(), serde_json::json!({"experimenter": {"model": "sonnet", "effort": "high", "max_turns": 60}}));
         // The hard-coded values of 0.1.17 are the built-ins.
@@ -405,7 +408,7 @@ mod tests {
         let mut c = Roles::default();
         c.0.insert("strategist".into(), ov(None, Some("max"), None));
         let s = resolve_with("strategist", Some(&c), &g);
-        assert_eq!((s.cfg.model.as_str(), s.cfg.effort.as_str(), s.cfg.max_turns), ("claude-fable-5-2", "max", 150));
+        assert_eq!((s.cfg.model.as_str(), s.cfg.effort.as_str(), s.cfg.max_turns), ("claude-fable-5-2", "max", 1500));
         assert_eq!((s.source["model"].as_str(), s.source["effort"].as_str(), s.source["max_turns"].as_str()), ("global", "comp", "builtin"));
         // The fresh-eyes strategist and the adapter author follow the strategist when unset.
         let f = resolve_with("strategist_fresh", Some(&c), &g);
@@ -450,8 +453,8 @@ mod tests {
         assert!(validate("experimenter", &p(Some("gpt-5"), None, None), true, &cur).unwrap_err().contains("unknown model"));
         assert!(validate("experimenter", &p(Some("opus-ish"), None, None), true, &cur).is_err(), "no substring matches");
         assert!(validate("experimenter", &p(None, Some("xhigh"), None), true, &cur).unwrap_err().contains("doesn't take effort xhigh"));
-        assert!(validate("experimenter", &p(None, None, Some(0)), true, &cur).unwrap_err().contains("1–2000"));
-        assert!(validate("experimenter", &p(None, None, Some(2001)), true, &cur).is_err());
+        assert!(validate("experimenter", &p(None, None, Some(0)), true, &cur).unwrap_err().contains("1–10000"));
+        assert!(validate("experimenter", &p(None, None, Some(10_001)), true, &cur).is_err());
         assert!(validate("digester", &p(None, None, Some(5)), true, &cur).unwrap_err().contains("fixed"));
         assert!(validate("interviewer", &p(Some("haiku"), None, None), true, &cur).unwrap_err().contains("global"));
         assert!(validate("interviewer", &p(Some("haiku"), None, None), false, &cur).is_ok());

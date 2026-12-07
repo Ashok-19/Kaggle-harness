@@ -758,7 +758,7 @@ pub(crate) async fn watchdog(
     kill: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 ) {
     use crate::limits;
-    let cpu_budget = limits::load().map(|c| c.local.worker_cpu_s).unwrap_or(600) as f64;
+    let cpu_budget = limits::load().map(|c| c.local.worker_cpu_s).unwrap_or_else(|_| crate::limits::LocalBudget::default().worker_cpu_s) as f64;
     let pci = crate::pressure::Roots::real().pci;
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     tick.tick().await;
@@ -1358,8 +1358,8 @@ mod tests {
         assert_eq!(mcp_json(&spec(&["Bash"], &[])), json!({"mcpServers":{}}));
         // Local is light: the Bash tool's timeouts are pinned by the harness.
         let env = &v["env"];
-        assert_eq!(env["BASH_DEFAULT_TIMEOUT_MS"], json!("120000"));
-        assert_eq!(env["BASH_MAX_TIMEOUT_MS"], json!("300000"));
+        assert_eq!(env["BASH_DEFAULT_TIMEOUT_MS"], json!("600000"));
+        assert_eq!(env["BASH_MAX_TIMEOUT_MS"], json!("10800000"));
     }
 
     /// The champion views (docs/champion-access.md) are bound read-only next to the data

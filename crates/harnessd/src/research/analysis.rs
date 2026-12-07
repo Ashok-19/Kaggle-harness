@@ -1,14 +1,14 @@
 //! `analysis_run` for the researcher: a short Python applicability check on our own data, run by
 //! the harness on the labelled sample (`work/_sample/`, never the holdout) inside a bubblewrap
 //! jail: no network, read-only filesystem, the home directory hidden, the sample mounted read-only
-//! as the working directory (`/tmp/data`), a 90 s wall clock and bounded output.
+//! as the working directory (`/tmp/data`), a 10 min wall clock (2 cores, 4 GB) and bounded output.
 
 use anyhow::{Context, Result};
 use std::time::Duration;
 
-pub const TIMEOUT: Duration = Duration::from_secs(90);
-pub const MAX_CODE: usize = 6000;
-pub const MAX_OUT: usize = 4000;
+pub const TIMEOUT: Duration = Duration::from_secs(600);
+pub const MAX_CODE: usize = 50_000;
+pub const MAX_OUT: usize = 30_000;
 
 /// Refuse code that tries to leave the sandbox's intent (defense in depth; the jail is the barrier).
 pub fn check_code(code: &str) -> std::result::Result<(), String> {
@@ -50,7 +50,7 @@ pub async fn run(sample: &std::path::Path, code: &str) -> Result<String> {
     let mut args = jail_args(sample, &home, &crate::paths::home_ro_allowlist());
     // -E: ignore PYTHON* variables; -P: never prepend the cwd to sys.path (user site stays on).
     args.extend(["--".into(), "python3".into(), "-E".into(), "-P".into(), "-c".into(), code.to_string()]);
-    // A budgeted helper scope (Analysis: 1 core, 1 GB, 90 CPU-s): bwrap alone had no cgroup.
+    // A budgeted helper scope (Analysis: 2 cores, 4 GB, 10 min; limits.json `local.analysis`): bwrap alone had no cgroup.
     let mut cmd = crate::limits::job_command_async(crate::limits::JobClass::Analysis, "bwrap", &args)?;
     cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
     let t0 = std::time::Instant::now();
@@ -60,7 +60,7 @@ pub async fn run(sample: &std::path::Path, code: &str) -> Result<String> {
     let err = String::from_utf8_lossy(&out.stderr);
     if !err.trim().is_empty() {
         s.push_str("\n[stderr]\n");
-        s.push_str(&crate::store::tail(&err, 1500));
+        s.push_str(&crate::store::tail(&err, 8000));
     }
     if !out.status.success() {
         s.push_str(&format!("\n[exit {}]", out.status.code().unwrap_or(-1)));
@@ -77,6 +77,10 @@ mod tests {
         assert!(check_code("import pandas as pd\nprint(pd.read_csv('train.csv').shape)").is_ok());
         assert!(check_code("import subprocess").is_err());
         assert!(check_code("").is_err());
+        // A real analysis script fits; only an absurd one is refused.
+        assert!(check_code(&format!("x = 1\n{}", "# note\n".repeat(5000))).is_ok());
+        assert!(check_code(&"x".repeat(MAX_CODE + 1)).is_err());
+        assert_eq!((TIMEOUT.as_secs(), MAX_CODE, MAX_OUT), (600, 50_000, 30_000));
         let a = jail_args(std::path::Path::new("/w/_sample"), std::path::Path::new("/home/u"), &[]);
         let s = a.join(" ");
         assert!(s.contains("--unshare-all") && s.contains("--tmpfs /home/u") && s.contains("--ro-bind /w/_sample /tmp/data") && s.contains("--clearenv"));

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-pub const MAX_SHARE: usize = 3;
+pub const MAX_SHARE: usize = 10;
 pub const MAX_MODULE_BYTES: usize = 100_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

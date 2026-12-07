@@ -3,34 +3,36 @@
 
 use super::guards::{self, LicenceClass};
 use super::memory::{self, IdeaMeta, LEVERS};
-use crate::model::{IdeaDraft, IdeaSource, IdeaStatus};
+use crate::model::IdeaDraft;
 use crate::paths::Ws;
 use regex::Regex;
 use std::sync::OnceLock;
 
-/// Dispatch share of Research ideas by phase (the post-close sweep is not dispatched at all).
-/// `early` = onboarding / early explore (fewer than `EARLY_EXPS` experiments or no champion).
+/// Reserved share of Research ideas by phase: a floor, never a cap (ideas.rs::pick_next lets a
+/// research idea also win on priority at any time). `early` = onboarding / early explore (fewer
+/// than `EARLY_EXPS` experiments or no champion).
 pub fn dispatch_share(phase: &str, early: bool) -> f64 {
     match phase {
         "explore" if early => 0.25,
         "explore" => 0.15,
         "exploit" => 0.10,
-        // converge starts at T-7d; ensemble, endgame and closed follow.
+        // converge starts at T-7d: no reserved slots, priority alone decides.
         "converge" | "ensemble" | "endgame" | "closed" => 0.0,
         _ if early => 0.25,
         _ => 0.15,
     }
 }
 
-/// Researcher runs per day by phase (the post-close sweep is exempt).
-pub fn runs_per_day(phase: &str) -> u32 {
-    match phase {
-        "explore" => 3,
-        "exploit" => 1,
-        "converge" | "ensemble" | "endgame" | "closed" => 0,
-        _ => 3,
-    }
+/// Researcher runs per day, the same in every phase (the post-close sweep is exempt).
+pub const RUNS_PER_DAY: u32 = 20;
+
+pub fn runs_per_day(_phase: &str) -> u32 {
+    RUNS_PER_DAY
 }
+
+/// Largest GPU-hour estimate a research idea may carry: about Kaggle's weekly GPU quota (the GPU
+/// admission in gpu.rs still checks what is actually left).
+pub const MAX_IDEA_GPU_H: f64 = 30.0;
 
 pub const EARLY_EXPS: usize = 10;
 /// Window over which the share is counted.
@@ -96,8 +98,8 @@ pub fn check(ws: &Ws, d: &IdeaDraft) -> Result<(), (String, Vec<String>)> {
     if !LEVERS.contains(&m.lever.as_str()) {
         missing.push(format!("lever (one of {})", LEVERS.join(", ")));
     }
-    if !m.gpu_hours.is_finite() || !(0.0..=9.0).contains(&m.gpu_hours) {
-        missing.push("gpu_hours (an estimate between 0 and 9; 0 for CPU)".into());
+    if !m.gpu_hours.is_finite() || !(0.0..=MAX_IDEA_GPU_H).contains(&m.gpu_hours) {
+        missing.push(format!("gpu_hours (an estimate between 0 and {MAX_IDEA_GPU_H}; 0 for CPU)"));
     }
     if m.ablation.chars().count() < 20 {
         missing.push("ablation (the plan that isolates the method's effect, at least 20 characters)".into());
@@ -138,16 +140,6 @@ pub fn check(ws: &Ws, d: &IdeaDraft) -> Result<(), (String, Vec<String>)> {
             return Err((format!("{id} has licence {} which is not usable (allowed: MIT, Apache-2.0, BSD, CC-BY, CC0); implement the method ourselves instead", if card.spdx.is_empty() { "none" } else { &card.spdx }), vec![]));
         }
     }
-    // Explore phase: at least half of research ideas change a lever or the family.
-    let phase = crate::context::load_state(ws).ok().and_then(|s| s.deadline_phase).unwrap_or_else(|| "explore".into());
-    if phase == "explore" && m.changes == "none" {
-        let ideas = crate::ideas::list(ws).unwrap_or_default();
-        let res: Vec<&crate::model::Idea> = ideas.iter().filter(|i| i.source == IdeaSource::Research && i.status != IdeaStatus::Rejected).collect();
-        let none = res.iter().filter(|i| i.draft.research.as_ref().map(|r| r.changes == "none").unwrap_or(false)).count();
-        if (none + 1) * 2 > res.len() + 1 {
-            return Err((format!("explore phase: at least half of research ideas must change a lever or the family ({none} of {} already change neither)", res.len()), vec![]));
-        }
-    }
     Ok(())
 }
 
@@ -181,12 +173,11 @@ mod tests {
         assert_eq!(dispatch_share("explore", true), 0.25);
         assert_eq!(dispatch_share("explore", false), 0.15);
         assert_eq!(dispatch_share("exploit", false), 0.10);
-        for p in ["converge", "ensemble", "endgame", "closed"] {
-            assert_eq!(dispatch_share(p, false), 0.0);
-            assert_eq!(runs_per_day(p), 0);
+        for p in ["explore", "exploit", "converge", "ensemble", "endgame", "closed"] {
+            assert_eq!(runs_per_day(p), RUNS_PER_DAY);
         }
-        assert_eq!(runs_per_day("explore"), 3);
-        assert_eq!(runs_per_day("exploit"), 1);
+        assert_eq!(dispatch_share("converge", false), 0.0);
+        assert_eq!(RUNS_PER_DAY, 20);
     }
 
     /// Simulate dispatching with a research idea always queued: the realised share matches.

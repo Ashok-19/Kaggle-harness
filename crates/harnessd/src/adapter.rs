@@ -29,7 +29,9 @@ pub const LOCAL: &str = include_str!("../../../kit/adapter_local.py");
 pub const PACKAGE: &str = include_str!("../../../kit/adapter_package.py");
 pub const MAX_SOURCE: usize = 60_000;
 const KERNEL_TIMEOUT: Duration = Duration::from_secs(3600);
-const PROBE_OUTPUT: usize = 6000;
+const PROBE_OUTPUT: usize = 30_000;
+/// Largest `adapter_probe` source (bytes).
+pub const PROBE_CODE_MAX: usize = 50_000;
 
 pub fn dir(ws: &Ws) -> std::path::PathBuf {
     ws.root.join("adapter")
@@ -234,8 +236,8 @@ async fn run_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, what: &str, code: String)
 /// Run a short Python probe of the competition data in a harness kernel (the author's
 /// `adapter_probe`). Returns the end of its output.
 pub async fn probe(ws: &Ws, comp: &Comp, kg: &Kaggle, code: &str) -> Result<String> {
-    if code.len() > 8000 {
-        bail!("the probe is over 8 KB");
+    if code.len() > PROBE_CODE_MAX {
+        bail!("the probe is over {} KB", PROBE_CODE_MAX / 1000);
     }
     let n = std::fs::read_dir(dir(ws).join("jobs")).map(|r| r.count()).unwrap_or(0) + 1;
     let script = format!("import os\nROOT = '/kaggle/input'\n{code}\n");
@@ -430,7 +432,7 @@ pub fn open_adapter_gate(ws: &Ws) -> Option<String> {
 
 /// Automatic author runs: at most `AUTO_AUTHOR_MAX`, `AUTO_AUTHOR_GAP_S` apart. Returns the
 /// note for the next run, or None when it is not due. Pure.
-pub const AUTO_AUTHOR_MAX: u64 = 3;
+pub const AUTO_AUTHOR_MAX: u64 = 10;
 pub const AUTO_AUTHOR_GAP_S: i64 = 2 * 3600;
 /// A run that failed before it really tried (usage limit, Kaggle or service error) is not
 /// counted; it is retried after `AUTO_AUTHOR_ERR_GAP_S`.

@@ -18,10 +18,11 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const DIGEST_CHARS: usize = 1500;
+pub const DIGEST_CHARS: usize = 4000;
 pub const CONTENT_TTL_H: i64 = 24 * 7;
 pub const LIST_TTL_H: i64 = 6;
-pub const FAILED_TTL_H: i64 = 24;
+/// Hours a non-transient failed ref is refused (short: a retry is cheap, a lost read is not).
+pub const FAILED_TTL_H: i64 = 1;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReadNote {
@@ -207,8 +208,8 @@ pub fn add_note(ws: &Ws, rref: &str, verdict: &str, note: &str, now: DateTime<Ut
         return Ok(Err("'verdict' must be adopt, reject or later".into()));
     }
     let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
-    if note.is_empty() || note.chars().count() > 500 {
-        return Ok(Err("'note' must be 1-500 characters".into()));
+    if note.is_empty() || note.chars().count() > 2000 {
+        return Ok(Err("'note' must be 1-2000 characters".into()));
     }
     let Some((kind, r)) = parse_ref(rref) else {
         return Ok(Err("'ref' must be a notebook ref owner/slug or a discussion topic id".into()));
@@ -253,12 +254,12 @@ mod tests {
     fn digest_notes_failures_versions() {
         let (_d, ws) = crate::facts::tests::tmp_ws();
         let now = Utc::now();
-        let e = ReadEntry { kind: "kernel".into(), rref: "a/b-c".into(), version: None, fetched: now, text: "x".repeat(4000), notes: vec![], reads: 1 };
+        let e = ReadEntry { kind: "kernel".into(), rref: "a/b-c".into(), version: None, fetched: now, text: "x".repeat(6000), notes: vec![], reads: 1 };
         put(&ws, &e).unwrap();
         assert!(fresh(&ws, &get(&ws, "kernel", "a/b-c").unwrap(), now));
         assert!(!fresh(&ws, &e, now + Duration::hours(CONTENT_TTL_H + 1)));
         let d = digest(&e);
-        assert!(d.len() < 1800 && d.contains("2500 more chars") && d.contains("full=true"), "{d}");
+        assert!(d.len() < 4300 && d.contains("2000 more chars") && d.contains("full=true"), "{d}");
         assert_eq!(add_note(&ws, "a/b-c", "adopt", "family groups via surname+ticket", now).unwrap(), Ok("noted on kernel a/b-c (1 notes); later reads show it".into()));
         assert!(add_note(&ws, "x/y", "adopt", "n", now).unwrap().unwrap_err().contains("no cached read"));
         assert!(add_note(&ws, "a/b-c", "maybe", "n", now).unwrap().is_err());
@@ -266,8 +267,8 @@ mod tests {
         assert!(brief_section(&ws, 5).contains("kernel a/b-c") && brief_section(&ws, 5).contains("adopt: family groups"));
 
         record_failure(&ws, "kernel|a/b", "pull produced no source file", now).unwrap();
-        assert_eq!(failed(&ws, "kernel|a/b", now + Duration::hours(2)).unwrap().1, "pull produced no source file");
-        assert!(failed(&ws, "kernel|a/b", now + Duration::hours(25)).is_none());
+        assert_eq!(failed(&ws, "kernel|a/b", now + Duration::minutes(30)).unwrap().1, "pull produced no source file");
+        assert!(failed(&ws, "kernel|a/b", now + Duration::hours(2)).is_none(), "refused for FAILED_TTL_H (1 h) only");
 
         // Topic versions from a cached topics list.
         let list = ReadEntry { kind: "list".into(), rref: "topics|hot|1".into(), version: None, fetched: now, text: "topics (hot, page 1): id | title | votes | comments | date\n6240 | Rolling | 50 | 12 | 2020-01-01".into(), notes: vec![], reads: 1 };

@@ -29,14 +29,28 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Debug rounds (resumes of the same session) per experiment.
-const MAX_DEBUG_ROUNDS: u32 = 3;
+const MAX_DEBUG_ROUNDS: u32 = 10;
 /// Minimum relative gain for deterministic (exact-objective) scorers.
 const MIN_REL_EFFECT: f64 = 1e-4;
-const WORKER_TIMEOUT: Duration = Duration::from_secs(180 * 60);
+pub(crate) const WORKER_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(kernel::SMOKE_TIMEOUT_S);
 
-const EXPERIMENTER_TOOLS: &[&str] = &["Read", "Write", "Edit", "Bash", "Glob", "Grep"];
-const EXPERIMENTER_MCP: &[&str] = &["goal_show", "plan_show", "ledger_query", "result_card", "experiment_submit"];
+const EXPERIMENTER_TOOLS: &[&str] = &["Read", "Write", "Edit", "Bash", "Glob", "Grep", "WebSearch", "WebFetch"];
+/// Loops that fail the experiment (each one already restarted the session once).
+const MAX_LOOPS: u32 = 5;
+const EXPERIMENTER_MCP: &[&str] = &[
+    "goal_show",
+    "plan_show",
+    "ledger_query",
+    "result_card",
+    "experiment_submit",
+    "kaggle_read",
+    "read_note",
+    "paper_search",
+    "paper_read",
+    "code_search",
+    "kaggle_analyze",
+];
 
 fn kernel_slug(ws: &Ws, slot: &str) -> String {
     crate::objective::kernel_slug(ws, slot)
@@ -233,7 +247,9 @@ pub fn worker_spec(ws: &Ws, comp: &Comp, exp: &str, prompt: String, socket: &Pat
         system_prompt: context::system_prompt(ws, comp, "experimenter"),
         prompt,
         tools: EXPERIMENTER_TOOLS.iter().map(|s| s.to_string()).collect(),
-        mcp_tools: EXPERIMENTER_MCP.iter().map(|s| s.to_string()).collect(),
+        // kaggle_analyze mounts the whole competition (holdout labels included): only where
+        // there is no holdout to leak (exact-objective competitions).
+        mcp_tools: EXPERIMENTER_MCP.iter().filter(|t| **t != "kaggle_analyze" || crate::objective::is_objective(comp)).map(|s| s.to_string()).collect(),
         max_turns: rc.max_turns,
         cwd: ws.work_dir(),
         // S1: the whole work/ dir is writable (the brief confines writes to <exp>/); the
@@ -1292,7 +1308,7 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, wc: &mut WorkerCt
         }
         wc.last = Some((wo.ended_at.unwrap_or_else(chrono::Utc::now), wo.last_context_tokens, wo.transcript.clone()));
         // Loop detected by the PreToolUse hook, or the context ceiling: restart from a checkpoint
-        // (escalating to Opus once); a second loop ends the experiment.
+        // (escalating to Opus once); the MAX_LOOPS-th loop ends the experiment.
         let looped = ctx.loop_detected.lock().unwrap_or_else(|e| e.into_inner()).take();
         if looped.is_some() || wo.subtype == "context_ceiling" {
             let reason = match &looped {
@@ -1302,7 +1318,7 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, wc: &mut WorkerCt
             ops::event(ws, "worker_restart", json!({"exp": exp, "reason": reason, "context_tokens": wo.last_context_tokens}))?;
             if looped.is_some() {
                 wc.loops += 1;
-                if wc.loops >= 2 {
+                if wc.loops >= MAX_LOOPS {
                     return Ok(WorkerEnd::Failed(base_row(meta, ExpStatus::WorkerFailed, Some(reason))));
                 }
             }

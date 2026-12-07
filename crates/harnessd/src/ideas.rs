@@ -267,7 +267,7 @@ pub fn gate_check(ws: &Ws, draft: &IdeaDraft, source: IdeaSource) -> Result<Opti
             evidence: vec![],
         }));
     }
-    // Dead families (famkey.rs): 4+ informative runs, no promotion, no near-miss. A new idea there
+    // Dead families (famkey.rs): 6+ informative runs (famkey::DEAD_RUNS), no promotion, no near-miss. A new idea there
     // must cite one of the family's experiments (what it learned from them).
     if source == IdeaSource::Strategist {
         if let Ok(comp) = crate::ops::load_comp(ws) {
@@ -515,19 +515,20 @@ pub fn pick_next(ws: &Ws, since_user: u32, now: DateTime<Utc>) -> Result<Option<
             return Ok(Some(u.clone()));
         }
     }
-    // Research ideas: never while a licence gate is undecided; otherwise their dispatch share by
-    // phase is both reserved and capped (docs/research-lane.md "Slot shares").
+    // Research ideas: never while a licence gate is undecided. Their phase share is a reserved
+    // floor (docs/research-lane.md "Slot shares"), never a cap: otherwise the best research idea
+    // and the best other idea compete on priority (ties go to the other), and research ideas run
+    // whenever nothing else is queued.
     queued.retain(|i| dispatchable(ws, i));
     let (share, r, n) = research_window(ws)?;
     let (research, others) = ordered_parts(ws, queued);
     if !research.is_empty() && crate::research::gate::research_due(r, n, share) {
         return Ok(research.into_iter().next());
     }
-    if let Some(o) = others.into_iter().next() {
-        return Ok(Some(o));
-    }
-    // Only research ideas left: run them rather than idle, except when the share is 0 (T-7d on).
-    Ok(if share > 0.0 { research.into_iter().next() } else { None })
+    Ok(match (research.into_iter().next(), others.into_iter().next()) {
+        (Some(rs), Some(o)) => Some(if prio(&rs) < prio(&o) { rs } else { o }),
+        (rs, o) => o.or(rs),
+    })
 }
 
 /// Can this queued idea be dispatched at all? A research idea waits while its licence gate is
@@ -835,7 +836,7 @@ mod tests {
         let ws = Ws { slug: "df".into(), root: d.path().to_path_buf() };
         std::fs::create_dir_all(ws.jobs_dir()).unwrap();
         crate::store::save_json(&ws.comp_json(), &crate::model::Comp { slug: "df".into(), competition: "c".into(), ..Default::default() }).unwrap();
-        for (i, fail) in ["no gain", "refuted: no headroom", "no gain", "refuted: worse", "interrupted by a harness restart during the worker phase"].iter().enumerate() {
+        for (i, fail) in ["no gain", "refuted: no headroom", "no gain", "refuted: worse", "no gain", "refuted: still worse", "interrupted by a harness restart during the worker phase"].iter().enumerate() {
             let meta = crate::model::ExpMeta { exp: format!("e{:04}", i + 1), idea: "dqi: compiler tweak".into(), ..Default::default() };
             let mut row = crate::step::base_row_pub(&meta, crate::model::ExpStatus::WorkerFailed, Some(fail.to_string()));
             row.family = Some("new compiler (variant)".into());
@@ -843,7 +844,7 @@ mod tests {
         }
         let draft = |text: &str| IdeaDraft { text: text.into(), mechanism: "a mechanism long enough to pass the length check".into(), test: "a pre-registered test long enough to pass".into(), family: Some("compiler (register reuse)".into()), ..Default::default() };
         let r = gate_check(&ws, &draft("dqi: yet another compiler variant with a twist"), IdeaSource::Strategist).unwrap().expect("dead family refused");
-        assert!(r.reason.contains("dead") && r.reason.contains("4 informative runs"), "{}", r.reason);
+        assert!(r.reason.contains("dead") && r.reason.contains("6 informative runs"), "{}", r.reason);
         assert!(gate_check(&ws, &draft("dqi: unlike e0002, keep the THC rank and reuse registers"), IdeaSource::Strategist).unwrap().is_none(), "a citation passes");
         assert!(gate_check(&ws, &draft("dqi: compiler variant"), IdeaSource::User).unwrap().is_none(), "user ideas are never blocked");
     }
@@ -854,7 +855,7 @@ mod tests {
         let ws = Ws { slug: "fk".into(), root: d.path().to_path_buf() };
         std::fs::create_dir_all(ws.jobs_dir()).unwrap();
         crate::store::save_json(&ws.comp_json(), &crate::model::Comp { slug: "fk".into(), competition: "c".into(), ..Default::default() }).unwrap();
-        for (i, fail) in ["no gain", "refuted: no headroom", "no gain", "refuted: worse"].iter().enumerate() {
+        for (i, fail) in ["no gain", "refuted: no headroom", "no gain", "refuted: worse", "no gain", "refuted: still worse"].iter().enumerate() {
             let meta = crate::model::ExpMeta { exp: format!("e{:04}", i + 1), idea: "dqi: compiler tweak".into(), ..Default::default() };
             let mut row = crate::step::base_row_pub(&meta, crate::model::ExpStatus::WorkerFailed, Some(fail.to_string()));
             row.family = None;
@@ -865,7 +866,7 @@ mod tests {
         let r = gate_check(&ws, &draft, IdeaSource::Strategist).unwrap().expect("dead family refused");
         assert!(r.reason.contains("dqi: compiler tweak"), "{}", r.reason);
         let idea = add(&ws, draft, IdeaSource::Worker).unwrap().unwrap();
-        assert_eq!(family_runs(&ws, std::slice::from_ref(&idea)).get(&idea.id).copied(), Some(4), "same key as the gate, not 'unlabelled'");
+        assert_eq!(family_runs(&ws, std::slice::from_ref(&idea)).get(&idea.id).copied(), Some(6), "same key as the gate, not 'unlabelled'");
     }
 
     #[test]

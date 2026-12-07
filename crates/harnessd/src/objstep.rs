@@ -26,7 +26,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-const MAX_DEBUG_ROUNDS: u32 = 3;
+const MAX_DEBUG_ROUNDS: u32 = 10;
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
 
 fn build_what(exp: &str) -> String {
@@ -266,12 +266,9 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, mut prompt: Strin
         let round = meta.debug_rounds;
         let mut spec = step::worker_spec(ws, comp, &exp, prompt.clone(), socket, round)?;
         spec.resume = meta.obj.as_ref().and_then(|o| o.session.clone());
-        // Step-1 measurements on Kaggle (docs/persistence.md); analyses wait in short calls, so
-        // an hour per round is enough (it runs off the tick).
-        if !spec.mcp_tools.iter().any(|t| t == "kaggle_analyze") {
-            spec.mcp_tools.push("kaggle_analyze".into());
-        }
-        spec.timeout = std::time::Duration::from_secs(180 * 60);
+        // Step-1 measurements on Kaggle (docs/persistence.md): `kaggle_analyze` is in the
+        // experimenter's tool list on every exact-objective competition (step::worker_spec).
+        spec.timeout = step::WORKER_TIMEOUT;
         // The data mirror and the champion views are visible read-only (local checks);
         // nothing else of the workspace is.
         spec.readonly.extend(objective_readonly(ws));
@@ -417,7 +414,7 @@ pub fn is_requeue_error(e: &anyhow::Error) -> bool {
 }
 
 /// Worker rounds resumed after restarts, per experiment; past this the experiment fails as before.
-pub const MAX_RESTART_RESUMES: u32 = 2;
+pub const MAX_RESTART_RESUMES: u32 = 5;
 
 /// The nudge a resumed session gets after a restart cut it off.
 const RESTART_NUDGE: &str = "The harness restarted while you were working; your files are as you left them. Continue the task from where you stopped and finish with experiment_submit.";
@@ -462,7 +459,7 @@ fn restart_resume(ws: &Ws, exp: &str, meta: &mut ExpMeta) -> Result<Option<Strin
 }
 
 /// Pivots after a refutation or a block, per experiment (each resumes the warm session).
-pub const MAX_PIVOTS: u32 = 3;
+pub const MAX_PIVOTS: u32 = 10;
 
 /// The push after a refutation or a block: keep going on the nearest untried variant. Pure.
 pub fn pivot_message(what: &str, k: u32) -> String {
@@ -2032,6 +2029,9 @@ mod tests {
         assert_eq!(restart_resume(&ws, "e0007", &mut meta).unwrap().as_deref(), Some(RESTART_NUDGE));
         assert_eq!(meta.obj.as_ref().unwrap().session.as_deref(), Some("S1"));
         // Resumes are bounded: past the cap the experiment fails as before.
+        for _ in 2..MAX_RESTART_RESUMES {
+            assert!(restart_resume(&ws, "e0007", &mut meta).unwrap().is_some());
+        }
         assert!(restart_resume(&ws, "e0007", &mut meta).unwrap().is_none());
     }
 
@@ -2356,7 +2356,7 @@ esac
         let t = obj::family_table(&rows, &refs, 8);
         assert!(t.contains("dfthcsos: value-interval don't-cares: 2 runs, 1 no gain, 1 refuted, 0 blocked, 0 promoted"), "{t}");
         assert!(t.contains("dqi: failure-budgeted decoder: 1 runs, 0 no gain, 0 refuted, 1 blocked"), "{t}");
-        assert!(pivot_message("Recorded as a dead end (t0001): x.", 1).contains("pivot 1 of 3"));
+        assert!(pivot_message("Recorded as a dead end (t0001): x.", 1).contains(&format!("pivot 1 of {MAX_PIVOTS}")));
     }
 
     /// Sharded audits (docs/speed-2.md): salts split evenly; the merge follows the kit's audit
@@ -2879,14 +2879,14 @@ esac
         let now = chrono::Utc::now();
         let mut o = ObjMeta { task: "t".into(), session: Some("s".into()), session_tokens: Some(12_000), session_ended: Some(now), ..Default::default() };
         assert_eq!(restart_reason(&o, now), None, "small and warm: resume");
-        // The live failure (gq e0005): an 80k-token session resumed straight into the ceiling.
-        o.session_tokens = Some(80_187);
-        assert!(restart_reason(&o, now).unwrap().contains("80187 tokens"));
+        // Past the resume limit (crate::checkpoint::RESUME_MAX_CONTEXT): a fresh session.
+        o.session_tokens = Some(400_187);
+        assert!(restart_reason(&o, now).unwrap().contains("400187 tokens"));
         o.session_tokens = Some(12_000);
-        o.session_ended = Some(now - chrono::Duration::minutes(55));
-        assert!(restart_reason(&o, now).unwrap().contains("55 min ago"));
+        o.session_ended = Some(now - chrono::Duration::minutes(365));
+        assert!(restart_reason(&o, now).unwrap().contains("365 min ago"));
         // No session, or a row from before sizes were recorded: unchanged behaviour.
-        assert_eq!(restart_reason(&ObjMeta { session_tokens: Some(90_000), ..Default::default() }, now), None);
+        assert_eq!(restart_reason(&ObjMeta { session_tokens: Some(500_000), ..Default::default() }, now), None);
         assert_eq!(restart_reason(&ObjMeta { session: Some("s".into()), ..Default::default() }, now), None);
     }
 

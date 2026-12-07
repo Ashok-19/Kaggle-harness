@@ -45,7 +45,7 @@ pub fn builtin_def(name: &str) -> Option<Value> {
             "input_schema": o(json!({"pattern": {"type": "string"}, "path": {"type": "string"}}), &["pattern"])}),
         "Grep" => json!({"name": "Grep", "description": "Search file contents with a regex. output_mode: files_with_matches (default), content (with line numbers; -A/-B/-C lines of context) or count. `glob` (e.g. `*.py`, `run_0[0-4]*/*.json`, `*.{py,txt}`) or `type` (py, js, ts, rust, json, md, csv, yaml...) filter files. `multiline` lets a match span lines. Returns up to head_limit lines (default 1000; offset pages on); a large result is saved to a file you can Read.",
             "input_schema": o(json!({"pattern": {"type": "string"}, "path": {"type": "string"}, "glob": {"type": "string"}, "type": {"type": "string"}, "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"]}, "-i": {"type": "boolean"}, "-A": {"type": "integer"}, "-B": {"type": "integer"}, "-C": {"type": "integer"}, "multiline": {"type": "boolean"}, "head_limit": {"type": "integer"}, "offset": {"type": "integer"}}), &["pattern"])}),
-        "WebFetch" => json!({"name": "WebFetch", "description": "Fetch a page as text (only the canonical pages your role allows).",
+        "WebFetch" => json!({"name": "WebFetch", "description": "Fetch an https page as text (follows up to 5 https redirects; some roles may open only canonical pages).",
             "input_schema": o(json!({"url": {"type": "string"}, "prompt": {"type": "string"}}), &["url"])}),
         _ => return None,
     })
@@ -83,6 +83,10 @@ pub fn run_tools(spec: &WorkerSpec, code_mode: bool) -> Vec<(String, Value, Valu
 pub fn bridge_defs(spec: &WorkerSpec, code_mode: bool) -> Vec<Value> {
     run_tools(spec, code_mode).into_iter().map(|(n, d, s)| json!({"name": n, "description": d, "inputSchema": s})).collect()
 }
+
+/// Web searches per run (the API's `max_uses`): large, so searching is never the bottleneck; the
+/// global usage governor (usage.rs) is what bounds spend.
+pub const WEB_SEARCH_MAX: u32 = 200;
 
 /// The request's tool list (the extra body replaces `claude`'s): the same tools under their
 /// `mcp__hk__` names, plus web search as a server tool when the role has a web budget.
@@ -178,9 +182,11 @@ pub const SCRIPT_READ_ONLY: &[&str] = &[
     "Read", "Glob", "Grep", "goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show", "kaggle_read", "read_note", "paper_search",
     "paper_read", "code_search",
 ];
-pub const SCRIPT_CALLS: usize = 30;
-pub const SCRIPT_SECS: u64 = 120;
-pub const SCRIPT_CAP: usize = 8000;
+pub const SCRIPT_CALLS: usize = 300;
+pub const SCRIPT_SECS: u64 = 900;
+pub const SCRIPT_CAP: usize = 40_000;
+/// Address-space limit of an `hk_script` sandbox (8 GB).
+pub const SCRIPT_AS_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// The names a script may call in this run (the role's own tools, read-only ones only).
 pub fn script_tools(spec: &WorkerSpec) -> Vec<String> {
@@ -230,7 +236,7 @@ pub fn script_command() -> (String, Vec<String>) {
     for x in ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8", "--chdir", "/tmp", "--"] {
         a.push(x.into());
     }
-    for x in ["prlimit", "--as=1073741824", &format!("--cpu={SCRIPT_SECS}"), "--nproc=64", "python3", "-I", "-c", SCRIPT_PRELUDE] {
+    for x in ["prlimit", &format!("--as={SCRIPT_AS_BYTES}"), &format!("--cpu={SCRIPT_SECS}"), "--nproc=64", "python3", "-I", "-c", SCRIPT_PRELUDE] {
         a.push(x.to_string());
     }
     ("bwrap".into(), a)
@@ -468,7 +474,9 @@ impl Run<'_> {
                 if pre["decision"] == "deny" {
                     return (pre["reason"].as_str().unwrap_or("refused").to_string(), true);
                 }
-                match webfetch(&s("url")).await {
+                // Any https page for every role (no allow-list): each hop is still https-only and cleaned.
+                let allow_list = false;
+                match webfetch(&s("url"), allow_list).await {
                     Ok(t) => (t, false),
                     Err(e) => (format!("{e:#}"), true),
                 }
@@ -492,19 +500,40 @@ async fn exec(be: &mut dyn Backend, req: Value, t: Duration) -> (String, bool, V
     }
 }
 
-/// WebFetch from the daemon: https only, no redirects, a size cap, HTML cleaned and stripped of
-/// injection markup (research/guards.rs). Callers have already checked the allow-list.
-async fn webfetch(url: &str) -> Result<String> {
+/// Redirects a WebFetch follows (each hop https only).
+pub const WEBFETCH_MAX_REDIRECTS: usize = 5;
+/// Characters of page text a WebFetch returns.
+pub const WEBFETCH_CAP: usize = 120_000;
+
+/// WebFetch from the daemon: https only, up to `WEBFETCH_MAX_REDIRECTS` https redirects (each hop
+/// re-checked against the allow-list when `allow_list` is set), a size cap, HTML cleaned and
+/// stripped of injection markup (research/guards.rs). Callers have already checked the first URL.
+async fn webfetch(url: &str, allow_list: bool) -> Result<String> {
     anyhow::ensure!(url.starts_with("https://"), "only https URLs");
-    let out = tokio::process::Command::new("curl")
-        .args(["-sS", "--proto", "=https", "--max-time", "30", "--max-filesize", "5000000", "-A", "hk", url])
-        .output()
-        .await
-        .context("curl")?;
-    anyhow::ensure!(out.status.success(), "fetch failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    let html = String::from_utf8_lossy(&out.stdout);
-    let text = crate::research::guards::strip_injection(&crate::research::guards::html_clean(&html).text).text;
-    Ok(crate::exec::cap_text(&text, 30_000, None))
+    let mut url = url.to_string();
+    let mut hops = 0;
+    let body = loop {
+        let out = tokio::process::Command::new("curl")
+            .args(["-sS", "--proto", "=https", "--max-time", "30", "--max-filesize", "5000000", "-A", "hk", "-w", "\n%{http_code} %{redirect_url}", &url])
+            .output()
+            .await
+            .context("curl")?;
+        anyhow::ensure!(out.status.success(), "fetch failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        let raw = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (body, meta) = raw.rsplit_once('\n').unwrap_or((raw.as_str(), ""));
+        let (code, next) = meta.split_once(' ').unwrap_or((meta, ""));
+        let next = next.trim();
+        if !(code.starts_with('3') && !next.is_empty()) {
+            break body.to_string();
+        }
+        hops += 1;
+        anyhow::ensure!(hops <= WEBFETCH_MAX_REDIRECTS, "too many redirects (over {WEBFETCH_MAX_REDIRECTS})");
+        anyhow::ensure!(next.starts_with("https://"), "redirect to a non-https URL refused: {next}");
+        anyhow::ensure!(!allow_list || crate::research::guards::webfetch_allowed(next), "redirect to a page outside the allow-list refused: {next}");
+        url = next.to_string();
+    };
+    let text = crate::research::guards::strip_injection(&crate::research::guards::html_clean(&body).text).text;
+    Ok(crate::exec::cap_text(&text, WEBFETCH_CAP, None))
 }
 
 /// Context size of one call: what the model read.
@@ -675,7 +704,7 @@ async fn session_in(spec: &WorkerSpec, ctx: Option<Arc<ServerCtx>>, be: &mut dyn
     use tokio::io::AsyncBufReadExt;
     let code_mode = code_mode_for(&spec.role);
     let sid = spec.resume.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let web_max = if spec.tools.iter().any(|t| t == "WebSearch") { crate::server::PAPER_HARD } else { 0 };
+    let web_max = if spec.tools.iter().any(|t| t == "WebSearch") { WEB_SEARCH_MAX } else { 0 };
     crate::engine::prepare_run_dir(spec)?;
     std::fs::write(spec.run_dir.join("system.md"), format!("{}\n\n{LONG_SESSION_NOTE}", spec.system_prompt))?;
     let cm = if clearing_for(&spec.role) { context_management(spec) } else { Value::Null };
@@ -938,9 +967,6 @@ async fn drive<'a, R: tokio::io::AsyncRead + Unpin + Send>(
                         if cfg.web_max > 0 && used >= cfg.web_max && !web_note {
                             web_note = true;
                             notes.push("[harness] The web search budget for this run is used up: don't search again.".into());
-                        }
-                        if cfg.web_max > 0 && used > cfg.web_max + 2 {
-                            stop = Some(("web_budget", format!("stopped: {used} web searches, over the run's budget of {}", cfg.web_max)));
                         }
                         let mid = m["id"].as_str().unwrap_or("").to_string();
                         let ctx_tokens = context_tokens(&m["usage"]);
@@ -1583,7 +1609,7 @@ mod tests {
         assert!(out.contains("refused") && out.contains("can't be called from a script"), "{out}");
         let (out, err) = run.script(&mut f, "1/0").await;
         assert!(err && out.contains("ZeroDivisionError"), "{out}");
-        let (out, _) = run.script(&mut f, "n=0\nfor i in range(40):\n    try:\n        tools.Grep(pattern='score')\n        n+=1\n    except ToolError:\n        pass\nprint(n)").await;
+        let (out, _) = run.script(&mut f, &format!("n=0\nfor i in range({}):\n    try:\n        tools.Grep(pattern='score')\n        n+=1\n    except ToolError:\n        pass\nprint(n)", SCRIPT_CALLS + 10)).await;
         assert_eq!(out.trim(), SCRIPT_CALLS.to_string(), "call cap");
         // No network and no home in the jail.
         let (out, _) = run.script(&mut f, "import socket, os\ntry:\n    socket.create_connection(('1.1.1.1', 53), timeout=2)\n    print('NET')\nexcept OSError:\n    print('nonet')\nprint(os.path.exists(os.path.expanduser('~/.claude')))").await;

@@ -225,7 +225,7 @@ pub const PRETOOL_MATCHER: &str = "Read|Bash|WebFetch|WebSearch";
 
 /// Extra env for the worker jail: Claude Code caps Bash output at this many chars.
 #[allow(dead_code)] // integration: engine.rs settings_json / ENV_FORCED
-pub const WORKER_ENV_EXTRA: &[(&str, &str)] = &[("BASH_MAX_OUTPUT_LENGTH", "8000")];
+pub const WORKER_ENV_EXTRA: &[(&str, &str)] = &[("BASH_MAX_OUTPUT_LENGTH", "30000")];
 
 /// The `hooks.PreToolUse` entry for a worker's settings.json. Integration (engine.rs
 /// `settings_json`): `hooks.insert("PreToolUse".into(), json!([crate::mcp::pretool_hook_entry(&spec.hook_exe, &spec.socket)]));`
@@ -309,7 +309,7 @@ mod tests {
     #[tokio::test]
     async fn tools_list_ping_unknown_notification() {
         let r = handle_message(&sock(), "experimenter", &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await.unwrap();
-        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 6, "goal, plan, ledger, card, kaggle_analyze, submit");
+        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), crate::server::listed_tools("experimenter").len(), "every listed experimenter tool");
         let r = handle_message(&sock(), "x", &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await.unwrap();
         assert!(r["result"]["tools"].as_array().unwrap().is_empty());
         let r = handle_message(&sock(), "experimenter", &json!({"jsonrpc":"2.0","id":3,"method":"ping"})).await.unwrap();
@@ -348,7 +348,7 @@ mod tests {
         let e = pretool_hook_entry(Path::new("/opt/hk"), Path::new("/run/hk/a b.sock"));
         assert_eq!(e["matcher"], "Read|Bash|WebFetch|WebSearch");
         assert_eq!(e["hooks"][0]["command"], "/opt/hk hook pretool --socket '/run/hk/a b.sock'");
-        assert_eq!(WORKER_ENV_EXTRA, &[("BASH_MAX_OUTPUT_LENGTH", "8000")]);
+        assert_eq!(WORKER_ENV_EXTRA, &[("BASH_MAX_OUTPUT_LENGTH", "30000")]);
     }
 
     #[test]

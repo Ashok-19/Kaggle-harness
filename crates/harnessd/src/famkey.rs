@@ -6,7 +6,7 @@
 //!   label joins an existing key of the same task when their word sets overlap >= 0.6;
 //! - informative runs: harness faults (restarts, harness errors, context ceiling, limits) don't
 //!   count against a family;
-//! - a dead family: >= 4 informative runs, no promotion, no near-miss. `ideas::gate_check`
+//! - a dead family: >= 6 informative runs, no promotion, no near-miss. `ideas::gate_check`
 //!   refuses new ideas for it unless the idea cites one of its experiments;
 //! - `pick_next` orders strategist ideas by fewest informative runs on their key, then priority.
 
@@ -15,7 +15,7 @@ use crate::paths::Ws;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const STOP: &[&str] = &["a", "an", "the", "of", "for", "and", "with", "to", "in", "on", "via", "by", "new"];
-pub const DEAD_RUNS: u32 = 4;
+pub const DEAD_RUNS: u32 = 6;
 const MERGE_JACCARD: f64 = 0.6;
 /// A banked candidate within this relative cost of its task champion is a near-miss.
 const NEAR_REL: f64 = 1e-3;
@@ -272,14 +272,14 @@ mod tests {
     }
 
     #[test]
-    fn harness_faults_do_not_count_and_dead_needs_four_informative_runs() {
+    fn harness_faults_do_not_count_and_dead_needs_six_informative_runs() {
         assert!(harness_fault("interrupted by a harness restart during the worker phase"));
         assert!(harness_fault("worker ended (context_ceiling) without an accepted submit"));
         assert!(!harness_fault("refuted: lowering brot below 7 breaks the budget"));
-        let s = Stats { informative: 4, ..Default::default() };
+        let s = Stats { informative: 6, ..Default::default() };
         assert!(s.dead());
-        assert!(!Stats { informative: 4, near_misses: 1, ..Default::default() }.dead());
-        assert!(!Stats { informative: 3, ..Default::default() }.dead());
+        assert!(!Stats { informative: 6, near_misses: 1, ..Default::default() }.dead());
+        assert!(!Stats { informative: 5, ..Default::default() }.dead());
     }
 
     #[test]

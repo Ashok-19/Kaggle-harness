@@ -113,20 +113,13 @@ pub fn repo_from_url(u: &str) -> Option<String> {
     parse_repo(&id).ok().map(|(o, r)| format!("gh:{}/{}", o.to_lowercase(), r.to_lowercase()))
 }
 
-/// The only URLs the researcher's WebFetch may open: canonical pages of an id
-/// (arXiv abs/html, Hugging Face papers, a GitHub repo root, a Kaggle discussion). Everything else
-/// goes through paper_read / code_search / kaggle_read.
+/// URLs a WebFetch may open: any well-formed https URL with a host (no site allowlist: agents
+/// are never handicapped in what they read). Fetched text is still data, never instructions:
+/// the prompt-injection cleaning below applies to what comes back.
 pub fn webfetch_allowed(url: &str) -> bool {
-    static R: OnceLock<Vec<Regex>> = OnceLock::new();
-    let rs = R.get_or_init(|| {
-        vec![
-            re(r"^https://arxiv\.org/(abs|html)/\d{4}\.\d{4,5}(v\d{1,3})?/?$"),
-            re(r"^https://huggingface\.co/papers/\d{4}\.\d{4,5}/?$"),
-            re(r"^https://github\.com/[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+/?$"),
-            re(r"^https://www\.kaggle\.com/(competitions/[a-z0-9\-]+/)?discussion/\d+/?$"),
-        ]
-    });
-    rs.iter().any(|r| r.is_match(url.trim()))
+    static R: OnceLock<Regex> = OnceLock::new();
+    let r = R.get_or_init(|| re(r"^https://[A-Za-z0-9][A-Za-z0-9.\-]*(:\d{1,5})?([/?#]\S*)?$"));
+    r.is_match(url.trim())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -754,16 +747,19 @@ mod tests {
     }
 
     #[test]
-    fn webfetch_only_canonical_id_pages() {
+    fn webfetch_allows_any_https_url() {
         assert!(webfetch_allowed("https://arxiv.org/abs/2306.05685"));
         assert!(webfetch_allowed("https://arxiv.org/html/2306.05685v2"));
         assert!(webfetch_allowed("https://huggingface.co/papers/2306.05685"));
         assert!(webfetch_allowed("https://github.com/lm-sys/FastChat"));
         assert!(webfetch_allowed("https://www.kaggle.com/competitions/titanic/discussion/12345"));
-        assert!(!webfetch_allowed("https://evil.example.com/arxiv.org/abs/2306.05685"));
-        assert!(!webfetch_allowed("https://github.com/a/b/blob/main/x.py?token=1"));
-        assert!(!webfetch_allowed("http://arxiv.org/abs/2306.05685"));
-        assert!(!webfetch_allowed("https://medium.com/some-blog"));
+        assert!(webfetch_allowed("https://github.com/a/b/blob/main/x.py?token=1"));
+        assert!(webfetch_allowed("https://medium.com/some-blog"));
+        assert!(webfetch_allowed("https://example.com:8443/a/b"));
+        assert!(!webfetch_allowed("http://arxiv.org/abs/2306.05685"), "https only");
+        assert!(!webfetch_allowed("file:///etc/passwd"));
+        assert!(!webfetch_allowed("https://"));
+        assert!(!webfetch_allowed(""));
     }
 
     #[test]

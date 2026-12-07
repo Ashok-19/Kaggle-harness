@@ -114,7 +114,7 @@ pub enum Proposal {
     Rejected(String),
 }
 
-pub const MAX_FACTS_PER_VERDICT: usize = 5;
+pub const MAX_FACTS_PER_VERDICT: usize = 15;
 
 pub fn facts_path(ws: &Ws) -> PathBuf {
     ws.root.join("facts.jsonl")

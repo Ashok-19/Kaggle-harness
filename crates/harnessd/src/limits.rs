@@ -37,8 +37,26 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { cpus: 4.0, memory_gb: 4.0, gpu: true, gpu_mem_mb: Some(3072), tasks: 512, work_disk_gb: 2.0, tmp_mb: 1024 }
+        Limits { cpus: 4.0, memory_gb: default_memory_gb(), gpu: true, gpu_mem_mb: Some(3072), tasks: 2048, work_disk_gb: 8.0, tmp_mb: 4096 }
     }
+}
+
+/// Total RAM of this machine in bytes, from /proc/meminfo (None when unreadable).
+pub fn total_mem_bytes() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = s.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+/// Default worker RAM: max(4 GB, half the machine), rounded down to 0.5 GB.
+pub fn default_memory_gb_for(total_bytes: Option<u64>) -> f64 {
+    let half = total_bytes.map(|b| b as f64 / 2.0 / (1024.0 * 1024.0 * 1024.0)).unwrap_or(0.0);
+    ((half * 2.0).floor() / 2.0).max(4.0)
+}
+
+fn default_memory_gb() -> f64 {
+    default_memory_gb_for(total_mem_bytes())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -100,9 +118,49 @@ pub fn load() -> Result<LimitsCfg> {
         store::save_json(&p, &c)?;
         return Ok(c);
     }
-    let c: LimitsCfg = store::load_json(&p)?;
+    let mut c: LimitsCfg = store::load_json(&p)?;
+    if migrate(&mut c) {
+        store::save_json(&p, &c)?;
+    }
     validate(&c)?;
     Ok(c)
+}
+
+/// Saved values that are exactly an older release's shipped defaults (never set by the user)
+/// move to the current defaults; anything the user changed stays. True when something moved.
+pub fn migrate(c: &mut LimitsCfg) -> bool {
+    let mut moved = false;
+    let new = Limits::default();
+    let mut lim = |l: &mut Limits| {
+        // 0.1.63 and earlier: 4 GB, 512 tasks, 2 GB work disk, 1 GiB /tmp.
+        if l.memory_gb == 4.0 && l.tasks == 512 && l.work_disk_gb == 2.0 && l.tmp_mb == 1024 {
+            l.memory_gb = new.memory_gb;
+            l.tasks = new.tasks;
+            l.work_disk_gb = new.work_disk_gb;
+            l.tmp_mb = new.tmp_mb;
+            moved = true;
+        }
+    };
+    lim(&mut c.default);
+    for w in c.windows.iter_mut() {
+        lim(&mut w.limits);
+    }
+    let d = LocalBudget::default();
+    let b = &mut c.local;
+    if b.worker_cpu_s == 600 {
+        b.worker_cpu_s = d.worker_cpu_s;
+        moved = true;
+    }
+    if b.bash_default_ms == 120_000 && b.bash_max_ms == 300_000 {
+        b.bash_default_ms = d.bash_default_ms;
+        b.bash_max_ms = d.bash_max_ms;
+        moved = true;
+    }
+    if b.analysis == (Budget { wall_s: 90, cpu_s: 90, cores: 1.0, ram_mb: 1024 }) {
+        b.analysis = d.analysis;
+        moved = true;
+    }
+    moved
 }
 
 pub fn save(c: &LimitsCfg) -> Result<()> {
@@ -665,10 +723,10 @@ impl Default for LocalBudget {
             ast: Budget { wall_s: 30, cpu_s: 20, cores: 1.0, ram_mb: 512 },
             hash: Budget { wall_s: 120, cpu_s: 60, cores: 1.0, ram_mb: 512 },
             assemble: Budget { wall_s: 300, cpu_s: 120, cores: 1.0, ram_mb: 1024 },
-            analysis: Budget { wall_s: 90, cpu_s: 90, cores: 1.0, ram_mb: 1024 },
-            bash_default_ms: 120_000,
-            bash_max_ms: 300_000,
-            worker_cpu_s: 600,
+            analysis: Budget { wall_s: 600, cpu_s: 1200, cores: 2.0, ram_mb: 4096 },
+            bash_default_ms: 600_000,
+            bash_max_ms: 3 * 3600 * 1000,
+            worker_cpu_s: 8 * 3600,
             comp_mirror_total_mb: 200,
             artifact_mb: 100,
             public_output_mb: 100,
@@ -694,14 +752,17 @@ impl LocalBudget {
     }
 }
 
+/// Upper bound accepted for `bash_max_ms` in limits.json (24 h).
+pub const BASH_MAX_MS_CEILING: u64 = 24 * 3600 * 1000;
+
 fn validate_local(b: &LocalBudget) -> Result<()> {
     for (n, x) in [("ast", b.ast), ("hash", b.hash), ("assemble", b.assemble), ("analysis", b.analysis)] {
         if x.wall_s == 0 || x.cpu_s == 0 || x.ram_mb < 64 || !(0.1..=4.0).contains(&x.cores) {
             bail!("local.{n}: wall_s and cpu_s must be positive, ram_mb >= 64, cores 0.1..4");
         }
     }
-    if b.bash_default_ms == 0 || b.bash_max_ms < b.bash_default_ms || b.bash_max_ms > 600_000 {
-        bail!("local: need 0 < bash_default_ms <= bash_max_ms <= 600000");
+    if b.bash_default_ms == 0 || b.bash_max_ms < b.bash_default_ms || b.bash_max_ms > BASH_MAX_MS_CEILING {
+        bail!("local: need 0 < bash_default_ms <= bash_max_ms <= {BASH_MAX_MS_CEILING}");
     }
     if b.worker_cpu_s < 30 {
         bail!("local.worker_cpu_s must be at least 30");
@@ -1066,8 +1127,25 @@ mod tests {
         bad.adaptive.reserve_gb = 5.0;
         assert!(validate(&bad).is_err(), "emergency < reserve < tight");
         let mut bad = LimitsCfg::default();
-        bad.local.bash_max_ms = 900_000;
+        bad.local.bash_max_ms = BASH_MAX_MS_CEILING + 1;
         assert!(validate(&bad).is_err());
+        let mut bad = LimitsCfg::default();
+        bad.local.bash_default_ms = bad.local.bash_max_ms + 1;
+        assert!(validate(&bad).is_err());
+        // Agents are not handicapped: long commands, a whole worker run of CPU, a real analysis budget.
+        let d = LocalBudget::default();
+        assert_eq!((d.bash_default_ms, d.bash_max_ms, d.worker_cpu_s), (600_000, 10_800_000, 28_800));
+        assert_eq!(d.analysis, Budget { wall_s: 600, cpu_s: 1200, cores: 2.0, ram_mb: 4096 });
+        assert!(validate(&LimitsCfg::default()).is_ok());
+        // Default cgroup: RAM is max(4 GB, half the machine), bigger disk, /tmp and tasks.
+        let gib = 1024u64 * 1024 * 1024;
+        assert_eq!(default_memory_gb_for(None), 4.0);
+        assert_eq!(default_memory_gb_for(Some(6 * gib)), 4.0);
+        assert_eq!(default_memory_gb_for(Some(16 * gib)), 8.0);
+        assert_eq!(default_memory_gb_for(Some(15 * gib)), 7.5);
+        let l = Limits::default();
+        assert!(l.memory_gb >= 4.0);
+        assert_eq!((l.tasks, l.work_disk_gb, l.tmp_mb), (2048, 8.0, 4096));
     }
 
     /// RLIMIT_CPU really ends a CPU burner, reported as the local budget (no systemd needed).
@@ -1177,6 +1255,26 @@ mod tests {
         assert!(!j.contains("battery"), "{j}");
         let back: LimitsCfg = serde_json::from_str(r#"{"default":{"cpus":4.0,"memory_gb":4.0,"gpu":true,"gpu_mem_mb":3072,"tasks":512,"work_disk_gb":2.0,"tmp_mb":1024},"windows":[]}"#).unwrap();
         assert!(back.battery.is_none() && !back.battery_off);
+    }
+
+    #[test]
+    fn old_shipped_defaults_migrate_and_user_values_stay() {
+        let old = Limits { cpus: 4.0, memory_gb: 4.0, gpu: true, gpu_mem_mb: Some(3072), tasks: 512, work_disk_gb: 2.0, tmp_mb: 1024 };
+        let mut c = LimitsCfg { default: old.clone(), ..Default::default() };
+        c.local.worker_cpu_s = 600;
+        c.local.bash_default_ms = 120_000;
+        c.local.bash_max_ms = 300_000;
+        c.local.analysis = Budget { wall_s: 90, cpu_s: 90, cores: 1.0, ram_mb: 1024 };
+        assert!(migrate(&mut c));
+        let d = Limits::default();
+        assert_eq!((c.default.tasks, c.default.work_disk_gb, c.default.tmp_mb, c.default.memory_gb), (d.tasks, d.work_disk_gb, d.tmp_mb, d.memory_gb));
+        assert_eq!(c.local, LocalBudget::default());
+        assert!(!migrate(&mut c), "a second pass moves nothing");
+        // A user's own value is never touched.
+        let mut u = LimitsCfg { default: Limits { tasks: 300, ..old }, ..Default::default() };
+        u.local.worker_cpu_s = 1200;
+        assert!(!migrate(&mut u));
+        assert_eq!((u.default.tasks, u.default.memory_gb, u.local.worker_cpu_s), (300, 4.0, 1200));
     }
 }
 

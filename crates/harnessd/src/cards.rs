@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::sync::OnceLock;
 
 /// Default budget for a card inside a brief.
-pub const BRIEF_CARD_CHARS: usize = 2400;
+pub const BRIEF_CARD_CHARS: usize = 8000;
 
 struct Noise {
     ansi: Regex,
@@ -269,8 +269,11 @@ pub fn render(card: &Value, budget: usize) -> String {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let mut caps: Vec<usize> = fields.iter().map(|x| x.2).collect();
-    let mut log_cap = 900usize;
+    // Field caps are sized for the old 2,400-character brief budget; a larger budget scales them
+    // up so the extra room actually shows more of the idea, notes and log.
+    let scale = (budget as f64 / 2400.0).max(1.0);
+    let mut caps: Vec<usize> = fields.iter().map(|x| (x.2 as f64 * scale) as usize).collect();
+    let mut log_cap = (900.0 * scale) as usize;
     let total = |caps: &[usize], log_cap: usize| -> usize {
         let body = fmt_fields(&fields, caps);
         head.len() + 1 + body.len() + log.as_ref().map(|l| 12 + l.chars().count().min(log_cap)).unwrap_or(0)
@@ -390,6 +393,16 @@ epoch 3 loss 0.41\n";
             assert!(full.contains("cv_diff=0.02809") && full.contains("p_better=0.998"), "{full}");
             assert!(full.contains("- worker notes: e0005 = e0004 WCG"), "{full}");
         }
+    }
+
+    #[test]
+    fn brief_budget_shows_long_notes_and_logs() {
+        let log: String = (0..2000).map(|i| format!("step {i}\n")).collect();
+        let v = json!({"exp": "e0010", "status": "scored", "holdout": 0.5, "worker_notes": "n".repeat(5000), "log_tail": log});
+        let r = render(&v, BRIEF_CARD_CHARS);
+        assert!(r.len() <= BRIEF_CARD_CHARS + 40, "{}", r.len());
+        assert!(r.matches('n').count() > 1500, "the larger brief budget shows more of the notes:\n{r}");
+        assert!(r.matches("step").count() > 200, "and more of the log");
     }
 
     #[test]

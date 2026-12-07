@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 
-pub const FILE_LINES: usize = 300;
-const README_CHARS: usize = 3000;
-const TREE_PATHS: usize = 150;
+pub const FILE_LINES: usize = 2000;
+const README_CHARS: usize = 20_000;
+const TREE_PATHS: usize = 1000;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct RepoCard {
@@ -195,7 +195,7 @@ pub fn render_card(c: &RepoCard) -> String {
     let shown: Vec<&str> = c.tree.iter().take(TREE_PATHS).map(String::as_str).collect();
     s.push_str(&format!("FILES ({n}{}):\n{}\n", if n > TREE_PATHS { format!(", first {TREE_PATHS}") } else { String::new() }, shown.join("\n")));
     s.push_str(&format!("README:\n{}\n", if c.readme.is_empty() { "(none)" } else { &c.readme }));
-    s.push_str("Read one file with code_search {repo, path} (at most 300 lines, at the pinned commit).");
+    s.push_str(&format!("Read one file with code_search {{repo, path}} (at most {FILE_LINES} lines from start, at the pinned commit)."));
     guards::wrap_data(&c.pinned(), &s, 0)
 }
 

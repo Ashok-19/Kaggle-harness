@@ -393,8 +393,8 @@ pub fn columns_more_line(m: &serde_json::Value) -> String {
     )
 }
 
-/// Cap on the data dictionary in the strategist's prompt (characters, about 800 tokens).
-pub const DICTIONARY_CAP: usize = 3200;
+/// Cap on the data dictionary in the strategist's prompt (characters, about 3,000 tokens).
+pub const DICTIONARY_CAP: usize = 12_000;
 
 /// The competition schema line of every role's data card (docs/ontology.md): the excluded
 /// columns. Wave 2 (T1): the quoted data dictionary is no longer here; it goes only to the
@@ -1087,7 +1087,7 @@ pub fn researcher_brief(ws: &Ws, comp: &Comp, q: &crate::research::memory::Quest
          It decides: {hook}\n\n\
          {task}\n\n\
          {state}{memory}\n\n{tombs}\n\n{facts}\n\n{reads}\n\n\
-         BUDGETS this run: 6 paper searches, 6 section reads (about 3 papers), 4 code searches, 6 Kaggle reads, 25 turns, 30k chars of tool output. Pass ids only.\n\
+         No per-tool budget: search, read and check as much as the question needs. Pass ids only.\n\
          END-OF-RUN CONTRACT (checked by the harness): end with at least one accepted research idea with verified refs (idea_propose), or a tombstone (research_record kind=tombstone), \
          or a no_fit record naming at least 2 candidates each with the fact that rules it out (research_record kind=no_fit). Anything else counts as an empty run; two empty runs close the question for good.\n\
          Your task now: answer {qid}.",
@@ -1135,6 +1135,9 @@ pub fn fresh_eyes_brief(ws: &Ws, comp: &Comp, reason: &str) -> Result<String> {
     ))
 }
 
+/// The end of a solution diff (or of the whole file) the auditor sees.
+pub const SOLUTION_TAIL_CHARS: usize = 40_000;
+
 /// Unified diff of an experiment's solution against its parent's (bounded), or the full file.
 pub fn solution_diff(ws: &Ws, exp: &str, parent: Option<&str>) -> String {
     let cur = ws.exp_dir(exp).join("solution.py");
@@ -1142,11 +1145,11 @@ pub fn solution_diff(ws: &Ws, exp: &str, parent: Option<&str>) -> String {
         let prev = ws.exp_dir(p).join("solution.py");
         if let Ok(out) = std::process::Command::new("diff").arg("-u").arg(&prev).arg(&cur).output() {
             let d = String::from_utf8_lossy(&out.stdout).to_string();
-            return format!("DIFF {p} → {exp}:\n{}", store::tail(&d, 8000));
+            return format!("DIFF {p} → {exp}:\n{}", store::tail(&d, SOLUTION_TAIL_CHARS));
         }
     }
     let src = std::fs::read_to_string(&cur).unwrap_or_else(|e| format!("(unreadable: {e})"));
-    format!("SOLUTION {exp} (no parent):\n{}", store::tail(&src, 8000))
+    format!("SOLUTION {exp} (no parent):\n{}", store::tail(&src, SOLUTION_TAIL_CHARS))
 }
 
 /// Pre-registered test status of the idea an experiment ran (recorded closings, or a live

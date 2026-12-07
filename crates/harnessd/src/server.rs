@@ -75,13 +75,20 @@ impl ServerCtx {
 }
 
 const MAX_REQUEST_BYTES: u64 = 1 << 20;
-const MAX_NOTES_CHARS: usize = 2000;
-const MAX_CARD_BYTES: usize = 4096;
+const MAX_NOTES_CHARS: usize = 12_000;
+const MAX_CARD_BYTES: usize = 20_000;
+/// Ideas per idea_propose call (every role).
+const MAX_IDEAS_PER_CALL: usize = 20;
+/// Auditor verdict: extracted ideas, facts and per-direction checks.
+const VERDICT_MAX_IDEAS: usize = 15;
+const VERDICT_MAX_FACTS: usize = crate::facts::MAX_FACTS_PER_VERDICT;
+const VERDICT_MAX_DIRECTIONS: usize = 30;
 
 /// Tools listed to MCP for a role.
 pub fn listed_tools(role: &str) -> &'static [&'static str] {
     match role {
-        "experimenter" => &["goal_show", "plan_show", "ledger_query", "result_card", "experiment_submit", "kaggle_analyze"],
+        // Every competition: reading Kaggle, papers and code is never withheld from the worker.
+        "experimenter" => &["goal_show", "plan_show", "ledger_query", "result_card", "experiment_submit", "kaggle_analyze", "kaggle_read", "read_note", "paper_search", "paper_read", "code_search"],
         "strategist" => &[
             "goal_show",
             "plan_show",
@@ -94,16 +101,19 @@ pub fn listed_tools(role: &str) -> &'static [&'static str] {
             "plan_diff_propose",
             "kaggle_read",
             "read_note",
+            "paper_search",
+            "paper_read",
+            "code_search",
             "research_ask",
             "cv_change_propose",
             "data_propose",
         ],
         // Research lane (docs/research-lane.md): ids only, no Bash and no Write.
         "researcher" => &["kaggle_read", "read_note", "paper_search", "paper_read", "code_search", "analysis_run", "research_record", "idea_propose", "data_propose"],
-        // Wave 2 (T5): the minimal set. Goal and plan are in its brief, and its built-ins are
-        // Read and Grep (no code mode). cv_change_propose stays: the auditor is the one woken
-        // on a transfer break (cv.rs, wave-2 V2/V3).
-        "auditor" => &["result_card", "verdict_submit", "cv_change_propose"],
+        // Goal and plan are in its brief, and its built-ins are Read and Grep (no code mode).
+        // cv_change_propose: the auditor is the one woken on a transfer break (cv.rs, wave-2
+        // V2/V3). ledger_query and kaggle_read let it check claims against history and sources.
+        "auditor" => &["result_card", "verdict_submit", "cv_change_propose", "ledger_query", "kaggle_read"],
         // Fresh eyes (docs/m1-s3.md): mission, data profile, CV scheme, tombstone claims and the
         // champion's score only; never the champion's code, the plan, the idea list or public notebooks.
         "strategist_fresh" => &["goal_show", "profile_show", "tombstones_list", "idea_propose"],
@@ -141,7 +151,7 @@ fn all_defs() -> Vec<Value> {
             "name": "ledger_query",
             "description": "List past experiments, newest first: status, holdout score, idea, notes.",
             "inputSchema": {"type": "object", "properties": {
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "Rows to return (max 50)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 10, "description": "Rows to return (max 200)."},
                 "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "Rows to skip."},
                 "status": {"type": "string", "description": "Only rows with this status, e.g. scored, lint_failed, run_failed."}
             }, "additionalProperties": false}
@@ -155,7 +165,7 @@ fn all_defs() -> Vec<Value> {
         }),
         json!({
             "name": "kaggle_analyze",
-            "description": "Exact-objective competitions: run an analysis script (a .py file in your experiment folder) in a Kaggle CPU kernel (4 cores, ~30 GB) with the task champion attached as in a build (hk.champion_path(task)). Use it for any Step-1 measurement that needs the champion's bytes or more than a light local check. Prints of the script come back (the last ~6000 characters). Waits up to wait_min minutes; a longer run returns a handle: call again with handle=... to keep waiting.",
+            "description": "Exact-objective competitions: run an analysis script (a .py file in your experiment folder) in a Kaggle CPU kernel (4 cores, ~30 GB) with the task champion attached as in a build (hk.champion_path(task)). Use it for any Step-1 measurement that needs the champion's bytes or more than a light local check. Prints of the script come back (the last ~30,000 characters). Waits up to wait_min minutes; a longer run returns a handle: call again with handle=... to keep waiting.",
             "inputSchema": {"type": "object", "properties": {
                 "script": {"type": "string", "maxLength": 200, "description": "Path relative to work/, inside your experiment folder, e.g. e0060/census.py."},
                 "task": {"type": "string", "maxLength": 40, "description": "Whose champion to attach (default: this experiment's task)."},
@@ -167,12 +177,12 @@ fn all_defs() -> Vec<Value> {
             "name": "experiment_submit",
             "description": "Submit your finished solution.py for this experiment. The harness lints it, then runs a smoke kernel and the full run. Returns lint problems to fix if rejected.",
             "inputSchema": {"type": "object", "properties": {
-                "notes": {"type": "string", "maxLength": 2000, "description": "Your observations, surprises and what you would try next."},
+                "notes": {"type": "string", "maxLength": 12000, "description": "Your observations, surprises and what you would try next."},
                 "outcome": {"type": "string", "enum": ["candidate", "refuted", "blocked"], "default": "candidate", "description": "candidate: solution.py is your attempt (it is run and scored). refuted: you measured that the idea cannot work (recorded as a dead end; nothing is run). blocked: you cannot test it without something you lack, say what (nothing is run; an allowed public input is not a block: list it in `inputs`)."},
-                "evidence": {"type": "string", "maxLength": 1500, "description": "Exact-objective competitions: the Step-1 number you measured and how (required for every outcome; a copy of the champion is not a candidate). Other competitions: for refuted, the number you measured; for blocked, what you lack."},
-                "claim": {"type": "string", "maxLength": 300, "description": "For refuted: the claim your evidence falsifies, in one sentence."},
-                "inputs": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 200}, "description": "Public inputs your solution reads (e.g. \"dataset:owner/slug\", \"model:owner/slug\", \"kernel:owner/slug\"): any of the competition's allowed sources (listed in your brief). The harness attaches them to your kernels and the lint accepts their mount paths."},
-                "share": {"type": "array", "maxItems": 3, "description": "Reusable modules from your experiment folder to keep for later workers (importable as `from lib import <name>`).", "items": {"type": "object", "properties": {
+                "evidence": {"type": "string", "maxLength": 6000, "description": "Exact-objective competitions: the Step-1 number you measured and how (required for every outcome; a copy of the champion is not a candidate). Other competitions: for refuted, the number you measured; for blocked, what you lack."},
+                "claim": {"type": "string", "maxLength": 1000, "description": "For refuted: the claim your evidence falsifies, in one sentence."},
+                "inputs": {"type": "array", "maxItems": 50, "items": {"type": "string", "maxLength": 200}, "description": "Public inputs your solution reads (e.g. \"dataset:owner/slug\", \"model:owner/slug\", \"kernel:owner/slug\"): any of the competition's allowed sources (listed in your brief). The harness attaches them to your kernels and the lint accepts their mount paths."},
+                "share": {"type": "array", "maxItems": 10, "description": "Reusable modules from your experiment folder to keep for later workers (importable as `from lib import <name>`).", "items": {"type": "object", "properties": {
                     "path": {"type": "string", "maxLength": 200, "description": "e.g. e0060/kmb.py"},
                     "about": {"type": "string", "maxLength": 160, "description": "What it does, one line."}
                 }, "required": ["path", "about"], "additionalProperties": false}}
@@ -183,14 +193,14 @@ fn all_defs() -> Vec<Value> {
             "description": "List ideas in the queue (one line each: id, source, priority, status, family, text).",
             "inputSchema": {"type": "object", "properties": {
                 "status": {"type": "string", "enum": ["queued", "running", "done", "rejected", "all"], "default": "queued", "description": "Which ideas to list."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20, "description": "Rows to return (max 50)."}
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20, "description": "Rows to return (max 200)."}
             }, "additionalProperties": false}
         }),
         json!({
             "name": "tombstones_list",
             "description": "List tombstones: claims that were falsified, with the reason and evidence. Proposals matching one are refused.",
             "inputSchema": {"type": "object", "properties": {
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20, "description": "Rows to return (max 50)."}
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20, "description": "Rows to return (max 200)."}
             }, "additionalProperties": false}
         }),
         json!({
@@ -200,9 +210,9 @@ fn all_defs() -> Vec<Value> {
         }),
         json!({
             "name": "idea_propose",
-            "description": "Propose 1-8 experiment ideas. The harness refuses ideas that match a tombstone or an existing idea (and shows the evidence), and ideas without a mechanism and a pre-registered test.",
+            "description": "Propose 1-20 experiment ideas. The harness refuses ideas that match a tombstone or an existing idea (and shows the evidence), and ideas without a mechanism and a pre-registered test.",
             "inputSchema": {"type": "object", "properties": {
-                "ideas": {"type": "array", "minItems": 1, "maxItems": 8, "items": idea_draft_schema()}
+                "ideas": {"type": "array", "minItems": 1, "maxItems": MAX_IDEAS_PER_CALL, "items": idea_draft_schema()}
             }, "required": ["ideas"], "additionalProperties": false}
         }),
         json!({
@@ -225,7 +235,7 @@ fn all_defs() -> Vec<Value> {
                 "spec": {"type": "object", "description": "The new scheme: scheme (random|stratified|group|stratified_group|time|group_time) plus time_col, group_col, gap, horizon, purge, embargo, holdout_share where relevant.",
                     "properties": {"scheme": {"type": "string", "enum": ["random", "stratified", "group", "stratified_group", "time", "group_time"]}},
                     "required": ["scheme"]},
-                "why": {"type": "string", "minLength": 30, "maxLength": 1500, "description": "The evidence: transfer points, adversarial AUC, fact ids, exp ids."}
+                "why": {"type": "string", "minLength": 30, "maxLength": 4000, "description": "The evidence: transfer points, adversarial AUC, fact ids, exp ids."}
             }, "required": ["spec", "why"], "additionalProperties": false}
         }),
         json!({
@@ -235,13 +245,13 @@ fn all_defs() -> Vec<Value> {
                 "verdict": {"type": "string", "enum": ["pass", "flag", "fail"]},
                 "leakage": {"type": "string", "enum": ["none", "suspected", "confirmed"]},
                 "claims_ok": {"type": "boolean", "description": "Do the worker's claims match the harness evidence?"},
-                "notes": {"type": "string", "maxLength": 2000, "description": "Findings with evidence."},
+                "notes": {"type": "string", "maxLength": 12000, "description": "Findings with evidence."},
                 "tombstone": {"type": "object", "properties": {
                     "claim": {"type": "string"}, "reason": {"type": "string"}
                 }, "required": ["claim", "reason"], "additionalProperties": false, "description": "A falsified claim, only with evidence."},
-                "ideas": {"type": "array", "maxItems": 5, "items": idea_draft_schema()},
-                "facts": {"type": "array", "maxItems": 5, "items": crate::facts::draft_schema(), "description": "Up to 5 facts later runs can rely on; each number must appear in the cited evidence."},
-                "directions": {"type": "array", "maxItems": 12, "description": "Drift check: one entry per user direction (D-id) in your system prompt.", "items": {"type": "object", "properties": {
+                "ideas": {"type": "array", "maxItems": VERDICT_MAX_IDEAS, "items": idea_draft_schema()},
+                "facts": {"type": "array", "maxItems": VERDICT_MAX_FACTS, "items": crate::facts::draft_schema(), "description": "Up to 15 facts later runs can rely on; each number must appear in the cited evidence."},
+                "directions": {"type": "array", "maxItems": VERDICT_MAX_DIRECTIONS, "description": "Drift check: one entry per user direction (D-id) in your system prompt.", "items": {"type": "object", "properties": {
                     "id": {"type": "string", "description": "Direction id, e.g. D2."},
                     "status": {"type": "string", "enum": ["honoured", "violated", "n/a"]},
                     "evidence": {"type": "string", "maxLength": 300, "description": "Evidence id: exp id, file:line or card field. Required unless n/a."}
@@ -257,7 +267,7 @@ fn all_defs() -> Vec<Value> {
                 "page": {"type": "integer", "minimum": 1, "default": 1, "description": "topics, kernels: page number."},
                 "id": {"type": "integer", "minimum": 1, "description": "topic, writeup: discussion topic id."},
                 "name": {"type": "string", "description": "pages: page name, e.g. rules. Omit to list the page names."},
-                "n": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "leaderboard: number of teams."},
+                "n": {"type": "integer", "minimum": 1, "maximum": 200, "default": 10, "description": "leaderboard: number of teams."},
                 "ref": {"type": "string", "description": "kernel: notebook ref owner/slug."},
                 "query": {"type": "string", "maxLength": 200, "description": "search, writeups: terms."},
                 "type": {"type": "string", "enum": ["discussion", "notebook"], "default": "discussion", "description": "search: what to search."},
@@ -271,7 +281,7 @@ fn all_defs() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {
                 "ref": {"type": "string", "description": "Notebook ref owner/slug, or a discussion topic id."},
                 "verdict": {"type": "string", "enum": ["adopt", "reject", "later"]},
-                "note": {"type": "string", "maxLength": 500, "description": "What to adopt or why not."}
+                "note": {"type": "string", "maxLength": 2000, "description": "What to adopt or why not."}
             }, "required": ["ref", "verdict", "note"], "additionalProperties": false}
         }),
         json!({
@@ -281,8 +291,8 @@ fn all_defs() -> Vec<Value> {
         }),
         json!({
             "name": "adapter_probe",
-            "description": "Run a short Python probe of the competition data in a Kaggle kernel with the competition attached under /kaggle/input (ROOT). Print what you need; returns the end of the output (6 KB). Takes minutes: probe rarely and purposefully.",
-            "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "maxLength": 8000}}, "required": ["code"], "additionalProperties": false}
+            "description": "Run a short Python probe of the competition data in a Kaggle kernel with the competition attached under /kaggle/input (ROOT). Print what you need; returns the end of the output (30 KB). Takes minutes.",
+            "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "maxLength": 50000}}, "required": ["code"], "additionalProperties": false}
         }),
         json!({
             "name": "adapter_selftest",
@@ -322,9 +332,9 @@ fn all_defs() -> Vec<Value> {
         }),
         json!({
             "name": "research_ask",
-            "description": "Ask the researcher one question (at most 1 per run, 3 open at once). It must name the decision it informs: a queued idea id or \"plan\" (the plan bet). The researcher answers with verified ideas, a tombstone draft or a no-fit record; its findings appear in the RESEARCH section of later briefs.",
+            "description": "Ask the researcher a question. It must name the decision it informs: a queued idea id or \"plan\" (the plan bet). The researcher answers with verified ideas, a tombstone draft or a no-fit record; its findings appear in the RESEARCH section of later briefs.",
             "inputSchema": {"type": "object", "properties": {
-                "question": {"type": "string", "minLength": 20, "maxLength": 600, "description": "The question, e.g. best known methods for X under shift Y on our data."},
+                "question": {"type": "string", "minLength": 20, "maxLength": 2000, "description": "The question, e.g. best known methods for X under shift Y on our data."},
                 "decision_hook": {"type": "string", "description": "The queued idea id (i0012) or \"plan\" that the answer decides."},
                 "kill_by": {"type": "string", "description": "When the question is dropped if unanswered: a date (2026-12-05) or a duration (48h, 3d)."}
             }, "required": ["question", "decision_hook", "kill_by"], "additionalProperties": false}
@@ -336,7 +346,7 @@ fn all_defs() -> Vec<Value> {
                 "query": {"type": "string", "maxLength": 200, "description": "search, snippets: terms (no URLs)."},
                 "mode": {"type": "string", "enum": ["search", "snippets", "similar"], "default": "search"},
                 "id": {"type": "string", "description": "similar: a paper id (arXiv:2306.05685, S2:<hex>, DOI:10.x/y)."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 8}
+                "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 8}
             }, "additionalProperties": false}
         }),
         json!({
@@ -350,7 +360,7 @@ fn all_defs() -> Vec<Value> {
         }),
         json!({
             "name": "code_search",
-            "description": "Find and read released code. query: GitHub repository search (stars, last push, SPDX licence). paper: the repos linked to a paper (Hugging Face Papers, pwc-archive). repo: a repo card (licence, README, file tree), pinned at its head commit. repo + path: one file at that pinned commit (at most 300 lines from start). Licences: MIT, Apache-2.0, BSD, CC-BY, CC0 are usable; OpenRAIL, Llama/Gemma and non-commercial need the user; others are not usable.",
+            "description": "Find and read released code. query: GitHub repository search (stars, last push, SPDX licence). paper: the repos linked to a paper (Hugging Face Papers, pwc-archive). repo: a repo card (licence, README, file tree), pinned at its head commit. repo + path: one file at that pinned commit (at most 2,000 lines from start). Licences: MIT, Apache-2.0, BSD, CC-BY, CC0 are usable; OpenRAIL, Llama/Gemma and non-commercial need the user; others are not usable.",
             "inputSchema": {"type": "object", "properties": {
                 "query": {"type": "string", "maxLength": 200},
                 "paper": {"type": "string", "description": "Paper id (arXiv:...)."},
@@ -361,7 +371,7 @@ fn all_defs() -> Vec<Value> {
         }),
         json!({
             "name": "analysis_run",
-            "description": "Run a short Python check on our own labelled sample (read-only, in the working directory: train.csv, test.csv; never the holdout) to test whether a method applies: distributions, group structure, shift, a quick baseline. No network; 90 s; output capped at 4k chars.",
+            "description": "Run a short Python check on our own labelled sample (read-only, in the working directory: train.csv, test.csv; never the holdout) to test whether a method applies: distributions, group structure, shift, a quick baseline. No network; 10 min; output capped at 30k chars.",
             "inputSchema": {"type": "object", "properties": {
                 "code": {"type": "string", "maxLength": 6000, "description": "Python 3 source; pandas, numpy and scikit-learn are available; print what you need."}
             }, "required": ["code"], "additionalProperties": false}
@@ -441,8 +451,8 @@ pub fn tool_defs(role: &str) -> Vec<Value> {
         .filter(|d| d["name"].as_str().map_or(false, |n| allowed.contains(&n)))
         .map(|mut d| {
             if role == "researcher" && d["name"] == "idea_propose" {
-                d["description"] = json!("Propose 1-6 research ideas. Each needs a verified ref (a recorded paper, a read Kaggle topic as kaggle:<id>, or a pinned repo), a lever, a GPU-hour estimate, an ablation plan and a pre-registered test stated in seed σ. Ideas matching a tombstone or an existing idea are refused with the evidence.");
-                d["inputSchema"]["properties"]["ideas"] = json!({"type": "array", "minItems": 1, "maxItems": 6, "items": research_idea_schema()});
+                d["description"] = json!("Propose 1-20 research ideas. Each needs a verified ref (a recorded paper, a read Kaggle topic as kaggle:<id>, or a pinned repo), a lever, a GPU-hour estimate, an ablation plan and a pre-registered test stated in seed σ. Ideas matching a tombstone or an existing idea are refused with the evidence.");
+                d["inputSchema"]["properties"]["ideas"] = json!({"type": "array", "minItems": 1, "maxItems": MAX_IDEAS_PER_CALL, "items": research_idea_schema()});
             }
             d
         })
@@ -637,68 +647,40 @@ pub fn dispatch(ctx: &ServerCtx, tool: &str, args: &Value) -> (bool, String) {
 /// Tools served on the async runtime (network or subprocess).
 const ASYNC_TOOLS: &[&str] = &["kaggle_read", "paper_search", "paper_read", "code_search", "analysis_run", "research_record", "kaggle_analyze", "adapter_probe", "adapter_selftest"];
 
-/// Researcher: total tool output per run (chars, ~30k tokens of budget kept small).
-pub const RESEARCHER_OUTPUT_CAP: usize = 30_000;
-
 /// Hard cap on any tool output (chars). Longer texts are paginated (kaggle_read) or capped.
-pub const MAX_TOOL_OUTPUT: usize = 8000;
+pub const MAX_TOOL_OUTPUT: usize = 40_000;
 /// Page size of long kaggle_read texts.
-pub const KREAD_PAGE: usize = 7000;
+pub const KREAD_PAGE: usize = 25_000;
 
-/// Tool budgets per worker run: (role, category, tools, soft, hard). The soft notice is appended
-/// from the median call count observed in the Titanic transcripts (docs/token-efficiency.md), the
-/// hard refusal comes at about 3x the median (capped by the design's limits):
-/// - strategist kaggle reads: 4 observed, 2 of them failed (median ~3) → soft 3, hard 8;
-/// - strategist orientation (state the brief now carries): 5 observed, target 0 → soft 2, hard 6;
-/// - experimenter ledger/result_card: 0 observed → soft 1, hard 4;
-/// - auditor reads: 0 observed (the brief sufficed) → soft 2, hard 6.
-/// Paper reads (WebFetch/WebSearch) are budgeted by the PreToolUse hook: `PAPER_SOFT`/`PAPER_HARD`.
-pub const BUDGETS: &[(&str, &str, &[&str], u32, u32)] = &[
-    ("strategist", "kaggle reads", &["kaggle_read"], 3, 8),
-    ("strategist", "orientation calls", &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show"], 2, 6),
-    ("experimenter", "ledger/card reads", &["ledger_query", "result_card"], 1, 4),
-    ("experimenter", "orientation calls", &["goal_show", "plan_show"], 1, 3),
-    ("experimenter", "Kaggle analyses", &["kaggle_analyze"], 4, 6),
-    ("auditor", "reads", &["result_card"], 2, 6),
-    ("strategist_fresh", "orientation calls", &["goal_show", "profile_show", "tombstones_list"], 1, 3),
-    // Research lane (docs/research-lane.md "Budgets per run").
-    ("researcher", "paper searches", &["paper_search"], 4, 6),
-    ("researcher", "section reads", &["paper_read"], 4, 6),
-    ("researcher", "code searches", &["code_search"], 3, 4),
-    ("researcher", "kaggle reads", &["kaggle_read"], 4, 6),
-    ("researcher", "analysis runs", &["analysis_run"], 2, 3),
-    // Calls (a malformed ask is refused and may be fixed); one accepted ask per run (ctx.asks).
-    ("strategist", "research asks", &["research_ask"], 2, 6),
-];
-pub const PAPER_SOFT: u32 = 2;
-pub const PAPER_HARD: u32 = 6;
+/// Counted tool calls per worker run: (role, category, tools). Counts only: no call is ever
+/// refused or annotated for its number (agents are never handicapped in reading or iterating;
+/// the global usage governor is the only spend limit). Other code reads the counts, e.g. the
+/// exact-objective submit rules need a "Kaggle analyses" count > 0 before a block.
+pub const COUNTED: &[(&str, &str, &[&str])] = &[("experimenter", "Kaggle analyses", &["kaggle_analyze"])];
 
-/// Read-only tools whose identical repeats are answered with a pointer to the earlier result.
+/// Read-only tools whose identical repeats are flagged with a pointer to the earlier call (the
+/// result is always returned in full).
 const DEDUP_TOOLS: &[&str] = &["goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show", "kaggle_read", "paper_search", "paper_read", "code_search"];
 
 #[derive(Default, Debug)]
 pub struct CallLog {
     pub seq: u32,
     pub counts: std::collections::HashMap<&'static str, u32>,
-    /// Chars of tool output returned this run (researcher cap).
+    /// Chars of tool output returned this run (reporting only, never a cap).
     pub out_chars: usize,
     /// (tool, canonical args, result sha, call number)
     seen: Vec<(String, String, String, u32)>,
 }
 
-fn budget_for(role: &str, tool: &str) -> Option<(&'static str, u32, u32)> {
-    BUDGETS.iter().find(|(r, _, tools, _, _)| *r == role && tools.contains(&tool)).map(|(_, c, _, s, h)| (*c, *s, *h))
+fn counted_category(role: &str, tool: &str) -> Option<&'static str> {
+    COUNTED.iter().find(|(r, _, tools)| *r == role && tools.contains(&tool)).map(|(_, c, _)| *c)
 }
 
-/// Budgets left in this run, by category (for checkpoints).
+/// Budgets left in this run, by category (for checkpoints). There are no per-run tool budgets:
+/// always empty.
 #[allow(dead_code)] // integration: checkpoint OutcomeInfo.budgets_left
-pub fn budgets_left(ctx: &ServerCtx) -> Vec<(String, i64)> {
-    let log = ctx.calls.lock().unwrap_or_else(|e| e.into_inner());
-    BUDGETS
-        .iter()
-        .filter(|(r, ..)| *r == ctx.role)
-        .map(|(_, c, _, _, h)| (c.to_string(), *h as i64 - *log.counts.get(c).unwrap_or(&0) as i64))
-        .collect()
+pub fn budgets_left(_ctx: &ServerCtx) -> Vec<(String, i64)> {
+    vec![]
 }
 
 fn canon(args: &Value) -> String {
@@ -706,8 +688,7 @@ fn canon(args: &Value) -> String {
     serde_json::to_string(args).unwrap_or_default()
 }
 
-/// Before a listed tool runs: number the call, enforce the hard budget, answer identical
-/// kaggle_read repeats from the log. Err = the reply to send instead of running the tool.
+/// Before a listed tool runs: number the call and count it. Never refuses.
 fn pre_call(ctx: &ServerCtx, tool: &str, args: &Value) -> std::result::Result<u32, (bool, String)> {
     if INTERNAL_TOOLS.contains(&tool) {
         return Ok(0);
@@ -717,26 +698,13 @@ fn pre_call(ctx: &ServerCtx, tool: &str, args: &Value) -> std::result::Result<u3
     let seq = log.seq;
     // Waiting on an analysis already started (handle) is not a new analysis.
     let counted = !(tool == "kaggle_analyze" && args.get("handle").is_some());
-    if let Some((cat, _soft, hard)) = budget_for(&ctx.role, tool).filter(|_| counted) {
-        let n = log.counts.entry(cat).or_insert(0);
-        *n += 1;
-        if *n > hard {
-            return Err((false, format!("budget exhausted: {hard} {cat} per run is the limit for the {} role. Decide with what you have (your brief carries the current state).", ctx.role)));
-        }
-    }
-    if ctx.role == "researcher" && log.out_chars >= RESEARCHER_OUTPUT_CAP && !matches!(tool, "research_record" | "idea_propose" | "read_note") {
-        return Err((false, format!("tool-output budget exhausted ({RESEARCHER_OUTPUT_CAP} chars this run): record what you found with research_record / idea_propose and stop")));
-    }
-    if matches!(tool, "kaggle_read" | "paper_search" | "paper_read" | "code_search") {
-        let a = canon(args);
-        if let Some((_, _, _, n)) = log.seen.iter().find(|(t, ca, _, _)| t == tool && *ca == a) {
-            return Err((true, format!("(same as call #{n} above: {tool} {}; the result is unchanged)", crate::cards::cut_head(&a, 160))));
-        }
+    if let Some(cat) = counted_category(&ctx.role, tool).filter(|_| counted) {
+        *log.counts.entry(cat).or_insert(0) += 1;
     }
     Ok(seq)
 }
 
-/// After a listed tool ran: identical-result dedup, soft budget notice, output cap.
+/// After a listed tool ran: identical-call note (the result is still returned), output cap.
 fn post_call(ctx: &ServerCtx, tool: &str, args: &Value, seq: u32, r: (bool, String)) -> (bool, String) {
     if INTERNAL_TOOLS.contains(&tool) {
         return r;
@@ -747,7 +715,7 @@ fn post_call(ctx: &ServerCtx, tool: &str, args: &Value, seq: u32, r: (bool, Stri
         let a = canon(args);
         let h = store::sha256_hex(text.as_bytes());
         if let Some((_, _, _, n)) = log.seen.iter().find(|(t, ca, rh, _)| t == tool && *ca == a && *rh == h) {
-            text = format!("(same as call #{n} above: {tool} {}; nothing changed since)", crate::cards::cut_head(&a, 160));
+            text = format!("(same as call #{n}; unchanged)\n{text}");
         } else {
             log.seen.push((tool.to_string(), a, h, seq));
         }
@@ -756,19 +724,12 @@ fn post_call(ctx: &ServerCtx, tool: &str, args: &Value, seq: u32, r: (bool, Stri
         text = format!("{} …[output capped at {MAX_TOOL_OUTPUT} chars; narrow the request (limit, offset, status, part)]", text.chars().take(MAX_TOOL_OUTPUT - 100).collect::<String>());
     }
     log.out_chars += text.chars().count();
-    // An analysis that never started (no free Kaggle session) used no budget.
+    // An analysis that never started (no free Kaggle session) is not counted.
     if tool == "kaggle_analyze" && text.starts_with("not started:") {
-        if let Some((cat, _, _)) = budget_for(&ctx.role, tool) {
+        if let Some(cat) = counted_category(&ctx.role, tool) {
             if let Some(n) = log.counts.get_mut(cat) {
                 *n = n.saturating_sub(1);
             }
-        }
-    }
-    if let Some((cat, soft, hard)) = budget_for(&ctx.role, tool) {
-        let n = *log.counts.get(cat).unwrap_or(&0);
-        if n >= soft {
-            let hint = if tool == "kaggle_analyze" { "make each analysis measure several things" } else { "the brief and earlier reads usually suffice" };
-            text.push_str(&format!("\n[budget: {n} of {hard} {cat} used this run; {hint}]"));
         }
     }
     (ok, text)
@@ -852,7 +813,7 @@ fn run_tool(ctx: &ServerCtx, tool: &str, args: &Value) -> Result<(bool, String)>
         "hook_reset" => {
             // After a compaction or a clear, earlier reads and results may be gone from the
             // context: forget only those (and the pointers to them).
-            // Loop counters, error signatures and the web budget stay: the socket is reachable
+            // Loop counters and error signatures stay: the socket is reachable
             // from a worker's Bash, so a reset must never wipe a guard (security audit, 0.1.26).
             let sid = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if let Some(s) = ctx.hooks.lock().unwrap_or_else(|e| e.into_inner()).sessions.get_mut(&sid) {
@@ -889,7 +850,7 @@ fn ledger_query(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
     if limit < 1 || offset < 0 {
         return Ok((false, "limit must be >= 1 and offset >= 0".into()));
     }
-    let limit = limit.min(50) as usize;
+    let limit = limit.min(200) as usize;
     let offset = offset as usize;
     let status = args.get("status").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
 
@@ -1004,11 +965,11 @@ fn experiment_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
             return Ok((false, "rejected: run the measurement with kaggle_analyze first (it has the champion attached and 4 cores, ~30 GB); report blocked only if that cannot do it.".into()));
         }
         if outcome != "candidate" {
-            *ctx.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({"outcome": outcome, "evidence": trunc(&evidence, 1500), "claim": trunc(&claim, 300)}));
+            *ctx.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({"outcome": outcome, "evidence": trunc(&evidence, 6000), "claim": trunc(&claim, 1000)}));
             *ctx.submitted.lock().unwrap_or_else(|e| e.into_inner()) = Some(notes);
             return Ok((true, format!("accepted as {outcome}: recorded; no build is run. Wait for the harness's next message.{shared_msg}")));
         }
-        *ctx.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({"outcome": "candidate", "evidence": trunc(&evidence, 1500)}));
+        *ctx.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({"outcome": "candidate", "evidence": trunc(&evidence, 6000)}));
     }
     // Other competitions: a refutation or a block runs nothing (a copy of the champion submitted
     // as a candidate would only burn a smoke and a full run to measure nothing).
@@ -1026,7 +987,7 @@ fn experiment_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
             if outcome == "blocked" && evidence.chars().count() < 20 {
                 return Ok((false, "rejected: say in `evidence` what you lack. An allowed public input is not a block: list it in `inputs` and submit a candidate.".into()));
             }
-            *ctx.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({"outcome": outcome, "evidence": trunc(&evidence, 1500), "claim": trunc(&claim, 300)}));
+            *ctx.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({"outcome": outcome, "evidence": trunc(&evidence, 6000), "claim": trunc(&claim, 1000)}));
             *ctx.submitted.lock().unwrap_or_else(|e| e.into_inner()) = Some(notes);
             return Ok((true, format!("accepted as {outcome}: recorded; nothing is run. You can stop now.{shared_msg}")));
         }
@@ -1037,11 +998,12 @@ fn experiment_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
         }
     }
     // Near-duplicates (research item 7): a solution almost identical to an earlier one on the
-    // same task is refused once, naming it and how it ended; resubmitting the same code confirms
-    // (a one-parameter change can be the whole idea on a deterministic objective).
+    // same task is accepted with a note naming it and how it ended (a one-parameter change can
+    // be the whole idea on a deterministic objective). Never a refusal.
+    let mut dup_msg = String::new();
     if crate::objective::is_objective(&ctx.comp) || crate::prior_work::enabled(&ctx.ws) {
         if let Some(msg) = near_duplicate(ctx) {
-            return Ok((false, msg));
+            dup_msg = format!(" {msg}");
         }
     }
     // Declared public inputs: any source the user allowed joins this experiment's mounted inputs
@@ -1073,7 +1035,7 @@ fn experiment_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
         return Ok((false, out));
     }
     *ctx.submitted.lock().unwrap_or_else(|e| e.into_inner()) = Some(notes);
-    Ok((true, format!("accepted: the harness will run a smoke kernel, then the full run. You can stop now.{inputs_msg}{shared_msg}")))
+    Ok((true, format!("accepted: the harness will run a smoke kernel, then the full run. You can stop now.{inputs_msg}{shared_msg}{dup_msg}")))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1093,7 +1055,7 @@ fn ideas_list(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
     if limit < 1 {
         return Ok((false, "limit must be >= 1".into()));
     }
-    let limit = limit.min(50) as usize;
+    let limit = limit.min(200) as usize;
     let mut ideas = crate::ideas::list(&ctx.ws)?;
     if status != "all" {
         ideas.retain(|i| enum_str(&i.status) == status);
@@ -1135,7 +1097,7 @@ fn tombstones_list(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
     if limit < 1 {
         return Ok((false, "limit must be >= 1".into()));
     }
-    let limit = limit.min(50) as usize;
+    let limit = limit.min(200) as usize;
     let mut ts = crate::ideas::tombstones(&ctx.ws)?;
     if ts.is_empty() {
         return Ok((true, "tombstones: none".into()));
@@ -1154,7 +1116,7 @@ fn tombstones_list(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
     Ok((true, out.trim_end().to_string()))
 }
 
-const MAX_PROFILE_BYTES: usize = 4096;
+const MAX_PROFILE_BYTES: usize = 20_000;
 
 fn profile_show(ctx: &ServerCtx) -> Result<(bool, String)> {
     let path = ctx.ws.split_dir().join("profile.json");
@@ -1195,8 +1157,8 @@ fn check_draft(ws: &Ws, d: &crate::model::IdeaDraft) -> std::result::Result<(), 
     if d.text.trim().is_empty() {
         return Err("'text' is empty".into());
     }
-    if d.text.chars().count() > 1000 || d.mechanism.chars().count() > 2000 || d.test.chars().count() > 2000 {
-        return Err("text/mechanism/test too long (1000/2000/2000 chars)".into());
+    if d.text.chars().count() > 4000 || d.mechanism.chars().count() > 8000 || d.test.chars().count() > 8000 {
+        return Err("text/mechanism/test too long (4000/8000/8000 chars)".into());
     }
     if let Some(p) = d.priority {
         if !(1..=5).contains(&p) {
@@ -1215,7 +1177,7 @@ fn check_draft(ws: &Ws, d: &crate::model::IdeaDraft) -> std::result::Result<(), 
 }
 
 fn idea_propose(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
-    let mut drafts = match parse_drafts(args, "ideas", 1, 8) {
+    let mut drafts = match parse_drafts(args, "ideas", 1, MAX_IDEAS_PER_CALL) {
         Ok(d) => d,
         Err(e) => return Ok((false, e)),
     };
@@ -1227,16 +1189,13 @@ fn idea_propose(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
     if source == crate::model::IdeaSource::Research {
         let q = ctx.question.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let raw = args.get("ideas").and_then(|a| a.as_array()).cloned().unwrap_or_default();
-        if drafts.len() > 6 {
-            return Ok((false, "'ideas' must have 1..=6 items for the researcher".into()));
-        }
         for (d, v) in drafts.iter_mut().zip(raw.iter()) {
             let mut m = crate::research::gate::parse_meta(v);
             m.question = q.clone();
             d.research = Some(m);
             // Free text shown to other roles: no URLs (ids only).
-            d.text = crate::research::guards::model_text(&d.text, 1000);
-            d.mechanism = crate::research::guards::model_text(&d.mechanism, 2000);
+            d.text = crate::research::guards::model_text(&d.text, 4000);
+            d.mechanism = crate::research::guards::model_text(&d.mechanism, 8000);
         }
     }
     let mut lines = vec![];
@@ -1378,18 +1337,18 @@ fn verdict_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
                 Some(crate::model::TombstoneDraft { claim: claim.into(), reason: reason.into() })
             }
         };
-        let ideas = parse_drafts(args, "ideas", 0, 5)?;
+        let ideas = parse_drafts(args, "ideas", 0, VERDICT_MAX_IDEAS)?;
         let directions = match args.get("directions") {
             None | Some(Value::Null) => vec![],
             Some(v) => serde_json::from_value::<Vec<crate::model::DirectionCheck>>(v.clone()).map_err(|e| format!("directions: each entry needs id and status (honoured|violated|n/a): {e}"))?,
         };
-        if directions.len() > 12 {
-            return Err("directions: at most 12 entries".into());
+        if directions.len() > VERDICT_MAX_DIRECTIONS {
+            return Err(format!("directions: at most {VERDICT_MAX_DIRECTIONS} entries"));
         }
         Ok(crate::model::Verdict { exp: exp.into(), verdict, leakage, claims_ok, notes, tombstone, ideas, directions })
     }
     // Facts are validated before anything is recorded, then each goes through facts::propose.
-    let drafts = match crate::facts::parse_drafts(args.get("facts"), crate::facts::MAX_FACTS_PER_VERDICT) {
+    let drafts = match crate::facts::parse_drafts(args.get("facts"), VERDICT_MAX_FACTS) {
         Ok(d) => d,
         Err(e) => return Ok((false, e)),
     };
@@ -1435,7 +1394,7 @@ pub fn source_similarity(a: &str, b: &str) -> Option<f64> {
     Some(sa.intersection(&sb).count() as f64 / sa.union(&sb).count() as f64)
 }
 
-/// The once-per-code refusal of a near-duplicate submission (None: go ahead).
+/// The once-per-code note on a near-duplicate submission (None: nothing to say). Never blocks.
 fn near_duplicate(ctx: &ServerCtx) -> Option<String> {
     const SIM: f64 = 0.97;
     let src = crate::paths::read_worker_file(&ctx.ws, &ctx.exp, &ctx.ws.exp_dir(&ctx.exp).join("solution.py"), 4_000_000).ok()?;
@@ -1461,18 +1420,18 @@ fn near_duplicate(ctx: &ServerCtx) -> Option<String> {
         }
     }
     let Some((s, r)) = best else {
-        // An old pipeline file of the imported prior work (prior_work.rs): reuse pieces, but a
-        // near-copy of the old pipeline is refused once (resubmit to confirm).
+        // An old pipeline file of the imported prior work (prior_work.rs): reuse pieces; a
+        // near-copy of the old pipeline gets a note.
         let (file, sim) = crate::prior_work::closest_copy(&ctx.ws, &src)?;
         *ctx.near_dup_warned.lock().unwrap_or_else(|e| e.into_inner()) = Some(sha);
         return Some(format!(
-            "rejected once: solution.py is {:.0}% the same as the earlier work's {file}. Resuming the old pipeline tends to land in its old local optimum: change the approach, or submit the same code again to confirm this is deliberate.",
+            "Note: solution.py is {:.0}% the same as the earlier work's {file}; resuming the old pipeline tends to land in its old local optimum.",
             sim * 100.0
         ));
     };
     *ctx.near_dup_warned.lock().unwrap_or_else(|e| e.into_inner()) = Some(sha);
     Some(format!(
-        "rejected once: solution.py is {:.0}% the same as {} ({}: {}). If the small difference is the point, submit the same code again to confirm; otherwise change what matters, or submit refuted/blocked.",
+        "Note: solution.py is {:.0}% the same as {} ({}: {}); make sure the difference is the point.",
         s * 100.0,
         r.exp,
         format!("{:?}", r.status).to_lowercase(),
@@ -1553,7 +1512,7 @@ pub fn parse_kaggle_read(args: &Value) -> std::result::Result<KRead, String> {
             if n < 1 {
                 return Err("'n' must be >= 1".into());
             }
-            Ok(KRead::Leaderboard { n: n.min(50) as usize })
+            Ok(KRead::Leaderboard { n: n.min(200) as usize })
         }
         "kernels" => {
             let sort = opt_str("sort")?.unwrap_or_else(|| "voteCount".into());
@@ -1714,8 +1673,8 @@ async fn kaggle_read(ctx: &ServerCtx, args: &Value) -> (bool, String) {
             if kind == "topic" {
                 version = crate::reads::topic_version_of(&text);
             }
-            // Researcher: fetched discussion text is data, never instructions.
-            let text = if ctx.role == "researcher" && kind == "topic" {
+            // Fetched discussion text is data, never instructions (every role that reads it).
+            let text = if kind == "topic" {
                 let c = crate::research::guards::strip_injection(&text);
                 crate::research::guards::wrap_data(&format!("kaggle topic {rref}"), &c.text, c.dropped)
             } else {
@@ -1783,7 +1742,7 @@ fn research_ask(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
         Err(e) => return Ok((false, e)),
     };
     if *ctx.asks.lock().unwrap_or_else(|e| e.into_inner()) >= crate::research::lane::ASKS_PER_RUN {
-        return Ok((false, "one research question per strategist run".into()));
+        return Ok((false, format!("{} research question(s) per strategist run already asked", crate::research::lane::ASKS_PER_RUN)));
     }
     let open = crate::research::memory::open_questions(&ctx.ws);
     if open.len() >= crate::research::lane::MAX_OPEN {
@@ -1809,7 +1768,7 @@ async fn research_tool(ctx: &ServerCtx, tool: &str, args: &Value) -> (bool, Stri
     let res: std::result::Result<String, String> = match tool {
         "paper_search" => {
             let mode = opt_s(args, "mode").unwrap_or("search");
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8).clamp(1, 10) as usize;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8).clamp(1, 25) as usize;
             match mode {
                 "search" => match opt_s(args, "query").ok_or_else(|| "'query' is required".to_string()).and_then(search::check_query) {
                     Ok(q) => search::search(&global, &q, limit).await.map(|(h, n)| search::render(&h, &n)).map_err(|e| format!("paper_search failed: {e:#}")),
@@ -1991,7 +1950,7 @@ async fn research_record(ctx: &ServerCtx, args: &Value) -> std::result::Result<S
 }
 
 // ---------------------------------------------------------------------------------------------
-// Hook state: PreToolUse (re-reads, repeated commands, paper budgets), PostToolUse (errors)
+// Hook state: PreToolUse (re-read and repeated-command notes), PostToolUse (errors)
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Default, Debug)]
@@ -2006,14 +1965,14 @@ pub struct SessionHooks {
     reads: std::collections::HashMap<String, (String, u32)>,
     /// Command signature → call numbers.
     pub(crate) bash: std::collections::HashMap<String, Vec<u32>>,
-    web: u32,
     /// Error signature → occurrences (call numbers).
     errors: std::collections::HashMap<String, Vec<u32>>,
 }
 
-/// Repeat counts for loop stops: note on the 3rd, stop on the 4th.
+/// Repeat count from which a repeated command or error gets a note.
 pub const LOOP_NOTE_AT: usize = 3;
-pub const LOOP_STOP_AT: usize = 4;
+/// Identical error signatures before `loop_detected` is set (a repeated command is never refused).
+pub const LOOP_STOP_AT: usize = 12;
 
 fn norm_cmd(c: &str) -> String {
     c.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(';').trim().to_string()
@@ -2043,7 +2002,9 @@ pub fn heavy_local_check(cmd: &str) -> Option<String> {
         return None;
     }
     let many = workers.captures_iter(cmd).any(|c| c[1].parse::<u32>().map(|n| n > 1).unwrap_or(true));
-    (full.is_match(cmd) || many).then(|| "local checks are smoke-only and use 1 worker; full verification runs on Kaggle after submit (local is light)".to_string())
+    (full.is_match(cmd) || many).then(|| {
+        "local checks are smoke-only and use 1 worker (local is light). For a heavier measurement: kaggle_analyze on exact-objective competitions (a Kaggle CPU kernel, 4 cores, ~30 GB); elsewhere experiment_submit, whose smoke kernel and full run measure it on Kaggle".to_string()
+    })
 }
 
 /// PreToolUse decision as JSON: {"decision": "allow"|"deny"|"note", "reason": "..."}.
@@ -2065,8 +2026,8 @@ pub fn hook_pretool(ctx: &ServerCtx, args: &Value) -> Value {
             }
             let key = format!("{path}|{}|{}", input.get("offset").map(|v| v.to_string()).unwrap_or_default(), input.get("limit").map(|v| v.to_string()).unwrap_or_default());
             match s.reads.get(&key) {
-                Some((old, at)) if old == sha => json!({"decision": "deny", "reason": format!(
-                    "{path} is already in your context (sha {}, unchanged since your read at hook call #{at}); use it instead of reading it again.", &sha[..sha.len().min(12)]
+                Some((old, at)) if old == sha => json!({"decision": "note", "reason": format!(
+                    "Note: {path} is unchanged since your read at hook call #{at} (sha {}).", &sha[..sha.len().min(12)]
                 )}),
                 _ => {
                     s.reads.insert(key, (sha.to_string(), n));
@@ -2090,34 +2051,18 @@ pub fn hook_pretool(ctx: &ServerCtx, args: &Value) -> Value {
             let v = s.bash.entry(h).or_default();
             v.push(n);
             let prior: Vec<String> = v[..v.len() - 1].iter().map(|c| format!("#{c}")).collect();
-            if v.len() >= LOOP_STOP_AT {
-                drop(hs);
-                *ctx.loop_detected.lock().unwrap_or_else(|e| e.into_inner()) = Some(sig.clone());
-                return json!({"decision": "deny", "reason": format!(
-                    "loop detected: {sig} ran {} times on unchanged files (hook calls {}). Stop repeating it: change the approach, or submit with notes explaining the blocker.",
-                    prior.len(), prior.join(", ")
-                )});
-            }
+            // A repeated command is never refused: a note only.
             if v.len() >= LOOP_NOTE_AT {
                 return json!({"decision": "note", "reason": format!(
-                    "Note: this exact command already ran {} times on unchanged files (hook calls {}). If it failed the same way, change the approach; a 4th identical run is refused.",
+                    "Note: {sig} already ran {} times on unchanged files (hook calls {}). If it failed the same way, change the approach.",
                     prior.len(), prior.join(", ")
                 )});
             }
             json!({"decision": "allow"})
         }
-        "WebFetch" if ctx.role == "researcher" && !crate::research::guards::webfetch_allowed(input.get("url").and_then(|v| v.as_str()).unwrap_or("")) => {
-            json!({"decision": "deny", "reason": "WebFetch opens only canonical id pages (arxiv.org/abs|html/<id>, huggingface.co/papers/<id>, github.com/<owner>/<repo>, a Kaggle discussion). Use paper_read, code_search or kaggle_read with ids: the harness builds every URL."})
-        }
-        "WebFetch" | "WebSearch" => {
-            s.web += 1;
-            if s.web > PAPER_HARD {
-                json!({"decision": "deny", "reason": format!("budget exhausted: {PAPER_HARD} paper/web reads per run. Decide with what you have.")})
-            } else if s.web >= PAPER_SOFT {
-                json!({"decision": "note", "reason": format!("[budget: {} of {PAPER_HARD} paper/web reads used this run]", s.web)})
-            } else {
-                json!({"decision": "allow"})
-            }
+        // Any https URL, every role that has WebFetch; no count, no budget.
+        "WebFetch" if !crate::research::guards::webfetch_allowed(input.get("url").and_then(|v| v.as_str()).unwrap_or("")) => {
+            json!({"decision": "deny", "reason": "WebFetch opens https URLs only (https://host/...)."})
         }
         _ => json!({"decision": "allow"}),
     }
@@ -2239,7 +2184,7 @@ mod tests {
     fn tool_defs_by_role() {
         let d = tool_defs("experimenter");
         let names: Vec<_> = d.iter().map(|v| v["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["goal_show", "plan_show", "ledger_query", "result_card", "kaggle_analyze", "experiment_submit"]);
+        assert_eq!(names, ["goal_show", "plan_show", "ledger_query", "result_card", "kaggle_analyze", "experiment_submit", "kaggle_read", "read_note", "paper_search", "paper_read", "code_search"]);
         for t in &d {
             assert!(t["description"].as_str().unwrap().len() > 10);
             assert_eq!(t["inputSchema"]["type"], "object");
@@ -2287,9 +2232,9 @@ mod tests {
         assert!(ok && t.contains("of 2") && !t.contains("e0002"), "{t}");
         let (ok, _) = call(&sock, "ledger_query", json!({"limit": "x"})).await.unwrap();
         assert!(!ok);
-        // The 5th ledger/card read of the run is over the experimenter budget.
+        // No per-run budget: a 5th ledger read is served like the first, without a notice.
         let (ok, t) = call(&sock, "ledger_query", json!({"limit": 2})).await.unwrap();
-        assert!(!ok && t.contains("budget exhausted: 4 ledger/card reads"), "{t}");
+        assert!(ok && t.contains("showing 1-2 of 3") && !t.contains("budget"), "{t}");
         *ctx.calls.lock().unwrap() = CallLog::default();
 
         let (ok, t) = call(&sock, "result_card", json!({"exp": "e0001"})).await.unwrap();
@@ -2307,8 +2252,9 @@ mod tests {
         assert!(!ok && t.contains("unknown tool"), "{t}");
         let (ok, t) = call(&sock, "verdict_submit", json!({})).await.unwrap();
         assert!(!ok && t.contains("not available to role 'experimenter'"), "{t}");
-        let (ok, t) = call(&sock, "kaggle_read", json!({"kind": "topics"})).await.unwrap();
-        assert!(!ok && t.contains("not available to role 'experimenter'"), "{t}");
+        // The experimenter reads Kaggle in every competition (validated before any network call).
+        let (ok, t) = call(&sock, "kaggle_read", json!({"kind": "topic"})).await.unwrap();
+        assert!(!ok && t.contains("'id'"), "{t}");
 
         // Unauthorized: a role with no tools may still call internal ones, but not listed ones.
         let ctx2 = Arc::new(ServerCtx::new(ws.clone(), comp(), "auditor", "e0004"));
@@ -2415,12 +2361,12 @@ mod tests {
     fn tool_defs_s2_roles() {
         assert_eq!(
             names("strategist"),
-            ["data_propose", "goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show", "idea_propose", "plan_diff_propose", "cv_change_propose", "kaggle_read", "read_note", "research_ask"]
+            ["data_propose", "goal_show", "plan_show", "ledger_query", "result_card", "ideas_list", "tombstones_list", "profile_show", "idea_propose", "plan_diff_propose", "cv_change_propose", "kaggle_read", "read_note", "research_ask", "paper_search", "paper_read", "code_search"]
         );
-        // Wave 2 (T5): the auditor's minimal set (its built-ins are Read and Grep).
-        assert_eq!(names("auditor"), ["result_card", "cv_change_propose", "verdict_submit"]);
+        // The auditor: its verdict tools plus the ledger and Kaggle reads (built-ins Read and Grep).
+        assert_eq!(names("auditor"), ["ledger_query", "result_card", "cv_change_propose", "verdict_submit", "kaggle_read"]);
         let (_h, au) = ctx_for("auditor", "e0001");
-        for t in ["goal_show", "plan_show", "ledger_query", "ideas_list", "tombstones_list", "idea_propose"] {
+        for t in ["goal_show", "plan_show", "ideas_list", "tombstones_list", "idea_propose"] {
             let (ok, m) = dispatch(&au, t, &json!({}));
             assert!(!ok && m.contains("not available to role"), "{t}: {m}");
         }
@@ -2484,7 +2430,7 @@ mod tests {
         let (ok, m) = dispatch(&st, "verdict_submit", &json!({}));
         assert!(!ok && m.contains("not available"), "{m}");
         let (_h, au) = ctx_for("auditor", "e0001");
-        for t in ["idea_propose", "plan_diff_propose", "profile_show", "kaggle_read", "experiment_submit"] {
+        for t in ["idea_propose", "plan_diff_propose", "profile_show", "experiment_submit"] {
             let (ok, m) = dispatch(&au, t, &json!({}));
             assert!(!ok && m.contains("not available"), "{t}: {m}");
         }
@@ -2533,7 +2479,7 @@ mod tests {
     #[test]
     fn verdict_validation_and_store() {
         let (_h, au) = ctx_for("auditor", "e0004");
-        let good = json!({"verdict": "flag", "leakage": "suspected", "claims_ok": false, "notes": "n".repeat(3000),
+        let good = json!({"verdict": "flag", "leakage": "suspected", "claims_ok": false, "notes": "n".repeat(13_000),
             "tombstone": {"claim": "ticket prefix helps", "reason": "e0004 shows none"},
             "ideas": [{"text": "x", "mechanism": "m", "test": "t"}]});
         for (key, bad, needle) in [
@@ -2542,7 +2488,7 @@ mod tests {
             ("claims_ok", json!("yes"), "claims_ok"),
             ("notes", json!(5), "notes"),
             ("tombstone", json!({"claim": "x"}), "tombstone"),
-            ("ideas", json!([{}, {}, {}, {}, {}, {}]), "ideas"),
+            ("ideas", json!(vec![json!({}); 16]), "ideas"),
             ("ideas", json!([{"mechanism": "no text"}]), "ideas[0]"),
         ] {
             let mut a = good.clone();
@@ -2561,7 +2507,7 @@ mod tests {
         assert_eq!(v.verdict, VerdictKind::Flag);
         assert_eq!(v.leakage, Leakage::Suspected);
         assert!(!v.claims_ok);
-        assert_eq!(v.notes.chars().count(), 2000);
+        assert_eq!(v.notes.chars().count(), 12_000);
         assert_eq!(v.tombstone.unwrap().claim, "ticket prefix helps");
         assert_eq!(v.ideas.len(), 1);
         // no active experiment
@@ -2575,8 +2521,8 @@ mod tests {
         let (_h, st) = ctx_for("strategist", "");
         for (a, needle) in [
             (json!({}), "ideas"),
-            (json!({"ideas": []}), "1..=8"),
-            (json!({"ideas": vec![json!({"text": "t"}); 9]}), "1..=8"),
+            (json!({"ideas": []}), "1..=20"),
+            (json!({"ideas": vec![json!({"text": "t"}); 21]}), "1..=20"),
             (json!({"ideas": [{"mechanism": "m"}]}), "ideas[0]"),
             (json!({"ideas": "x"}), "array"),
             (json!({"ideas": [{"text": "t", "priority": 9}]}), "priority"),
@@ -2618,11 +2564,11 @@ mod tests {
 
         let (ok, m) = dispatch(&st, "profile_show", &json!({}));
         assert!(!ok && m.contains("no data profile"), "{m}");
-        let rows: Vec<Value> = (0..400).map(|i| json!({"col": format!("c{i}"), "missing": 0.1})).collect();
+        let rows: Vec<Value> = (0..1000).map(|i| json!({"col": format!("c{i}"), "missing": 0.1})).collect();
         std::fs::write(st.ws.split_dir().join("profile.json"), json!({"cols": rows}).to_string()).unwrap();
         *st.calls.lock().unwrap() = CallLog::default();
         let (ok, m) = dispatch(&st, "profile_show", &json!({}));
-        assert!(ok && m.len() < 4200 && m.ends_with("…[truncated]"), "{}", m.len());
+        assert!(ok && m.len() > 4200 && m.len() < 20_100 && m.ends_with("…[truncated]"), "{}", m.len());
         std::fs::write(st.ws.split_dir().join("profile.json"), r#"{"n": 891}"#).unwrap();
         *st.calls.lock().unwrap() = CallLog::default();
         assert_eq!(dispatch(&st, "profile_show", &json!({})), (true, r#"{"n":891}"#.to_string()));
@@ -2632,7 +2578,7 @@ mod tests {
     fn kaggle_read_arg_validation() {
         assert_eq!(parse_kaggle_read(&json!({"kind": "topics"})), Ok(KRead::Topics { sort: "hot".into(), page: 1 }));
         assert_eq!(parse_kaggle_read(&json!({"kind": "topic", "id": 6240})), Ok(KRead::Topic { id: 6240 }));
-        assert_eq!(parse_kaggle_read(&json!({"kind": "leaderboard", "n": 500})), Ok(KRead::Leaderboard { n: 50 }));
+        assert_eq!(parse_kaggle_read(&json!({"kind": "leaderboard", "n": 500})), Ok(KRead::Leaderboard { n: 200 }));
         assert_eq!(parse_kaggle_read(&json!({"kind": "pages", "name": "rules"})), Ok(KRead::Pages { name: Some("rules".into()) }));
         assert!(matches!(parse_kaggle_read(&json!({"kind": "kernel", "ref": "a/b-c"})), Ok(KRead::Kernel { .. })));
         for bad in [
@@ -2661,7 +2607,10 @@ mod tests {
         let (ok, m) = dispatch_async(Arc::new(st), "kaggle_read".into(), json!({"kind": "topic"})).await;
         assert!(!ok && m.contains("'id'"), "{m}");
         let (_h, au) = ctx_for("auditor", "e0001");
-        let (ok, m) = dispatch_async(Arc::new(au), "kaggle_read".into(), json!({"kind": "topics"})).await;
+        let (ok, m) = dispatch_async(Arc::new(au), "kaggle_read".into(), json!({"kind": "topic"})).await;
+        assert!(!ok && m.contains("'id'"), "auditor may read Kaggle: {m}");
+        let (_h, fresh) = ctx_for("strategist_fresh", "");
+        let (ok, m) = dispatch_async(Arc::new(fresh), "kaggle_read".into(), json!({"kind": "topics"})).await;
         assert!(!ok && m.contains("not available"), "{m}");
     }
 
@@ -2671,16 +2620,16 @@ mod tests {
     async fn read_cache_hit_miss_digest_and_failed_ref() {
         let (_h, st) = ctx_for("strategist", "");
         let ws = st.ws.clone();
-        let code = format!("import pandas as pd\n{}", "x = 1\n".repeat(3000));
+        let code = format!("import pandas as pd\n{}", "x = 1\n".repeat(10_000));
         crate::corpus::record_code(&ws, "alice/wcg-nb", &code, "votes").unwrap();
         let st = Arc::new(st);
         // Miss: served from the harness corpus (no network), stored in intel/reads, paginated.
         let (ok, m) = dispatch_async(st.clone(), "kaggle_read".into(), json!({"kind": "kernel", "ref": "alice/wcg-nb"})).await;
         assert!(ok && m.starts_with("[part 1 of ") && m.contains("import pandas") && m.chars().count() <= MAX_TOOL_OUTPUT, "{}", &m[..200]);
         assert!(crate::reads::get(&ws, "kernel", "alice/wcg-nb").is_some());
-        // Identical repeat in the same run: pointer to the earlier call.
+        // A repeat is served (never refused): the stored digest, full=true for the text.
         let (ok, m) = dispatch_async(st.clone(), "kaggle_read".into(), json!({"kind": "kernel", "ref": "alice/wcg-nb"})).await;
-        assert!(ok && m.starts_with("(same as call #1 above: kaggle_read"), "{m}");
+        assert!(ok && m.starts_with("[already read: kernel alice/wcg-nb") && m.contains("full=true"), "{}", &m[..200]);
         let (ok, m) = dispatch_async(st.clone(), "kaggle_read".into(), json!({"kind": "kernel", "ref": "alice/wcg-nb", "part": 2})).await;
         assert!(ok && m.starts_with("[part 2 of "), "{}", &m[..100]);
         // A later run: the stored digest plus notes, unless full=true.
@@ -2688,10 +2637,10 @@ mod tests {
         let (_h2, st2) = ctx_for("strategist", "");
         let st2 = Arc::new(ServerCtx::new(ws.clone(), st2.comp.clone(), "strategist", ""));
         let (ok, m) = dispatch_async(st2.clone(), "kaggle_read".into(), json!({"kind": "kernel", "ref": "alice/wcg-nb"})).await;
-        assert!(ok && m.starts_with("[already read: kernel alice/wcg-nb") && m.contains("adopt: family groups") && m.len() < 2400, "{m}");
+        assert!(ok && m.starts_with("[already read: kernel alice/wcg-nb") && m.contains("adopt: family groups") && m.len() < 4600, "{m}");
         let (ok, m) = dispatch_async(st2.clone(), "kaggle_read".into(), json!({"kind": "kernel", "ref": "alice/wcg-nb", "full": true})).await;
         assert!(ok && m.starts_with("[part 1 of "), "{}", &m[..100]);
-        // Failed refs are refused for 24 h with the earlier error, without a network call.
+        // Failed refs are refused for FAILED_TTL_H (1 h) with the earlier error, without a network call.
         crate::reads::record_failure(&ws, "kernel|bob/gone", "pull produced no source file", chrono::Utc::now()).unwrap();
         let (ok, m) = dispatch_async(st2.clone(), "kaggle_read".into(), json!({"kind": "kernel", "ref": "bob/gone"})).await;
         assert!(!ok && m.contains("refused") && m.contains("pull produced no source file"), "{m}");
@@ -2703,26 +2652,24 @@ mod tests {
     }
 
     #[test]
-    fn budgets_soft_notice_and_hard_refusal() {
+    fn no_tool_budgets_no_notice_no_refusal() {
         let (_h, au) = ctx_for("auditor", "e0001");
-        for i in 1..=7 {
+        for i in 1..=9 {
             store::save_json(&au.ws.cards_dir().join(format!("e000{i}.json")), &json!({"exp": format!("e000{i}")})).unwrap();
         }
-        let mut notes = 0;
-        for i in 1..=6 {
-            let (ok, m) = dispatch(&au, "result_card", &json!({"exp": format!("e000{i}")}));
-            assert!(ok, "{m}");
-            if m.contains("[budget: ") {
-                notes += 1;
+        for _ in 0..3 {
+            for i in 1..=9 {
+                let (ok, m) = dispatch(&au, "result_card", &json!({"exp": format!("e000{i}")}));
+                assert!(ok && m.contains(&format!("e000{i}")) && !m.contains("budget"), "{m}");
             }
         }
-        assert_eq!(notes, 5, "soft notice from the 2nd read (the median) on");
-        let (ok, m) = dispatch(&au, "result_card", &json!({"exp": "e0007"}));
-        assert!(!ok && m.contains("budget exhausted: 6 reads"), "{m}");
-        // Write tools are never budgeted or deduplicated.
         let (ok, _) = dispatch(&au, "verdict_submit", &json!({"verdict": "pass", "leakage": "none", "claims_ok": true, "notes": "n"}));
         assert!(ok);
-        assert_eq!(budgets_left(&au), vec![("reads".to_string(), -1)]);
+        assert!(budgets_left(&au).is_empty());
+        // The researcher has no tool-output cap either.
+        let (_h, rs) = ctx_for("researcher", "");
+        rs.calls.lock().unwrap().out_chars = 10_000_000;
+        assert!(pre_call(&rs, "paper_search", &json!({"query": "x"})).is_ok());
     }
 
     #[test]
@@ -2731,17 +2678,17 @@ mod tests {
         let (ok, a) = dispatch(&st, "tombstones_list", &json!({}));
         assert!(ok && a.starts_with("tombstones"), "{a}");
         let (ok, b) = dispatch(&st, "tombstones_list", &json!({}));
-        assert!(ok && b.starts_with("(same as call #1 above: tombstones_list {}"), "{b}");
+        assert!(ok && b.starts_with("(same as call #1; unchanged)\ntombstones"), "{b}");
         // A changed result is returned in full.
         crate::ideas::add_tombstone(&st.ws, "ticket prefix helps", "e0004 shows none", vec![], "auditor").unwrap();
         let (ok, c) = dispatch(&st, "tombstones_list", &json!({}));
         assert!(ok && c.contains("ticket prefix helps"), "{c}");
         // After a clear or compaction (hook_reset) the earlier result may be gone: in full again.
         let (_, d) = dispatch(&st, "tombstones_list", &json!({}));
-        assert!(d.starts_with("(same as call"), "{d}");
+        assert!(d.starts_with("(same as call") && d.contains("ticket prefix helps"), "{d}");
         dispatch(&st, "hook_reset", &json!({"session_id": "s"}));
         let (ok, e) = dispatch(&st, "tombstones_list", &json!({}));
-        assert!(ok && e.contains("ticket prefix helps"), "{e}");
+        assert!(ok && !e.starts_with("(same as call") && e.contains("ticket prefix helps"), "{e}");
         assert!(paginate(&"line\n".repeat(5000), 1, 7000).starts_with("[part 1 of 4; call again with part=2"));
         assert_eq!(paginate("short", 1, 7000), "short");
     }
@@ -2759,7 +2706,7 @@ mod tests {
         ] {
             let d = bash(c);
             assert_eq!(d["decision"], "deny", "{c}");
-            assert!(d["reason"].as_str().unwrap().contains("smoke-only and use 1 worker"), "{d}");
+            assert!(d["reason"].as_str().unwrap().contains("smoke-only and use 1 worker") && d["reason"].as_str().unwrap().contains("kaggle_analyze"), "{d}");
         }
         for c in ["$HK_PY _sample/run_local.py e0008/solution.py --task invsqrt --mode smoke --workers 1", "python3 other.py --mode full --workers 8"] {
             assert_eq!(bash(c)["decision"], "allow", "{c}");
@@ -2773,9 +2720,10 @@ mod tests {
         std::fs::write(ex.ws.exp_dir("e0007").join("solution.py"), "a = 1\n").unwrap();
         let read = |sha: &str| hook_pretool(&ex, &json!({"session_id": "s1", "tool_name": "Read", "tool_input": {"file_path": "/w/e0006/solution.py"}, "sha": sha}));
         assert_eq!(read("aaaa")["decision"], "allow");
+        // A re-read of an unchanged file is allowed with a note (never refused).
         let d = read("aaaa");
-        assert_eq!(d["decision"], "deny");
-        assert!(d["reason"].as_str().unwrap().contains("already in your context (sha aaaa"), "{d}");
+        assert_eq!(d["decision"], "note");
+        assert!(d["reason"].as_str().unwrap().contains("unchanged since your read at hook call #1 (sha aaaa"), "{d}");
         assert_eq!(read("bbbb")["decision"], "allow", "a changed file may be read again");
         // Another session (a fresh restart) has its own state.
         assert_eq!(hook_pretool(&ex, &json!({"session_id": "s2", "tool_name": "Read", "tool_input": {"file_path": "/w/e0006/solution.py"}, "sha": "bbbb"}))["decision"], "allow");
@@ -2788,28 +2736,33 @@ mod tests {
         let n = bash();
         assert_eq!(n["decision"], "note");
         assert!(n["reason"].as_str().unwrap().contains("already ran 2 times"), "{n}");
+        // A 4th identical run is still allowed (a note, never a refusal or a loop stop).
         let d = bash();
-        assert_eq!(d["decision"], "deny");
-        assert!(d["reason"].as_str().unwrap().starts_with("loop detected: bash `python3 _sample/run_local.py e0007/solution.py`"), "{d}");
-        assert!(ex.loop_detected.lock().unwrap().as_deref().unwrap().starts_with("bash `python3"));
+        assert_eq!(d["decision"], "note");
+        assert!(d["reason"].as_str().unwrap().contains("bash `python3 _sample/run_local.py e0007/solution.py`") && d["reason"].as_str().unwrap().contains("already ran 3 times"), "{d}");
+        assert!(ex.loop_detected.lock().unwrap().is_none());
         // After an edit to the experiment's files the same command is not a loop.
         std::fs::write(ex.ws.exp_dir("e0007").join("solution.py"), "a = 2\n").unwrap();
         assert_eq!(bash()["decision"], "allow");
-        // Paper/web reads: note from the 2nd, refused after 6.
-        let web = || hook_pretool(&ex, &json!({"session_id": "s1", "tool_name": "WebFetch", "tool_input": {"url": "https://arxiv.org/abs/1"}}));
-        let ds: Vec<String> = (0..7).map(|_| web()["decision"].as_str().unwrap().to_string()).collect();
-        assert_eq!(ds, ["allow", "note", "note", "note", "note", "note", "deny"]);
+        // Paper/web reads: no budget, any https URL, every role.
+        let web = || hook_pretool(&ex, &json!({"session_id": "s1", "tool_name": "WebFetch", "tool_input": {"url": "https://medium.com/some-blog"}}));
+        let ds: Vec<String> = (0..20).map(|_| web()["decision"].as_str().unwrap().to_string()).collect();
+        assert!(ds.iter().all(|d| d == "allow"), "{ds:?}");
+        let (_h, rs) = ctx_for("researcher", "");
+        assert_eq!(hook_pretool(&rs, &json!({"session_id": "r", "tool_name": "WebFetch", "tool_input": {"url": "https://example.com/blog/post?x=1"}}))["decision"], "allow");
+        assert_eq!(hook_pretool(&rs, &json!({"session_id": "r", "tool_name": "WebFetch", "tool_input": {"url": "http://example.com/"}}))["decision"], "deny");
         // Through the dispatcher (internal tool, any role).
         let (ok, t) = dispatch(&ex, "hook_pretool", &json!({"session_id": "s9", "tool_name": "Glob", "tool_input": {}}));
         assert!(ok && t.contains("allow"), "{t}");
         let (ok, _) = dispatch(&ex, "hook_reset", &json!({"session_id": "s1"}));
         assert!(ok);
         assert_eq!(read("bbbb")["decision"], "allow", "reads forgotten after a compaction reset");
-        // ... but never the guards: the web budget and loop counters survive a reset.
-        assert_eq!(web()["decision"], "deny", "web budget kept");
+        // ... but the repeat counters survive a reset.
+        assert_eq!(web()["decision"], "allow");
         std::fs::write(ex.ws.exp_dir("e0007").join("solution.py"), "a = 1\n").unwrap();
-        let after: Vec<String> = (0..1).map(|_| bash()["decision"].as_str().unwrap().to_string()).collect();
-        assert_eq!(after, ["deny"], "the bash loop count on these files survived the reset");
+        let after = bash();
+        assert_eq!(after["decision"], "note", "the bash repeat count on these files survived the reset");
+        assert!(after["reason"].as_str().unwrap().contains("already ran 4 times"), "{after}");
     }
 
     #[test]
@@ -2817,10 +2770,11 @@ mod tests {
         let (_h, ex) = ctx_for("experimenter", "e0007");
         store::save_json(&ex.ws.comp_json(), &comp()).unwrap();
         let post = || dispatch(&ex, "hook_posttool", &json!({"session_id": "s1", "tool_name": "Bash", "response": "Traceback (most recent call last):\nKeyError: 'Title_3'"}));
-        let r: Vec<String> = (0..4).map(|_| post().1).collect();
+        let r: Vec<String> = (0..LOOP_STOP_AT).map(|_| post().1).collect();
         assert!(r[0].starts_with("GOAL:") && !r[1].contains("Note:"), "{r:?}");
         assert!(r[2].contains("the same error `KeyError: 'Title_N'` has now occurred 3 times"), "{}", r[2]);
-        assert!(r[3].contains("LOOP:"), "{}", r[3]);
+        assert!(!r[3].contains("LOOP:") && !r[10].contains("LOOP:"), "{}", r[10]);
+        assert!(r[11].contains("LOOP:") && r[11].contains("occurred 12 times"), "{}", r[11]);
         assert_eq!(ex.loop_detected.lock().unwrap().as_deref(), Some("error `KeyError: 'Title_N'`"));
     }
 
@@ -2836,9 +2790,9 @@ mod tests {
         assert!(ok && m.starts_with("recorded\nfact 1: accepted f0001") && m.contains("fact 2: rejected: value 0.9 does not appear"), "{m}");
         assert_eq!(au.facts_accepted.lock().unwrap().as_slice(), ["f0001"]);
         let mut bad = v.clone();
-        bad["facts"] = json!(vec![json!({}); 6]);
+        bad["facts"] = json!(vec![json!({}); 16]);
         let (ok, m) = dispatch(&au, "verdict_submit", &bad);
-        assert!(!ok && m.contains("at most 5"), "{m}");
+        assert!(!ok && m.contains("at most 15"), "{m}");
     }
 
     // ---- real read-only Kaggle (cargo test -p harnessd -- --ignored kaggle_read) ----

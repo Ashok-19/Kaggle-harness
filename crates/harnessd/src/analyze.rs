@@ -2,7 +2,7 @@
 //! a Kaggle CPU kernel, with the task champion attached exactly as a build kernel has it
 //! (`hk.champion_path(task)`), and reads its output in the same session. This is the "Step 1"
 //! tool: a census or measurement that needs the champion's bytes or more than a light local
-//! check (local helpers stop at 600 CPU-seconds). Nothing heavy runs locally.
+//! check. Nothing heavy runs locally.
 //!
 //! The script is wrapped as a build: `build()` executes it, so the kernel has the same sources,
 //! checks (`check_build_sources`) and privacy as a build kernel. The call waits up to `wait_min`
@@ -13,14 +13,14 @@ use crate::store;
 use serde_json::{json, Value};
 use std::time::Duration;
 
-/// Wait inside one call, at most: the MCP client gives up after 600 s (call again with the
-/// handle to keep waiting). Short waits also keep the worker's prompt cache warm.
-pub const MAX_WAIT_MIN: u64 = 8;
-pub const DEFAULT_WAIT_MIN: u64 = 4;
-/// Kernel time limit of an analysis.
-pub const KERNEL_TIMEOUT: Duration = Duration::from_secs(3 * 3600);
+/// Wait inside one call, at most (the schema's maximum and default; the run's MCP_TOOL_TIMEOUT
+/// covers it). A longer run returns a handle to call again with.
+pub const MAX_WAIT_MIN: u64 = 25;
+pub const DEFAULT_WAIT_MIN: u64 = 20;
+/// Kernel time limit of an analysis: Kaggle's whole CPU session, like a full run.
+pub const KERNEL_TIMEOUT: Duration = Duration::from_secs(crate::kernel::FULL_TIMEOUT_S);
 /// Output returned to the worker (the end of the log).
-pub const OUT_CHARS: usize = 6000;
+pub const OUT_CHARS: usize = 30_000;
 const SCRIPT_MAX: usize = 200_000;
 
 /// The analysis script as a solution whose `build()` runs it. Pure.
@@ -183,6 +183,10 @@ mod tests {
         let t = tail_for_worker("line 1\nHK_RESULT {\"ok\": true}\nline 2");
         assert_eq!(t, "line 1\nline 2");
         assert!(valid_handle("u/hk-gq-e0001-an12", "u/hk-gq-e0001-an"));
+        // The schema's wait (≤ 25, default 20) and a long log tail are honoured.
+        assert_eq!((MAX_WAIT_MIN, DEFAULT_WAIT_MIN, OUT_CHARS), (25, 20, 30_000));
+        let long: String = (0..5000).map(|i| format!("line {i}\n")).collect();
+        assert!(tail_for_worker(&long).chars().count() > 20_000);
         assert!(!valid_handle("u/hk-gq-e0001-an..", "u/hk-gq-e0001-an") && !valid_handle("u/hk-gq-e0001-an", "u/hk-gq-e0001-an") && !valid_handle("u/hk-gq-e0002-an1", "u/hk-gq-e0001-an"));
     }
 }

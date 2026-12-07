@@ -7,8 +7,8 @@
 //! 4. the post-close sweep: top-3 writeups vs our ledger → a "what we missed" record and an L3
 //!    priors diff for the user to approve (Sonnet medium; exempt from the shares).
 //!
-//! Budgets: 1 researcher at a time (all competitions), at most `FIVE_HOUR_SHARE` of the five-hour
-//! window over the last 5 h, and runs per day by phase. The end-of-run contract is checked here.
+//! Budgets: 1 researcher at a time (all competitions) and runs per day; usage is bounded only by
+//! the global usage governor (usage.rs). The end-of-run contract is checked here.
 
 use super::memory::{self, Question, RunRec};
 use crate::engine::{self, WorkerSpec};
@@ -23,16 +23,19 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const RESEARCHER_TOOLS: &[&str] = &["WebSearch", "WebFetch"];
+/// Read/Grep/Glob see only the run dir: the jail hides the harness home (holdout labels included).
+pub const RESEARCHER_TOOLS: &[&str] = &["WebSearch", "WebFetch", "Read", "Grep", "Glob"];
 pub const RESEARCHER_MCP: &[&str] = &["paper_search", "paper_read", "code_search", "kaggle_read", "read_note", "analysis_run", "research_record", "idea_propose"];
-pub const FIVE_HOUR_SHARE: f64 = 0.15;
+/// Not enforced (the global usage governor bounds research like every other call); kept at 1.0
+/// for the app's wording.
+pub const FIVE_HOUR_SHARE: f64 = 1.0;
 /// Five-hour-window fraction assumed for a run whose usage could not be measured.
 pub const EST_RUN_FRACTION: f64 = 0.04;
 /// Open questions at most; asks per strategist run.
-pub const MAX_OPEN: usize = 3;
-pub const ASKS_PER_RUN: u32 = 1;
-/// Two empty runs close a question for good.
-pub const EMPTIES_TO_CLOSE: u32 = 2;
+pub const MAX_OPEN: usize = 10;
+pub const ASKS_PER_RUN: u32 = 5;
+/// Four empty runs close a question for good.
+pub const EMPTIES_TO_CLOSE: u32 = 4;
 /// Research experiments before the payoff review.
 pub const PAYOFF_AFTER: u32 = 10;
 /// The third diverge run in a row becomes a researcher run.
@@ -139,11 +142,10 @@ pub fn five_hour_used(global: &std::path::Path, t: DateTime<Utc>) -> f64 {
     rows.iter().filter(|r| t - r.ts < CDuration::hours(5)).map(|r| r.five_hour).sum()
 }
 
-/// May a researcher run start? Pure parts: used share, runs today, the per-day cap.
-pub fn budget_ok(used_5h: f64, runs_today: u32, per_day: u32, exempt: bool) -> std::result::Result<(), String> {
-    if used_5h + EST_RUN_FRACTION > FIVE_HOUR_SHARE + 1e-9 {
-        return Err(format!("research runs used {:.0}% of the five-hour window in the last 5 h (cap {:.0}%)", used_5h * 100.0, FIVE_HOUR_SHARE * 100.0));
-    }
+/// May a researcher run start? Pure parts: runs today and the per-day cap. The five-hour usage
+/// of research runs is no longer capped here (`_used_5h` is kept for the record); the global
+/// usage governor (checked in `can_run`) bounds it.
+pub fn budget_ok(_used_5h: f64, runs_today: u32, per_day: u32, exempt: bool) -> std::result::Result<(), String> {
     if !exempt && runs_today >= per_day {
         return Err(format!("{runs_today} of {per_day} research runs today for this phase"));
     }
@@ -192,9 +194,10 @@ pub fn contract(p: &Produced, trigger: &str) -> &'static str {
 
 /// A question that keeps being interrupted (the CLI crashing every time) is closed after this
 /// many runs in all.
-pub const MAX_RUNS: u32 = 4;
+pub const MAX_RUNS: u32 = 10;
 
-/// Apply the contract result to the question: answered, or one more empty (two close it).
+/// Apply the contract result to the question: answered, or one more empty (`EMPTIES_TO_CLOSE`
+/// close it).
 /// `interrupted` (the service stopped, the usage limit, the CLI died) counts as neither: the
 /// question stays open and is asked again.
 pub fn settle(q: &mut Question, outcome: &str, ideas: &[String]) {
@@ -268,7 +271,7 @@ pub async fn run_researcher(ws: &Ws, comp: &Comp, q: &Question) -> Result<RunRec
         socket: socket.clone(),
         resume: None,
         run_dir,
-        timeout: Duration::from_secs(90 * 60),
+        timeout: Duration::from_secs(6 * 3600),
         hook_exe: engine::hook_exe()?,
         limits: None,
     };
@@ -299,7 +302,7 @@ pub async fn run_researcher(ws: &Ws, comp: &Comp, q: &Question) -> Result<RunRec
         records: ctx.research.lock().unwrap().clone(),
     };
     // A run that never finished (killed by a stop or upgrade, the usage limit, the CLI dying)
-    // and produced nothing is interrupted, not empty: two empties would close the question.
+    // and produced nothing is interrupted, not empty: empties would close the question.
     let interrupted = (outcome.subtype == "no_result" || outcome.usage_limited || outcome.preempted.is_some()) && produced.ideas.is_empty() && produced.records.is_empty();
     let result = if interrupted { "interrupted" } else { contract(&produced, &q.trigger) };
     let (frac, est) = run_fraction(before.as_ref(), outcome.rate_limit.as_ref());
@@ -659,8 +662,12 @@ mod tests {
         let mut q = Question { id: "q0001".into(), trigger: "ask".into(), status: "open".into(), ..Default::default() };
         settle(&mut q, "research_empty", &[]);
         assert_eq!((q.status.as_str(), q.empties, q.runs), ("open", 1, 1));
+        for _ in 2..EMPTIES_TO_CLOSE {
+            settle(&mut q, "research_empty", &[]);
+            assert_eq!(q.status, "open");
+        }
         settle(&mut q, "research_empty", &[]);
-        assert_eq!(q.status, "closed", "two empties close the question for good");
+        assert_eq!(q.status, "closed", "EMPTIES_TO_CLOSE empties close the question for good");
         let mut q2 = Question { id: "q0002".into(), trigger: "trap".into(), status: "open".into(), ..Default::default() };
         settle(&mut q2, "idea", &["i0009".into()]);
         assert_eq!(q2.status, "answered");
@@ -682,7 +689,7 @@ mod tests {
     fn budgets() {
         assert!(budget_ok(0.0, 0, 3, false).is_ok());
         assert!(budget_ok(0.10, 0, 3, false).is_ok());
-        assert!(budget_ok(0.12, 0, 3, false).unwrap_err().contains("five-hour"));
+        assert!(budget_ok(0.90, 0, 3, false).is_ok(), "no five-hour share cap: the global governor bounds usage");
         assert!(budget_ok(0.0, 3, 3, false).unwrap_err().contains("3 of 3"));
         assert!(budget_ok(0.0, 3, 3, true).is_ok(), "the sweep is exempt from runs per day");
         assert!(budget_ok(0.0, 0, 0, false).is_err(), "no runs from T-7d");
