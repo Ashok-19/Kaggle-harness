@@ -863,8 +863,9 @@ fn prior_work_line(ws: &Ws) -> String {
         return String::new();
     }
     format!(
-        "\n{}EARLIER WORK: a read-only copy is at {} (reuse pieces that help; a solution that is mostly an old pipeline file is refused once).\n",
+        "\n{}{}EARLIER WORK: a read-only copy is at {} (reuse pieces that help; a solution that is mostly an old pipeline file is refused once).\n",
         crate::prior_work::rules_section(ws),
+        crate::prior_work::brief_section(ws, "experimenter", 200),
         crate::prior_work::src_dir(ws).display()
     )
 }
