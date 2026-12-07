@@ -1481,9 +1481,14 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
     // A reproduction that measured its notebook's fallback (fallback.rs): CLI runs are CPU.
     let on_gpu = ac.accel.as_deref().map(|a| !a.is_empty() && a != "Cpu").unwrap_or(false);
     let fallback = crate::fallback::check(ws, comp, meta, on_gpu, ac.timeout_s, kr.elapsed_s, res.pred_hash.as_deref(), st.split_sha.as_deref(), ac.source.as_deref())?;
+    // Any competition with a holdout: the submission must come from the model the holdout scored.
+    let pass_gap = crate::fallback::pass_gap(res.predict_holdout_s, res.n_holdout, res.predict_test_s, res.n_test, res.predict_holdout_batched.unwrap_or(false));
+    if let Some(g) = &pass_gap {
+        ops::event(ws, "test_pass_fallback", json!({"exp": exp, "evidence": g}))?;
+    }
     let status = if spot_ok == Some(false) {
         ExpStatus::ScoreMismatch
-    } else if fallback.as_ref().map(|v| v.invalid()).unwrap_or(false) {
+    } else if fallback.as_ref().map(|v| v.invalid()).unwrap_or(false) || pass_gap.is_some() {
         ExpStatus::Fallback
     } else {
         ExpStatus::Scored
@@ -1747,6 +1752,9 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
         card["fallback"] = json!({"cause": v.cause, "identical_to": v.identical_to, "evidence": v.evidence,
             "rule": if v.invalid() { "identical predictions: not a result (never promoted, banked or counted)" } else { "measured under settings its notebook can't run in: one correction rerun is queued" }});
     }
+    if let Some(g) = &pass_gap {
+        card["test_pass"] = json!({"evidence": g, "rule": "the test pass ran different code from the holdout pass: not a result (never promoted, banked or counted)"});
+    }
     store::save_json(&ws.cards_dir().join(format!("{exp}.json")), &card)?;
     // Facts: close the idea's pre-registered test from harness numbers; freeze a new champion's
     // modules into the component library so children import instead of rewriting.
@@ -1775,7 +1783,11 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
         pred_hash: res.pred_hash,
         runtime_s: res.runtime_s,
         kernel_ref: Some(kr.kernel_ref),
-        failure: fallback.as_ref().filter(|_| status == ExpStatus::Fallback).map(|v| format!("{}: {}", crate::fallback::FAILURE_PREFIX, v.evidence)),
+        failure: if status == ExpStatus::Fallback {
+            fallback.as_ref().filter(|v| v.invalid()).map(|v| v.evidence.clone()).or_else(|| pass_gap.clone()).map(|e| format!("{}: {e}", crate::fallback::FAILURE_PREFIX))
+        } else {
+            None
+        },
         notes: meta.notes.clone(),
         usage: meta.usage.clone(),
         debug_rounds: meta.debug_rounds,

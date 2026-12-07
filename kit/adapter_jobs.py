@@ -280,7 +280,23 @@ def run_experiment(ad):
     t0 = time.time()
     model = sol.fit(train, hx)
     res["fit_s"] = round(time.time() - t0, 2)
+    # The test pass runs first: a solution that runs out of time (or warms up a cache) then
+    # starves the holdout, which is scored and fails honestly, instead of submitting a cheap
+    # fallback under the holdout score of its full pipeline. Both passes are timed; the harness
+    # flags a test pass far faster per unit than the holdout pass.
+    if not smoke:
+        t1 = time.time()
+        p_test = sol.predict(model, tx)
+        res["predict_test_s"] = round(time.time() - t1, 2)
+        p_test = list(p_test) if not isinstance(p_test, list) else p_test
+        ad.check_preds(p_test, list(map(str, tids)))
+        # The raw test predictions too: adapter blends (kit/adapter_blend.py) combine them.
+        ad.save_preds(p_test, list(map(str, tids)), os.path.join(WORK, "hk_test_preds.csv"))
+        ad.to_submission(p_test, tids, d, WORK)
+        res["n_test"] = len(tids)
+    t2 = time.time()
     p_hold = sol.predict(model, hx)
+    res["predict_holdout_s"] = round(time.time() - t2, 2)
     p_hold = list(p_hold) if not isinstance(p_hold, list) else p_hold
     ad.check_preds(p_hold, huids)
     out = os.path.join(WORK, "hk_holdout_preds.csv")
@@ -288,14 +304,6 @@ def run_experiment(ad):
     with open(out, "rb") as f:
         res["pred_hash"] = hashlib.sha256(f.read()).hexdigest()
     res["n_holdout"] = len(huids)
-    if not smoke:
-        p_test = sol.predict(model, tx)
-        p_test = list(p_test) if not isinstance(p_test, list) else p_test
-        ad.check_preds(p_test, list(map(str, tids)))
-        # The raw test predictions too: adapter blends (kit/adapter_blend.py) combine them.
-        ad.save_preds(p_test, list(map(str, tids)), os.path.join(WORK, "hk_test_preds.csv"))
-        ad.to_submission(p_test, tids, d, WORK)
-        res["n_test"] = len(tids)
     res["ok"] = True
     res["holdout_score"] = None
     res["error"] = None

@@ -480,13 +480,17 @@ def _run(sol, res):
     keys = _SPLIT.get("keys")
     if batch and keys:
         tkey = np.array([keys.get(str(i)) if keys.get(str(i)) is not None else np.inf for i in x_hold[idc]], dtype=float)
+    # The test pass runs first (see kit/adapter_jobs.py): running out of time or a warm-up then
+    # lands on the holdout, which is scored, never on the submission alone.
     t1 = time.time()
-    p_hold = _validate(_predict_batched(sol, model, x_hold, batch, tkey), len(x_hold), "holdout", classes, multi_proba)
-    res["predict_holdout_s"] = round(time.time() - t1, 2)
-    t2 = time.time()
     p_test = _validate(sol.predict(model, x_test.copy()), len(x_test), "test", classes, multi_proba)
+    res["predict_test_s"] = round(time.time() - t1, 2)
+    t2 = time.time()
+    p_hold = _validate(_predict_batched(sol, model, x_hold, batch, tkey), len(x_hold), "holdout", classes, multi_proba)
+    res["predict_holdout_s"] = round(time.time() - t2, 2)
     res["predict_s"] = round(time.time() - t1, 2)
-    res["predict_test_s"] = round(time.time() - t2, 2)
+    # Time-keyed batches call predict once per batch: their per-row time isn't comparable.
+    res["predict_holdout_batched"] = tkey is not None
     _write_proba(sol, model, res, work, x_hold, hold, x_test, test, classes, batch, tkey, smoke)
     if cfg.get("save_model") and not smoke:
         _save_model(sol, model, work, res)

@@ -68,6 +68,26 @@ impl Verdict {
     }
 }
 
+/// Test-pass check: a holdout pass that takes at least this long ...
+pub const PASS_MIN_HOLDOUT_S: f64 = 60.0;
+/// ... with a test pass below this share of its time per unit: the submission came from a
+/// cheaper path (a time-budget fallback, a cached baseline) than the model the holdout scored.
+pub const PASS_RATIO: f64 = 0.15;
+
+/// Pure, any competition with a holdout. The kit runs the test pass first, so a warm-up or a
+/// cache fill lands on the test pass and can only make it slower: a test pass far faster per
+/// unit than the holdout pass means the two passes ran different code. Some(evidence) when so.
+pub fn pass_gap(hold_s: Option<f64>, n_hold: Option<u64>, test_s: Option<f64>, n_test: Option<u64>, batched: bool) -> Option<String> {
+    let (hs, nh, ts, nt) = (hold_s?, n_hold? as f64, test_s?, n_test? as f64);
+    if batched || hs < PASS_MIN_HOLDOUT_S || nh < 1.0 || nt < 1.0 {
+        return None;
+    }
+    let (h, t) = (hs / nh, ts / nt);
+    (t < PASS_RATIO * h).then(|| {
+        format!("the test pass took {t:.3} s per unit against {h:.3} s on the holdout ({ts:.0} s for {nt:.0} units vs {hs:.0} s for {nh:.0}): the submission was not predicted by the model the holdout scored")
+    })
+}
+
 /// Pure. None when the run is not a reproduction or nothing is wrong.
 pub fn judge(ev: &Ev) -> Option<Verdict> {
     let nb = ev.notebook.clone()?;
@@ -297,4 +317,20 @@ mod tests {
         assert_eq!(crate::step::push_check(&ws, &comp, &meta("e0020"), true, false, 32400), Ok(32400));
         assert_eq!(crate::step::push_check(&ws, &comp, &ExpMeta { exp: "e0021".into(), ..Default::default() }, false, false, 10800), Ok(10800));
     }
+    #[test]
+    fn a_much_faster_test_pass_is_a_fallback() {
+        // e0022's shape: a 911-unit holdout through the full pipeline, 400 test units through the fallback.
+        assert!(pass_gap(Some(20000.0), Some(911), Some(60.0), Some(400), false).is_some());
+        // Same speed per unit (any size, any competition): fine.
+        assert!(pass_gap(Some(900.0), Some(900), Some(400.0), Some(400), false).is_none());
+        // A test pass slower per unit (it carries the warm-up): fine.
+        assert!(pass_gap(Some(100.0), Some(1000), Some(300.0), Some(1000), false).is_none());
+        // A short holdout pass is noise; time-keyed batches aren't comparable; old kits report nothing.
+        assert!(pass_gap(Some(30.0), Some(1000), Some(0.1), Some(1000), false).is_none());
+        assert!(pass_gap(Some(20000.0), Some(911), Some(60.0), Some(400), true).is_none());
+        assert!(pass_gap(None, Some(911), Some(60.0), Some(400), false).is_none());
+        // Tabular shape: 50k holdout rows at 2 ms, 100k test rows at 0.1 ms.
+        assert!(pass_gap(Some(100.0), Some(50000), Some(10.0), Some(100000), false).is_some());
+    }
+
 }

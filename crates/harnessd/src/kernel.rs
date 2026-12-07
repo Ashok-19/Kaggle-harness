@@ -93,6 +93,14 @@ pub struct HkResult {
     /// Holdout + test predict time.
     #[serde(default)]
     pub predict_s: Option<f64>,
+    /// Per-pass predict times (the test pass runs first).
+    #[serde(default)]
+    pub predict_holdout_s: Option<f64>,
+    #[serde(default)]
+    pub predict_test_s: Option<f64>,
+    /// The holdout was predicted in time-keyed batches (per-row time not comparable).
+    #[serde(default)]
+    pub predict_holdout_batched: Option<bool>,
     #[serde(default)]
     pub peak_ram_mb: Option<f64>,
     #[serde(default)]
