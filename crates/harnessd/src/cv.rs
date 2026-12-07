@@ -437,6 +437,19 @@ pub fn lint_device(src: &str) -> Vec<String> {
         .collect()
 }
 
+/// Hard-coded seeds: a literal integer as a seed or `random_state`. A run's seed is the
+/// harness's (`hk.SEED`, or `HK_SEED` in adapter kernels): reseeds change it to measure seed
+/// noise, and a literal seed makes every reseed identical, so the noise reads as zero and
+/// acceptance trusts gains that may be seed luck. `adapter`: the message names `HK_SEED`. Pure.
+pub fn lint_seeds(src: &str, adapter: bool) -> Vec<String> {
+    let re = regex::Regex::new(r"(?i)(\brandom_state\s*=\s*-?\d|\b[a-z_]*seed[a-z_0-9]*\s*=\s*-?\d|\b(RandomState|default_rng|manual_seed|manual_seed_all|set_seed|seed_everything)\s*\(\s*-?\d|\brandom\.seed\s*\(\s*-?\d)").unwrap();
+    let use_ = if adapter { "int(os.environ.get(\"HK_SEED\", \"0\"))" } else { "hk.SEED" };
+    code_lines(src)
+        .filter(|(_, l)| re.find_iter(l).any(|m| { let t = m.as_str().to_lowercase(); !(t.contains("n_seed") || t.contains("num_seed") || t.contains("seeds")) }))
+        .map(|(n, _)| format!("line {n}: hard-coded seed; derive every seed from the run's seed ({use_}, e.g. random_state={use_} + 1) so reseeds measure seed noise"))
+        .collect()
+}
+
 // ---------------------------------------------------------------- split epochs
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -610,6 +623,15 @@ pub fn maybe_start_epoch(ws: &Ws, in_flight: usize) -> Result<Option<Vec<String>
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn literal_seeds_are_flagged_and_derived_ones_pass() {
+        let bad = "SEED = 0\nrng = np.random.RandomState(42)\nm = LGBMClassifier(random_state=7)\ntorch.manual_seed(1)\nrandom.seed(3)\n";
+        assert_eq!(lint_seeds(bad, false).len(), 5, "{:?}", lint_seeds(bad, false));
+        assert!(lint_seeds("SEED = 0\n", true)[0].contains("HK_SEED"));
+        let ok = "SEED = hk.SEED\nrng = np.random.RandomState(SEED)\nm = LGBMClassifier(random_state=SEED + 1)\nn_seeds = 5\nif seed == 0: pass\n# random_state=0 in a comment\ns = int(os.environ.get('HK_SEED', '0'))\n";
+        assert!(lint_seeds(ok, false).is_empty(), "{:?}", lint_seeds(ok, false));
+    }
     use super::*;
 
     fn adv(auc: f64, top: &str, n_test: u64) -> Adversarial {

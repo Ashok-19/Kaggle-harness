@@ -417,7 +417,10 @@ pub fn by_strata(
         .iter()
         .min_by(|x, y| if direction == Direction::Max { x.1.total_cmp(&y.1) } else { y.1.total_cmp(&x.1) })
         .expect("two strata");
-    let via_headroom = !raw.accept && head.2.accept && raw.gain >= -STRATUM_TOL;
+    // The headroom stratum alone is a second chance to pass, so a second test: it clears a
+    // Bonferroni-tightened bar, keeping the two routes' false-accept rate at one test's.
+    let head_need = 1.0 - (1.0 - min_p) / 2.0;
+    let via_headroom = !raw.accept && head.2.gain > 0.0 && head.2.p_better >= head_need && raw.gain >= -STRATUM_TOL;
     let accept = regressed.is_empty() && (raw.accept || via_headroom);
     let parts: Vec<String> = per.iter().map(|(k, m, a)| format!("{k} {:+.4} (P {:.2}, champion {m:.3})", a.gain, a.p_better)).collect();
     let rule = if !regressed.is_empty() {

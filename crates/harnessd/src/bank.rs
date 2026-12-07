@@ -842,13 +842,24 @@ pub fn similarity(a: &PickPreds, b: &PickPreds) -> Option<f64> {
 /// candidates whose similarity can't be measured rank after every measured one; if none can be
 /// measured, the strongest is taken. Pure.
 pub fn pick_finals(cands: &[(String, f64, PickPreds)], dir: Direction, tol_rel: f64) -> Option<(String, Option<String>)> {
+    pick_finals_from(cands, dir, tol_rel, None)
+}
+
+/// `pick_finals` with pick #1 fixed to the champion when it is a candidate. A banked run the
+/// acceptance rule rejected (its gain was within noise) may sit a hair above the champion on
+/// point score; ranking by point score alone would make it pick #1 and bypass the bar. It can
+/// still be pick #2, by diversity. Pure.
+pub fn pick_finals_from(cands: &[(String, f64, PickPreds)], dir: Direction, tol_rel: f64, champion: Option<&str>) -> Option<(String, Option<String>)> {
     let next_best = |skip: &str| {
         cands.iter().filter(|c| c.0 != skip && !c.1.is_nan()).fold(None::<&(String, f64, PickPreds)>, |acc, c| match acc {
             Some(a) if !dir.better(c.1, a.1) => Some(a),
             _ => Some(c),
         })
     };
-    let best = next_best("\u{0}")?;
+    let best = match champion.and_then(|ch| cands.iter().find(|c| c.0 == ch && !c.1.is_nan())) {
+        Some(c) => c,
+        None => next_best("\u{0}")?,
+    };
     let tol = tol_rel * best.1.abs().max(1e-12);
     let strong: Vec<(&(String, f64, PickPreds), Option<f64>)> = cands
         .iter()
@@ -984,7 +995,8 @@ fn adapter_finals(ws: &Ws, comp: &Comp) -> Result<Option<(String, Option<String>
         }
         out.push((c.exp, c.holdout, preds));
     }
-    Ok(pick_finals(&out, comp.direction, 0.01))
+    let champ = crate::context::load_state(ws).ok().and_then(|st| st.champion).map(|c| c.exp);
+    Ok(pick_finals_from(&out, comp.direction, 0.01, champ.as_deref()))
 }
 
 /// Default final picks from the bank (holdout preds aligned to the labels).
@@ -1008,7 +1020,8 @@ pub fn default_finals(ws: &Ws, comp: &Comp) -> Result<Option<(String, Option<Str
         }
         cands.push((c.exp, c.holdout, preds));
     }
-    Ok(pick_finals(&cands, comp.direction, 0.01))
+    let champ = crate::context::load_state(ws).ok().and_then(|st| st.champion).map(|c| c.exp);
+    Ok(pick_finals_from(&cands, comp.direction, 0.01, champ.as_deref()))
 }
 
 // ---------- prediction-space novelty (wave2-C N1) ----------
@@ -1264,6 +1277,10 @@ mod tests {
         let c2 = vec![("x".to_string(), 1.0, n(base.clone())), ("y".to_string(), 2.0, n(base.clone())), ("z".to_string(), 3.0, n(base))];
         assert_eq!(pick_finals(&c2, Direction::Min, 0.01).unwrap(), ("x".to_string(), Some("y".to_string())));
         assert!(pick_finals(&[], Direction::Max, 0.01).is_none());
+        // A rejected run a hair above the champion on point score is not pick #1.
+        let c3 = vec![("champ".to_string(), 0.4160, PickPreds::Numeric(vec![1.0, 0.0, 1.0])), ("noise".to_string(), 0.4165, PickPreds::Numeric(vec![1.0, 0.0, 0.0]))];
+        assert_eq!(pick_finals_from(&c3, Direction::Max, 0.01, Some("champ")).unwrap(), ("champ".to_string(), Some("noise".to_string())));
+        assert_eq!(pick_finals_from(&c3, Direction::Max, 0.01, Some("gone")).unwrap().0, "noise", "champion not banked: best holdout");
     }
 
     /// B8: label predictions (strings, booleans) are compared by disagreement rate, and an

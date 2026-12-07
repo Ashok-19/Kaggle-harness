@@ -100,6 +100,12 @@ pub fn queue_after_promotion(ws: &Ws, comp: &Comp, exp: &str) -> Result<Vec<Stri
     if recs.iter().any(|r| r.src == exp) {
         return Ok(vec![]);
     }
+    // Seeds fixed in the code (written before the seed lint): a reseed reruns the same seed,
+    // measures nothing and only takes a lane.
+    if ignores_run_seed(ws, exp) {
+        crate::ops::event(ws, "reseed_skipped", serde_json::json!({"champion": exp, "why": "its solution hard-codes its seeds: a reseed would not change them"}))?;
+        return Ok(vec![]);
+    }
     let st = crate::context::load_state(ws)?;
     let fam = family_key(crate::family::analysis_of(ws, exp).ok().flatten().and_then(|a| a.family).as_deref());
     let sets: HashSet<&str> = recs
@@ -210,13 +216,20 @@ fn champion_holdout(ws: &Ws, src: &str) -> Option<f64> {
     rows.iter().rev().find(|r| r.exp == src).and_then(|r| r.holdout)
 }
 
-/// Champions whose reseed scored exactly what they scored (deterministic pipelines).
+/// A solution that fixes its own seeds (`cv::lint_seeds`): its reseeds can't differ, so an
+/// identical reseed says nothing about determinism.
+pub fn ignores_run_seed(ws: &Ws, exp: &str) -> bool {
+    std::fs::read_to_string(ws.exp_dir(exp).join("solution.py")).map(|s| !crate::cv::lint_seeds(&s, false).is_empty()).unwrap_or(false)
+}
+
+/// Champions whose reseed scored exactly what they scored (deterministic pipelines). A champion
+/// whose solution hard-codes its seeds is not one: its reseed never changed the seed.
 fn deterministic_srcs(ws: &Ws, recs: &[ReseedRec]) -> Vec<String> {
     let rows: Vec<crate::model::LedgerRow> = store::read_jsonl(&ws.ledger()).unwrap_or_default();
     let mut out: Vec<String> = vec![];
     for r in recs {
         let champ = rows.iter().rev().find(|x| x.exp == r.src).and_then(|x| x.holdout);
-        if r.holdout.is_some() && r.holdout == champ && !out.contains(&r.src) {
+        if r.holdout.is_some() && r.holdout == champ && !out.contains(&r.src) && !ignores_run_seed(ws, &r.src) {
             out.push(r.src.clone());
         }
     }

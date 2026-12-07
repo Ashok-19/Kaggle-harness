@@ -157,9 +157,11 @@ pub fn lint_holdout(path: &Path) -> LintReport {
     if let Ok((_, src)) = crate::paths::read_nofollow(path, LINT_MAX).map(|(p, b)| (p, String::from_utf8_lossy(&b).into_owned())) {
         let mut extra = crate::cv::lint_device(&src);
         extra.extend(crate::cv::lint_cv(&src, workspace_scheme(path)));
-        if workspace_scorer(path).as_deref() == Some("adapter") {
+        let adapter = workspace_scorer(path).as_deref() == Some("adapter");
+        if adapter {
             extra.extend(lint_adapter_imports(&src));
         }
+        extra.extend(crate::cv::lint_seeds(&src, adapter));
         if !extra.is_empty() {
             r.problems.extend(extra);
             r.ok = false;
