@@ -5,16 +5,17 @@
 //!
 //! - **Scan** (`advance`, every active tick): every public input any experiment mounts is scanned
 //!   once per split epoch by a harness CPU kernel (`kit/leakscan.py`). The kernel searches the
-//!   input's files (raw bytes; gz, zip and parquet unpacked) for the holdout units' answer keys:
-//!   their unit ids and the label strings unique to one unit (adapter labels such as InChIKey14).
+//!   input's files for the holdout's ids, answer keys unique to one unit, and (in any table that
+//!   shares the competition's feature columns) the holdout's and the test's rows.
 //! - **Provenance**: a notebook output whose producer kernel mounted this competition saw its
 //!   train set.
-//! - **Verdict** (`judge`, pure): Tainted when the producer used the competition, or the input
-//!   holds ≥ 5% of the holdout's own unit ids, or ≥ 5% of the answers of the holdout units the
-//!   adapter labels as in no public library (`novelty: unseen`): neither can be there unless the
-//!   input saw the competition's train set. Unknown when no hit and over half its bytes are
-//!   model weights (no lookup to find), or it could not be scanned. Clean otherwise: hits on
-//!   public-library molecules are legitimate lookup the test also offers.
+//! - **Verdict** (`judge`, pure), the same on every competition: the test set is the control. A
+//!   public source shared with the competition (an open library or dataset) holds test rows as
+//!   often as holdout rows; an input built from the train set holds the holdout's and not the
+//!   test's. Tainted when the producer used the competition, or the input holds the holdout's
+//!   rows (feature fingerprints on the shared columns) or ids clearly more often than the test's
+//!   (rate gap > 5 points and over twice the test's). Unknown when no hit and over half its bytes
+//!   are model weights, or it could not be read. Clean otherwise.
 //! - **Run** (`for_exps`): the holdout units a tainted, readable input contains are masked out of
 //!   acceptance (candidate and champion alike). A run with a tainted input that can't be masked,
 //!   an unknown input, a pending scan, or too few clean units left is **provisional**: scored and
@@ -35,6 +36,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 pub const PY: &str = include_str!("../../../kit/leakscan.py");
+/// Results of an older scan script are redone (2: rows and ids against the test set).
+pub const SCAN_VERSION: u32 = 2;
 pub const SCAN_TIMEOUT: Duration = Duration::from_secs(5 * 3600);
 /// Inputs one scan kernel mounts.
 pub const MAX_PER_KERNEL: usize = 20;
@@ -90,6 +93,9 @@ pub struct Rec {
     pub provenance: Option<String>,
     #[serde(default)]
     pub provenance_checked: bool,
+    /// The scan script version that produced (or is producing) this record.
+    #[serde(default)]
+    pub version: u32,
 }
 
 /// One input's scan result, as the kernel wrote it.
@@ -107,18 +113,41 @@ pub struct ScanOut {
     pub hits: Vec<String>,
     #[serde(default)]
     pub id_hits: Vec<String>,
+    /// Test ids found (the control for `id_hits`).
+    #[serde(default)]
+    pub test_id_hits: u64,
+    /// Holdout units whose feature row a table in the input holds.
+    #[serde(default)]
+    pub row_hits: Vec<String>,
+    /// Test rows a table in the input holds (the control for `row_hits`).
+    #[serde(default)]
+    pub row_test_hits: u64,
+    #[serde(default)]
+    pub row_files: u64,
     #[serde(default)]
     pub errors: Vec<String>,
     #[serde(default)]
     pub missing: bool,
 }
 
-/// The holdout's answer keys: units, token -> units, and each unit's stratum (adapter labels).
+/// Competition-level counts the scan kernel measured (the controls' denominators).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CompOut {
+    #[serde(default)]
+    pub n_holdout_rows: u64,
+    #[serde(default)]
+    pub n_test_rows: u64,
+    #[serde(default)]
+    pub n_test_ids: u64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// The holdout's units and their answer keys (token -> units).
 #[derive(Clone, Debug, Default)]
 pub struct Keys {
     pub uids: Vec<String>,
     pub keys: BTreeMap<String, Vec<String>>,
-    pub strata: BTreeMap<String, String>,
 }
 
 fn path(ws: &Ws) -> std::path::PathBuf {
@@ -154,9 +183,6 @@ pub fn keys_from_labels(labels: &serde_json::Map<String, Value>) -> Keys {
         if is_token(u) {
             k.keys.entry(u.clone()).or_default().push(u.clone());
         }
-        if let Some(s) = l.get("novelty").or_else(|| l.get("strata")).and_then(|x| x.as_str()) {
-            k.strata.insert(u.clone(), s.to_string());
-        }
         let Some(o) = l.as_object() else { continue };
         for (f, v) in o {
             let vals: Vec<&str> = match v {
@@ -189,36 +215,34 @@ pub fn keys_from_labels(labels: &serde_json::Map<String, Value>) -> Keys {
     k
 }
 
-/// The holdout's keys: adapter labels when present, else the holdout ids that are tokens.
+/// The holdout's units (the split's holdout ids) and extra answer keys from unit labels when the
+/// competition's adapter writes them. The scan kernel adds the ids themselves.
 pub fn holdout_keys(ws: &Ws) -> Option<Keys> {
-    if let Ok(l) = store::load_json::<serde_json::Map<String, Value>>(&ws.split_dir().join("holdout_labels.json")) {
-        return Some(keys_from_labels(&l));
-    }
     let split = crate::step::load_split(ws).ok()?;
-    let mut k = Keys::default();
-    for u in split.holdout_ids {
-        if is_token(&u) {
-            k.keys.insert(u.clone(), vec![u.clone()]);
-        }
-        k.uids.push(u);
-    }
+    let mut k = store::load_json::<serde_json::Map<String, Value>>(&ws.split_dir().join("holdout_labels.json")).map(|l| keys_from_labels(&l)).unwrap_or_default();
+    k.uids = split.holdout_ids;
     Some(k)
 }
 
-/// The verdict on one scanned input. `unseen`: holdout units in no public library. Pure.
-pub fn judge(out: &ScanOut, n_uids: usize, unseen: &BTreeSet<String>, provenance: Option<&str>) -> (Verdict, String) {
+/// Holds the holdout's rows or ids clearly more often than the test's? Pure.
+pub fn contrast(h: f64, t: f64) -> bool {
+    h - t > TAINT_RATE && h > 2.0 * t
+}
+
+/// The verdict on one scanned input (`c`: the competition-level counts). Pure.
+pub fn judge(out: &ScanOut, n_uids: usize, c: &CompOut, provenance: Option<&str>) -> (Verdict, String) {
+    let rate = |n: usize, d: u64| if d > 0 { n as f64 / d as f64 } else { 0.0 };
     let opaque = if out.bytes > 0 { out.opaque_bytes as f64 / out.bytes as f64 } else { 0.0 };
-    let id_rate = if n_uids > 0 { out.id_hits.len() as f64 / n_uids as f64 } else { 0.0 };
-    let unseen_hits = out.hits.iter().filter(|u| unseen.contains(*u)).count();
-    let unseen_rate = if unseen.is_empty() { 0.0 } else { unseen_hits as f64 / unseen.len() as f64 };
+    let (id_h, id_t) = (rate(out.id_hits.len(), n_uids as u64), rate(out.test_id_hits as usize, c.n_test_ids));
+    let (row_h, row_t) = (rate(out.row_hits.len(), c.n_holdout_rows), rate(out.row_test_hits as usize, c.n_test_rows));
     if let Some(p) = provenance {
         return (Verdict::Tainted, p.to_string());
     }
-    if id_rate >= TAINT_RATE {
-        return (Verdict::Tainted, format!("contains {} of the {n_uids} holdout unit ids ({:.0}%): built from the competition's train set", out.id_hits.len(), id_rate * 100.0));
+    if contrast(row_h, row_t) {
+        return (Verdict::Tainted, format!("holds {:.0}% of the holdout's rows and {:.0}% of the test's: built from the train set", row_h * 100.0, row_t * 100.0));
     }
-    if unseen_rate >= TAINT_RATE {
-        return (Verdict::Tainted, format!("contains the answers of {unseen_hits} of {} holdout units that are in no public library ({:.0}%): built from the competition's train set", unseen.len(), unseen_rate * 100.0));
+    if contrast(id_h, id_t) {
+        return (Verdict::Tainted, format!("holds {:.0}% of the holdout's ids and {:.0}% of the test's: built from the train set", id_h * 100.0, id_t * 100.0));
     }
     if out.missing {
         return (Verdict::Unknown, "not found where Kaggle mounts it".into());
@@ -227,10 +251,10 @@ pub fn judge(out: &ScanOut, n_uids: usize, unseen: &BTreeSet<String>, provenance
     if out.bytes > 0 && unread as f64 > 0.5 * out.bytes as f64 {
         return (Verdict::Unknown, format!("{:.0}% of its bytes could not be read", unread as f64 / out.bytes as f64 * 100.0));
     }
-    if opaque > OPAQUE_SHARE {
-        return (Verdict::Unknown, format!("{:.0}% of its bytes are model weights: a model trained on the holdout leaves no key to find", opaque * 100.0));
+    if opaque > OPAQUE_SHARE && out.hits.is_empty() && out.row_hits.is_empty() {
+        return (Verdict::Unknown, format!("{:.0}% of its bytes are model weights: a model trained on the holdout leaves nothing to find", opaque * 100.0));
     }
-    (Verdict::Clean, format!("{} holdout answers found ({} of them public-library units), no sign it saw the competition's train set", out.hits.len(), out.hits.len() - unseen_hits))
+    (Verdict::Clean, format!("holdout rows {:.0}% vs test {:.0}%, holdout ids {:.0}% vs test {:.0}%: no sign it saw the train set", row_h * 100.0, row_t * 100.0, id_h * 100.0, id_t * 100.0))
 }
 
 /// Inputs any experiment mounts (datasets, models, notebook outputs).
@@ -253,7 +277,7 @@ fn used_inputs(ws: &Ws) -> Vec<PublicInput> {
 pub fn enqueue(ws: &Ws) -> Result<usize> {
     let split = crate::context::load_state(ws).ok().and_then(|s| s.split_sha);
     let recs = records(ws);
-    let todo: Vec<PublicInput> = used_inputs(ws).into_iter().filter(|i| recs.get(&i.reference).map(|r| r.split_sha != split && r.status != "scanning").unwrap_or(true)).collect();
+    let todo: Vec<PublicInput> = used_inputs(ws).into_iter().filter(|i| recs.get(&i.reference).map(|r| (r.split_sha != split || r.version != SCAN_VERSION) && r.status != "scanning").unwrap_or(true)).collect();
     if todo.is_empty() {
         return Ok(0);
     }
@@ -275,6 +299,7 @@ pub fn enqueue(ws: &Ws) -> Result<usize> {
                 split_sha: split.clone(),
                 provenance: prev.and_then(|p| p.provenance.clone()),
                 provenance_checked: prev.map(|p| p.provenance_checked).unwrap_or(false),
+                version: SCAN_VERSION,
             };
             m.insert(i.reference.clone(), rec);
         }
@@ -283,9 +308,11 @@ pub fn enqueue(ws: &Ws) -> Result<usize> {
 }
 
 /// The scan kernel's code for these inputs. Pure.
-pub fn scan_code(inputs: &[PublicInput], k: &Keys) -> String {
+pub fn scan_code(inputs: &[PublicInput], k: &Keys, comp: &crate::model::Comp) -> String {
     let mounts: BTreeMap<&str, Vec<String>> = inputs.iter().map(|i| (i.reference.as_str(), crate::nbinputs::mount_paths(i))).collect();
-    let cfg = json!({"mounts": mounts, "keys": k.keys, "uids": k.uids, "max_file_bytes": 4u64 << 30});
+    let cm = crate::nbinputs::mount_paths(&PublicInput { reference: comp.competition.clone(), kind: SourceKind::Competition, notebook: String::new() });
+    let cfg = json!({"mounts": mounts, "comp_mounts": cm, "train_file": comp.train_file, "test_file": comp.test_file, "id_col": comp.id_col, "target_cols": comp.target_cols, "holdout_ids": k.uids, "keys": k.keys, "max_file_bytes": 4u64 << 30});
+    // JSON's true/false/null are not Python: the config holds none.
     format!("HK_LEAK = {cfg}\n{PY}")
 }
 
@@ -296,8 +323,12 @@ fn slug_for(ws: &Ws, refs: &[String]) -> String {
 
 /// Provenance, scans, and probes of provisional runs. Called from the active tick.
 pub async fn advance(ws: &Ws, kg: &Kaggle) -> Result<()> {
-    enqueue(ws)?;
     let comp = ops::load_comp(ws)?;
+    // Only holdout-judged competitions have a holdout to leak.
+    if !matches!(comp.scorer, crate::model::ScorerType::Holdout | crate::model::ScorerType::Adapter) {
+        return Ok(());
+    }
+    enqueue(ws)?;
     // Provenance of notebook outputs: one pull each, once.
     for r in records(ws).into_values().filter(|r| r.kind == SourceKind::Kernel && !r.provenance_checked).take(3) {
         if let Ok((_, m)) = kg.kernel_pull_code(&r.reference).await {
@@ -327,10 +358,11 @@ pub async fn advance(ws: &Ws, kg: &Kaggle) -> Result<()> {
 
 async fn push(ws: &Ws, kg: &Kaggle, batch: &[Rec]) -> Result<()> {
     let Some(keys) = holdout_keys(ws) else { return Ok(()) };
+    let comp = ops::load_comp(ws)?;
     let inputs: Vec<PublicInput> = batch.iter().map(|r| PublicInput { reference: r.reference.clone(), kind: r.kind, notebook: String::new() }).collect();
     let refs: Vec<String> = batch.iter().map(|r| r.reference.clone()).collect();
     let slug = slug_for(ws, &refs);
-    let mut spec = JobSpec { slug: slug.clone(), title: slug.clone(), code: scan_code(&inputs, &keys), competition_sources: vec![], dataset_sources: vec![], kernel_sources: vec![], model_sources: vec![], accel: Accel::Cpu, internet: false, docker_image: None };
+    let mut spec = JobSpec { slug: slug.clone(), title: slug.clone(), code: scan_code(&inputs, &keys, &comp), competition_sources: vec![comp.competition.clone()], dataset_sources: vec![], kernel_sources: vec![], model_sources: vec![], accel: Accel::Cpu, internet: false, docker_image: None };
     crate::nbinputs::attach(&mut spec, &inputs);
     let d = ws.root.join("leakscan").join("push").join(&slug);
     crate::paths::ensure_dir(&d)?;
@@ -371,7 +403,7 @@ async fn poll(ws: &Ws, kg: &Kaggle, kref: &str) -> Result<()> {
     }
     let out = ws.root.join("leakscan").join("out").join(kref.replace('/', "_"));
     let _ = std::fs::remove_dir_all(&out);
-    let res: Option<BTreeMap<String, ScanOut>> = match kg.output_matching(kref, &out, r"^hk_leakscan\.json$").await {
+    let res: Option<BTreeMap<String, Value>> = match kg.output_matching(kref, &out, r"^hk_leakscan\.json$").await {
         Ok(_) => store::load_json(&out.join("hk_leakscan.json")).ok(),
         Err(e) if crate::kjobs::is_transient_err(&e) => return Ok(()),
         Err(_) => None,
@@ -380,18 +412,19 @@ async fn poll(ws: &Ws, kg: &Kaggle, kref: &str) -> Result<()> {
         return fail(ws, &refs, &format!("the scan kernel ended {s:?} without a result"));
     };
     let keys = holdout_keys(ws).unwrap_or_default();
-    let unseen: BTreeSet<String> = keys.strata.iter().filter(|(_, s)| s.as_str() == "unseen").map(|(u, _)| u.clone()).collect();
+    let cinfo: CompOut = res.get("_comp").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     let recs = records(ws);
     let mut tainted = vec![];
     update(ws, |m| {
         for r in &refs {
             let Some(x) = m.get_mut(r) else { continue };
-            let o = res.get(r).cloned().unwrap_or(ScanOut { missing: true, ..Default::default() });
-            let (v, why) = judge(&o, keys.uids.len(), &unseen, recs.get(r).and_then(|p| p.provenance.as_deref()));
+            let o: ScanOut = res.get(r).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or(ScanOut { missing: true, ..Default::default() });
+            let (v, why) = judge(&o, keys.uids.len(), &cinfo, recs.get(r).and_then(|p| p.provenance.as_deref()));
             x.status = "done".into();
             x.verdict = Some(v);
             x.why = why;
-            x.hits = o.hits.clone();
+            // Every holdout unit the input holds in any form: masked when it is tainted.
+            x.hits = o.hits.iter().chain(o.id_hits.iter()).chain(o.row_hits.iter()).cloned().collect::<BTreeSet<String>>().into_iter().collect();
             x.opaque_share = if o.bytes > 0 { o.opaque_bytes as f64 / o.bytes as f64 } else { 0.0 };
             x.error = None;
             if v == Verdict::Tainted {
@@ -474,6 +507,29 @@ pub fn for_exp(ws: &Ws, exp: &str) -> RunLeak {
         return RunLeak::default();
     }
     run_leak(&inputs, &records(ws))
+}
+
+/// Copy a CSV without the rows whose `id_col` is in `drop`. Returns (data rows, rows kept).
+pub fn filter_csv(src: &std::path::Path, dst: &std::path::Path, id_col: &str, drop: &BTreeSet<String>) -> Result<(usize, usize)> {
+    let text = std::fs::read_to_string(src)?;
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let head = lines.next().unwrap_or_default();
+    let idx = head.split(',').position(|h| h.trim().trim_matches('"') == id_col).ok_or_else(|| anyhow::anyhow!("{} has no {id_col} column", src.display()))?;
+    let (mut total, mut kept) = (0, 0);
+    let mut out = String::with_capacity(text.len());
+    out.push_str(head);
+    out.push('\n');
+    for l in lines {
+        total += 1;
+        let id = l.split(',').nth(idx).map(|c| c.trim().trim_matches('"')).unwrap_or("");
+        if !drop.contains(id) {
+            kept += 1;
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    std::fs::write(dst, out)?;
+    Ok((total, kept))
 }
 
 /// Too few clean units left after masking? Pure.
@@ -623,29 +679,36 @@ mod tests {
         assert_eq!(k.uids.len(), 20);
         assert!(k.keys.contains_key("m_unit0003") && k.keys.contains_key("IKEY0000000003"));
         assert!(!k.keys.contains_key("C10H12O2"), "a repeated formula is no key");
-        assert_eq!(k.strata["m_unit0015"], "unseen");
     }
 
     #[test]
-    fn verdicts() {
-        let unseen: BTreeSet<String> = (10..20).map(|i| format!("m_unit{i:04}")).collect();
-        let o = |hits: Vec<usize>, ids: Vec<usize>, opaque: u64| ScanOut { files: 3, bytes: 100, read_bytes: 100, opaque_bytes: opaque, hits: hits.iter().map(|i| format!("m_unit{i:04}")).collect(), id_hits: ids.iter().map(|i| format!("m_unit{i:04}")).collect(), ..Default::default() };
-        // A public library: library molecules only.
-        assert_eq!(judge(&o(vec![0, 1, 2, 3], vec![], 0), 20, &unseen, None).0, Verdict::Clean);
-        // Contains answers only the competition has.
-        assert_eq!(judge(&o(vec![0, 12], vec![], 0), 20, &unseen, None).0, Verdict::Tainted);
-        // Contains the competition's own unit ids.
-        assert_eq!(judge(&o(vec![1], vec![1], 0), 20, &unseen, None).0, Verdict::Tainted);
-        // Model weights with no key: can't tell.
-        assert_eq!(judge(&o(vec![], vec![], 90), 20, &unseen, None).0, Verdict::Unknown);
+    fn verdicts_use_the_test_set_as_control() {
+        let c = CompOut { n_holdout_rows: 100, n_test_rows: 400, n_test_ids: 400, error: None };
+        let o = |row_h: usize, row_t: u64, id_h: usize, id_t: u64, opaque: u64| ScanOut {
+            files: 3, bytes: 100, read_bytes: 100, opaque_bytes: opaque,
+            row_hits: (0..row_h).map(|i| format!("r{i}")).collect(), row_test_hits: row_t,
+            id_hits: (0..id_h).map(|i| format!("u{i}")).collect(), test_id_hits: id_t, ..Default::default()
+        };
+        // A public source shared with the competition: holdout and test rows alike.
+        assert_eq!(judge(&o(30, 120, 0, 0, 0), 100, &c, None).0, Verdict::Clean);
+        // Built from the train set: holdout rows, no test rows.
+        assert_eq!(judge(&o(30, 2, 0, 0, 0), 100, &c, None).0, Verdict::Tainted);
+        // Train ids, not test ids.
+        assert_eq!(judge(&o(0, 0, 20, 0, 0), 100, &c, None).0, Verdict::Tainted);
+        // Every id of the competition (an id-keyed feature table for train and test): clean.
+        assert_eq!(judge(&o(0, 0, 90, 360, 0), 100, &c, None).0, Verdict::Clean);
+        // Model weights with nothing found: can't tell.
+        assert_eq!(judge(&o(0, 0, 0, 0, 90), 100, &c, None).0, Verdict::Unknown);
         // The producer mounted the competition.
-        assert_eq!(judge(&o(vec![], vec![], 90), 20, &unseen, Some("producer used it")).0, Verdict::Tainted);
+        assert_eq!(judge(&o(0, 0, 0, 0, 90), 100, &c, Some("producer used it")).0, Verdict::Tainted);
+        // No control measured (no test file): a holdout-only hit rate above 5% still taints.
+        assert!(contrast(0.3, 0.0) && !contrast(0.04, 0.0) && !contrast(0.3, 0.2));
     }
 
     #[test]
     fn runs_are_masked_or_provisional() {
         let pi = |r: &str| PublicInput { reference: r.into(), kind: SourceKind::Dataset, notebook: String::new() };
-        let rec = |r: &str, v: Verdict, hits: &[&str], opaque: f64, status: &str| Rec { reference: r.into(), kind: SourceKind::Dataset, status: status.into(), kref: String::new(), pushed_at: None, tries: 1, error: None, verdict: Some(v), why: "w".into(), hits: hits.iter().map(|s| s.to_string()).collect(), opaque_share: opaque, split_sha: None, provenance: None, provenance_checked: false };
+        let rec = |r: &str, v: Verdict, hits: &[&str], opaque: f64, status: &str| Rec { reference: r.into(), kind: SourceKind::Dataset, status: status.into(), kref: String::new(), pushed_at: None, tries: 1, error: None, verdict: Some(v), why: "w".into(), hits: hits.iter().map(|s| s.to_string()).collect(), opaque_share: opaque, split_sha: None, provenance: None, provenance_checked: false, version: SCAN_VERSION };
         let mut recs = BTreeMap::new();
         recs.insert("a/lib".to_string(), rec("a/lib", Verdict::Clean, &["u1"], 0.0, "done"));
         recs.insert("b/train".to_string(), rec("b/train", Verdict::Tainted, &["u2", "u3"], 0.0, "done"));
@@ -662,6 +725,15 @@ mod tests {
     }
 
     #[test]
+    fn filter_csv_drops_masked_rows() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("p.csv"), "id,y\n1,0.2\n2,0.9\n\"3\",0.4\n").unwrap();
+        let drop: BTreeSet<String> = ["2".to_string(), "3".to_string()].into();
+        assert_eq!(filter_csv(&d.path().join("p.csv"), &d.path().join("q.csv"), "id", &drop).unwrap(), (3, 1));
+        assert_eq!(std::fs::read_to_string(d.path().join("q.csv")).unwrap(), "id,y\n1,0.2\n");
+    }
+
+    #[test]
     fn probes_settle_by_transfer_efficiency() {
         // Clean runs: 0.147/0.382 and 0.157/0.407 (≈0.385).
         let clean = vec![efficiency(0.382, 0.147, Direction::Max).unwrap(), efficiency(0.407, 0.157, Direction::Max).unwrap()];
@@ -673,7 +745,9 @@ mod tests {
     #[test]
     fn scan_code_carries_mounts_and_keys() {
         let k = keys_from_labels(&labels());
-        let c = scan_code(&[PublicInput { reference: "bob/lib".into(), kind: SourceKind::Dataset, notebook: String::new() }], &k);
+        let comp = crate::model::Comp { competition: "comp-x".into(), train_file: "train.csv".into(), test_file: "test.csv".into(), id_col: "id".into(), target_cols: vec!["y".into()], ..Default::default() };
+        let c = scan_code(&[PublicInput { reference: "bob/lib".into(), kind: SourceKind::Dataset, notebook: String::new() }], &k, &comp);
         assert!(c.starts_with("HK_LEAK = {") && c.contains("/kaggle/input/datasets/bob/lib") && c.contains("IKEY0000000003") && c.contains("hk_leakscan.json"));
+        assert!(c.contains("\"comp_mounts\"") && c.contains("comp-x") && c.contains("\"train_file\":\"train.csv\""));
     }
 }

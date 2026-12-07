@@ -1543,7 +1543,21 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
         (None, _) => None,
         (Some(c), _) => Some(match comp.scorer {
             ScorerType::Holdout => {
-                let champ_preds = ws.jobs_dir().join(&c.exp).join("full").join("out").join("hk_holdout_preds.csv");
+                let mut champ_preds = ws.jobs_dir().join(&c.exp).join("full").join("out").join("hk_holdout_preds.csv");
+                // Leaked rows leave the comparison: both runs are judged on the clean rows only.
+                let (mut preds, mut labels) = (preds.clone(), labels.clone());
+                if !masked.is_empty() {
+                    let d = ws.jobs_dir().join(exp).join("leakmask");
+                    crate::paths::ensure_dir(&d)?;
+                    let (total, kept) = crate::leakscan::filter_csv(&labels, &d.join("labels.csv"), &comp.id_col, &masked)?;
+                    crate::leakscan::filter_csv(&preds, &d.join("cand.csv"), &comp.id_col, &masked)?;
+                    crate::leakscan::filter_csv(&champ_preds, &d.join("champ.csv"), &comp.id_col, &masked)?;
+                    (preds, labels, champ_preds) = (d.join("cand.csv"), d.join("labels.csv"), d.join("champ.csv"));
+                    masked_note = format!("{} of {total} holdout rows masked (in inputs that saw the competition's train set); judged on {kept}", total - kept);
+                    if crate::leakscan::too_few_clean(total, total - kept) && provisional.is_none() {
+                        provisional = Some(format!("only {kept} of {total} holdout rows are clean of leaked inputs"));
+                    }
+                }
                 match accept::paired_bootstrap_blocks_sv(
                     &comp.metric,
                     &comp.id_col,
@@ -2330,11 +2344,30 @@ esac
         assert!(card["leak"]["provisional"].as_str().unwrap().contains("bob/full-train-features"), "{card}");
         // Scanned clean: the input no longer blocks.
         let mut recs = std::collections::BTreeMap::new();
-        recs.insert(input.reference.clone(), crate::leakscan::Rec { reference: input.reference.clone(), kind: SourceKind::Dataset, status: "done".into(), kref: "u/scan".into(), pushed_at: None, tries: 1, error: None, verdict: Some(crate::leakscan::Verdict::Clean), why: "no sign".into(), hits: vec![], opaque_share: 0.0, split_sha: None, provenance: None, provenance_checked: true });
+        recs.insert(input.reference.clone(), crate::leakscan::Rec { reference: input.reference.clone(), kind: SourceKind::Dataset, status: "done".into(), kref: "u/scan".into(), pushed_at: None, tries: 1, error: None, verdict: Some(crate::leakscan::Verdict::Clean), why: "no sign".into(), hits: vec![], opaque_share: 0.0, split_sha: None, provenance: None, provenance_checked: true, version: crate::leakscan::SCAN_VERSION });
         store::save_json(&ws.root.join("leakscan.json"), &recs).unwrap();
         let r2 = run("e0002");
         assert!(r2.champion, "a clean input: promoted as usual");
         assert!(!crate::leakscan::blocks_final(&ws, "e0002"));
+        // Tainted with 100 of the 600 holdout rows inside: those rows leave the comparison (both
+        // runs), the run is judged on the other 500 and is not provisional.
+        let mut t = recs[&input.reference].clone();
+        t.verdict = Some(crate::leakscan::Verdict::Tainted);
+        t.hits = (0..100).map(|i| i.to_string()).collect();
+        recs.insert(input.reference.clone(), t);
+        store::save_json(&ws.root.join("leakscan.json"), &recs).unwrap();
+        let r3 = run("e0003");
+        let card: serde_json::Value = store::load_json(&ws.cards_dir().join("e0003.json")).unwrap();
+        assert!(card["leak"]["masked"].as_str().unwrap().starts_with("100 of 600 holdout rows masked"), "{card}");
+        assert!(card["leak"]["provisional"].is_null());
+        assert!(!crate::leakscan::blocks_final(&ws, &r3.exp));
+        // Tainted with 400 rows inside: too few clean rows left, provisional.
+        let mut t = recs[&input.reference].clone();
+        t.hits = (0..400).map(|i| i.to_string()).collect();
+        recs.insert(input.reference.clone(), t);
+        store::save_json(&ws.root.join("leakscan.json"), &recs).unwrap();
+        let r4 = run("e0004");
+        assert!(!r4.champion && crate::leakscan::blocks_final(&ws, "e0004"));
     }
 
     /// Integration: synthetic workspace + fake public corpus. A copied solution is refused by the
