@@ -1832,6 +1832,30 @@ esac
         assert_eq!((a.stage, a.kind.as_str(), a.full.as_ref().unwrap().kref.as_str()), (Stage::Full, "adopt:e0003", "u/hk-ln-e0003-f"));
         assert!(kernel_solution_path(&ws, &e).exists());
         assert!(adopt(&ws, &kg, "e0003").await.unwrap_err().to_string().contains("already tracks"));
+        // The adopted kernel finishes: its output (written by the source's code, so its result
+        // names the source experiment) is collected, scored and applied as exactly one row of the
+        // new experiment, with the card's checks; the source gets no second row.
+        let src_out = fx.join("e0003");
+        std::fs::create_dir_all(&src_out).unwrap();
+        for f in ["hk_holdout_preds.csv", "submission.csv"] {
+            std::fs::copy(fx.join("e0002").join(f), src_out.join(f)).unwrap();
+        }
+        let log = std::fs::read_to_string(fx.join("e0002/run.log")).unwrap().replace("\\\"exp\\\":\\\"e0002\\\"", "\\\"exp\\\":\\\"e0003\\\"");
+        assert!(log.contains("e0003"), "{log}");
+        std::fs::write(src_out.join("run.log"), log).unwrap();
+        std::fs::remove_file(fx.join("running-hk-ln-e0001-f")).unwrap();
+        for _ in 0..3 {
+            advance(&ws, &comp, &kg).await.unwrap();
+        }
+        assert_eq!(load(&ws, &e).unwrap().stage, Stage::Scored, "{:?}", load(&ws, &e).unwrap());
+        let c = apply(&ws, &comp, Auditor::Fixed(true)).await.unwrap();
+        assert!(c.iter().any(|c| c.row.exp == e && c.row.status == ExpStatus::Scored), "{c:?}");
+        let rows = store::read_jsonl::<LedgerRow>(&ws.ledger()).unwrap();
+        assert_eq!(rows.iter().filter(|r| r.exp == e).count(), 1, "one row for the adopted run");
+        assert!(!rows.iter().any(|r| r.exp == "e0003"), "the source is not recorded again");
+        let card: serde_json::Value = store::load_json(&ws.cards_dir().join(format!("{e}.json"))).unwrap();
+        assert_eq!(card["compute"]["accel"], "T4x2");
+        assert!(apply(&ws, &comp, Auditor::Fixed(true)).await.unwrap().is_empty(), "applied once");
     }
 
     #[test]
