@@ -175,6 +175,10 @@ pub fn assess(d: &IdeaDraft, comp: &Comp, idx: &[CorpusEntry], gates: &BTreeMap<
     let mut a = Assessment::default();
     for e in resolve(d, idx) {
         a.notebooks.push(e.kref.clone());
+        // Read before its GPU flag was kept: read the metadata again (the inputs still count).
+        if e.sources_at.is_some() && e.enable_gpu.is_none() && e.sources_tries < MAX_SOURCE_TRIES && !a.unknown.contains(&e.kref) {
+            a.unknown.push(e.kref.clone());
+        }
         if e.sources_at.is_none() {
             if e.sources_tries < MAX_SOURCE_TRIES {
                 a.unknown.push(e.kref.clone());
@@ -382,6 +386,12 @@ pub async fn prepare(ws: &Ws) -> Result<()> {
     open_gates(ws, &queued)
 }
 
+/// Does an experiment reproduce a public notebook that runs on a GPU (its metadata says so)?
+pub fn needs_gpu(ws: &Ws, meta: &crate::model::ExpMeta) -> Option<String> {
+    let idx = corpus::index(ws).ok()?;
+    meta.public_inputs.iter().filter(|i| !i.notebook.is_empty()).find_map(|i| idx.iter().find(|e| e.kref == i.notebook && e.enable_gpu == Some(true)).map(|e| e.kref.clone()))
+}
+
 /// Read the declared sources of notebooks whose index row predates them (bounded per call).
 pub async fn read_sources(ws: &Ws, kg: &crate::kjobs::Kaggle, krefs: &[String]) {
     for k in krefs.iter().take(MAX_PULLS_PER_TICK) {
@@ -522,6 +532,23 @@ mod tests {
 
     fn draft(text: &str, refs: &[&str]) -> IdeaDraft {
         IdeaDraft { text: text.into(), refs: refs.iter().map(|s| s.to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_gpu_notebook_marks_its_reproduction_and_old_rows_are_reread() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "g".into(), root: d.path().to_path_buf() };
+        std::fs::create_dir_all(ws.jobs_dir()).unwrap();
+        let mut gpu_nb = with_sources(entry("bob/casmi-0-524", Some(1)), &["x/pool"], &[], &[], &[]);
+        gpu_nb.enable_gpu = Some(true);
+        let old = with_sources(entry("carol/casmi-old", Some(2)), &[], &[], &[], &[]);
+        corpus::save_index(&ws, &[gpu_nb, old.clone()]).unwrap();
+        let meta = |nb: &str| crate::model::ExpMeta { public_inputs: vec![PublicInput { reference: "x/pool".into(), kind: SourceKind::Dataset, notebook: nb.into() }], ..Default::default() };
+        assert_eq!(needs_gpu(&ws, &meta("bob/casmi-0-524")).as_deref(), Some("bob/casmi-0-524"));
+        assert!(needs_gpu(&ws, &meta("carol/casmi-old")).is_none());
+        let comp = Comp::default();
+        let a = assess(&draft("reproduce carol/casmi-old", &["carol/casmi-old"]), &comp, &[old], &BTreeMap::new());
+        assert_eq!(a.unknown, vec!["carol/casmi-old".to_string()], "a row read before the GPU flag is read again");
     }
 
     #[test]

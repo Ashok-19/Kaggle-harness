@@ -608,6 +608,14 @@ pub async fn dispatch(ws: &Ws, comp: &Comp, idea: &Idea) -> Result<String> {
         owner_start: Some(paths::my_start()),
         ..Default::default()
     };
+    // A public notebook that runs on a GPU fails on CPU (and falls back): its reproduction
+    // inherits the GPU, for the notebook time limit.
+    if !lane.gpu_need.gpu && !lane.gpu_need.cpu_ok {
+        if let Some(nb) = crate::nbinputs::needs_gpu(ws, &meta) {
+            lane.gpu_need = gpu::Need { gpu: true, hours: comp.code.as_ref().map(|c| c.gpu_limit_h).filter(|h| *h > 0.0).unwrap_or(9.0).min(gpu::RESERVE_MAX_H), cpu_ok: false };
+            ops::event(ws, "gpu_from_notebook", json!({"exp": exp, "notebook": nb, "hours": lane.gpu_need.hours}))?;
+        }
+    }
     if let Some(src) = rerun {
         let sol = ws.exp_dir(&src).join("solution.py");
         if !sol.exists() {

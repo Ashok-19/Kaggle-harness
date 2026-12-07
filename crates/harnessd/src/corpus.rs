@@ -98,6 +98,9 @@ pub struct CorpusEntry {
     /// "unknown", not "no inputs".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sources_at: Option<DateTime<Utc>>,
+    /// The notebook runs on a GPU (`enable_gpu` in its kernel-metadata.json). None: not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_gpu: Option<bool>,
     /// Failed attempts to read the sources of a notebook whose sources are unknown (nbinputs.rs).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub sources_tries: u32,
@@ -186,7 +189,7 @@ pub fn index(ws: &Ws) -> Result<Vec<CorpusEntry>> {
     store::load_json(&p)
 }
 
-fn save_index(ws: &Ws, idx: &[CorpusEntry]) -> Result<()> {
+pub(crate) fn save_index(ws: &Ws, idx: &[CorpusEntry]) -> Result<()> {
     paths::ensure_dir(&kernels_dir(ws))?;
     store::save_json(&index_path(ws), &idx)
 }
@@ -324,6 +327,7 @@ fn upsert_code(ws: &Ws, idx: &mut Vec<CorpusEntry>, kref: &str, code: &str, sour
         e.kernel_sources = meta_sources(m, "kernel_sources");
         e.competition_sources = meta_sources(m, "competition_sources");
         e.model_sources = meta_sources(m, "model_sources");
+        e.enable_gpu = Some(m.get("enable_gpu").and_then(|v| v.as_bool()).unwrap_or(false));
         e.sources_at = Some(now());
         e.sources_tries = 0;
     }
@@ -344,6 +348,7 @@ pub fn record_sources(ws: &Ws, kref: &str, meta: &Value) -> Result<CorpusEntry> 
         e.kernel_sources = meta_sources(meta, "kernel_sources");
         e.competition_sources = meta_sources(meta, "competition_sources");
         e.model_sources = meta_sources(meta, "model_sources");
+        e.enable_gpu = Some(meta.get("enable_gpu").and_then(|v| v.as_bool()).unwrap_or(false));
         e.sources_at = Some(now());
         e.sources_tries = 0;
     } else {
