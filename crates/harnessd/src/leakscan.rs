@@ -323,9 +323,16 @@ pub fn scan_code(inputs: &[PublicInput], k: &Keys, comp: &crate::model::Comp) ->
     format!("HK_LEAK = {cfg}\n{PY}")
 }
 
+/// The scan kernel's slug: its inputs, the split and the scan rules. A rescan under new rules or a
+/// new split gets its own kernel, so an outdated scan still running never blocks the push.
 fn slug_for(ws: &Ws, refs: &[String]) -> String {
-    let h = store::sha256_hex(refs.join("\n").as_bytes());
-    crate::objective::kernel_slug(ws, &format!("leak-{}", &h[..8]))
+    let split = crate::context::load_state(ws).ok().and_then(|s| s.split_sha).unwrap_or_default();
+    crate::objective::kernel_slug(ws, &format!("leak-{}", slug_hash(refs, &split)))
+}
+
+fn slug_hash(refs: &[String], split: &str) -> String {
+    let h = store::sha256_hex(format!("{}\nsplit {split}\nrules {SCAN_VERSION}", refs.join("\n")).as_bytes());
+    h[..8].to_string()
 }
 
 /// Provenance, scans, and probes of provisional runs. Called from the active tick.
@@ -389,7 +396,18 @@ async fn push(ws: &Ws, kg: &Kaggle, batch: &[Rec]) -> Result<()> {
         }
         Ok(None) => {}
         Err(e) if crate::kjobs::is_transient_err(&e) => {}
-        Err(e) => fail(ws, &refs, &store::tail(&format!("{e:#}"), 300))?,
+        Err(e) => {
+            // A refused push counts as a try, so a push that can never succeed ends (verdict
+            // unknown) instead of retrying every tick.
+            update(ws, |m| {
+                for r in &refs {
+                    if let Some(x) = m.get_mut(r) {
+                        x.tries += 1;
+                    }
+                }
+            })?;
+            fail(ws, &refs, &store::tail(&format!("{e:#}"), 300))?
+        }
     }
     Ok(())
 }
@@ -678,6 +696,16 @@ mod tests {
             m.insert(format!("m_unit{i:04}"), json!({"ik14": [format!("IKEY{i:010}")], "formula": if i % 2 == 0 { "C10H12O2" } else { "C9H10O3X" }, "novelty": nov, "smiles": ["CC(=O)O"]}));
         }
         m
+    }
+
+    #[test]
+    fn a_rescan_under_new_rules_or_split_gets_its_own_kernel() {
+        let refs = vec!["a/b".to_string(), "c/d".to_string()];
+        assert_eq!(slug_hash(&refs, "s1"), slug_hash(&refs, "s1"));
+        assert_ne!(slug_hash(&refs, "s1"), slug_hash(&refs, "s2"));
+        // The 0.1.56 slug hashed the refs alone: the current rules must not reuse it.
+        let old = store::sha256_hex(refs.join("\n").as_bytes());
+        assert_ne!(slug_hash(&refs, "s1"), old[..8]);
     }
 
     #[test]
