@@ -142,6 +142,17 @@ pub fn goal_line(ws: &Ws, comp: &Comp, champ_holdout: Option<f64>) -> String {
     }
 }
 
+/// Holdout unit -> stratum (adapter labels that carry `novelty` or `strata`). None when the
+/// labels have fewer than 2 strata.
+pub fn unit_strata(ws: &Ws) -> Option<std::collections::BTreeMap<String, String>> {
+    let labels: serde_json::Map<String, serde_json::Value> = store::load_json(&ws.split_dir().join("holdout_labels.json")).ok()?;
+    let m: std::collections::BTreeMap<String, String> = labels.iter().filter_map(|(u, l)| Some((u.clone(), l.get("novelty").or_else(|| l.get("strata"))?.as_str()?.to_string()))).collect();
+    let mut k: Vec<&String> = m.values().collect();
+    k.sort();
+    k.dedup();
+    (k.len() >= 2).then_some(m)
+}
+
 /// Per-stratum holdout means of a run (adapter labels that carry `novelty` or `strata`):
 /// stratum -> (units, mean score). None without unit scores or strata.
 pub fn strata_scores(ws: &Ws, exp: &str) -> Option<std::collections::BTreeMap<String, (usize, f64)>> {

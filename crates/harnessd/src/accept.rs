@@ -367,6 +367,71 @@ pub fn paired_bootstrap_units_sv(
     })
 }
 
+/// How far (absolute, metric units) a stratum may drop before a run counts as regressing on it.
+pub const STRATUM_TOL: f64 = 0.01;
+
+/// Per-stratum guard on a unit-score acceptance (holdout units tagged by stratum, e.g. library
+/// vs unseen). The holdout's stratum mix is not the test's, and the probes can't say what every
+/// stratum is worth on the LB, so no weights are fitted. Instead:
+/// - a run that is significantly worse on any stratum (gain < -STRATUM_TOL with
+///   P(better) <= 1 - min_p) is never accepted, whatever the pooled gain;
+/// - a run the pooled rule rejects is still accepted when it significantly improves the stratum
+///   with the most headroom (where the champion scores worst), the pooled gain is no worse than
+///   -STRATUM_TOL, and no stratum regresses.
+/// Strata with fewer than 2 shared units are skipped; with fewer than 2 strata the raw rule
+/// stands. Pure.
+#[allow(clippy::too_many_arguments)]
+pub fn by_strata(
+    raw: Acceptance,
+    cand: &std::collections::BTreeMap<String, f64>,
+    champ: &std::collections::BTreeMap<String, f64>,
+    strata: &std::collections::BTreeMap<String, String>,
+    groups: Option<&HashMap<String, String>>,
+    direction: Direction,
+    min_p: f64,
+    b: usize,
+    seed: u64,
+    seed_var: f64,
+) -> Acceptance {
+    let mut names: Vec<&String> = strata.values().collect();
+    names.sort();
+    names.dedup();
+    let mut per: Vec<(String, f64, Acceptance)> = vec![];
+    for k in names {
+        let pick = |m: &std::collections::BTreeMap<String, f64>| -> std::collections::BTreeMap<String, f64> { m.iter().filter(|(u, _)| strata.get(*u) == Some(k)).map(|(u, v)| (u.clone(), *v)).collect() };
+        let (c, h) = (pick(cand), pick(champ));
+        let shared: Vec<&String> = c.keys().filter(|u| h.contains_key(*u)).collect();
+        if shared.len() < 2 {
+            continue;
+        }
+        let champ_mean = shared.iter().map(|u| h[*u]).sum::<f64>() / shared.len() as f64;
+        if let Ok(a) = paired_bootstrap_units_sv(&c, &h, groups, direction, 0.0, min_p, b, seed, seed_var) {
+            per.push((k.clone(), champ_mean, a));
+        }
+    }
+    if per.len() < 2 {
+        return raw;
+    }
+    let regressed: Vec<&str> = per.iter().filter(|(_, _, a)| a.gain < -STRATUM_TOL && a.p_better <= 1.0 - min_p).map(|(k, _, _)| k.as_str()).collect();
+    let head = per
+        .iter()
+        .min_by(|x, y| if direction == Direction::Max { x.1.total_cmp(&y.1) } else { y.1.total_cmp(&x.1) })
+        .expect("two strata");
+    let via_headroom = !raw.accept && head.2.accept && raw.gain >= -STRATUM_TOL;
+    let accept = regressed.is_empty() && (raw.accept || via_headroom);
+    let parts: Vec<String> = per.iter().map(|(k, m, a)| format!("{k} {:+.4} (P {:.2}, champion {m:.3})", a.gain, a.p_better)).collect();
+    let rule = if !regressed.is_empty() {
+        format!("reject: worse on {}", regressed.join(", "))
+    } else if via_headroom {
+        format!("accept: gain on {}, the stratum with the most headroom", head.0)
+    } else if accept {
+        "accept".to_string()
+    } else {
+        "reject".to_string()
+    };
+    Acceptance { accept, detail: format!("{}; by stratum: {}: {rule}", raw.detail, parts.join(", ")), ..raw }
+}
+
 /// Acceptance for a non-decomposable metric (docs/adaptive-validation.md, "B fixed
 /// resamples"): both runs were scored on the same B fixed resamples of the holdout units (seeded
 /// per split epoch, so resample i is the same unit set for both); the gain on resample i is the
@@ -790,6 +855,34 @@ pub fn deterministic(cand: f64, champ: f64, direction: Direction, min_rel_effect
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_stratum_may_not_regress_and_headroom_gains_count() {
+        use std::collections::BTreeMap;
+        let mk = |lib: f64, unseen: f64| -> BTreeMap<String, f64> { (0..40).map(|i| (format!("l{i}"), lib)).chain((0..40).map(|i| (format!("u{i}"), unseen))).collect() };
+        let strata: BTreeMap<String, String> = (0..40).map(|i| (format!("l{i}"), "library".to_string())).chain((0..40).map(|i| (format!("u{i}"), "unseen".to_string()))).collect();
+        let champ = mk(0.98, 0.0);
+        let run = |cand: &BTreeMap<String, f64>, st: &BTreeMap<String, String>| {
+            let raw = paired_bootstrap_units_sv(cand, &champ, None, Direction::Max, 0.0, 0.8, 500, 1, 0.0).unwrap();
+            (raw.accept, by_strata(raw, cand, &champ, st, None, Direction::Max, 0.8, 500, 1, 0.0))
+        };
+        // A trade: pooled gain +0.035 (raw accepts), library significantly worse: rejected.
+        let (raw_ok, a) = run(&mk(0.90, 0.15), &strata);
+        assert!(raw_ok && !a.accept, "{}", a.detail);
+        assert!(a.detail.contains("worse on library"));
+        // Pooled gain slightly negative (raw rejects), a real gain where the champion scores 0,
+        // library within tolerance: accepted.
+        let (raw_ok, a) = run(&mk(0.975, 0.004), &strata);
+        assert!(!raw_ok && a.accept, "{}", a.detail);
+        assert!(a.detail.contains("most headroom"));
+        // A plain gain on both: accepted as before.
+        assert!(run(&mk(0.99, 0.05), &strata).1.accept);
+        // One stratum only: the raw rule stands unchanged.
+        let one: BTreeMap<String, String> = strata.keys().map(|k| (k.clone(), "all".to_string())).collect();
+        let (raw_ok, a) = run(&mk(0.90, 0.15), &one);
+        assert_eq!(raw_ok, a.accept);
+        assert!(!a.detail.contains("by stratum"));
+    }
     use super::*;
 
     /// Multiclass logloss files (one probability column per class, no target column) are

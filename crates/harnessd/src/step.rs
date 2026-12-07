@@ -1566,7 +1566,15 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
                 let load = |e: &str| store::load_json::<std::collections::BTreeMap<String, f64>>(&ws.jobs_dir().join(e).join("full").join("out").join("hk_unit_scores.json")).ok();
                 let groups: Option<std::collections::HashMap<String, String>> = load_split(ws).ok().and_then(|s| s.extra.get("holdout_groups").and_then(|g| serde_json::from_value(g.clone()).ok()));
                 match (load(&meta.exp), load(&c.exp)) {
-                    (Some(cu), Some(hu)) => accept::paired_bootstrap_units_sv(&cu, &hu, groups.as_ref(), comp.direction, context::MIN_EFFECT, min_p, accept::BOOTSTRAP_B, comp.seed, seed_var).unwrap_or_else(|e| accept::Acceptance { accept: false, gain: comp.direction.gain(holdout, c.holdout), p_better: f64::NAN, ci_low: f64::NAN, ci_high: f64::NAN, detail: format!("unit bootstrap unavailable ({e}); not promoted") }),
+                    (Some(cu), Some(hu)) => match accept::paired_bootstrap_units_sv(&cu, &hu, groups.as_ref(), comp.direction, context::MIN_EFFECT, min_p, accept::BOOTSTRAP_B, comp.seed, seed_var) {
+                        // The holdout's stratum mix is not the test's: no stratum may regress, and a
+                        // significant gain where the champion has the most headroom counts.
+                        Ok(raw) => match crate::transfer::unit_strata(ws) {
+                            Some(st) => accept::by_strata(raw, &cu, &hu, &st, groups.as_ref(), comp.direction, min_p, accept::BOOTSTRAP_B, comp.seed, seed_var),
+                            None => raw,
+                        },
+                        Err(e) => accept::Acceptance { accept: false, gain: comp.direction.gain(holdout, c.holdout), p_better: f64::NAN, ci_low: f64::NAN, ci_high: f64::NAN, detail: format!("unit bootstrap unavailable ({e}); not promoted") },
+                    },
                     // A non-decomposable adapter metric (docs/adaptive-validation.md): both runs
                     // scored on the same B fixed half-samples of the holdout groups, seeded per
                     // epoch; P(better) over the paired resamples against the same reuse-adjusted
