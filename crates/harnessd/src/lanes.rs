@@ -520,6 +520,26 @@ pub fn capacity(comp: &Comp, flying: &[Lane]) -> Capacity {
     Capacity { free: (comp.lanes.max(1) as usize).saturating_sub(busy), gpu_busy: flying.iter().any(|l| l.in_flight() && (l.on_gpu() || l.gpu_waiting())) }
 }
 
+/// A queued harness rerun of a GPU notebook's reproduction that may take one lane beyond
+/// `comp.lanes` when every lane is busy: it has no worker (no Claude spend, which is what the
+/// lane cap bounds), the GPU slot is free, and its CPU-fallback runs measured nothing, so it
+/// should not wait hours behind multi-hour CPU runs. At most one such extra lane.
+pub fn extra_gpu_rerun(ws: &Ws, comp: &Comp) -> Result<Option<Idea>> {
+    if crate::cv::draining(ws) {
+        return Ok(None);
+    }
+    let flying = in_flight(ws)?;
+    let cap = capacity(comp, &flying);
+    if cap.free > 0 || cap.gpu_busy || flying.iter().filter(|l| l.in_flight()).count() > comp.lanes.max(1) as usize {
+        return Ok(None);
+    }
+    Ok(crate::ideas::dispatch_order(ws)?.into_iter().find(|i| {
+        i.source == crate::model::IdeaSource::Harness
+            && i.draft.refs.iter().filter_map(|r| r.strip_prefix("rerun:")).any(|src| crate::step::rerun_gpu_notebook(ws, src).is_some())
+            && conflict(i, &flying).is_none()
+    }))
+}
+
 /// Choose the next idea: the daemon's selection (user share, exploration quotas with runs in
 /// flight, the trap), then skip ideas that conflict with runs in flight; with the GPU lane busy,
 /// GPU ideas wait and CPU ideas continue.
@@ -1627,6 +1647,29 @@ esac
         std::fs::write(kernel_solution_path(ws, exp), "def fit(t, u):\n    return 1\ndef predict(m, f):\n    return [1] * len(f)\n").unwrap();
         step::save_meta_pub(ws, &ExpMeta { exp: exp.into(), idea: format!("idea {exp}"), started: Some(now()), notes: "n".into(), parent: parent.map(String::from), ..Default::default() }).unwrap();
         save(ws, &Lane { exp: exp.into(), stage: Stage::Smoke, kind: "rerun:e0000".into(), parent: parent.map(String::from), dispatched: Some(now()), owner_pid: std::process::id(), ..Default::default() }).unwrap();
+    }
+
+    #[test]
+    fn a_gpu_notebook_rerun_takes_one_extra_lane_when_all_are_busy() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, mut comp) = setup(&d.path().join("ws"));
+        comp.lanes = 2;
+        let nb = crate::corpus::CorpusEntry { kref: "bob/nb".into(), first_seen: now(), enable_gpu: Some(true), ..Default::default() };
+        crate::corpus::save_index(&ws, &[nb]).unwrap();
+        for (exp, notebook) in [("e0005", "bob/nb"), ("e0006", "carol/cpu")] {
+            std::fs::create_dir_all(ws.exp_dir(exp)).unwrap();
+            std::fs::write(ws.exp_dir(exp).join("solution.py"), "x=1\n").unwrap();
+            let pi = crate::model::PublicInput { reference: "x/pool".into(), kind: crate::model::SourceKind::Dataset, notebook: notebook.into() };
+            step::save_meta_pub(&ws, &ExpMeta { exp: exp.into(), public_inputs: vec![pi], ..Default::default() }).unwrap();
+        }
+        let cpu = crate::step::queue_rerun(&ws, "e0006", "cpu notebook").unwrap();
+        lane_at_smoke(&ws, "e0001", None);
+        lane_at_smoke(&ws, "e0002", None);
+        assert!(extra_gpu_rerun(&ws, &comp).unwrap().is_none(), "a CPU notebook's rerun ({cpu}) waits for a lane");
+        let gpu = crate::step::queue_rerun(&ws, "e0005", "gpu copy").unwrap();
+        assert_eq!(extra_gpu_rerun(&ws, &comp).unwrap().map(|i| i.id), Some(gpu.clone()));
+        lane_at_smoke(&ws, "e0003", None);
+        assert!(extra_gpu_rerun(&ws, &comp).unwrap().is_none(), "at most one extra lane");
     }
 
     #[tokio::test]

@@ -572,7 +572,13 @@ fn ordered_parts(ws: &Ws, queued: Vec<Idea>) -> (Vec<Idea>, Vec<Idea>) {
     let runs = family_runs(ws, &others);
     let cost = est_costs(ws, &others);
     others.sort_by(|a, b| {
-        let k = |i: &Idea| (runs.get(&i.id).copied().unwrap_or(0), prio(i));
+        // Harness reruns (`rerun:<exp>`: a GPU notebook's reproduction on its GPU, reruns
+        // after a CV change) correct a measurement rather than explore a family: they go first,
+        // or a family whose runs were CPU fallbacks never gets its real measurement.
+        let k = |i: &Idea| {
+            let rerun = i.source == IdeaSource::Harness && i.draft.refs.iter().any(|r| r.starts_with("rerun:"));
+            (!rerun, runs.get(&i.id).copied().unwrap_or(0), prio(i))
+        };
         let c = |i: &Idea| cost.get(&i.id).copied().unwrap_or_default();
         k(a).cmp(&k(b)).then_with(|| cost_cmp(c(a), c(b)))
     });
@@ -1139,6 +1145,9 @@ mod tests {
         // Priority still beats cost: the tie-break only breaks ties.
         let urgent = add(&ws, draft("a GPU tabular net with embeddings for every category", "embedding mlp", &["gpu:2"], 1), IdeaSource::Strategist).unwrap().unwrap();
         assert_eq!(pick_next(&ws, 0, Utc::now()).unwrap().unwrap().id, urgent.id);
+        // A harness rerun corrects a measurement: it goes before new ideas, even lower priority.
+        let rerun = add(&ws, draft("rerun of e0010 on its notebook's GPU", "notebook trunk", &["rerun:e0010"], 3), IdeaSource::Harness).unwrap().unwrap();
+        assert_eq!(pick_next(&ws, 0, Utc::now()).unwrap().unwrap().id, rerun.id);
         // Token means: a family with 2 charged experiments has a mean; one with 1 has none.
         let mut stats = BTreeMap::new();
         stats.insert("a".to_string(), crate::famkey::Stats { exps: vec!["e1".into(), "e2".into()], ..Default::default() });

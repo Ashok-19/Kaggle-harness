@@ -2015,6 +2015,19 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
     // Parallel lanes (docs/mechanics.md §4): dispatch into a free lane; the experiment's worker
     // runs as a task and its kernels are advanced by `lanes_progress` every tick.
     if let Err((secs, why)) = crate::lanes::room(ws, &comp)? {
+        // A GPU notebook's rerun (no worker) may take one extra lane: see extra_gpu_rerun.
+        if let Some(i) = crate::lanes::extra_gpu_rerun(ws, &comp)? {
+            match crate::lanes::dispatch(ws, &comp, &i).await {
+                Ok(exp) => {
+                    ops::event(ws, "extra_lane_rerun", json!({"exp": exp, "idea": i.id}))?;
+                    return Ok(0);
+                }
+                Err(e) => {
+                    requeue_or_retire(ws, &i.id, &format!("{e:#}"))?;
+                    ops::event(ws, "step_error", json!({"idea": i.id, "error": format!("{e:#}")}))?;
+                }
+            }
+        }
         println!("{why}");
         return Ok(secs);
     }
