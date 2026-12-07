@@ -955,8 +955,27 @@ fn commit_failed(ws: &Ws, lane: &mut Lane, requeue: bool) -> Result<Option<Commi
     Ok(Some(c))
 }
 
-/// Close an idea from its experiment's row (public-derived refusals are rejections).
+/// Runs of one idea that a worker block may end before the idea stays closed. A block is a
+/// harness fault (famkey::harness_fault: the idea was never tested), so the idea goes back to
+/// the queue; one that keeps blocking is closed so it can't loop.
+pub const MAX_BLOCKED_RUNS: usize = 2;
+
+/// Worker-blocked rows of this idea (same idea text) in the ledger. Pure over the rows.
+pub fn blocked_runs(rows: &[LedgerRow], idea: &str) -> usize {
+    rows.iter().filter(|r| r.idea == idea && r.failure.as_deref().map(|f| f.starts_with(step::WORKER_BLOCKED)).unwrap_or(false)).count()
+}
+
+/// Close an idea from its experiment's row (public-derived refusals are rejections; a worker
+/// block requeues it, up to `MAX_BLOCKED_RUNS`).
 pub fn close_idea(ws: &Ws, id: &str, row: &LedgerRow) -> Result<()> {
+    if row.failure.as_deref().map(|f| f.starts_with(step::WORKER_BLOCKED)).unwrap_or(false) {
+        let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger()).unwrap_or_default();
+        if blocked_runs(&rows, &row.idea) < MAX_BLOCKED_RUNS {
+            crate::ideas::set_status(ws, id, IdeaStatus::Queued, None, Some(&format!("requeued: {} was blocked (a harness fault, the idea was never tested)", row.exp)))?;
+            ops::event(ws, "idea_requeued_blocked", json!({"idea": id, "exp": row.exp}))?;
+            return Ok(());
+        }
+    }
     match row.failure.as_deref().filter(|f| crate::provenance::is_public_derived(Some(f))) {
         Some(f) => {
             crate::ideas::set_status(ws, id, IdeaStatus::Rejected, Some(&row.exp), Some(&store::tail(f, 600)))?;
@@ -965,6 +984,28 @@ pub fn close_idea(ws: &Ws, id: &str, row: &LedgerRow) -> Result<()> {
         None => crate::ideas::set_status(ws, id, IdeaStatus::Done, Some(&row.exp), Some(&step::outcome_text(row)))?,
     }
     Ok(())
+}
+
+/// One-time recovery (0.1.67): ideas closed by a worker block before blocks requeued them go
+/// back to the queue, within `MAX_BLOCKED_RUNS`. Returns how many. Marker: blocked_requeue_v1.
+pub fn requeue_blocked_once(ws: &Ws) -> Result<usize> {
+    let marker = ws.root.join("blocked_requeue_v1");
+    if marker.exists() {
+        return Ok(0);
+    }
+    let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger()).unwrap_or_default();
+    let by_exp: std::collections::HashMap<&str, &LedgerRow> = rows.iter().map(|r| (r.exp.as_str(), r)).collect();
+    let mut n = 0;
+    for i in crate::ideas::list(ws)?.into_iter().filter(|i| i.status == IdeaStatus::Done) {
+        let Some(r) = i.exp.as_deref().and_then(|e| by_exp.get(e)) else { continue };
+        if r.failure.as_deref().map(|f| f.starts_with(step::WORKER_BLOCKED)).unwrap_or(false) && blocked_runs(&rows, &r.idea) < MAX_BLOCKED_RUNS {
+            crate::ideas::set_status(ws, &i.id, IdeaStatus::Queued, None, Some(&format!("requeued: {} was blocked by a harness fault (fixed), the idea was never tested", r.exp)))?;
+            ops::event(ws, "idea_requeued_blocked", json!({"idea": i.id, "exp": r.exp, "recovery": true}))?;
+            n += 1;
+        }
+    }
+    std::fs::write(&marker, format!("{n}\n"))?;
+    Ok(n)
 }
 
 /// Move every lane forward without blocking. Returns the rows committed (failures).
@@ -2310,5 +2351,31 @@ mod colab_wait_tests {
             lane_error(&ws, "e0002", "the label-isolation data kernel failed 2 times (x); experiments wait").unwrap();
         }
         assert!(load(&ws, "e0002").unwrap().in_flight());
+    }
+
+    #[test]
+    fn a_blocked_run_requeues_its_idea_once_then_closes_it() {
+        let (_d, ws) = {
+            let d = tempfile::tempdir().unwrap();
+            let ws = Ws { slug: "bl".into(), root: d.path().to_path_buf() };
+            (d, ws)
+        };
+        let idea = crate::ideas::add(&ws, crate::model::IdeaDraft { text: "pool from the attached catalogue".into(), mechanism: "more candidates reach the ranker".into(), test: "holdout gain above noise".into(), ..Default::default() }, crate::model::IdeaSource::Strategist).unwrap().unwrap();
+        let row = |exp: &str| step::base_row_pub(&ExpMeta { exp: exp.into(), idea: "pool from the attached catalogue".into(), ..Default::default() }, crate::model::ExpStatus::WorkerFailed, Some(format!("{}: lint refused the attached path", step::WORKER_BLOCKED)));
+        for (k, exp) in ["e0001", "e0002", "e0003"].iter().enumerate() {
+            store::append_jsonl(&ws.ledger(), &row(exp)).unwrap();
+            close_idea(&ws, &idea.id, &row(exp)).unwrap();
+            let st = crate::ideas::get(&ws, &idea.id).unwrap().unwrap().status;
+            assert_eq!(st, if k + 1 < MAX_BLOCKED_RUNS { IdeaStatus::Queued } else { IdeaStatus::Done }, "run {k}");
+        }
+        // Recovery: a Done idea whose last run was blocked once goes back (once per workspace).
+        let d2 = tempfile::tempdir().unwrap();
+        let ws2 = Ws { slug: "br".into(), root: d2.path().to_path_buf() };
+        let i2 = crate::ideas::add(&ws2, crate::model::IdeaDraft { text: "pool from the attached catalogue".into(), mechanism: "more candidates reach the ranker".into(), test: "holdout gain above noise".into(), ..Default::default() }, crate::model::IdeaSource::Strategist).unwrap().unwrap();
+        store::append_jsonl(&ws2.ledger(), &row("e0001")).unwrap();
+        crate::ideas::set_status(&ws2, &i2.id, IdeaStatus::Done, Some("e0001"), Some("WorkerFailed: worker blocked")).unwrap();
+        assert_eq!(requeue_blocked_once(&ws2).unwrap(), 1);
+        assert_eq!(crate::ideas::get(&ws2, &i2.id).unwrap().unwrap().status, IdeaStatus::Queued);
+        assert_eq!(requeue_blocked_once(&ws2).unwrap(), 0, "once");
     }
 }

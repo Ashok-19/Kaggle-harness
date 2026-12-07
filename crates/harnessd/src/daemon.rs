@@ -2025,6 +2025,12 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
             Err(e) => println!("external data: {e:#}"),
         }
     }
+    // Ideas a worker block closed before blocks requeued them (once per workspace).
+    match crate::lanes::requeue_blocked_once(ws) {
+        Ok(n) if n > 0 => println!("requeued {n} ideas closed by worker blocks"),
+        Ok(_) => {}
+        Err(e) => println!("blocked-idea recovery: {e:#}"),
+    }
     // Public inputs: scan each for the holdout's answers, and open the LB probes of provisional
     // runs (leakscan.rs). Nothing to do without experiments that mount inputs.
     match crate::kjobs::Kaggle::new() {

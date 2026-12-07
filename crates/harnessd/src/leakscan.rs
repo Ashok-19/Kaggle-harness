@@ -39,8 +39,29 @@ pub const PY: &str = include_str!("../../../kit/leakscan.py");
 /// Results of an older scan script are redone (2: rows and ids against the test set).
 pub const SCAN_VERSION: u32 = 2;
 pub const SCAN_TIMEOUT: Duration = Duration::from_secs(5 * 3600);
-/// Inputs one scan kernel mounts.
-pub const MAX_PER_KERNEL: usize = 20;
+/// Inputs one scan kernel mounts: few, so one large input delays few others.
+pub const MAX_PER_KERNEL: usize = 4;
+/// Scan kernels at once (each push still keeps one Kaggle session free for builds and runs).
+pub const MAX_SCAN_KERNELS: usize = 2;
+
+/// Time limit of a scan kernel: a batch gets `SCAN_TIMEOUT`; an input scanned alone (it failed
+/// or timed out in a batch) gets the whole Kaggle session. Pure.
+pub fn scan_timeout(n_inputs: usize) -> Duration {
+    if n_inputs <= 1 { Duration::from_secs(crate::kernel::FULL_TIMEOUT_S) } else { SCAN_TIMEOUT }
+}
+
+/// The next batch from the queued records: an input that already failed once is scanned alone
+/// (a slow one never holds the rest back again); otherwise up to `MAX_PER_KERNEL` fresh ones.
+/// Retries go first. Pure.
+pub fn next_batch(queued: &[Rec]) -> Vec<Rec> {
+    let mut q: Vec<&Rec> = queued.iter().filter(|r| r.status == "queued").collect();
+    q.sort_by(|a, b| b.tries.min(1).cmp(&a.tries.min(1)).then(a.reference.cmp(&b.reference)));
+    match q.first() {
+        None => vec![],
+        Some(r) if r.tries > 0 => vec![(*r).clone()],
+        Some(_) => q.into_iter().take(MAX_PER_KERNEL).cloned().collect(),
+    }
+}
 pub const MAX_TRIES: u32 = 3;
 /// Share of the holdout's own ids, or of its non-public units' answers, that taints an input.
 pub const TAINT_RATE: f64 = 0.05;
@@ -356,22 +377,30 @@ pub async fn advance(ws: &Ws, kg: &Kaggle) -> Result<()> {
             })?;
         }
     }
-    let recs = records(ws);
-    let scanning: Vec<Rec> = recs.values().filter(|r| r.status == "scanning").cloned().collect();
-    if let Some(r) = scanning.first() {
-        poll(ws, kg, &r.kref).await?;
-    } else {
-        let batch: Vec<Rec> = recs.values().filter(|r| r.status == "queued").take(MAX_PER_KERNEL).cloned().collect();
-        if !batch.is_empty() {
-            push(ws, kg, &batch).await?;
+    let krefs: BTreeSet<String> = records(ws).values().filter(|r| r.status == "scanning").map(|r| r.kref.clone()).collect();
+    for k in &krefs {
+        poll(ws, kg, k).await?;
+    }
+    // Up to MAX_SCAN_KERNELS at once; stop at the first push that finds no free session.
+    loop {
+        let recs = records(ws);
+        let running = recs.values().filter(|r| r.status == "scanning").map(|r| r.kref.as_str()).collect::<BTreeSet<&str>>().len();
+        if running >= MAX_SCAN_KERNELS {
+            break;
+        }
+        let queued: Vec<Rec> = recs.values().cloned().collect();
+        let batch = next_batch(&queued);
+        if batch.is_empty() || !push(ws, kg, &batch).await? {
+            break;
         }
     }
     request_probes(ws, &comp)?;
     Ok(())
 }
 
-async fn push(ws: &Ws, kg: &Kaggle, batch: &[Rec]) -> Result<()> {
-    let Some(keys) = holdout_keys(ws) else { return Ok(()) };
+/// Push one scan kernel. True when it was pushed.
+async fn push(ws: &Ws, kg: &Kaggle, batch: &[Rec]) -> Result<bool> {
+    let Some(keys) = holdout_keys(ws) else { return Ok(false) };
     let comp = ops::load_comp(ws)?;
     let inputs: Vec<PublicInput> = batch.iter().map(|r| PublicInput { reference: r.reference.clone(), kind: r.kind, notebook: String::new() }).collect();
     let refs: Vec<String> = batch.iter().map(|r| r.reference.clone()).collect();
@@ -380,7 +409,7 @@ async fn push(ws: &Ws, kg: &Kaggle, batch: &[Rec]) -> Result<()> {
     crate::nbinputs::attach(&mut spec, &inputs);
     let d = ws.root.join("leakscan").join("push").join(&slug);
     crate::paths::ensure_dir(&d)?;
-    match kg.try_push_timed(&spec, &d, SCAN_TIMEOUT).await {
+    match kg.try_push_timed_keeping(&spec, &d, scan_timeout(refs.len()), 1).await {
         Ok(Some(k)) => {
             update(ws, |m| {
                 for r in &refs {
@@ -395,9 +424,10 @@ async fn push(ws: &Ws, kg: &Kaggle, batch: &[Rec]) -> Result<()> {
                 }
             })?;
             ops::event(ws, "leakscan_pushed", json!({"kref": k, "inputs": refs}))?;
+            Ok(true)
         }
-        Ok(None) => {}
-        Err(e) if crate::kjobs::is_transient_err(&e) => {}
+        Ok(None) => Ok(false),
+        Err(e) if crate::kjobs::is_transient_err(&e) => Ok(false),
         Err(e) => {
             // A refused push counts as a try, so a push that can never succeed ends (verdict
             // unknown) instead of retrying every tick.
@@ -408,10 +438,10 @@ async fn push(ws: &Ws, kg: &Kaggle, batch: &[Rec]) -> Result<()> {
                     }
                 }
             })?;
-            fail(ws, &refs, &store::tail(&format!("{e:#}"), 300))?
+            fail(ws, &refs, &store::tail(&format!("{e:#}"), 300))?;
+            Ok(false)
         }
     }
-    Ok(())
 }
 
 async fn poll(ws: &Ws, kg: &Kaggle, kref: &str) -> Result<()> {
@@ -423,7 +453,7 @@ async fn poll(ws: &Ws, kg: &Kaggle, kref: &str) -> Result<()> {
     };
     if !s.is_terminal() {
         let pushed = records(ws).get(refs.first().map(String::as_str).unwrap_or("")).and_then(|r| r.pushed_at);
-        if pushed.map(|t| Utc::now() - t > chrono::Duration::from_std(SCAN_TIMEOUT).unwrap_or_default() + chrono::Duration::hours(1)).unwrap_or(false) {
+        if pushed.map(|t| Utc::now() - t > chrono::Duration::from_std(scan_timeout(refs.len())).unwrap_or_default() + chrono::Duration::hours(1)).unwrap_or(false) {
             return fail(ws, &refs, "the scan kernel ran past its time limit");
         }
         return Ok(());
@@ -840,5 +870,20 @@ mod tests {
         assert_eq!(names, ["a/clean", "other-comp"]);
         assert_eq!(held.len(), 4, "{held:?}");
         assert!(held.iter().any(|h| h.contains("a/taint") && h.contains("Tainted")));
+    }
+
+    #[test]
+    fn scans_run_in_small_batches_and_a_failed_input_alone() {
+        let rec = |r: &str, tries: u32| Rec { reference: r.into(), kind: SourceKind::Dataset, status: "queued".into(), kref: String::new(), pushed_at: None, tries, error: None, verdict: None, why: String::new(), hits: vec![], opaque_share: 0.0, split_sha: None, provenance: None, provenance_checked: false, version: SCAN_VERSION };
+        let fresh: Vec<Rec> = (0..10).map(|i| rec(&format!("a/d{i}"), 0)).collect();
+        assert_eq!(next_batch(&fresh).len(), MAX_PER_KERNEL);
+        let mut mixed = fresh.clone();
+        mixed.push(rec("z/huge", 1));
+        let b = next_batch(&mixed);
+        assert_eq!(b.len(), 1, "a retry goes first, alone");
+        assert_eq!(b[0].reference, "z/huge");
+        assert_eq!(scan_timeout(1), Duration::from_secs(crate::kernel::FULL_TIMEOUT_S));
+        assert_eq!(scan_timeout(4), SCAN_TIMEOUT);
+        assert!(next_batch(&[]).is_empty());
     }
 }

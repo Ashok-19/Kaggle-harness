@@ -294,12 +294,21 @@ pub fn load_meta(ws: &Ws, exp: &str) -> Result<ExpMeta> {
 
 fn save_meta(ws: &Ws, m: &ExpMeta) -> Result<()> {
     paths::ensure_dir(&ws.jobs_dir().join(&m.exp))?;
+    let disk = store::load_json::<ExpMeta>(&meta_path(ws, &m.exp)).ok();
     // exp.stage events for the objective lane (its stage lives in the meta).
     if let Some(o) = &m.obj {
-        let old = store::load_json::<ExpMeta>(&meta_path(ws, &m.exp)).ok().and_then(|x| x.obj.map(|y| y.stage));
+        let old = disk.as_ref().and_then(|x| x.obj.as_ref().map(|y| y.stage.clone()));
         crate::stages::obj_transition(ws, &m.exp, old.as_deref(), &o.stage, None);
     }
-    store::save_json(&meta_path(ws, &m.exp), m)
+    // Public inputs are only ever added (the worker declares them through experiment_submit
+    // while the step holds its own copy): a save never drops one already on disk.
+    let mut m = m.clone();
+    for i in disk.map(|d| d.public_inputs).unwrap_or_default() {
+        if !m.public_inputs.iter().any(|x| x.reference == i.reference) {
+            m.public_inputs.push(i);
+        }
+    }
+    store::save_json(&meta_path(ws, &m.exp), &m)
 }
 
 /// Latest pending row per (exp, mode), in file order of first appearance.
@@ -2549,5 +2558,31 @@ esac
         spec.kernel_sources.clear();
         spec.competition_sources.push("other-comp".into());
         assert!(kjobs::check_sources(&spec, &comp.competition, &comp.allowed_sources).is_err());
+    }
+
+    #[test]
+    fn a_stale_meta_save_keeps_the_inputs_the_worker_declared() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "pi".into(), root: d.path().to_path_buf() };
+        let held = ExpMeta { exp: "e0001".into(), idea: "x".into(), ..Default::default() };
+        save_meta(&ws, &held).unwrap();
+        // The worker declares an input mid-run (server.rs experiment_submit)...
+        let mut m = load_meta(&ws, "e0001").unwrap();
+        let pi = PublicInput { reference: "o/pool".into(), kind: SourceKind::Dataset, notebook: String::new() };
+        m.public_inputs.push(pi.clone());
+        save_meta(&ws, &m).unwrap();
+        // ...and the step then saves its copy from before the run (usage added).
+        let mut stale = held.clone();
+        stale.notes = "after the worker".into();
+        save_meta(&ws, &stale).unwrap();
+        let back = load_meta(&ws, "e0001").unwrap();
+        assert_eq!(back.public_inputs, vec![pi.clone()], "the declared input survives");
+        assert_eq!(back.notes, "after the worker");
+        // And the lint sees it: the mount path is allowed for this experiment.
+        let sol = ws.root.join("work").join("e0001");
+        std::fs::create_dir_all(&sol).unwrap();
+        std::fs::write(sol.join("solution.py"), "import pandas as pd\n\ndef fit(train, cfg):\n    return pd.read_parquet('/kaggle/input/pool/x.parquet')\n\ndef predict(model, test):\n    return test\n").unwrap();
+        let r = crate::lint::lint_solution(&sol.join("solution.py"));
+        assert!(!r.problems.iter().any(|p| p.contains("kaggle/input")), "{:?}", r.problems);
     }
 }
