@@ -150,9 +150,10 @@ impl Lane {
     pub fn in_flight(&self) -> bool {
         !matches!(self.stage, Stage::Applied) && !(self.stage == Stage::Failed && self.committed)
     }
-    /// A GPU kernel pushed and not yet collected.
+    /// A GPU kernel pushed and not yet collected. A lane held after a cancel on Kaggle
+    /// (`cancel_hold`) runs nothing: its GPU reservation was settled, so it holds no GPU.
     pub fn on_gpu(&self) -> bool {
-        self.stage == Stage::Full && self.full.as_ref().map(|p| p.accel != "Cpu" && !p.accel.starts_with("colab:")).unwrap_or(false)
+        self.stage == Stage::Full && self.cancel_hold.is_none() && self.full.as_ref().map(|p| p.accel != "Cpu" && !p.accel.starts_with("colab:")).unwrap_or(false)
     }
     /// A Colab job of this lane in flight.
     pub fn on_colab(&self) -> bool {
@@ -535,7 +536,7 @@ pub fn extra_gpu_rerun(ws: &Ws, comp: &Comp) -> Result<Option<Idea>> {
     }
     let flying = in_flight(ws)?;
     let cap = capacity(comp, &flying);
-    if cap.free > 0 || cap.gpu_busy || flying.iter().filter(|l| l.in_flight()).count() > comp.lanes.max(1) as usize {
+    if cap.free > 0 || cap.gpu_busy || flying.iter().filter(|l| l.in_flight() && l.cancel_hold.is_none()).count() > comp.lanes.max(1) as usize {
         return Ok(None);
     }
     Ok(crate::ideas::dispatch_order(ws)?.into_iter().find(|i| {
@@ -1169,8 +1170,10 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                             }
                             let (accel, timeout_s, reserved) = match &plan {
                                 GpuPlan::Refuse(why) => {
+                                    // Refused before any kernel ran (no GPU hours on this
+                                    // competition): the harness's call, no attempt of the family.
                                     let meta = step::load_meta(ws, &exp)?;
-                                    lane.failed_row = Some(step::base_row_pub(&meta, ExpStatus::RunFailed, Some(why.clone())));
+                                    lane.failed_row = Some(step::base_row_pub(&meta, ExpStatus::RunFailed, Some(format!("{}: {why}", step::PUSH_REFUSED))));
                                     lane.stage = Stage::Failed;
                                     save(ws, &lane)?;
                                     return Ok(());
@@ -1461,10 +1464,13 @@ pub fn runtime_line(ws: &Ws, comp: &Comp, exp: &str) -> String {
     let lane = load(ws, exp).unwrap_or_else(|_| Lane { exp: exp.into(), ..Default::default() });
     let h = run_hours(ws, &lane);
     let full = kernel::full_timeout_for(comp, h) as f64 / 3600.0;
+    // A GPU notebook's reproduction is pushed on a GPU (pre-push check), unless its idea allows CPU.
+    let gpu_nb = comp.gpu_hours_week > 0.0 && !lane.gpu_need.cpu_ok && step::load_meta(ws, exp).ok().and_then(|m| crate::nbinputs::needs_gpu(ws, &m)).is_some();
+    let hw = if gpu_nb { "a Kaggle GPU" } else { "Kaggle CPU" };
     if h.map(|h| h > kernel::LONG_RUN_H).unwrap_or(false) {
-        format!("Time: this is a long run: no smoke, and the full kernel may run {full:.1} h on Kaggle CPU. Use that time for the real pipeline; a time-out fallback to a simpler method only measures the fallback.")
+        format!("Time: this is a long run: no smoke, and the full kernel may run {full:.1} h on {hw}. Use that time for the real pipeline; a time-out fallback to a simpler method only measures the fallback.")
     } else {
-        format!("Time: the smoke kernel (a subset) gets {} min and the full kernel {full:.1} h on Kaggle CPU. If the method needs hours, say so: an idea's runtime_h gets it a longer run.", kernel::SMOKE_TIMEOUT_S / 60)
+        format!("Time: the smoke kernel (a subset) gets {} min and the full kernel {full:.1} h on {hw}. If the method needs hours, say so: an idea's runtime_h gets it a longer run.", kernel::SMOKE_TIMEOUT_S / 60)
     }
 }
 
@@ -1803,6 +1809,8 @@ esac
         held_poll(&ws, &kg, &mut l).await.unwrap();
         assert!(l.cancel_hold.is_some() && l.wait_until.unwrap() > now() && l.failed_row.is_none());
         assert_eq!(capacity(&comp, &in_flight(&ws).unwrap()), Capacity { free: comp.lanes.max(1) as usize, gpu_busy: false }, "a held lane runs nothing, on no GPU");
+        assert!(!l.on_gpu(), "the GPU push check sees no busy GPU either");
+        assert!(runtime_line(&ws, &comp, "e0001").contains("Kaggle CPU"));
         // The user re-ran it on Kaggle: adopted on this lane, the GPU reservation not counted twice.
         std::fs::remove_file(fx.join("cancelled-hk-ln-e0001-f")).unwrap();
         std::fs::write(fx.join("running-hk-ln-e0001-f"), "").unwrap();
@@ -1819,6 +1827,7 @@ esac
         let f = l2.failed_row.clone().expect("recorded as stopped");
         assert_eq!(l2.stage, Stage::Failed);
         assert!(crate::famkey::harness_fault(f.failure.as_deref().unwrap()));
+        assert!(crate::famkey::harness_fault(&format!("{}: GPU needed but this competition has no GPU hours", step::PUSH_REFUSED)));
         // `hk adopt`: a recorded run's kernel re-run on Kaggle → a new experiment tracks it, once.
         held("e0003", now());
         std::fs::write(fx.join("cancelled-hk-ln-e0003-f"), "").unwrap();

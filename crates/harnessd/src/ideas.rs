@@ -591,13 +591,23 @@ pub const STARVE_H: i64 = 12;
 /// Newer ideas dispatched meanwhile that make a waiting idea starved.
 pub const STARVE_OVERTAKEN: usize = 2;
 
+/// Requeue reasons that are not the idea's own failure: a user stop, a pause or usage limit,
+/// a harness restart before or during its worker, a harness error.
+const NO_FAULT_REQUEUE: [&str; 6] = ["stopped by the user", "interrupted", "restarted before", "harness error", "paused", "usage"];
+
+/// An idea requeued after its own run failed (its wait is its own failures, not the order).
+pub fn requeued_after_own_failure(reason: Option<&str>) -> bool {
+    let r = reason.unwrap_or("").to_lowercase();
+    r.contains("requeued") && !NO_FAULT_REQUEUE.iter().any(|m| r.contains(m))
+}
+
 /// Queued ideas starved by the ordering: waiting `STARVE_H` or more while `STARVE_OVERTAKEN`
-/// newer ideas were dispatched. A requeued idea keeps its first timestamp, so it is excluded
-/// (its wait is its own failures, not the order). Pure.
+/// newer ideas were dispatched. Ideas requeued after their own failure are excluded; ideas
+/// requeued for reasons not theirs (user stop, pause, restart, harness error) are not. Pure.
 pub fn starved_ids(all: &[Idea], now: DateTime<Utc>) -> HashSet<String> {
     all.iter()
         .filter(|i| i.status == IdeaStatus::Queued && now - i.ts >= Duration::hours(STARVE_H))
-        .filter(|i| !i.reason.as_deref().unwrap_or("").to_lowercase().starts_with("requeued"))
+        .filter(|i| !requeued_after_own_failure(i.reason.as_deref()))
         .filter(|i| all.iter().filter(|o| o.ts > i.ts && o.exp.is_some()).count() >= STARVE_OVERTAKEN)
         .map(|i| i.id.clone())
         .collect()
@@ -1154,6 +1164,12 @@ mod tests {
         assert!(starved_ids(&all, now).is_empty(), "one newer dispatch is not starvation");
         all.push(idea("n2", 4, IdeaStatus::Running, Some("e0006"), None));
         assert_eq!(starved_ids(&all, now), HashSet::from(["old".to_string()]));
+        // Requeued for reasons not its own (user stop, harness error): still starved.
+        all.push(idea("stopped", 13, IdeaStatus::Queued, None, Some("requeued: e0004 was stopped by the user")));
+        all.push(idea("herr", 13, IdeaStatus::Queued, None, Some("harness error 1 of 3, requeued: kaggle 500")));
+        assert_eq!(starved_ids(&all, now), HashSet::from(["old".to_string(), "stopped".to_string(), "herr".to_string()]));
+        assert!(requeued_after_own_failure(Some("requeued after restart: e0003 kernel version was overwritten")));
+        assert!(!requeued_after_own_failure(Some("requeued: e0003 was interrupted by a harness restart")));
     }
 
     #[test]

@@ -1171,7 +1171,11 @@ async fn run(cli: Cli) -> Result<()> {
             }
             CompCmd::Allow { slug, reference, kind, licence, note } => ops::allow_source(&Ws::open(&slug)?, AllowedSource { reference, kind, licence, note })?,
             CompCmd::Status { slug } => ops::status(&Ws::open(&slug)?)?,
-            CompCmd::Pause { slug } => ops::set_paused(&Ws::open(&slug)?, true)?,
+            CompCmd::Pause { slug } => {
+                ops::set_paused(&Ws::open(&slug)?, true)?;
+                // The service owns the running agents: its rescan stops the loop and evicts them now.
+                poke_supervisor().await;
+            }
             CompCmd::Resume { slug } => {
                 ops::set_paused(&Ws::open(&slug)?, false)?;
                 poke_supervisor().await;

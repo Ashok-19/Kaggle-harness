@@ -290,7 +290,7 @@ pub fn decide(ws: &Ws, g: &Gate, status: GateStatus, data: Value) -> Result<()> 
         &Gate { id: g.id.clone(), kind: g.kind.clone(), status, ts: now(), summary: g.summary.clone(), data },
     )?;
     event(ws, "gate_decided", json!({"id": g.id, "kind": g.kind, "status": status}))?;
-    if matches!(g.kind.as_str(), "notebook_inputs" | "external_data" | "prior_work") && status != GateStatus::Open && !by_harness && ws.root.join("state.json").exists() {
+    if matches!(g.kind.as_str(), "notebook_inputs" | "external_data" | "prior_work" | crate::prior_work::DATASETS_GATE) && status != GateStatus::Open && !by_harness && ws.root.join("state.json").exists() {
         let _ = context::update_state(ws, |st| st.sources_changed = true);
     }
     fire(ws, &Happening::GateDecided { id: g.id.clone(), kind: g.kind.clone(), status });
@@ -1258,7 +1258,7 @@ pub fn set_paused_for(ws: &Ws, paused: bool, reason: &str) -> Result<()> {
     }
     event(ws, if paused { "paused" } else { "resumed" }, json!({"reason": reason}))?;
     // Paused means nothing spends Claude usage from now: stop the agents it has running (in
-    // the service; the CLI goes through the service's socket).
+    // the service; the CLI pokes the service, whose rescan stops the loop and its agents).
     if paused {
         if let Ok(h) = tokio::runtime::Handle::try_current() {
             let (w, why) = (ws.clone(), if reason == "user" { "you paused the competition".to_string() } else { format!("the competition was paused ({reason})") });
