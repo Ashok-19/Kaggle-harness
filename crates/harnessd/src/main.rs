@@ -180,6 +180,12 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Adopt your own re-run on Kaggle of an experiment's full kernel (after you stopped it
+    /// there and it was recorded as failed): a new experiment tracks and scores that run.
+    Adopt {
+        slug: String,
+        exp: String,
+    },
     /// Run the autonomous loop (strategist → experiments → auditor), or one iteration with --once.
     Run {
         slug: String,
@@ -1248,6 +1254,11 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let row = step::rerun(&ws, &exp, &reason).await?;
             println!("{} {:?} holdout {}", row.exp, row.status, row.holdout.map(|h| format!("{h:.5}")).unwrap_or("-".into()));
+        }
+        Cmd::Adopt { slug, exp } => {
+            let ws = Ws::open(&slug)?;
+            let e = crate::lanes::adopt(&ws, &crate::kjobs::Kaggle::new()?, &exp).await?;
+            println!("{e}: tracks your re-run of {exp}'s kernel; the daemon scores it like any run");
         }
         Cmd::Run { slug, once, force } => {
             let ws = Ws::open(&slug)?;

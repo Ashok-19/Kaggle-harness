@@ -20,7 +20,7 @@
 use crate::daemon::Selection;
 use crate::gpu;
 use crate::kernel::{self, Mode};
-use crate::kjobs::{self, Accel, Kaggle};
+use crate::kjobs::{self, Accel, KStatus, Kaggle};
 use crate::model::*;
 use crate::ops;
 use crate::paths::{self, Ws};
@@ -77,6 +77,10 @@ pub struct Lane {
     /// notebook). Its full run gets the competition's notebook limit.
     #[serde(default)]
     pub long_run: bool,
+    /// The full run was stopped on Kaggle before its timeout (by the user): the lane waits up
+    /// to `ADOPT_H` for a re-run of the same kernel there and adopts it (`held_poll`).
+    #[serde(default)]
+    pub cancel_hold: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub champion_at_dispatch: Option<String>,
     #[serde(default)]
@@ -516,8 +520,9 @@ pub struct Capacity {
 /// Free experiment lanes: `lanes` minus those in flight (a lane waiting for GPU quota holds no
 /// lane, so CPU ideas continue); at most 1 GPU run. Pure.
 pub fn capacity(comp: &Comp, flying: &[Lane]) -> Capacity {
-    let busy = flying.iter().filter(|l| l.in_flight() && !l.gpu_waiting()).count();
-    Capacity { free: (comp.lanes.max(1) as usize).saturating_sub(busy), gpu_busy: flying.iter().any(|l| l.in_flight() && (l.on_gpu() || l.gpu_waiting())) }
+    // A lane held for the user's re-run on Kaggle (`cancel_hold`) runs nothing: no lane.
+    let busy = flying.iter().filter(|l| l.in_flight() && !l.gpu_waiting() && l.cancel_hold.is_none()).count();
+    Capacity { free: (comp.lanes.max(1) as usize).saturating_sub(busy), gpu_busy: flying.iter().any(|l| l.in_flight() && l.cancel_hold.is_none() && (l.on_gpu() || l.gpu_waiting())) }
 }
 
 /// A queued harness rerun of a GPU notebook's reproduction that may take one lane beyond
@@ -1305,12 +1310,30 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                 },
                             }
                         }
+                        Some(_) if lane.cancel_hold.is_some() => held_poll(ws, kg, &mut lane).await?,
                         Some(p) => {
                             let accel = Accel::from_label(&p.accel).unwrap_or(Accel::Cpu);
                             if let Poll::Done(mut kr) = step::poll_exp_kernel(ws, kg, &exp, Mode::Full, &p.kref, lane.idea_id.as_deref(), &accel, p.timeout_s, false).await? {
+                                // Stopped on Kaggle before its timeout (the log's own runtime, not
+                                // the queue wait): not a failure; wait for a re-run there.
+                                if user_cancelled(&kr, p.timeout_s) && crate::expstop::stopped(ws, &exp).is_none() {
+                                    if accel.is_gpu() && p.reserved_h > 0.0 {
+                                        let wall = (now() - p.pushed_at).num_milliseconds().max(0) as f64 / 1000.0;
+                                        if let Err(e) = gpu::settle(ws, &exp, &p.kref, wall, kg).await {
+                                            println!("  {exp}: GPU settle: {e:#}");
+                                        }
+                                    }
+                                    lane.cancel_hold = Some(now());
+                                    lane.wait = Some(format!("stopped on Kaggle; re-run {} there within {ADOPT_H} h and the harness adopts it", p.kref));
+                                    lane.wait_until = Some(now() + chrono::Duration::minutes(10));
+                                    save(ws, &lane)?;
+                                    ops::event(ws, "run_cancelled_held", json!({"exp": exp, "kref": p.kref, "ran_s": kr.elapsed_s}))?;
+                                    ops::notify(&format!("hk {}: {exp} stopped on Kaggle", ws.slug), &format!("{} was cancelled before its timeout. Re-run it on Kaggle within {ADOPT_H} h and the harness picks the run up; otherwise it is recorded as stopped (not counted against the idea).", p.kref));
+                                    return Ok(());
+                                }
                                 // Wall-clock of the kernel session (push → seen finished), not of the collect call.
                                 kr.elapsed_s = (now() - p.pushed_at).num_milliseconds().max(0) as f64 / 1000.0;
-                                if accel.is_gpu() {
+                                if accel.is_gpu() && p.reserved_h > 0.0 {
                                     if let Err(e) = gpu::settle(ws, &exp, &p.kref, kr.elapsed_s, kg).await {
                                         println!("  {exp}: GPU settle: {e:#}");
                                     }
@@ -1347,6 +1370,90 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
         }
     }
     Ok(out)
+}
+
+/// Hours a lane waits for the user's re-run of a full kernel they stopped on Kaggle.
+pub const ADOPT_H: i64 = 24;
+/// Failure text of a stopped run nobody re-ran (`famkey::harness_fault`: no family attempt).
+pub const STOPPED_ON_KAGGLE: &str = "stopped on kaggle";
+
+/// A full run cancelled before its timeout: stopped by someone, not timed out or broken.
+/// `kr.elapsed_s` must be the kernel's own runtime (the log), not the queue wait. Pure.
+pub fn user_cancelled(kr: &KernelRun, timeout_s: u64) -> bool {
+    !kr.ok && kr.error.contains("Cancelled") && !smoke_timed_out(kr, timeout_s)
+}
+
+/// A held lane (`cancel_hold`): every 10 min, read the kernel slot's status. A version that
+/// ended Cancelled never changes status, so any other status is a newer version (the user's
+/// re-run): adopt it (normal polling and scoring continue on this lane, which keeps its single
+/// ledger row). After `ADOPT_H` with none, the run is recorded as stopped.
+async fn held_poll(ws: &Ws, kg: &Kaggle, lane: &mut Lane) -> Result<()> {
+    let (Some(since), Some(p)) = (lane.cancel_hold, lane.full.clone()) else { return Ok(()) };
+    if lane.wait_until.map(|u| u > now()).unwrap_or(false) {
+        return Ok(());
+    }
+    let st = kg.status(&p.kref).await?;
+    if !matches!(st, KStatus::Cancelled | KStatus::Unknown(_)) {
+        let mut q = p.clone();
+        q.pushed_at = now();
+        q.reserved_h = 0.0;
+        q.version = None;
+        lane.full = Some(q);
+        lane.cancel_hold = None;
+        lane.wait = Some(format!("adopted your re-run of {} on Kaggle", p.kref));
+        lane.wait_until = None;
+        step::append_pending_pub(ws, &lane.exp, Mode::Full, &p.kref, lane.idea_id.as_deref(), PendingStatus::Pending, None, None, Some("adopted: the user's re-run on Kaggle".into()))?;
+        save(ws, lane)?;
+        ops::event(ws, "run_adopted", json!({"exp": lane.exp, "kref": p.kref, "status": format!("{st:?}")}))?;
+        ops::notify(&format!("hk {}: {} re-run adopted", ws.slug, lane.exp), &format!("The harness is tracking your re-run of {} and will score it like any run.", p.kref));
+        return Ok(());
+    }
+    if now() - since >= chrono::Duration::hours(ADOPT_H) {
+        let meta = step::load_meta(ws, &lane.exp)?;
+        let mut row = step::base_row_pub(&meta, ExpStatus::RunFailed, Some(format!("{STOPPED_ON_KAGGLE}: cancelled before its timeout and not re-run within {ADOPT_H} h")));
+        row.kernel_ref = Some(p.kref.clone());
+        lane.failed_row = Some(row);
+        lane.stage = Stage::Failed;
+        lane.cancel_hold = None;
+        return save(ws, lane);
+    }
+    lane.wait_until = Some(now() + chrono::Duration::minutes(10));
+    save(ws, lane)
+}
+
+/// Adopt the user's re-run on Kaggle of `src`'s full kernel after `src` was already recorded
+/// (a stop seen before `cancel_hold` existed, or a hold that expired): a new experiment with
+/// `src`'s code and inputs, whose lane tracks the kernel slot from now and scores it like any
+/// run. Refused unless the slot shows a newer run (not Cancelled) and no lane tracks it already.
+pub async fn adopt(ws: &Ws, kg: &Kaggle, src: &str) -> Result<String> {
+    let sl = load(ws, src).with_context(|| format!("{src} has no lane"))?;
+    let p = sl.full.clone().with_context(|| format!("{src} never pushed a full kernel"))?;
+    if p.accel.starts_with("colab:") {
+        bail!("{src} ran on Colab, not a Kaggle kernel");
+    }
+    if let Some(l) = all(ws)?.into_iter().find(|l| l.exp != src && l.in_flight() && l.full.as_ref().map(|q| q.kref == p.kref).unwrap_or(false)) {
+        bail!("{} already tracks {}", l.exp, p.kref);
+    }
+    let st = kg.status(&p.kref).await?;
+    if matches!(st, KStatus::Cancelled | KStatus::Unknown(_)) {
+        bail!("{} shows no re-run on Kaggle (status {st:?})", p.kref);
+    }
+    let sm = step::load_meta(ws, src)?;
+    let meta = step::new_exp(ws, &format!("adopted: your re-run of {} on Kaggle (the code of {src})", p.kref), sm.parent.as_deref(), None)?;
+    let exp = meta.exp.clone();
+    std::fs::copy(ws.exp_dir(src).join("solution.py"), ws.exp_dir(&exp).join("solution.py"))?;
+    paths::ensure_dir(&ws.jobs_dir().join(&exp))?;
+    std::fs::copy(kernel_solution_path(ws, src), kernel_solution_path(ws, &exp))?;
+    let mut m = meta.clone();
+    m.public_inputs = sm.public_inputs.clone();
+    m.notes = format!("harness adoption of the user's Kaggle re-run of {src}; code unchanged");
+    step::save_meta_pub(ws, &m)?;
+    let champ = crate::context::load_state(ws)?.champion.map(|c| c.exp);
+    let full = step::Pushed { pushed_at: now(), reserved_h: 0.0, version: None, ..p.clone() };
+    save(ws, &Lane { exp: exp.clone(), stage: Stage::Full, kind: format!("adopt:{src}"), parent: sm.parent.clone(), gpu_need: sl.gpu_need.clone(), full: Some(full), wait: Some(format!("adopted your re-run of {} on Kaggle", p.kref)), champion_at_dispatch: champ, dispatched: Some(now()), ..Default::default() })?;
+    step::append_pending_pub(ws, &exp, Mode::Full, &p.kref, None, PendingStatus::Pending, None, None, Some(format!("adopted: the user's re-run of {src}")))?;
+    ops::event(ws, "run_adopted", json!({"exp": exp, "src": src, "kref": p.kref, "status": format!("{st:?}")}))?;
+    Ok(exp)
 }
 
 /// The experimenter's line on its run's time limits.
@@ -1649,7 +1756,7 @@ case "$1 $2" in
 "kernels push") echo "Kernel version 1 successfully pushed." ;;
 "kernels pull") echo '{{"is_private": true}}' > "$6/kernel-metadata.json" ;;
 "kernels status")
-  if [ -f "$F/running-$(basename $3)" ]; then echo "$3 has status \"KernelWorkerStatus.RUNNING\""; else echo "$3 has status \"KernelWorkerStatus.COMPLETE\""; fi ;;
+  if [ -f "$F/cancelled-$(basename $3)" ]; then echo "$3 has status \"KernelWorkerStatus.CANCEL_ACKNOWLEDGED\""; elif [ -f "$F/running-$(basename $3)" ]; then echo "$3 has status \"KernelWorkerStatus.RUNNING\""; else echo "$3 has status \"KernelWorkerStatus.COMPLETE\""; fi ;;
 "kernels output")
   e=$(echo "$3" | sed -n 's/.*-\(e[0-9]*\)-[sf]$/\1/p')
   echo "$3" >> "$F/outputs"
@@ -1668,6 +1775,63 @@ esac
         std::fs::write(kernel_solution_path(ws, exp), "def fit(t, u):\n    return 1\ndef predict(m, f):\n    return [1] * len(f)\n").unwrap();
         step::save_meta_pub(ws, &ExpMeta { exp: exp.into(), idea: format!("idea {exp}"), started: Some(now()), notes: "n".into(), parent: parent.map(String::from), ..Default::default() }).unwrap();
         save(ws, &Lane { exp: exp.into(), stage: Stage::Smoke, kind: "rerun:e0000".into(), parent: parent.map(String::from), dispatched: Some(now()), owner_pid: std::process::id(), ..Default::default() }).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_run_stopped_on_kaggle_is_held_then_adopted_or_recorded_as_stopped() {
+        let kr = |err: &str, ran: f64| KernelRun { ok: false, result: None, error: err.into(), log_tail: String::new(), log_text: String::new(), kernel_ref: "k".into(), out_dir: PathBuf::new(), elapsed_s: ran };
+        assert!(user_cancelled(&kr("kernel ended with status Cancelled", 2200.0), 32400), "stopped after 37 min of a 9 h run");
+        assert!(!user_cancelled(&kr("kernel ended with status Cancelled", 31000.0), 32400), "at its timeout: a timeout");
+        assert!(!user_cancelled(&kr("ValueError", 5.0), 32400));
+        let d = tempfile::tempdir().unwrap();
+        let (ws, comp) = setup(&d.path().join("ws"));
+        let bin = fake(d.path());
+        let kg = Kaggle::with_bin("u", bin.to_str().unwrap());
+        let fx = d.path().join("fx");
+        let held = |exp: &str, since: chrono::DateTime<chrono::Utc>| {
+            lane_at_smoke(&ws, exp, None);
+            let mut l = load(&ws, exp).unwrap();
+            l.stage = Stage::Full;
+            l.full = Some(step::Pushed { kref: format!("u/hk-ln-{exp}-f"), version: Some(1), accel: "T4x2".into(), timeout_s: 32400, key: "k".into(), pushed_at: since, reserved_h: 9.0, budget_s: 25920 });
+            l.cancel_hold = Some(since);
+            save(&ws, &l).unwrap();
+        };
+        // Still cancelled: waits (no lane taken), and polls at most every 10 min.
+        held("e0001", now());
+        std::fs::write(fx.join("cancelled-hk-ln-e0001-f"), "").unwrap();
+        let mut l = load(&ws, "e0001").unwrap();
+        held_poll(&ws, &kg, &mut l).await.unwrap();
+        assert!(l.cancel_hold.is_some() && l.wait_until.unwrap() > now() && l.failed_row.is_none());
+        assert_eq!(capacity(&comp, &in_flight(&ws).unwrap()), Capacity { free: comp.lanes.max(1) as usize, gpu_busy: false }, "a held lane runs nothing, on no GPU");
+        // The user re-ran it on Kaggle: adopted on this lane, the GPU reservation not counted twice.
+        std::fs::remove_file(fx.join("cancelled-hk-ln-e0001-f")).unwrap();
+        std::fs::write(fx.join("running-hk-ln-e0001-f"), "").unwrap();
+        l.wait_until = None;
+        held_poll(&ws, &kg, &mut l).await.unwrap();
+        let p = l.full.clone().unwrap();
+        assert!(l.cancel_hold.is_none() && l.failed_row.is_none() && p.reserved_h == 0.0 && p.pushed_at > now() - chrono::Duration::minutes(1));
+        assert_eq!(l.stage, Stage::Full);
+        // Never re-run within ADOPT_H: one failed row that is no attempt of the idea's family.
+        held("e0002", now() - chrono::Duration::hours(ADOPT_H + 1));
+        std::fs::write(fx.join("cancelled-hk-ln-e0002-f"), "").unwrap();
+        let mut l2 = load(&ws, "e0002").unwrap();
+        held_poll(&ws, &kg, &mut l2).await.unwrap();
+        let f = l2.failed_row.clone().expect("recorded as stopped");
+        assert_eq!(l2.stage, Stage::Failed);
+        assert!(crate::famkey::harness_fault(f.failure.as_deref().unwrap()));
+        // `hk adopt`: a recorded run's kernel re-run on Kaggle → a new experiment tracks it, once.
+        held("e0003", now());
+        std::fs::write(fx.join("cancelled-hk-ln-e0003-f"), "").unwrap();
+        assert!(adopt(&ws, &kg, "e0003").await.unwrap_err().to_string().contains("no re-run"));
+        std::fs::remove_file(fx.join("cancelled-hk-ln-e0003-f")).unwrap();
+        let mut l3 = load(&ws, "e0003").unwrap();
+        l3.stage = Stage::Applied;
+        save(&ws, &l3).unwrap();
+        let e = adopt(&ws, &kg, "e0003").await.unwrap();
+        let a = load(&ws, &e).unwrap();
+        assert_eq!((a.stage, a.kind.as_str(), a.full.as_ref().unwrap().kref.as_str()), (Stage::Full, "adopt:e0003", "u/hk-ln-e0003-f"));
+        assert!(kernel_solution_path(&ws, &e).exists());
+        assert!(adopt(&ws, &kg, "e0003").await.unwrap_err().to_string().contains("already tracks"));
     }
 
     #[test]
