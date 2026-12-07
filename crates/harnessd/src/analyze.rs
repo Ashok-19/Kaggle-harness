@@ -1,12 +1,19 @@
-//! `kaggle_analyze` (docs/persistence.md): an exact-objective worker runs an analysis script in
-//! a Kaggle CPU kernel, with the task champion attached exactly as a build kernel has it
-//! (`hk.champion_path(task)`), and reads its output in the same session. This is the "Step 1"
-//! tool: a census or measurement that needs the champion's bytes or more than a light local
-//! check. Nothing heavy runs locally.
+//! `kaggle_analyze` (docs/persistence.md): a worker runs an analysis script in a Kaggle CPU
+//! kernel and reads its output in the same session. This is the "Step 1" tool: a census or
+//! measurement that needs more than a light local check. Nothing heavy runs locally.
 //!
-//! The script is wrapped as a build: `build()` executes it, so the kernel has the same sources,
-//! checks (`check_build_sources`) and privacy as a build kernel. The call waits up to `wait_min`
-//! minutes and returns the end of the log; a longer run returns a handle to call again with.
+//! Exact-objective competitions: the script is wrapped as a build with the task champion attached
+//! (`hk.champion_path(task)`), so the kernel has the same sources, checks
+//! (`check_build_sources`) and privacy as a build kernel.
+//!
+//! Holdout and adapter competitions: label isolation (isolate.rs). The competition is never
+//! mounted; the harness data kernel's output is (fit rows with labels, the holdout's features
+//! without targets, test), at `DATA_DIR`. The experiment's declared public inputs are attached
+//! only once their leak scan came back clean under the current split (leakscan::clean_inputs):
+//! an analysis prints what it reads, so after-the-fact masking can't cover it.
+//!
+//! The call waits up to `wait_min` minutes and returns the end of the log; a longer run returns
+//! a handle to call again with. One Kaggle session always stays free for builds and runs.
 
 use crate::server::ServerCtx;
 use crate::store;
@@ -42,6 +49,27 @@ pub fn tail_for_worker(log: &str) -> String {
     store::tail(&kept, OUT_CHARS)
 }
 
+/// Does this competition have an analysis kernel? Exact-objective (champion attached), holdout
+/// and adapter (label-free data kernel). Pure.
+pub fn available(comp: &crate::model::Comp) -> bool {
+    crate::objective::is_objective(comp) || isolated(comp)
+}
+
+fn isolated(comp: &crate::model::Comp) -> bool {
+    matches!(comp.scorer, crate::model::ScorerType::Holdout | crate::model::ScorerType::Adapter)
+}
+
+/// The analysis script as a plain kernel script on the label-free data: `DATA_DIR` (also env
+/// HK_DATA_DIR) is the data kernel's mount, taken from its ref, never searched for (a public
+/// input could carry a look-alike). Pure.
+pub fn wrap_isolated(script: &str, data_mounts: &[String]) -> String {
+    format!(
+        "import os\n_HK_CANDS = {cands}\nDATA_DIR = next((p for p in _HK_CANDS if os.path.isdir(p)), None)\nif DATA_DIR is None:\n    raise SystemExit(\"hk: the label-free data kernel output is not mounted (looked in %s)\" % _HK_CANDS)\nos.environ[\"HK_DATA_DIR\"] = DATA_DIR\nos.makedirs(\"/kaggle/working\", exist_ok=True)\nos.chdir(\"/kaggle/working\")\nprint(\"hk: DATA_DIR =\", DATA_DIR, sorted(os.listdir(DATA_DIR))[:50], flush=True)\n_HK_ANALYSIS = {src}\nexec(compile(_HK_ANALYSIS, \"analysis.py\", \"exec\"), {{\"__name__\": \"__main__\", \"DATA_DIR\": DATA_DIR, \"OUT_DIR\": \"/kaggle/working\"}})\n",
+        cands = serde_json::to_string(data_mounts).unwrap_or_else(|_| "[]".into()),
+        src = py_str(script)
+    )
+}
+
 pub async fn kaggle_analyze(ctx: &ServerCtx, args: &Value) -> (bool, String) {
     match run(ctx, args).await {
         Ok(r) => r,
@@ -50,8 +78,8 @@ pub async fn kaggle_analyze(ctx: &ServerCtx, args: &Value) -> (bool, String) {
 }
 
 async fn run(ctx: &ServerCtx, args: &Value) -> anyhow::Result<(bool, String)> {
-    if !crate::objective::is_objective(&ctx.comp) {
-        return Ok((false, "kaggle_analyze is for exact-objective competitions".into()));
+    if !available(&ctx.comp) {
+        return Ok((false, "kaggle_analyze has no safe kernel for this competition type (it runs on exact-objective, holdout and adapter competitions)".into()));
     }
     let wait = args.get("wait_min").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_WAIT_MIN).clamp(1, MAX_WAIT_MIN);
     let kg = crate::kjobs::Kaggle::new()?;
@@ -119,11 +147,26 @@ async fn push(ctx: &ServerCtx, kg: &crate::kjobs::Kaggle, args: &Value) -> anyho
     // Never through a symlink: the harness runs outside the sandbox.
     let script = crate::paths::read_worker_file(&ctx.ws, &ctx.exp, &ctx.ws.work_dir().join(&rel), SCRIPT_MAX as u64).map_err(|e| anyhow::anyhow!("read {rel}: {e:#}"))?;
     let meta = crate::step::load_meta(&ctx.ws, &ctx.exp)?;
+    let objective = crate::objective::is_objective(&ctx.comp);
     let task = args.get("task").and_then(|v| v.as_str()).map(String::from).or_else(|| meta.obj.as_ref().map(|o| o.task.clone())).unwrap_or_default();
-    let o = crate::objective::cfg(&ctx.comp)?;
-    if !o.tasks.contains(&task) {
-        anyhow::bail!("unknown task {task:?} (tasks: {})", o.tasks.join(", "));
+    if objective {
+        let o = crate::objective::cfg(&ctx.comp)?;
+        if !o.tasks.contains(&task) {
+            anyhow::bail!("unknown task {task:?} (tasks: {})", o.tasks.join(", "));
+        }
     }
+    // Holdout and adapter: the label-free data kernel of the current split must be ready (the
+    // daemon builds it; this call never does, so it can't race the tick).
+    let data = if objective {
+        None
+    } else {
+        let split = crate::step::load_split(&ctx.ws)?;
+        let sha = crate::isolate::split_sha(&split);
+        match crate::isolate::load(&ctx.ws).filter(|d| d.split_sha == sha && d.status == "ready") {
+            Some(d) => Some(d.kref),
+            None => return Ok(Pushed::NoSlot("the label-free data kernel for the current split is not ready yet (the harness builds it before any experiment kernel)".into())),
+        }
+    };
     // Our own builds and verifies come first: an analysis takes a Kaggle session only while
     // another stays free (checked atomically at the push), waiting inside this call (never in
     // the daemon tick) up to `wait_min`.
@@ -139,14 +182,36 @@ async fn push(ctx: &ServerCtx, kg: &crate::kjobs::Kaggle, args: &Value) -> anyho
         }
     }
     let what = format!("{}-an{n}", ctx.exp);
-    let solution = wrap(&crate::toolib::bundle(&ctx.ws, &script)?);
-    let access = crate::objective::champion_access(&ctx.ws, &ctx.comp, &task)?;
-    let attach = access.as_ref().ok().and_then(|a| a.attach.clone());
-    let code = crate::kernel::assemble_build(&ctx.comp, &what, &task, &solution, attach.as_ref())?;
-    let sources: Vec<String> = attach.iter().filter(|a| !a.dataset).map(|a| a.kref()).collect();
-    let datasets: Vec<String> = attach.iter().filter(|a| a.dataset).map(|a| a.kref()).collect();
-    let public: Vec<String> = attach.iter().filter(|a| a.public).map(|a| a.kref()).collect();
-    let spec = crate::objective::build_spec(&ctx.ws, &ctx.comp, kg, &what, code, sources, datasets, &public)?;
+    let bundled = crate::toolib::bundle(&ctx.ws, &script)?;
+    let (spec, attach, held) = if let Some(dk) = &data {
+        let _ = crate::leakscan::enqueue(&ctx.ws);
+        let (inputs, held) = crate::leakscan::clean_inputs(&ctx.ws, &meta.public_inputs);
+        let mounts = crate::nbinputs::mount_paths(&crate::model::PublicInput { reference: dk.clone(), kind: crate::model::SourceKind::Kernel, notebook: String::new() });
+        let code = wrap_isolated(&bundled, &mounts);
+        let mut spec = match crate::step::exp_job_spec(&ctx.ws, &ctx.comp, &ctx.exp, crate::kernel::Mode::Full, code, crate::kjobs::Accel::Cpu, &inputs) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(base.join(format!("an{n}")));
+                return Err(e);
+            }
+        };
+        let slug = crate::objective::kernel_slug(&ctx.ws, &what);
+        spec.slug = slug.clone();
+        spec.title = slug;
+        crate::step::isolate_spec(&mut spec, &ctx.comp, dk);
+        (spec, None, held)
+    } else {
+        let solution = wrap(&bundled);
+        let access = crate::objective::champion_access(&ctx.ws, &ctx.comp, &task)?;
+        let attach = access.as_ref().ok().and_then(|a| a.attach.clone());
+        let code = crate::kernel::assemble_build(&ctx.comp, &what, &task, &solution, attach.as_ref())?;
+        let sources: Vec<String> = attach.iter().filter(|a| !a.dataset).map(|a| a.kref()).collect();
+        let datasets: Vec<String> = attach.iter().filter(|a| a.dataset).map(|a| a.kref()).collect();
+        let public: Vec<String> = attach.iter().filter(|a| a.public).map(|a| a.kref()).collect();
+        let spec = crate::objective::build_spec(&ctx.ws, &ctx.comp, kg, &what, code, sources, datasets, &public)?;
+        let why = access.as_ref().err().map(|e| format!("{e:#}")).or_else(|| access.as_ref().ok().and_then(|a| a.why_kernel.clone())).unwrap_or_else(|| "no champion".into());
+        (spec, Some((attach, why)), vec![])
+    };
     let dir = base.join(format!("an{n}"));
     let t0 = std::time::Instant::now();
     let k = loop {
@@ -161,11 +226,19 @@ async fn push(ctx: &ServerCtx, kg: &crate::kjobs::Kaggle, args: &Value) -> anyho
     };
     // A pending row: the loop collects (and releases) it even if the worker never asks again.
     store::append_jsonl(&crate::step::pending_path(&ctx.ws), &crate::model::PendingRec { ts: chrono::Utc::now(), exp: format!("_analysis/{}/{}", ctx.exp, k.rsplit('/').next().unwrap_or("")), mode: "analysis".into(), kernel_ref: k.clone(), idea_id: None, status: crate::model::PendingStatus::Pending, ok: None, score: None, note: None, accel: None, timeout_s: Some(KERNEL_TIMEOUT.as_secs()) })?;
-    crate::ops::event(&ctx.ws, "analysis_kernel", json!({"exp": ctx.exp, "kernel_ref": k, "task": task, "script": rel, "champion": attach.as_ref().map(|a| a.kref())}))?;
-    let note = match &attach {
-        Some(_) => format!("started {k} (the {task} champion attached). "),
-        None => format!("started {k} WITHOUT the {task} champion (not attachable: {}). ", access.as_ref().err().map(|e| format!("{e:#}")).or_else(|| access.as_ref().ok().and_then(|a| a.why_kernel.clone())).unwrap_or_else(|| "no champion".into())),
+    let note = match (&attach, &data) {
+        (_, Some(dk)) => {
+            let mut n = format!("started {k} on the label-free data (DATA_DIR = {dk}'s output: fit rows with labels, the holdout's features without targets, test; the competition itself is not mounted). ");
+            if !held.is_empty() {
+                n.push_str(&format!("Not attached until their leak scan is clean: {}. ", held.join(", ")));
+            }
+            n
+        }
+        (Some((Some(_), _)), None) => format!("started {k} (the {task} champion attached). "),
+        (Some((None, why)), None) => format!("started {k} WITHOUT the {task} champion (not attachable: {why}). "),
+        (None, None) => format!("started {k}. "),
     };
+    crate::ops::event(&ctx.ws, "analysis_kernel", json!({"exp": ctx.exp, "kernel_ref": k, "task": task, "script": rel, "champion": attach.as_ref().and_then(|(a, _)| a.as_ref().map(|a| a.kref())), "data": data, "held_inputs": held}))?;
     Ok(Pushed::Kernel(k, note))
 }
 
@@ -188,5 +261,23 @@ mod tests {
         let long: String = (0..5000).map(|i| format!("line {i}\n")).collect();
         assert!(tail_for_worker(&long).chars().count() > 20_000);
         assert!(!valid_handle("u/hk-gq-e0001-an..", "u/hk-gq-e0001-an") && !valid_handle("u/hk-gq-e0001-an", "u/hk-gq-e0001-an") && !valid_handle("u/hk-gq-e0002-an1", "u/hk-gq-e0001-an"));
+    }
+
+    #[test]
+    fn isolated_analyses_read_the_data_kernel_mount_and_nothing_searched() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("hk_data_fit.parquet"), b"x").unwrap();
+        let mounts = vec!["/nonexistent/hk".to_string(), data.to_string_lossy().into_owned()];
+        let code = wrap_isolated("import os\nprint('seen', os.path.basename(DATA_DIR), os.environ['HK_DATA_DIR'] == DATA_DIR, __name__)\n", &mounts);
+        let out = std::process::Command::new("python3").args(["-c", &code.replace("/kaggle/working", &d.path().join("w").to_string_lossy())]).output().unwrap();
+        let so = String::from_utf8_lossy(&out.stdout);
+        assert!(so.contains("seen data True __main__"), "{so}{}", String::from_utf8_lossy(&out.stderr));
+        // No mount: it stops with a clear error instead of guessing.
+        let none = wrap_isolated("print('ran')\n", &["/nonexistent/hk".to_string()]);
+        let out = std::process::Command::new("python3").args(["-c", &none.replace("/kaggle/working", &d.path().join("w").to_string_lossy())]).output().unwrap();
+        assert!(!out.status.success() && !String::from_utf8_lossy(&out.stdout).contains("ran"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not mounted"));
     }
 }

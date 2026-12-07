@@ -276,7 +276,7 @@ fn used_inputs(ws: &Ws) -> Vec<PublicInput> {
 /// A record scanned, or being scanned, under another split or older scan rules. An outdated scan
 /// still running is dropped at once (its result is ignored when it lands) so it can't hold the
 /// one scan slot for hours before being redone anyway.
-fn stale(r: &Rec, split: &Option<String>) -> bool {
+pub(crate) fn stale(r: &Rec, split: &Option<String>) -> bool {
     &r.split_sha != split || r.version != SCAN_VERSION
 }
 
@@ -525,6 +525,31 @@ pub fn run_leak(inputs: &[PublicInput], recs: &BTreeMap<String, Rec>) -> RunLeak
         r.provisional = Some(why.join("; "));
     }
     r
+}
+
+/// Public inputs an analysis kernel may mount on a holdout competition: only those whose scan
+/// under the current split and rules came back Clean. An analysis prints whatever it reads, so
+/// the masking that guards experiment scores can't cover it. Returns (attach, held: why).
+pub fn clean_inputs(ws: &Ws, inputs: &[PublicInput]) -> (Vec<PublicInput>, Vec<String>) {
+    let split = crate::context::load_state(ws).ok().and_then(|s| s.split_sha);
+    clean_of(inputs, &records(ws), &split)
+}
+
+/// `clean_inputs` on given records. Pure.
+pub fn clean_of(inputs: &[PublicInput], recs: &BTreeMap<String, Rec>, split: &Option<String>) -> (Vec<PublicInput>, Vec<String>) {
+    let (mut ok, mut held) = (vec![], vec![]);
+    for i in inputs {
+        if i.kind == SourceKind::Competition {
+            ok.push(i.clone());
+            continue;
+        }
+        match recs.get(&i.reference) {
+            Some(r) if r.status == "done" && !stale(r, split) && r.verdict == Some(Verdict::Clean) => ok.push(i.clone()),
+            Some(r) if r.status == "done" && !stale(r, split) => held.push(format!("{} (leak scan: {:?})", i.reference, r.verdict.unwrap_or(Verdict::Unknown))),
+            _ => held.push(format!("{} (leak scan not finished)", i.reference)),
+        }
+    }
+    (ok, held)
 }
 
 /// The leak status of one experiment (its meta's public inputs). Fast when it mounts none.
@@ -797,5 +822,23 @@ mod tests {
         let c = scan_code(&[PublicInput { reference: "bob/lib".into(), kind: SourceKind::Dataset, notebook: String::new() }], &k, &comp);
         assert!(c.starts_with("HK_LEAK = {") && c.contains("/kaggle/input/datasets/bob/lib") && c.contains("IKEY0000000003") && c.contains("hk_leakscan.json"));
         assert!(c.contains("\"comp_mounts\"") && c.contains("comp-x") && c.contains("\"train_file\":\"train.csv\""));
+    }
+
+    #[test]
+    fn analyses_mount_only_inputs_scanned_clean_under_the_current_split() {
+        let split = Some("s1".to_string());
+        let rec = |status: &str, v: Option<Verdict>, sp: &str| Rec { reference: String::new(), kind: SourceKind::Dataset, status: status.into(), kref: String::new(), pushed_at: None, tries: 1, error: None, verdict: v, why: String::new(), hits: vec![], opaque_share: 0.0, split_sha: Some(sp.into()), provenance: None, provenance_checked: false, version: SCAN_VERSION };
+        let mut recs = BTreeMap::new();
+        recs.insert("a/clean".to_string(), rec("done", Some(Verdict::Clean), "s1"));
+        recs.insert("a/old".to_string(), rec("done", Some(Verdict::Clean), "s0"));
+        recs.insert("a/taint".to_string(), rec("done", Some(Verdict::Tainted), "s1"));
+        recs.insert("a/run".to_string(), rec("scanning", None, "s1"));
+        let inp = |r: &str, k: SourceKind| PublicInput { reference: r.into(), kind: k, notebook: String::new() };
+        let all = vec![inp("a/clean", SourceKind::Dataset), inp("a/old", SourceKind::Dataset), inp("a/taint", SourceKind::Kernel), inp("a/run", SourceKind::Dataset), inp("a/none", SourceKind::Dataset), inp("other-comp", SourceKind::Competition)];
+        let (ok, held) = clean_of(&all, &recs, &split);
+        let names: Vec<&str> = ok.iter().map(|i| i.reference.as_str()).collect();
+        assert_eq!(names, ["a/clean", "other-comp"]);
+        assert_eq!(held.len(), 4, "{held:?}");
+        assert!(held.iter().any(|h| h.contains("a/taint") && h.contains("Tainted")));
     }
 }

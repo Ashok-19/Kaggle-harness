@@ -247,9 +247,8 @@ pub fn worker_spec(ws: &Ws, comp: &Comp, exp: &str, prompt: String, socket: &Pat
         system_prompt: context::system_prompt(ws, comp, "experimenter"),
         prompt,
         tools: EXPERIMENTER_TOOLS.iter().map(|s| s.to_string()).collect(),
-        // kaggle_analyze mounts the whole competition (holdout labels included): only where
-        // there is no holdout to leak (exact-objective competitions).
-        mcp_tools: EXPERIMENTER_MCP.iter().filter(|t| **t != "kaggle_analyze" || crate::objective::is_objective(comp)).map(|s| s.to_string()).collect(),
+        // kaggle_analyze: wherever it has a safe kernel (analyze::available).
+        mcp_tools: EXPERIMENTER_MCP.iter().filter(|t| **t != "kaggle_analyze" || crate::analyze::available(comp)).map(|s| s.to_string()).collect(),
         max_turns: rc.max_turns,
         cwd: ws.work_dir(),
         // S1: the whole work/ dir is writable (the brief confines writes to <exp>/); the
@@ -438,6 +437,15 @@ pub fn exp_job_spec(ws: &Ws, comp: &Comp, exp: &str, mode: Mode, code: String, a
     Ok(spec)
 }
 
+/// Label isolation (isolate.rs) on a checked spec: the competition is not mounted, the harness
+/// data kernel's output is (a harness-owned source, added after the allowlist check). Another
+/// competition a public notebook declared stays. Every kernel that runs agent code on a holdout
+/// competition goes through here.
+pub fn isolate_spec(spec: &mut JobSpec, comp: &Comp, data_kref: &str) {
+    spec.competition_sources.retain(|c| *c != comp.competition);
+    spec.kernel_sources.push(data_kref.to_string());
+}
+
 /// A pending row for any kernel (package, wheels...), with its accelerator and timeout so the
 /// session governor can be rebuilt after a restart.
 pub fn append_pending_kernel(ws: &Ws, exp: &str, mode: &str, kref: &str, idea_id: Option<&str>, accel: &Accel, timeout_s: u64) -> Result<()> {
@@ -517,10 +525,7 @@ pub(crate) async fn push_exp_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: &S
     let inputs = load_meta(ws, exp).map(|m| m.public_inputs).unwrap_or_default();
     let mut spec = exp_job_spec(ws, comp, exp, mode, code.clone(), accel.clone(), &inputs)?;
     if let Some(k) = &data {
-        // Harness-owned source, added after the allowlist check; the competition is not mounted
-        // (another competition a public notebook declared stays).
-        spec.competition_sources.retain(|c| *c != comp.competition);
-        spec.kernel_sources.push(k.clone());
+        isolate_spec(&mut spec, comp, k);
     }
     let build = ws.jobs_dir().join(exp).join(mode.as_str()).join("build");
     paths::ensure_dir(&build)?;

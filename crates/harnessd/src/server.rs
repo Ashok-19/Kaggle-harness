@@ -165,7 +165,7 @@ fn all_defs() -> Vec<Value> {
         }),
         json!({
             "name": "kaggle_analyze",
-            "description": "Exact-objective competitions: run an analysis script (a .py file in your experiment folder) in a Kaggle CPU kernel (4 cores, ~30 GB) with the task champion attached as in a build (hk.champion_path(task)). Use it for any Step-1 measurement that needs the champion's bytes or more than a light local check. Prints of the script come back (the last ~30,000 characters). Waits up to wait_min minutes; a longer run returns a handle: call again with handle=... to keep waiting.",
+            "description": "Run an analysis script (a .py file in your experiment folder) in a Kaggle CPU kernel (4 cores, ~30 GB, up to the full session). Use it for any Step-1 measurement heavier than a light local check. Exact-objective competitions: the task champion is attached as in a build (hk.champion_path(task)). Holdout and adapter competitions: the script reads the label-free data at DATA_DIR (fit rows with labels, the holdout's features without targets, test; the competition itself is not mounted), plus your declared public inputs once their leak scan is clean. Prints of the script come back (the last ~30,000 characters). Waits up to wait_min minutes; a longer run returns a handle: call again with handle=... to keep waiting.",
             "inputSchema": {"type": "object", "properties": {
                 "script": {"type": "string", "maxLength": 200, "description": "Path relative to work/, inside your experiment folder, e.g. e0060/census.py."},
                 "task": {"type": "string", "maxLength": 40, "description": "Whose champion to attach (default: this experiment's task)."},
@@ -2003,7 +2003,7 @@ pub fn heavy_local_check(cmd: &str) -> Option<String> {
     }
     let many = workers.captures_iter(cmd).any(|c| c[1].parse::<u32>().map(|n| n > 1).unwrap_or(true));
     (full.is_match(cmd) || many).then(|| {
-        "local checks are smoke-only and use 1 worker (local is light). For a heavier measurement: kaggle_analyze on exact-objective competitions (a Kaggle CPU kernel, 4 cores, ~30 GB); elsewhere experiment_submit, whose smoke kernel and full run measure it on Kaggle".to_string()
+        "local checks are smoke-only and use 1 worker (local is light). For a heavier measurement use kaggle_analyze (a Kaggle CPU kernel, 4 cores, ~30 GB); full verification runs in the smoke kernel and full run after experiment_submit".to_string()
     })
 }
 
