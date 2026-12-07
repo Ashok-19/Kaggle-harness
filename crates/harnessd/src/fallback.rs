@@ -88,6 +88,15 @@ pub fn judge(ev: &Ev) -> Option<Verdict> {
     Some(Verdict { notebook: nb, cause, identical_to: ev.identical_to.clone(), evidence })
 }
 
+/// The notebook a verdict names: the GPU notebook when one of the run's notebooks needs a GPU
+/// (the dedupe key of corrections), else the first notebook it reproduces.
+pub fn judged_notebook(ws: &Ws, meta: &ExpMeta) -> (Option<String>, bool) {
+    match crate::nbinputs::needs_gpu(ws, meta) {
+        Some(nb) => (Some(nb), true),
+        None => (notebook_of(meta), false),
+    }
+}
+
 /// The public notebook an experiment reproduces (not external data or earlier work).
 pub fn notebook_of(meta: &ExpMeta) -> Option<String> {
     meta.public_inputs.iter().map(|i| i.notebook.as_str()).find(|n| !n.is_empty() && !n.starts_with("xdata:") && !n.starts_with("prior:")).map(String::from)
@@ -146,9 +155,10 @@ pub fn identical_to(ws: &Ws, exp: &str, pred_hash: Option<&str>, split_sha: Opti
 /// committed row (`correct`).
 #[allow(clippy::too_many_arguments)]
 pub fn check(ws: &Ws, comp: &Comp, meta: &ExpMeta, on_gpu: bool, timeout_s: Option<u64>, elapsed_s: f64, pred_hash: Option<&str>, split_sha: Option<&str>, source: Option<&str>) -> Result<Option<Verdict>> {
+    let (notebook, gpu_notebook) = judged_notebook(ws, meta);
     let ev = Ev {
-        notebook: notebook_of(meta),
-        gpu_notebook: crate::nbinputs::needs_gpu(ws, meta).is_some(),
+        notebook,
+        gpu_notebook,
         on_gpu,
         timeout_s,
         elapsed_s,
@@ -269,6 +279,11 @@ mod tests {
         correct(&ws, "e0018", Some(&id)).unwrap();
         assert!(all(&ws)["e0018"].note.contains("correction itself"));
         assert_eq!(crate::ideas::list(&ws).unwrap().len(), 1);
+        // Two notebooks, the GPU one second: the verdict names the GPU notebook (the dedupe key).
+        let two = ExpMeta { exp: "e0010".into(), public_inputs: vec![
+            PublicInput { reference: "y/other".into(), kind: SourceKind::Dataset, notebook: "carol/cpu".into() },
+            PublicInput { reference: "x/pool".into(), kind: SourceKind::Dataset, notebook: "bob/nb".into() }], ..Default::default() };
+        assert_eq!(check(&ws, &comp, &two, false, Some(32400), 600.0, Some("h7"), Some("s1"), None).unwrap().unwrap().notebook, "bob/nb");
         // A fine reproduction on its GPU leaves no record.
         assert!(check(&ws, &comp, &meta("e0019"), true, Some(32400), 600.0, Some("h9"), Some("s1"), None).unwrap().is_none());
         assert!(!all(&ws).contains_key("e0019"));

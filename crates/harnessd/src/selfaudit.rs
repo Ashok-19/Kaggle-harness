@@ -70,9 +70,10 @@ fn judge_row(ws: &Ws, comp: &Comp, row: &LedgerRow) -> Option<fallback::Verdict>
     let card: Value = store::load_json(&ws.cards_dir().join(format!("{}.json", row.exp))).unwrap_or_default();
     let lane = crate::lanes::load(ws, &row.exp).ok();
     let source = lane.as_ref().and_then(|l| l.rerun_of().map(String::from).or_else(|| l.reseed_of().map(|(s, _)| s.to_string())));
+    let (notebook, gpu_notebook) = fallback::judged_notebook(ws, &meta);
     let ev = Ev {
-        notebook: fallback::notebook_of(&meta),
-        gpu_notebook: crate::nbinputs::needs_gpu(ws, &meta).is_some(),
+        notebook,
+        gpu_notebook,
         on_gpu: card["compute"]["accel"].as_str().map(|a| !a.is_empty() && a != "Cpu").unwrap_or(false),
         timeout_s: lane.as_ref().and_then(|l| l.full.as_ref().map(|p| p.timeout_s)),
         elapsed_s: card["compute"]["kernel_s"].as_f64().unwrap_or(0.0),
