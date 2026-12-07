@@ -273,11 +273,18 @@ fn used_inputs(ws: &Ws) -> Vec<PublicInput> {
     out
 }
 
-/// Queue every used input not scanned under the current split.
+/// A record scanned, or being scanned, under another split or older scan rules. An outdated scan
+/// still running is dropped at once (its result is ignored when it lands) so it can't hold the
+/// one scan slot for hours before being redone anyway.
+fn stale(r: &Rec, split: &Option<String>) -> bool {
+    &r.split_sha != split || r.version != SCAN_VERSION
+}
+
+/// Queue every used input not scanned under the current split and rules.
 pub fn enqueue(ws: &Ws) -> Result<usize> {
     let split = crate::context::load_state(ws).ok().and_then(|s| s.split_sha);
     let recs = records(ws);
-    let todo: Vec<PublicInput> = used_inputs(ws).into_iter().filter(|i| recs.get(&i.reference).map(|r| (r.split_sha != split || r.version != SCAN_VERSION) && r.status != "scanning").unwrap_or(true)).collect();
+    let todo: Vec<PublicInput> = used_inputs(ws).into_iter().filter(|i| recs.get(&i.reference).map(|r| stale(r, &split)).unwrap_or(true)).collect();
     if todo.is_empty() {
         return Ok(0);
     }
@@ -671,6 +678,17 @@ mod tests {
             m.insert(format!("m_unit{i:04}"), json!({"ik14": [format!("IKEY{i:010}")], "formula": if i % 2 == 0 { "C10H12O2" } else { "C9H10O3X" }, "novelty": nov, "smiles": ["CC(=O)O"]}));
         }
         m
+    }
+
+    #[test]
+    fn outdated_scans_are_requeued_even_while_running() {
+        let split = Some("s1".to_string());
+        let mk = |status: &str, version: u32, sp: Option<&str>| Rec { reference: "a/b".into(), kind: SourceKind::Dataset, status: status.into(), kref: "k".into(), pushed_at: None, tries: 1, error: None, verdict: None, why: String::new(), hits: vec![], opaque_share: 0.0, split_sha: sp.map(String::from), provenance: None, provenance_checked: false, version };
+        assert!(stale(&mk("scanning", 0, Some("s1")), &split), "old rules, still running");
+        assert!(stale(&mk("scanning", SCAN_VERSION, Some("s0")), &split), "old split, still running");
+        assert!(!stale(&mk("scanning", SCAN_VERSION, Some("s1")), &split), "current scan keeps running");
+        assert!(!stale(&mk("done", SCAN_VERSION, Some("s1")), &split));
+        assert!(stale(&mk("done", 1, Some("s1")), &split));
     }
 
     #[test]
