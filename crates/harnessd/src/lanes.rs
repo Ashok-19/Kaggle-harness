@@ -629,7 +629,10 @@ pub async fn dispatch(ws: &Ws, comp: &Comp, idea: &Idea) -> Result<String> {
         step::save_meta_pub(ws, &m)?;
         lane.kind = format!("rerun:{src}");
         lane.stage = Stage::Smoke;
-        lane.gpu_need = gpu::Need::default();
+        // Reruns are CPU, except a rerun of a GPU notebook's reproduction (set above).
+        if crate::nbinputs::needs_gpu(ws, &meta).is_none() {
+            lane.gpu_need = gpu::Need::default();
+        }
         save(ws, &lane)?;
         return Ok(exp);
     }
