@@ -75,7 +75,7 @@ pub fn canonical_keys(items: &[(String, String)]) -> Vec<String> {
 /// A failure that says nothing about the idea. Pure.
 pub fn harness_fault(failure: &str) -> bool {
     let f = failure.to_lowercase();
-    ["interrupted by a harness restart", "harness error", "context_ceiling", "limit_exceeded", "usage limit", "preempt", "no_result", crate::fallback::FAILURE_PREFIX, crate::step::PUSH_REFUSED, crate::lanes::STOPPED_ON_KAGGLE].iter().any(|p| f.contains(p))
+    ["interrupted by a harness restart", "harness error", "context_ceiling", "limit_exceeded", "usage limit", "preempt", "no_result", crate::fallback::FAILURE_PREFIX, crate::step::PUSH_REFUSED, crate::step::WORKER_BLOCKED, crate::lanes::STOPPED_ON_KAGGLE].iter().any(|p| f.contains(p))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

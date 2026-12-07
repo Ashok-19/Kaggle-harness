@@ -168,8 +168,8 @@ fn all_defs() -> Vec<Value> {
             "description": "Submit your finished solution.py for this experiment. The harness lints it, then runs a smoke kernel and the full run. Returns lint problems to fix if rejected.",
             "inputSchema": {"type": "object", "properties": {
                 "notes": {"type": "string", "maxLength": 2000, "description": "Your observations, surprises and what you would try next."},
-                "outcome": {"type": "string", "enum": ["candidate", "refuted", "blocked"], "default": "candidate", "description": "candidate: solution.py changes the circuits (it is built and verified). refuted: you measured that the idea cannot work (recorded as a dead end; no build). blocked: you cannot measure or build it without something you lack (say what)."},
-                "evidence": {"type": "string", "maxLength": 1500, "description": "Exact-objective competitions: the Step-1 number you measured and how (required for every outcome; a copy of the champion is not a candidate)."},
+                "outcome": {"type": "string", "enum": ["candidate", "refuted", "blocked"], "default": "candidate", "description": "candidate: solution.py is your attempt (it is run and scored). refuted: you measured that the idea cannot work (recorded as a dead end; nothing is run). blocked: you cannot test it without something you lack, say what (nothing is run; an allowed public input is not a block: list it in `inputs`)."},
+                "evidence": {"type": "string", "maxLength": 1500, "description": "Exact-objective competitions: the Step-1 number you measured and how (required for every outcome; a copy of the champion is not a candidate). Other competitions: for refuted, the number you measured; for blocked, what you lack."},
                 "claim": {"type": "string", "maxLength": 300, "description": "For refuted: the claim your evidence falsifies, in one sentence."},
                 "inputs": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 200}, "description": "Public inputs your solution reads (e.g. \"dataset:owner/slug\", \"model:owner/slug\", \"kernel:owner/slug\"): any of the competition's allowed sources (listed in your brief). The harness attaches them to your kernels and the lint accepts their mount paths."},
                 "share": {"type": "array", "maxItems": 3, "description": "Reusable modules from your experiment folder to keep for later workers (importable as `from lib import <name>`).", "items": {"type": "object", "properties": {
@@ -1009,6 +1009,27 @@ fn experiment_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
             return Ok((true, format!("accepted as {outcome}: recorded; no build is run. Wait for the harness's next message.{shared_msg}")));
         }
         *ctx.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({"outcome": "candidate", "evidence": trunc(&evidence, 1500)}));
+    }
+    // Other competitions: a refutation or a block runs nothing (a copy of the champion submitted
+    // as a candidate would only burn a smoke and a full run to measure nothing).
+    if !crate::objective::is_objective(&ctx.comp) {
+        let outcome = args.get("outcome").and_then(|v| v.as_str()).unwrap_or("candidate");
+        if !["candidate", "refuted", "blocked"].contains(&outcome) {
+            return Ok((false, "outcome must be candidate, refuted or blocked".into()));
+        }
+        if outcome != "candidate" {
+            let evidence = args.get("evidence").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let claim = args.get("claim").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if outcome == "refuted" && (claim.chars().count() < 15 || !evidence.chars().any(|c| c.is_ascii_digit())) {
+                return Ok((false, "rejected: a refutation needs `claim` (one sentence) and the number you measured in `evidence`.".into()));
+            }
+            if outcome == "blocked" && evidence.chars().count() < 20 {
+                return Ok((false, "rejected: say in `evidence` what you lack. An allowed public input is not a block: list it in `inputs` and submit a candidate.".into()));
+            }
+            *ctx.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({"outcome": outcome, "evidence": trunc(&evidence, 1500), "claim": trunc(&claim, 300)}));
+            *ctx.submitted.lock().unwrap_or_else(|e| e.into_inner()) = Some(notes);
+            return Ok((true, format!("accepted as {outcome}: recorded; nothing is run. You can stop now.{shared_msg}")));
+        }
     }
     if let Err(e) = crate::paths::worker_file(&ctx.ws, &ctx.exp, &ctx.ws.exp_dir(&ctx.exp).join("solution.py")) {
         if !crate::objective::is_objective(&ctx.comp) || args.get("outcome").and_then(|v| v.as_str()).unwrap_or("candidate") == "candidate" {
@@ -2334,6 +2355,25 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         (home, ServerCtx::new(ws, comp(), role, exp))
+    }
+
+    /// Holdout competitions: refuted/blocked run nothing; a block needs a reason, a refutation
+    /// a claim and a number; declared inputs outside the allowed list are refused.
+    #[test]
+    fn holdout_submit_records_blocks_and_refutations_without_running() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "t".into(), root: home.path().join("ws") };
+        std::fs::create_dir_all(ws.exp_dir("e0001")).unwrap();
+        let ctx = ServerCtx::new(ws.clone(), comp(), "experimenter", "e0001");
+        let (ok, msg) = experiment_submit(&ctx, &json!({"notes": "n", "outcome": "blocked", "evidence": "no"})).unwrap();
+        assert!(!ok && msg.contains("what you lack"), "{msg}");
+        let (ok, msg) = experiment_submit(&ctx, &json!({"notes": "n", "outcome": "refuted", "evidence": "no number here at all", "claim": "target encoding cannot help"})).unwrap();
+        assert!(!ok && msg.contains("number"), "{msg}");
+        let (ok, msg) = experiment_submit(&ctx, &json!({"notes": "n", "outcome": "blocked", "evidence": "needs a GPU wheel nobody allowed yet"})).unwrap();
+        assert!(ok && msg.contains("nothing is run"), "{msg}");
+        assert_eq!(ctx.outcome.lock().unwrap().as_ref().unwrap()["outcome"], "blocked");
+        assert!(ctx.submitted.lock().unwrap().is_some());
+        assert!(crate::famkey::harness_fault(&format!("{}: x", crate::step::WORKER_BLOCKED)), "a block is no family attempt");
     }
 
     /// Exact-objective submits: measured evidence is required for every outcome; a refutation

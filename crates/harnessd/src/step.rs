@@ -786,6 +786,8 @@ pub(crate) async fn poll_exp_kernel(ws: &Ws, kg: &Kaggle, exp: &str, mode: Mode,
 
 /// Failure text of a push the pre-push check refused (`famkey::harness_fault`: no attempt).
 pub const PUSH_REFUSED: &str = "pre-push check";
+/// Failure text of a run its worker reported blocked (nothing measured, no kernel run).
+pub const WORKER_BLOCKED: &str = "worker blocked";
 
 /// Pre-push check of a full run against what its experiment needs (every full push path calls
 /// it): a public notebook's reproduction that needs a GPU never goes out on CPU unless its idea
@@ -1340,6 +1342,25 @@ async fn worker_loop(ws: &Ws, comp: &Comp, meta: &mut ExpMeta, wc: &mut WorkerCt
                 Some(format!("worker ended ({}) without an accepted submit: {}", wo.subtype, store::tail(&wo.result_text, 500))),
             )));
         };
+        // A worker's measured refutation or block (any competition): no smoke or full run.
+        let oc = ctx.outcome.lock().unwrap().take();
+        let kind = oc.as_ref().and_then(|v| v["outcome"].as_str().map(String::from)).unwrap_or_else(|| "candidate".into());
+        if kind != "candidate" {
+            let oc = oc.unwrap_or_default();
+            let evidence = oc["evidence"].as_str().unwrap_or("").to_string();
+            let claim = oc["claim"].as_str().unwrap_or("").to_string();
+            let head = |t: &str, n: usize| t.chars().take(n).collect::<String>();
+            meta.notes = format!("{notes}\n{kind}: {}", head(if claim.is_empty() { &evidence } else { &claim }, 600));
+            let failure = if kind == "refuted" {
+                let t = crate::ideas::add_tombstone(ws, &claim, &format!("measured in {exp}"), vec![exp.clone(), store::tail(&evidence, 600)], "worker")?;
+                ops::event(ws, "worker_refuted", json!({"exp": exp, "tombstone": t.id, "claim": claim}))?;
+                format!("refuted: {}", head(&format!("{claim} | {evidence}"), 500))
+            } else {
+                ops::event(ws, "worker_blocked", json!({"exp": exp, "evidence": store::tail(&evidence, 600)}))?;
+                format!("{WORKER_BLOCKED}: {}", head(if evidence.is_empty() { &meta.notes } else { &evidence }, 500))
+            };
+            return Ok(WorkerEnd::Failed(base_row(meta, ExpStatus::WorkerFailed, Some(failure))));
+        }
         meta.notes = notes;
 
         // 2. Harness-side lint (the server already linted; re-check the file as it is now),
