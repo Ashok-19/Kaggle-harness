@@ -1786,6 +1786,12 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
         println!("paused (`hk comp resume {}`)", ws.slug);
         return Ok(300);
     }
+    // Self-audit (selfaudit.rs): the harness checks its own recent work every few hours.
+    if crate::selfaudit::due(ws, chrono::Utc::now()) {
+        if let Err(e) = crate::selfaudit::run(ws, &comp, chrono::Utc::now()) {
+            println!("self-audit: {e:#}");
+        }
+    }
     // The discussion watcher (discussions.rs): polls on its own schedule, off the tick.
     if crate::discussions::due(ws) {
         spawn_discussions(ws.clone(), comp.clone());

@@ -555,7 +555,7 @@ mod tests {
         }
         assert_eq!(crate::step::rerun_gpu_notebook(&ws, "e0001").as_deref(), Some("bob/casmi-0-524"));
         assert!(crate::step::rerun_gpu_notebook(&ws, "e0002").is_none());
-        let id = crate::step::queue_rerun(&ws, "e0001", "gpu copy").unwrap();
+        let id = crate::step::queue_rerun(&ws, "e0001", "gpu copy", None).unwrap();
         let i = crate::ideas::list(&ws).unwrap().into_iter().find(|i| i.id == id).unwrap();
         assert_eq!(i.draft.refs, vec!["rerun:e0001".to_string()]);
         let comp = Comp::default();

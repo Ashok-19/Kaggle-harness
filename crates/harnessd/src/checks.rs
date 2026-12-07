@@ -52,7 +52,7 @@ pub fn holdout(row: &LedgerRow, card: Option<&Value>) -> Vec<Check> {
         "lint_failed" => "lint",
         "smoke_failed" => "smoke",
         "run_failed" => "full",
-        "score_mismatch" => "score",
+        "score_mismatch" | "fallback" => "score",
         _ => "",
     };
     let at = |stage: &str| if fail_at == stage { "fail" } else { "pass" };

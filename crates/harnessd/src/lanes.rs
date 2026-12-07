@@ -1154,7 +1154,14 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                             let (rows, cols) = data_size(ws);
                             let gpu_hours = lane.gpu_need.hours;
                             let overflow_m = crate::colab::Machine { accel: "T4".into(), high_mem: !lane.colab_plain_t4 };
-                            let plan = gpu_plan(comp, &lane.gpu_need, &sol, rows, cols);
+                            let mut plan = gpu_plan(comp, &lane.gpu_need, &sol, rows, cols);
+                            // A GPU notebook's reproduction: the notebook's own GPU setting beats
+                            // the code heuristic (its device code may be inside a pipeline).
+                            if matches!(plan, GpuPlan::Cpu(_)) && lane.gpu_need.gpu && comp.gpu_hours_week > 0.0 {
+                                if let Some(nb) = step::load_meta(ws, &exp).ok().and_then(|m| crate::nbinputs::needs_gpu(ws, &m)) {
+                                    plan = GpuPlan::Gpu(format!("reproduces the GPU notebook {nb}"));
+                                }
+                            }
                             let (accel, timeout_s, reserved) = match &plan {
                                 GpuPlan::Refuse(why) => {
                                     let meta = step::load_meta(ws, &exp)?;
@@ -1208,13 +1215,25 @@ pub async fn advance(ws: &Ws, comp: &Comp, kg: &Kaggle) -> Result<Vec<Committed>
                                             (Accel::Cpu, kernel::full_timeout_for(comp, run_hours(ws, &lane)), 0.0)
                                         }
                                         gpu::Admission::Refuse(why) => {
+                                            // No GPU quota is not the idea's fault: no family attempt.
                                             let meta = step::load_meta(ws, &exp)?;
-                                            lane.failed_row = Some(step::base_row_pub(&meta, ExpStatus::RunFailed, Some(why)));
+                                            lane.failed_row = Some(step::base_row_pub(&meta, ExpStatus::RunFailed, Some(format!("{}: no GPU: {why}", step::PUSH_REFUSED))));
                                             lane.stage = Stage::Failed;
                                             save(ws, &lane)?;
                                             return Ok(());
                                         }
                                     }
+                                }
+                            };
+                            let timeout_s = match step::push_check(ws, comp, &step::load_meta(ws, &exp)?, accel.is_gpu(), lane.gpu_need.cpu_ok, timeout_s) {
+                                Ok(t) => t,
+                                Err(why) => {
+                                    ops::event(ws, "push_refused", json!({"exp": exp, "why": why}))?;
+                                    let meta = step::load_meta(ws, &exp)?;
+                                    lane.failed_row = Some(step::base_row_pub(&meta, ExpStatus::RunFailed, Some(why)));
+                                    lane.stage = Stage::Failed;
+                                    save(ws, &lane)?;
+                                    return Ok(());
                                 }
                             };
                             let mut opts = kernel::RunOpts::for_timeout(comp, Mode::Full, timeout_s);
@@ -1502,6 +1521,8 @@ pub async fn apply(ws: &Ws, comp: &Comp, auditor: Auditor) -> Result<Vec<Committ
             in_flight_same_family: in_flight_same_family(ws, &flying, &exp),
             accel: lane.full.as_ref().map(|p| p.accel.clone()),
             gpu_reserved_h: lane.full.as_ref().map(|p| p.reserved_h).filter(|h| *h > 0.0),
+            timeout_s: lane.full.as_ref().map(|p| p.timeout_s),
+            source: lane.rerun_of().map(String::from).or_else(|| lane.reseed_of().map(|(s, _)| s.to_string())),
         };
         let out_dir = ws.jobs_dir().join(&exp).join("full").join("out");
         let kr = KernelRun { ok: true, result: Some(s.result.clone()), error: String::new(), log_tail: s.log_tail.clone(), log_text: s.log_tail.clone(), kernel_ref: s.kernel_ref.clone(), out_dir, elapsed_s: s.elapsed_s };
@@ -1662,11 +1683,11 @@ esac
             let pi = crate::model::PublicInput { reference: "x/pool".into(), kind: crate::model::SourceKind::Dataset, notebook: notebook.into() };
             step::save_meta_pub(&ws, &ExpMeta { exp: exp.into(), public_inputs: vec![pi], ..Default::default() }).unwrap();
         }
-        let cpu = crate::step::queue_rerun(&ws, "e0006", "cpu notebook").unwrap();
+        let cpu = crate::step::queue_rerun(&ws, "e0006", "cpu notebook", None).unwrap();
         lane_at_smoke(&ws, "e0001", None);
         lane_at_smoke(&ws, "e0002", None);
         assert!(extra_gpu_rerun(&ws, &comp).unwrap().is_none(), "a CPU notebook's rerun ({cpu}) waits for a lane");
-        let gpu = crate::step::queue_rerun(&ws, "e0005", "gpu copy").unwrap();
+        let gpu = crate::step::queue_rerun(&ws, "e0005", "gpu copy", None).unwrap();
         assert_eq!(extra_gpu_rerun(&ws, &comp).unwrap().map(|i| i.id), Some(gpu.clone()));
         lane_at_smoke(&ws, "e0003", None);
         assert!(extra_gpu_rerun(&ws, &comp).unwrap().is_none(), "at most one extra lane");

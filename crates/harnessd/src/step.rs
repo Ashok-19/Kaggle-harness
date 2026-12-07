@@ -784,11 +784,28 @@ pub(crate) async fn poll_exp_kernel(ws: &Ws, kg: &Kaggle, exp: &str, mode: Mode,
     Ok(Poll::Done(KernelRun { ok, result, error, log_tail: o.log_tail, log_text: o.log_text, kernel_ref: o.kernel_ref, out_dir: out, elapsed_s: o.elapsed_s }))
 }
 
+/// Failure text of a push the pre-push check refused (`famkey::harness_fault`: no attempt).
+pub const PUSH_REFUSED: &str = "pre-push check";
+
+/// Pre-push check of a full run against what its experiment needs (every full push path calls
+/// it): a public notebook's reproduction that needs a GPU never goes out on CPU unless its idea
+/// allows CPU (`cpu_ok`), and a CPU reproduction gets the notebook time limit. Returns the
+/// timeout to use, or the refusal (a failed row, never a run that can only measure a fallback).
+pub fn push_check(ws: &Ws, comp: &Comp, meta: &ExpMeta, on_gpu: bool, cpu_ok: bool, timeout_s: u64) -> std::result::Result<u64, String> {
+    if on_gpu || crate::fallback::notebook_of(meta).is_none() {
+        return Ok(timeout_s);
+    }
+    if let Some(nb) = crate::nbinputs::needs_gpu(ws, meta).filter(|_| !cpu_ok) {
+        return Err(format!("{PUSH_REFUSED}: {} reproduces the GPU notebook {nb} and would run on CPU, where it can only measure the notebook's fallback", meta.exp));
+    }
+    Ok(timeout_s.max(kernel::full_timeout_for(comp, Some(crate::fallback::NOTEBOOK_LIMIT_H))))
+}
+
 /// Push (or re-attach to) one kernel and wait for its outcome (CLI `hk step`, rerun, reconcile).
 /// CPU, with the mode's default timeout.
 #[allow(clippy::too_many_arguments)]
 async fn run_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: Option<&Split>, exp: &str, mode: Mode, solution: &str, idea_id: Option<&str>, attach: Option<&str>) -> Result<KernelRun> {
-    let timeout_s = if mode == Mode::Smoke { kernel::SMOKE_TIMEOUT_S } else { kernel::FULL_TIMEOUT_S };
+    let mut timeout_s = if mode == Mode::Smoke { kernel::SMOKE_TIMEOUT_S } else { kernel::FULL_TIMEOUT_S };
     let kref = match attach {
         Some(k) => {
             println!("  {exp}: {} kernel re-attached ({k})", mode.as_str());
@@ -796,6 +813,9 @@ async fn run_kernel(ws: &Ws, comp: &Comp, kg: &Kaggle, split: Option<&Split>, ex
         }
         None => {
             let split = split.context("no split loaded")?;
+            if mode == Mode::Full {
+                timeout_s = push_check(ws, comp, &load_meta(ws, exp)?, false, false, timeout_s).map_err(|e| anyhow::anyhow!(e))?;
+            }
             let opts = kernel::RunOpts::for_timeout(comp, mode, timeout_s);
             push_exp_kernel(ws, comp, kg, split, exp, mode, solution, idea_id, Accel::Cpu, timeout_s, &opts).await?.kref
         }
@@ -921,6 +941,9 @@ pub fn commit_row(ws: &Ws, row: LedgerRow, idea_id: Option<&str>) -> Result<Comm
                 println!("  workspace cap: {e:#}");
             }
         }
+    }
+    if let Err(e) = crate::fallback::correct(ws, &row.exp, idea_id) {
+        println!("  fallback correction: {e:#}");
     }
     Ok(Committed { row, idea_id: idea_id.map(String::from), appended: true })
 }
@@ -1390,6 +1413,9 @@ pub struct ApplyCtx {
     /// Kernel facts for the card: accelerator, GPU hours reserved, wall-clock.
     pub accel: Option<String>,
     pub gpu_reserved_h: Option<f64>,
+    /// The full run's timeout, and the declared source of a rerun or reseed (fallback.rs).
+    pub timeout_s: Option<u64>,
+    pub source: Option<String>,
 }
 
 pub(crate) fn finish(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, res: kernel::HkResult, holdout: f64) -> Result<LedgerRow> {
@@ -1452,7 +1478,16 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
     if spot_ok == Some(false) {
         ops::event(ws, "spot_check_failed", json!({"exp": exp, "detail": spot_note}))?;
     }
-    let status = if spot_ok == Some(false) { ExpStatus::ScoreMismatch } else { ExpStatus::Scored };
+    // A reproduction that measured its notebook's fallback (fallback.rs): CLI runs are CPU.
+    let on_gpu = ac.accel.as_deref().map(|a| !a.is_empty() && a != "Cpu").unwrap_or(false);
+    let fallback = crate::fallback::check(ws, comp, meta, on_gpu, ac.timeout_s, kr.elapsed_s, res.pred_hash.as_deref(), st.split_sha.as_deref(), ac.source.as_deref())?;
+    let status = if spot_ok == Some(false) {
+        ExpStatus::ScoreMismatch
+    } else if fallback.as_ref().map(|v| v.invalid()).unwrap_or(false) {
+        ExpStatus::Fallback
+    } else {
+        ExpStatus::Scored
+    };
     let audit_failed = ac.audit_ok == Some(false);
     let mut banked = status == ExpStatus::Scored && !audit_failed && gain.map(|g| g >= 0.0).unwrap_or(true);
     // V1: a reseed of the champion (reseed.rs) is banked (seed averaging for blends) but is no
@@ -1651,6 +1686,10 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
     if let Some(m) = by_stratum {
         card["holdout_by_stratum"] = serde_json::Value::Object(m);
     }
+    if let Some(v) = &fallback {
+        card["fallback"] = json!({"cause": v.cause, "identical_to": v.identical_to, "evidence": v.evidence,
+            "rule": if v.invalid() { "identical predictions: not a result (never promoted, banked or counted)" } else { "measured under settings its notebook can't run in: one correction rerun is queued" }});
+    }
     store::save_json(&ws.cards_dir().join(format!("{exp}.json")), &card)?;
     // Facts: close the idea's pre-registered test from harness numbers; freeze a new champion's
     // modules into the component library so children import instead of rewriting.
@@ -1679,7 +1718,7 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
         pred_hash: res.pred_hash,
         runtime_s: res.runtime_s,
         kernel_ref: Some(kr.kernel_ref),
-        failure: None,
+        failure: fallback.as_ref().filter(|_| status == ExpStatus::Fallback).map(|v| format!("{}: {}", crate::fallback::FAILURE_PREFIX, v.evidence)),
         notes: meta.notes.clone(),
         usage: meta.usage.clone(),
         debug_rounds: meta.debug_rounds,
@@ -1820,7 +1859,7 @@ pub fn rerun_gpu_notebook(ws: &Ws, src: &str) -> Option<String> {
 
 /// Queue a harness rerun of `src` for the daemon's lanes (which give a GPU notebook's
 /// reproduction its GPU). Returns the idea id.
-pub fn queue_rerun(ws: &Ws, src: &str, reason: &str) -> Result<String> {
+pub fn queue_rerun(ws: &Ws, src: &str, reason: &str, runtime_h: Option<f64>) -> Result<String> {
     if !ws.exp_dir(src).join("solution.py").exists() {
         bail!("{src} has no solution.py");
     }
@@ -1831,6 +1870,7 @@ pub fn queue_rerun(ws: &Ws, src: &str, reason: &str) -> Result<String> {
         parent: Some(src.into()),
         priority: Some(1),
         refs: vec![format!("rerun:{src}")],
+        runtime_h,
         ..Default::default()
     };
     match crate::ideas::add(ws, d, crate::model::IdeaSource::Harness)? {

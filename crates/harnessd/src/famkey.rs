@@ -75,7 +75,7 @@ pub fn canonical_keys(items: &[(String, String)]) -> Vec<String> {
 /// A failure that says nothing about the idea. Pure.
 pub fn harness_fault(failure: &str) -> bool {
     let f = failure.to_lowercase();
-    ["interrupted by a harness restart", "harness error", "context_ceiling", "limit_exceeded", "usage limit", "preempt", "no_result"].iter().any(|p| f.contains(p))
+    ["interrupted by a harness restart", "harness error", "context_ceiling", "limit_exceeded", "usage limit", "preempt", "no_result", crate::fallback::FAILURE_PREFIX, crate::step::PUSH_REFUSED].iter().any(|p| f.contains(p))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -163,6 +163,12 @@ pub fn row_task_label(r: &LedgerRow, idea: Option<&Idea>) -> (String, String) {
 /// Per canonical key: informative runs, promotions, near-misses (exact-objective: a banked own
 /// candidate within 0.1% of its task champion's cost, not the champion's bytes; tabular: a banked
 /// row). Also returns the key of every (task, label) seen, for new ideas to join.
+/// Rows the fallback record marks invalid (identical predictions: measured nothing), live or
+/// found by the self-audit: not a family attempt.
+pub fn excluded(ws: &Ws) -> HashSet<String> {
+    crate::fallback::all(ws).into_values().filter(|r| r.identical_to.is_some()).map(|r| r.exp).collect()
+}
+
 pub fn stats(ws: &Ws, comp: &Comp) -> (BTreeMap<String, Stats>, Vec<(String, String, String)>) {
     let rows: Vec<LedgerRow> = crate::store::read_jsonl(&ws.ledger()).unwrap_or_default();
     let rows: Vec<LedgerRow> = rows.into_iter().filter(|r| !crate::polish::is_polish(&r.idea) && !r.idea.starts_with("harness-run")).collect();
@@ -171,10 +177,11 @@ pub fn stats(ws: &Ws, comp: &Comp) -> (BTreeMap<String, Stats>, Vec<(String, Str
     let keys = canonical_keys(&items);
     let near: HashSet<String> = if comp.scorer == ScorerType::ExactObjective { objective_near_misses(ws) } else { rows.iter().filter(|r| r.banked && !r.champion).map(|r| r.exp.clone()).collect() };
     let mut m: BTreeMap<String, Stats> = BTreeMap::new();
+    let excluded = excluded(ws);
     for (r, k) in rows.iter().zip(&keys) {
         let s = m.entry(k.clone()).or_default();
         s.exps.push(r.exp.clone());
-        if r.failure.as_deref().map(harness_fault).unwrap_or(false) {
+        if r.failure.as_deref().map(harness_fault).unwrap_or(false) || excluded.contains(&r.exp) {
             continue;
         }
         s.informative += 1;

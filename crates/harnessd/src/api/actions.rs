@@ -404,7 +404,11 @@ pub async fn act(api: &Arc<Api>, method: &str, ap: p::ActParams) -> R<Value> {
             let exp = need_exp()?;
             let reason = ap.reason.clone().unwrap_or_else(|| "rerun from the app".into());
             confirm_tier(&ap.m, Some(spends(&format!("Re-run {exp}"))))?;
-            Box::pin(async move { wrap(crate::step::rerun(&ws, &exp, &reason).await.map(|row| json!({"row": row}))) })
+            // A GPU notebook's reproduction goes to the lanes (GPU); this path runs on CPU only.
+            match crate::step::rerun_gpu_notebook(&ws, &exp) {
+                Some(nb) => Box::pin(async move { wrap(crate::step::queue_rerun(&ws, &exp, &reason, None).map(|id| json!({"queued": id, "gpu_notebook": nb}))) }),
+                None => Box::pin(async move { wrap(crate::step::rerun(&ws, &exp, &reason).await.map(|row| json!({"row": row}))) }),
+            }
         }
         m::ACT_STRATEGIST => {
             let reason = ap.reason.clone().or(ap.idea.clone()).unwrap_or_else(|| "manual run (app)".into());

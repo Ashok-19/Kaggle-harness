@@ -1,6 +1,8 @@
 //! `hk`: the Kaggle harness CLI (M1 thin slice). See docs/m1-thin-slice.md.
 
 mod accept;
+mod fallback;
+mod selfaudit;
 #[cfg(test)]
 mod testenv;
 mod analyze;
@@ -1240,7 +1242,7 @@ async fn run(cli: Cli) -> Result<()> {
             let ws = Ws::open(&slug)?;
             ops::refuse_if_paused(&ws, force)?;
             if let Some(nb) = step::rerun_gpu_notebook(&ws, &exp) {
-                let id = step::queue_rerun(&ws, &exp, &reason)?;
+                let id = step::queue_rerun(&ws, &exp, &reason, None)?;
                 println!("{exp} reproduces the GPU notebook {nb}: queued idea {id}; the daemon runs it on a GPU (this command runs on CPU only)");
                 return Ok(());
             }

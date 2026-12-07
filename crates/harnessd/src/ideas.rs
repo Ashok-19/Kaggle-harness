@@ -571,18 +571,36 @@ fn ordered_parts(ws: &Ws, queued: Vec<Idea>) -> (Vec<Idea>, Vec<Idea>) {
     // Then, on equal runs and priority, the cheaper idea (wave2-C E3b, `est_cost`).
     let runs = family_runs(ws, &others);
     let cost = est_costs(ws, &others);
+    let starved: HashSet<String> = starved_ids(&list(ws).unwrap_or_default(), Utc::now());
     others.sort_by(|a, b| {
         // Harness reruns (`rerun:<exp>`: a GPU notebook's reproduction on its GPU, reruns
         // after a CV change) correct a measurement rather than explore a family: they go first,
         // or a family whose runs were CPU fallbacks never gets its real measurement.
         let k = |i: &Idea| {
             let rerun = i.source == IdeaSource::Harness && i.draft.refs.iter().any(|r| r.starts_with("rerun:"));
-            (!rerun, runs.get(&i.id).copied().unwrap_or(0), prio(i))
+            (!rerun, !starved.contains(&i.id), runs.get(&i.id).copied().unwrap_or(0), prio(i))
         };
         let c = |i: &Idea| cost.get(&i.id).copied().unwrap_or_default();
         k(a).cmp(&k(b)).then_with(|| cost_cmp(c(a), c(b)))
     });
     (research, others)
+}
+
+/// Hours a queued idea may wait while newer ideas run before it goes first.
+pub const STARVE_H: i64 = 12;
+/// Newer ideas dispatched meanwhile that make a waiting idea starved.
+pub const STARVE_OVERTAKEN: usize = 2;
+
+/// Queued ideas starved by the ordering: waiting `STARVE_H` or more while `STARVE_OVERTAKEN`
+/// newer ideas were dispatched. A requeued idea keeps its first timestamp, so it is excluded
+/// (its wait is its own failures, not the order). Pure.
+pub fn starved_ids(all: &[Idea], now: DateTime<Utc>) -> HashSet<String> {
+    all.iter()
+        .filter(|i| i.status == IdeaStatus::Queued && now - i.ts >= Duration::hours(STARVE_H))
+        .filter(|i| !i.reason.as_deref().unwrap_or("").to_lowercase().starts_with("requeued"))
+        .filter(|i| all.iter().filter(|o| o.ts > i.ts && o.exp.is_some()).count() >= STARVE_OVERTAKEN)
+        .map(|i| i.id.clone())
+        .collect()
 }
 
 /// Ideas whose family key is one the imported prior work explored.
@@ -1121,6 +1139,21 @@ mod tests {
         // An unrelated idea passes.
         let ok = IdeaDraft { text: "ridge stacking of fold predictions".into(), mechanism: "errors of the families are weakly correlated".into(), test: "stack beats the best single".into(), ..Default::default() };
         assert!(gate_check(&ws, &ok, IdeaSource::Strategist).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_idea_overtaken_for_hours_is_starved_unless_it_was_requeued() {
+        let now = Utc::now();
+        let idea = |id: &str, h: i64, status: IdeaStatus, exp: Option<&str>, reason: Option<&str>| Idea { id: id.into(), ts: now - Duration::hours(h), source: IdeaSource::Strategist, draft: IdeaDraft { text: id.into(), ..Default::default() }, status, deadline: None, exp: exp.map(String::from), reason: reason.map(String::from) };
+        let mut all = vec![
+            idea("old", 13, IdeaStatus::Queued, None, None),
+            idea("failing", 13, IdeaStatus::Queued, None, Some("requeued after restart: e0003 RunFailed")),
+            idea("young", 2, IdeaStatus::Queued, None, None),
+            idea("n1", 5, IdeaStatus::Done, Some("e0005"), None),
+        ];
+        assert!(starved_ids(&all, now).is_empty(), "one newer dispatch is not starvation");
+        all.push(idea("n2", 4, IdeaStatus::Running, Some("e0006"), None));
+        assert_eq!(starved_ids(&all, now), HashSet::from(["old".to_string()]));
     }
 
     #[test]

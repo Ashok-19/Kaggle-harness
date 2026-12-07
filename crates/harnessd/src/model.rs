@@ -594,6 +594,8 @@ pub enum ExpStatus {
     SmokeFailed,
     RunFailed,
     ScoreMismatch,
+    /// Reproduced a public notebook but measured its fallback (fallback.rs): not a result.
+    Fallback,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
