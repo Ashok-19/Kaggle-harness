@@ -1239,6 +1239,11 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Rerun { slug, exp, reason, force } => {
             let ws = Ws::open(&slug)?;
             ops::refuse_if_paused(&ws, force)?;
+            if let Some(nb) = step::rerun_gpu_notebook(&ws, &exp) {
+                let id = step::queue_rerun(&ws, &exp, &reason)?;
+                println!("{exp} reproduces the GPU notebook {nb}: queued idea {id}; the daemon runs it on a GPU (this command runs on CPU only)");
+                return Ok(());
+            }
             let row = step::rerun(&ws, &exp, &reason).await?;
             println!("{} {:?} holdout {}", row.exp, row.status, row.holdout.map(|h| format!("{h:.5}")).unwrap_or("-".into()));
         }

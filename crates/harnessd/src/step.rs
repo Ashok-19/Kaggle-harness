@@ -1812,6 +1812,33 @@ pub(crate) fn finish_external(ws: &Ws, comp: &Comp, meta: &ExpMeta, holdout: f64
     commit_row(ws, row, None)
 }
 
+/// The GPU notebook `src` reproduces, if any. This CLI path runs kernels on CPU only, where
+/// such a notebook falls back to a baseline: its rerun must go through the lanes (GPU).
+pub fn rerun_gpu_notebook(ws: &Ws, src: &str) -> Option<String> {
+    crate::nbinputs::needs_gpu(ws, &load_meta(ws, src).ok()?)
+}
+
+/// Queue a harness rerun of `src` for the daemon's lanes (which give a GPU notebook's
+/// reproduction its GPU). Returns the idea id.
+pub fn queue_rerun(ws: &Ws, src: &str, reason: &str) -> Result<String> {
+    if !ws.exp_dir(src).join("solution.py").exists() {
+        bail!("{src} has no solution.py");
+    }
+    let d = IdeaDraft {
+        text: format!("rerun of {src}: {reason}"),
+        mechanism: "the same code on the accelerator its notebook needs".into(),
+        test: "holdout of the unchanged code".into(),
+        parent: Some(src.into()),
+        priority: Some(1),
+        refs: vec![format!("rerun:{src}")],
+        ..Default::default()
+    };
+    match crate::ideas::add(ws, d, crate::model::IdeaSource::Harness)? {
+        Ok(i) => Ok(i.id),
+        Err(r) => bail!("rerun idea refused: {r:?}"),
+    }
+}
+
 /// Re-run an existing solution unchanged (no worker) as a new experiment: used after kit or
 /// score-cell fixes, and for reproducibility checks.
 pub async fn rerun(ws: &Ws, src: &str, reason: &str) -> Result<LedgerRow> {

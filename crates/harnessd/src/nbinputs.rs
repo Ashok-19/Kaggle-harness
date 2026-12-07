@@ -546,6 +546,18 @@ mod tests {
         let meta = |nb: &str| crate::model::ExpMeta { public_inputs: vec![PublicInput { reference: "x/pool".into(), kind: SourceKind::Dataset, notebook: nb.into() }], ..Default::default() };
         assert_eq!(needs_gpu(&ws, &meta("bob/casmi-0-524")).as_deref(), Some("bob/casmi-0-524"));
         assert!(needs_gpu(&ws, &meta("carol/casmi-old")).is_none());
+        // `hk rerun` of a GPU notebook's reproduction is queued for the lanes (GPU), not run
+        // on the CLI's CPU path; a CPU notebook's reproduction is not.
+        for (exp, nb) in [("e0001", "bob/casmi-0-524"), ("e0002", "carol/casmi-old")] {
+            std::fs::create_dir_all(ws.exp_dir(exp)).unwrap();
+            std::fs::write(ws.exp_dir(exp).join("solution.py"), "x=1\n").unwrap();
+            crate::step::save_meta_pub(&ws, &crate::model::ExpMeta { exp: exp.into(), ..meta(nb) }).unwrap();
+        }
+        assert_eq!(crate::step::rerun_gpu_notebook(&ws, "e0001").as_deref(), Some("bob/casmi-0-524"));
+        assert!(crate::step::rerun_gpu_notebook(&ws, "e0002").is_none());
+        let id = crate::step::queue_rerun(&ws, "e0001", "gpu copy").unwrap();
+        let i = crate::ideas::list(&ws).unwrap().into_iter().find(|i| i.id == id).unwrap();
+        assert_eq!(i.draft.refs, vec!["rerun:e0001".to_string()]);
         let comp = Comp::default();
         let a = assess(&draft("reproduce carol/casmi-old", &["carol/casmi-old"]), &comp, &[old], &BTreeMap::new());
         assert_eq!(a.unknown, vec!["carol/casmi-old".to_string()], "a row read before the GPU flag is read again");
