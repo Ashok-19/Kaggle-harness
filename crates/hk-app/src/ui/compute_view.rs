@@ -209,32 +209,37 @@ fn meters<'a>(app: &'a App, compact: bool) -> El<'a> {
             .cores
             .map(|c| format!("{c:.1} / {} cores", compute::trim_num(cpus)))
             .unwrap_or_else(|| format!("— / {} cores", compute::trim_num(cpus)));
-        let w = if compact { 110.0 } else { 180.0 };
-        col = col.push(
+        let mem_s = format!("{:.2} / {} GB", m.memory_gb, compute::trim_num(mem));
+        let procs = num(tk, format!("{} procs", m.procs)).size(tk.label).color(tk.muted);
+        let label = small(tk, compute::unit_label(&m.unit)).color(tk.text);
+        let cpu_bar = bar(tk, m.cores.unwrap_or(0.0) / cpus.max(0.1), 0.9, if compact { 100.0 } else { 180.0 }, eff_mark.map(|e| e.0));
+        let mem_bar = bar(tk, m.memory_gb / mem.max(0.1), 0.85, if compact { 100.0 } else { 180.0 }, eff_mark.map(|e| e.1));
+        // Compact (the ~512 px Activity sheet): no number columns, the numbers are in the bars'
+        // tooltips, so the row fits (label 120 + two 100 px bars + procs).
+        let line: El<'_> = if compact {
             row![
-                small(tk, compute::unit_label(&m.unit))
-                    .color(tk.text)
-                    .width(if compact { 120 } else { 220 }),
-                bar(tk, m.cores.unwrap_or(0.0) / cpus.max(0.1), 0.9, w, eff_mark.map(|e| e.0)),
-                num(tk, cores)
-                    .size(tk.label)
-                    .color(tk.muted)
-                    .width(118),
-                bar(tk, m.memory_gb / mem.max(0.1), 0.85, w, eff_mark.map(|e| e.1)),
-                num(
-                    tk,
-                    format!("{:.2} / {} GB", m.memory_gb, compute::trim_num(mem))
-                )
-                .size(tk.label)
-                .color(tk.muted)
-                .width(118),
-                num(tk, format!("{} procs", m.procs))
-                    .size(tk.label)
-                    .color(tk.muted),
+                label.width(Length::Fill),
+                tip(tk, cpu_bar, cores, iced::widget::tooltip::Position::Top),
+                tip(tk, mem_bar, mem_s, iced::widget::tooltip::Position::Top),
+                procs,
             ]
             .spacing(10)
-            .align_y(Alignment::Center),
-        );
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            row![
+                label.width(220),
+                cpu_bar,
+                num(tk, cores).size(tk.label).color(tk.muted).width(118),
+                mem_bar,
+                num(tk, mem_s).size(tk.label).color(tk.muted).width(118),
+                procs,
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into()
+        };
+        col = col.push(line);
     }
     col.into()
 }

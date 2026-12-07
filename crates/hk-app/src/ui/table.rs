@@ -669,8 +669,18 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for LedgerTable<'_> {
                         if let Some((full, _, true)) = self.cell_text(st, ri, ci) {
                             let left: f32 = widths.iter().take(ci).sum();
                             let maxw = 480.0f32;
-                            let tw = est_w(&full, tk.small, false).min(maxw);
-                            let lines = (est_w(&full, tk.small, false) / maxw).ceil().max(1.0);
+                            // Width of the widest '\n' line; height counts each line's wraps
+                            // (+1 slack: the estimate is rough and word wrap breaks early).
+                            let tw = full
+                                .split('\n')
+                                .map(|l| est_w(l, tk.small, false))
+                                .fold(0.0f32, f32::max)
+                                .min(maxw);
+                            let wrapped: f32 = full
+                                .split('\n')
+                                .map(|l| (est_w(l, tk.small, false) / maxw).ceil().max(1.0))
+                                .sum();
+                            let lines = if wrapped > 1.0 { wrapped + 1.0 } else { wrapped };
                             let h = lines * tk.small * 1.4 + 10.0;
                             let ry = b.y + HEAD_H + (ri as f32 + 1.0) * ROW_H - y + 4.0;
                             let ry = if ry + h > b.y + b.height { ry - ROW_H - h - 8.0 } else { ry };

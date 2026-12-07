@@ -5,7 +5,7 @@ use crate::chart::Range;
 use crate::data::{DetailTab, Got, Key, RMsg, Status};
 use crate::fmt;
 use crate::ledger::{self, Preset};
-use iced::widget::{column, scrollable, text_input};
+use iced::widget::{column, opaque, scrollable, text_input};
 use iced::{Alignment, Length};
 
 fn r(m: RMsg) -> Msg {
@@ -392,8 +392,9 @@ pub fn detail_drawer(app: &App) -> Option<El<'_>> {
     let (slug, exp) = app.r.detail.as_ref()?;
     let w = if app.detail_wide { Length::Fill } else { Length::Fixed(720.0f32.min((app.size.width - 120.0).max(360.0))) };
     let panel = container(detail(app, slug, exp)).padding(18).width(w).height(Length::Fill).style(theme::floating(tk));
-    let scrim = iced::widget::mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(r(RMsg::CloseDetail));
-    let row_: El<'_> = if app.detail_wide { row![panel].into() } else { row![scrim, panel].into() };
+    // `opaque` so hover and clicks stop at the drawer (no tooltips or row selection behind it).
+    let scrim = opaque(iced::widget::mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(r(RMsg::CloseDetail)));
+    let row_: El<'_> = if app.detail_wide { row![opaque(panel)].into() } else { row![scrim, opaque(panel)].into() };
     Some(container(row_).width(Length::Fill).height(Length::Fill).padding(pad(theme::space::TITLE_BAR + 1.0, 0.0, 0.0, 0.0)).style(theme::bg(theme::alpha(tk.scrim, 0.5))).into())
 }
 
@@ -416,8 +417,8 @@ fn detail<'a>(app: &'a App, slug: &'a str, exp: &'a str) -> El<'a> {
     let stop: El<'_> = if running { crate::screens::comp::stop_exp_btn(app, slug, exp) } else { Space::new().into() };
     let head = row![
         section(tk, exp),
-        small(tk, format!("· {name}")),
-        spacer(),
+        // Fill and clip: a long competition name must not push the controls off the header.
+        container(small(tk, format!("· {name}")).wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill).clip(true),
         tabs,
         stop,
         text_btn(tk, "Transcript ›", Some(crate::screens::c(crate::screens::CMsg::ShowRun(slug.to_string(), exp.to_string())))),

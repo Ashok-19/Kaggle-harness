@@ -72,6 +72,13 @@ impl Hover {
     }
 }
 
+thread_local! {
+    /// Set during one event pass when a tooltip target under the pointer was seen inside the
+    /// widget being updated: an enclosing tooltip then stays closed, so nested tooltips never
+    /// open together (events are delivered depth-first on the UI thread).
+    static CLAIMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub struct DelayTip<'a, M, T, R> {
     content: Element<'a, M, T, R>,
     tip: Element<'a, M, T, R>,
@@ -128,8 +135,21 @@ impl<M: Clone, T, R: iced::advanced::Renderer> Widget<M, T, R> for DelayTip<'_, 
     }
     fn update(&mut self, tree: &mut Tree, e: &Event, l: Layout<'_>, c: mouse::Cursor, r: &R, cb: &mut dyn Clipboard, sh: &mut Shell<'_, M>, v: &Rectangle) {
         // Mouse events track the pointer; the redraw after the app's wake-up message opens it.
-        if matches!(e, Event::Mouse(_) | Event::Window(iced::window::Event::RedrawRequested(_))) {
-            let over = c.is_over(l.bounds());
+        let tracked = matches!(e, Event::Mouse(_) | Event::Window(iced::window::Event::RedrawRequested(_)));
+        if !tracked {
+            self.content.as_widget_mut().update(&mut tree.children[0], e, l, c, r, cb, sh, v);
+            return;
+        }
+        // One tooltip per hover: the content goes first, and a tooltip nested inside it that
+        // has the pointer claims the hover, so this outer one stays closed (the innermost
+        // target wins; moving back to the outer area arms the outer one afresh).
+        let outer_claim = CLAIMED.with(|k| k.replace(false));
+        self.content.as_widget_mut().update(&mut tree.children[0], e, l, c, r, cb, sh, v);
+        let inner = CLAIMED.with(|k| k.get());
+        let over_self = c.is_over(l.bounds());
+        CLAIMED.with(|k| k.set(outer_claim || inner || over_self));
+        {
+            let over = over_self && !inner;
             let pressed = matches!(e, Event::Mouse(mouse::Event::ButtonPressed(_)));
             let st = tree.state.downcast_mut::<Hover>();
             let step = st.step(over, pressed, Instant::now(), self.delay);
@@ -145,7 +165,6 @@ impl<M: Clone, T, R: iced::advanced::Renderer> Widget<M, T, R> for DelayTip<'_, 
                 }
             }
         }
-        self.content.as_widget_mut().update(&mut tree.children[0], e, l, c, r, cb, sh, v);
     }
     fn mouse_interaction(&self, tree: &Tree, l: Layout<'_>, c: mouse::Cursor, v: &Rectangle, r: &R) -> mouse::Interaction {
         self.content.as_widget().mouse_interaction(&tree.children[0], l, c, v, r)
@@ -215,7 +234,11 @@ impl<M, T, R: iced::advanced::Renderer> overlay::Overlay<M, T, R> for TipOverlay
         node.move_to(p)
     }
     fn draw(&self, r: &mut R, t: &T, s: &renderer::Style, l: Layout<'_>, c: mouse::Cursor) {
-        self.tip.as_widget().draw(self.tree, r, t, s, l, c, &l.bounds());
+        // Its own layer: iced draws all text of a layer after all quads, so without this a
+        // bubble's opaque background would not hide text of another overlay beneath it.
+        // The margin keeps the drop shadow.
+        let b = l.bounds();
+        r.with_layer(b.expand(40.0), |r| self.tip.as_widget().draw(self.tree, r, t, s, l, c, &b));
     }
     fn mouse_interaction(&self, _l: Layout<'_>, _c: mouse::Cursor, _r: &R) -> mouse::Interaction {
         // Never steals the pointer from what is under it.

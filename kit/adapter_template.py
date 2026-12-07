@@ -115,6 +115,19 @@ def to_submission(preds, ids, data_dir, out_dir):
     raise NotImplementedError
 
 
+# Optional: `merge_inputs` lets the kit predict the holdout and the test in ONE call, so the
+# holdout score describes the submission (a solution can't spend its budget on one set and fall
+# back on the other). Without it the kit merges only when the inputs are DataFrames with a unit
+# column whose sorted unique values are the units, and predict returns units in sorted order;
+# otherwise it predicts in two calls, test first. `subset_holdout` lets the kit probe a merge.
+#
+# def merge_inputs(a, a_uids, b, b_uids):
+#     """One input holding the units of `a` and of `b`, mixed. Returns (inputs, order): order is
+#     [(uid, "a" | "b")], one per prediction `solution.predict(model, inputs)` returns, in order."""
+#
+# def subset_holdout(inputs, uids):
+#     """The inputs of these units only."""
+
 # Optional: define `combine` to let the harness blend banked candidates (kit/adapter_blend.py,
 # a harness CPU kernel). Without it, blending stays off for this competition.
 #

@@ -562,7 +562,9 @@ fn live<'a>(app: &'a App, slug: &'a str, cp: &'a hk_proto::CompSummary) -> El<'a
     }
     col = col.push(composer(app, slug));
     let main: El<'_> = col.into();
-    let main: El<'_> = if app.sx.comp.rail { row![container(main).width(Length::Fill), vline(tk), rail(app, slug)].into() } else { main };
+    // The main column gets only the width left of the panel and is clipped to it: its one-line
+    // (`Wrapping::None`) texts would otherwise draw on past its edge, under the panel.
+    let main: El<'_> = if app.sx.comp.rail { row![container(main).width(Length::Fill).height(Length::Fill).clip(true), vline(tk), rail(app, slug)].into() } else { main };
     if app.sx.comp.view_menu {
         stack![main, view_menu(app, slug)].into()
     } else {
@@ -659,7 +661,7 @@ fn rail<'a>(app: &'a App, slug: &'a str) -> El<'a> {
         let line = column![r, small(tk, format!("{} · {}", fmt::cap(&status), fmt::ago(&ts, app.now))).color(tk.faint)].spacing(0);
         col = col.push(button(line).width(Length::Fill).padding([5, 8]).style(theme::row_style(tk, false, false)).on_press(c(CMsg::OpenExp(slug.to_string(), exp))));
     }
-    container(scroll(tk, col.padding(pad(12.0, 12.0, 12.0, 12.0))).height(Length::Fill)).width(256).height(Length::Fill).into()
+    container(scroll(tk, col.padding(pad(12.0, 12.0, 12.0, 12.0))).height(Length::Fill)).width(256).height(Length::Fill).clip(true).style(theme::bg(tk.bg)).into()
 }
 
 /// One muted metadata line ("Champion 0.8436 (e0004) · LB 0.8014 · 6 experiments · resumed
@@ -724,7 +726,7 @@ fn header<'a>(app: &'a App, cs: &'a hk_proto::CompSummary) -> El<'a> {
         col = col.push(st);
     }
     if !cs.since.line.is_empty() {
-        col = col.push(tip(tk, meta(tk, format!("Since you last looked: {}", cs.since.line)), cs.since.seen_at.as_deref().map(|s| format!("Last looked {} · {}", fmt::ago(s, app.now), fmt::utc(s))).unwrap_or_else(|| "Since you last opened it".into()), iced::widget::tooltip::Position::Bottom));
+        col = col.push(tip(tk, container(meta(tk, format!("Since you last looked: {}", cs.since.line))).width(Length::Fill).clip(true), cs.since.seen_at.as_deref().map(|s| format!("Last looked {} · {}", fmt::ago(s, app.now), fmt::utc(s))).unwrap_or_else(|| "Since you last opened it".into()), iced::widget::tooltip::Position::Bottom));
     }
     col.into()
 }
@@ -745,7 +747,13 @@ fn status_line<'a>(app: &'a App, cs: &hk_proto::CompSummary) -> Option<El<'a>> {
     }
     let a = app.vm.activity.get(&cs.slug).filter(|a| !a.text.is_empty())?;
     let when = if a.ts.is_empty() { String::new() } else { format!(" · {}", fmt::ago(&a.ts, app.now)) };
-    Some(meta(tk, format!("Now: {}{when}", a.text)).into())
+    // One line (the activity can be a whole idea: its text, then "Mechanism …", "Pre-registered
+    // test …" lines), clipped to the column; the full text in the tooltip.
+    let full = a.text.trim();
+    let first = full.lines().next().unwrap_or("").trim();
+    let more = if first.len() < full.len() { " …" } else { "" };
+    let line = container(meta(tk, format!("Now: {first}{more}{when}"))).width(Length::Fill).clip(true);
+    Some(tip(tk, line, full.to_string(), iced::widget::tooltip::Position::Bottom))
 }
 
 /// One line for the top of the Actions menu: why it waits, else what it does.
@@ -807,7 +815,8 @@ fn view_menu<'a>(app: &'a App, slug: &str) -> El<'a> {
         }
     }
     let panel = container(col).padding(6).width(300).style(theme::floating(tk));
-    let close = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(c(CMsg::ViewMenu(false)));
+    // `opaque`: hover outside the open menu must not open tooltips of things behind it.
+    let close = opaque(mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(c(CMsg::ViewMenu(false))));
     let pr = if app.sx.comp.rail { 248.0 } else { theme::space::GUTTER };
     stack![close, container(opaque(panel)).align_right(Length::Fill).padding(pad(44.0, pr, 0.0, 0.0))].into()
 }

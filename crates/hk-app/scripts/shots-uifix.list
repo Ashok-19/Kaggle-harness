@@ -1,0 +1,13 @@
+ui-live-rail-dark|res|dark|{"comps":{"titanic":{"tab":"live","rail":true}}}|--open comp:titanic/live
+ui-live-rail-light|res|light|{"comps":{"titanic":{"tab":"live","rail":true}}}|--open comp:titanic/live
+ui-live-rail-narrow-dark|res|dark|{"window":{"width":1100,"height":800,"maximized":false},"comps":{"titanic":{"tab":"live","rail":true}}}|--open comp:titanic/live
+ui-live-view-menu-rail-dark|res|dark|{"comps":{"titanic":{"tab":"live","rail":true}}}|--open comp:titanic/live --show view
+ui-progress-drawer-dark|res|dark||--open comp:titanic/progress --show exp:e0004
+ui-progress-drawer-narrow-dark|res|dark|{"window":{"width":1100,"height":800,"maximized":false}}|--open comp:titanic/progress --show exp:e0004
+ui-settings-narrow-dark|res|dark|{"window":{"width":1100,"height":900,"maximized":false}}|--open settings
+ui-overview-dark|res|dark||--open overview
+ui-overview-narrow-dark|demo|dark|{"window":{"width":1100,"height":800,"maximized":false}}|--open overview
+ui-palette-dark|res|dark||--open comp:titanic/live --show palette
+ui-actions-menu-dark|res|dark||--open comp:titanic/live --show actions
+ui-trajectories-dark|res|dark||--open comp:titanic/progress --tab tree
+ui-activity-sheet-dark|res|dark||--open compute

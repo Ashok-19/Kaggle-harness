@@ -201,7 +201,12 @@ pub fn op_rows<'a>(app: &'a App, max: usize) -> Vec<El<'a>> {
             hk_proto::OpState::Cancelled => (icon_c(Icon::CircleDashed, 14.0, tk.faint).into(), op_state_word(o.state).into()),
         };
         let detail = o.error.clone().or_else(|| o.progress.last().cloned()).unwrap_or_default();
-        let mut text_col = column![row![txt(tk, op_label(app, o)).wrapping(text::Wrapping::None), spacer(), num(tk, status).size(tk.small).color(tk.muted)].spacing(8).align_y(Alignment::Center)].spacing(1).width(Length::Fill);
+        // The label carries the op's tooltip; the detail line (cut) and Cancel have their own,
+        // so the row as a whole has none (one tooltip per hover target).
+        let full = format!("{} · started {}", op_label(app, o), crate::fmt::utc(&o.started));
+        let label_el = tip(tk, txt(tk, op_label(app, o)).wrapping(text::Wrapping::None), full, iced::widget::tooltip::Position::Right);
+        // Fill and clip: a long op name in the 300 px menu stops before the timer.
+        let mut text_col = column![row![container(label_el).width(Length::Fill).clip(true), num(tk, status).size(tk.small).color(tk.muted)].spacing(8).align_y(Alignment::Center)].spacing(1).width(Length::Fill);
         if !detail.is_empty() {
             text_col = text_col.push(cut(tk, &detail, crate::ledger::one_line(&detail, 34), |s| small(tk, s)));
         }
@@ -209,8 +214,7 @@ pub fn op_rows<'a>(app: &'a App, max: usize) -> Vec<El<'a>> {
         if o.state == hk_proto::OpState::Running {
             r = r.push(icon_btn_sm(tk, Icon::X, format!("Cancel {}", op_label(app, o)), app.vm.can_write().then(|| Msg::OpCancel(o.op_id.clone()))));
         }
-        let full = format!("{} · started {}", op_label(app, o), crate::fmt::utc(&o.started));
-        v.push(tip(tk, container(r).padding([5, 10]).width(Length::Fill), full, iced::widget::tooltip::Position::Right));
+        v.push(container(r).padding([5, 10]).width(Length::Fill).into());
     }
     v
 }
@@ -263,20 +267,23 @@ fn report<'a>(app: &'a App, title: &'a str, body: &'a str) -> El<'a> {
 }
 
 fn menu<'a>(app: &'a App, m: &'a Menu) -> El<'a> {
-    let close = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(Msg::Menu(None)).on_right_press(Msg::Menu(None));
+    // `opaque` (close layer and each menu, not its full-size placing container, which would
+    // swallow the clicks outside): hover outside an open menu must not open tooltips of things
+    // behind it (they would draw above the menu).
+    let close = opaque(mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(Msg::Menu(None)).on_right_press(Msg::Menu(None)));
     let inline_side = app.layout.sidebar_visible && app.size.width >= super::shell::SIDEBAR_OVERLAY_BELOW;
     let sb = if inline_side { app.layout.sidebar_width + 7.0 } else { 0.0 };
     let placed: El<'a> = match m {
         // Under the title (which starts after the sidebar).
-        Menu::Actions => container(crate::screens::comp::actions_menu(app)).padding(pad(48.0, 0.0, 0.0, sb + 8.0)).into(),
+        Menu::Actions => container(opaque(crate::screens::comp::actions_menu(app))).padding(pad(48.0, 0.0, 0.0, sb + 8.0)).into(),
         // Above the composer, at the left edge of the column.
         Menu::Slash => {
             // Live's Recent results rail takes the right edge.
             let pane = if app.live_shown() && app.sx.comp.rail { 241.0 } else { 0.0 };
-            let menu_c = container(row![crate::screens::comp::actions_menu(app), spacer()]).max_width(app.settings.transcript_column());
+            let menu_c = container(row![opaque(crate::screens::comp::actions_menu(app)), spacer()]).max_width(app.settings.transcript_column());
             container(container(menu_c).padding([0.0, theme::space::GUTTER]).center_x(Length::Fill)).padding(pad(0.0, pane, 112.0, sb)).align_bottom(Length::Fill).into()
         }
-        Menu::Service => container(service_menu(app)).padding(pad(0.0, 0.0, 120.0, 10.0)).align_bottom(Length::Fill).into(),
+        Menu::Service => container(opaque(service_menu(app))).padding(pad(0.0, 0.0, 120.0, 10.0)).align_bottom(Length::Fill).into(),
         // Competition menus open inline under their sidebar row (see shell::comp_row).
         Menu::Comp(_) | Menu::Snooze(_) => return Space::new().into(),
     };
@@ -325,9 +332,12 @@ fn palette(app: &App) -> El<'_> {
             last = Some(it.kind);
         }
         let on = i == cur;
-        let mut r = row![icon_c(kind_icon(it.kind), 16.0, tk.muted), text(it.title.clone()).font(tk.ui).size(tk.size).color(tk.text).wrapping(text::Wrapping::None)].spacing(10).align_y(Alignment::Center);
+        // Title and detail share the row 3:2 (clipped): a long idea title can't push the detail
+        // to 0 px. The title is cut to 60 chars, full in the tooltip.
+        let title = cut(tk, &it.title, crate::ledger::one_line(&it.title, 60), |s| text(s).font(tk.ui).size(tk.size).color(tk.text));
+        let mut r = row![icon_c(kind_icon(it.kind), 16.0, tk.muted), container(title).width(Length::FillPortion(3)).clip(true)].spacing(10).align_y(Alignment::Center);
         if !it.detail.is_empty() {
-            r = r.push(container(meta(tk, it.detail.chars().take(110).collect::<String>())).width(Length::Fill).clip(true));
+            r = r.push(container(meta(tk, it.detail.chars().take(110).collect::<String>())).width(Length::FillPortion(2)).clip(true));
         } else {
             r = r.push(spacer());
         }

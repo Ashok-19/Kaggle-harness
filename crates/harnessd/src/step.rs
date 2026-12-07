@@ -1486,6 +1486,9 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
     if let Some(g) = &pass_gap {
         ops::event(ws, "test_pass_fallback", json!({"exp": exp, "evidence": g}))?;
     }
+    if res.merged.is_some() {
+        ops::event(ws, "predict_passes", json!({"exp": exp, "merged": res.merged, "note": res.merge_note, "probe_agree": res.merge_probe_agree}))?;
+    }
     let status = if spot_ok == Some(false) {
         ExpStatus::ScoreMismatch
     } else if fallback.as_ref().map(|v| v.invalid()).unwrap_or(false) || pass_gap.is_some() {
@@ -1754,6 +1757,13 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
     }
     if let Some(g) = &pass_gap {
         card["test_pass"] = json!({"evidence": g, "rule": "the test pass ran different code from the holdout pass: not a result (never promoted, banked or counted)"});
+    }
+    // How the two passes ran: merged (one predict over holdout + test), or two calls, test first.
+    if res.merged.is_some() || res.merge_note.is_some() {
+        card["predict_passes"] = json!({
+            "merged": res.merged.unwrap_or(false), "note": res.merge_note, "union_s": res.predict_union_s,
+            "probe_agree": res.merge_probe_agree, "holdout_s": res.predict_holdout_s, "test_s": res.predict_test_s,
+            "rule": if res.merged == Some(true) { "one predict over the holdout and test units mixed: the holdout score describes the submission" } else { "two predict calls, test first; a test pass far faster per unit than the holdout pass makes the run a Fallback" }});
     }
     store::save_json(&ws.cards_dir().join(format!("{exp}.json")), &card)?;
     // Facts: close the idea's pre-registered test from harness numbers; freeze a new champion's

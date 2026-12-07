@@ -450,93 +450,96 @@ impl Widget<Msg, iced::Theme, iced::Renderer> for Chart<'_> {
                     }
                 }
             });
-            // Hover: crosshair and tooltip.
-            if let Some(c) = st.cursor.filter(|c| plot.contains(*c)) {
-                let hit = chart::hit(self.d, &s, &self.o, c.x, c.y, 9.0);
-                let (hx, hy, text_s) = match &hit {
-                    Some(Hit::Point(i)) => {
-                        let p = &self.d.points[*i];
-                        let y = p.y.map(|v| s.y(v)).unwrap_or(s.floor_y());
-                        let v =
-                            p.y.map(|v| crate::fmt::score(v, self.prec))
-                                .unwrap_or_else(|| p.status.clone());
-                        (
-                            s.x(p.t),
-                            y,
-                            format!("{} · {} · {} · click to open", p.exp, v, p.outcome.label()),
-                        )
-                    }
-                    Some(Hit::Lb(i)) => {
-                        let l = &self.d.lb[*i];
-                        let gap =
-                            l.cv.map(|cv| {
+            // Hover: crosshair and tooltip, in a later layer so the plot's points and lines
+            // (drawn in the nested plot layer) never paint over the tooltip.
+            r.with_layer(b, |r| {
+                if let Some(c) = st.cursor.filter(|c| plot.contains(*c)) {
+                    let hit = chart::hit(self.d, &s, &self.o, c.x, c.y, 9.0);
+                    let (hx, hy, text_s) = match &hit {
+                        Some(Hit::Point(i)) => {
+                            let p = &self.d.points[*i];
+                            let y = p.y.map(|v| s.y(v)).unwrap_or(s.floor_y());
+                            let v =
+                                p.y.map(|v| crate::fmt::score(v, self.prec))
+                                    .unwrap_or_else(|| p.status.clone());
+                            (
+                                s.x(p.t),
+                                y,
+                                format!("{} · {} · {} · click to open", p.exp, v, p.outcome.label()),
+                            )
+                        }
+                        Some(Hit::Lb(i)) => {
+                            let l = &self.d.lb[*i];
+                            let gap =
+                                l.cv.map(|cv| {
+                                    format!(
+                                        " · CV {} · gap {}",
+                                        crate::fmt::score(cv, self.prec),
+                                        crate::fmt::signed(l.lb - cv, 4)
+                                    )
+                                })
+                                .unwrap_or_default();
+                            (
+                                s.x(l.t),
+                                s.y(l.lb),
+                                format!("{} · LB {}{gap}", l.exp, crate::fmt::score(l.lb, self.prec)),
+                            )
+                        }
+                        None => {
+                            let (t, v) = s.inv(c.x, c.y);
+                            let best = chart::best_at(self.d, t)
+                                .map(|b| format!(" · best {}", crate::fmt::score(b, self.prec)))
+                                .unwrap_or_default();
+                            (
+                                c.x,
+                                c.y,
                                 format!(
-                                    " · CV {} · gap {}",
-                                    crate::fmt::score(cv, self.prec),
-                                    crate::fmt::signed(l.lb - cv, 4)
-                                )
-                            })
-                            .unwrap_or_default();
-                        (
-                            s.x(l.t),
-                            s.y(l.lb),
-                            format!("{} · LB {}{gap}", l.exp, crate::fmt::score(l.lb, self.prec)),
-                        )
-                    }
-                    None => {
-                        let (t, v) = s.inv(c.x, c.y);
-                        let best = chart::best_at(self.d, t)
-                            .map(|b| format!(" · best {}", crate::fmt::score(b, self.prec)))
-                            .unwrap_or_default();
-                        (
-                            c.x,
-                            c.y,
-                            format!(
-                                "{} · {}{best}",
-                                chart::time_label(t, 0.0),
-                                crate::fmt::score(v, self.prec)
-                            ),
-                        )
-                    }
-                };
-                let cc = Color {
-                    a: 0.45,
-                    ..tk.muted
-                };
-                quad(
-                    r,
-                    Rectangle::new(Point::new(hx.round(), py), Size::new(1.0, ph)),
-                    cc,
-                    0.0,
-                    None,
-                );
-                quad(
-                    r,
-                    Rectangle::new(Point::new(px, hy.round()), Size::new(pw, tk.hair)),
-                    cc,
-                    0.0,
-                    None,
-                );
-                let w = (text_s.chars().count() as f32 * tk.label * 0.6 + 20.0).min(pw);
-                let tx = if hx + 12.0 + w > px + pw {
-                    hx - 12.0 - w
-                } else {
-                    hx + 12.0
-                };
-                let ty = (hy - 34.0).max(py);
-                let tip = Rectangle::new(Point::new(tx, ty), Size::new(w, 26.0));
-                quad(r, tip, tk.popover, 8.0, Some((1.0, tk.popover_line)));
-                label(
-                    r,
-                    tk,
-                    text_s,
-                    Point::new(tx + 10.0, ty + 13.0),
-                    tk.text,
-                    text::Alignment::Left,
-                    alignment::Vertical::Center,
-                    tip,
-                );
-            }
+                                    "{} · {}{best}",
+                                    chart::time_label(t, 0.0),
+                                    crate::fmt::score(v, self.prec)
+                                ),
+                            )
+                        }
+                    };
+                    let cc = Color {
+                        a: 0.45,
+                        ..tk.muted
+                    };
+                    quad(
+                        r,
+                        Rectangle::new(Point::new(hx.round(), py), Size::new(1.0, ph)),
+                        cc,
+                        0.0,
+                        None,
+                    );
+                    quad(
+                        r,
+                        Rectangle::new(Point::new(px, hy.round()), Size::new(pw, tk.hair)),
+                        cc,
+                        0.0,
+                        None,
+                    );
+                    let w = (text_s.chars().count() as f32 * tk.label * 0.6 + 20.0).min(pw);
+                    let tx = if hx + 12.0 + w > px + pw {
+                        hx - 12.0 - w
+                    } else {
+                        hx + 12.0
+                    };
+                    let ty = (hy - 34.0).max(py);
+                    let tip = Rectangle::new(Point::new(tx, ty), Size::new(w, 26.0));
+                    quad(r, tip, tk.popover, 8.0, Some((1.0, tk.popover_line)));
+                    label(
+                        r,
+                        tk,
+                        text_s,
+                        Point::new(tx + 10.0, ty + 13.0),
+                        tk.text,
+                        text::Alignment::Left,
+                        alignment::Vertical::Center,
+                        tip,
+                    );
+                }
+            });
         });
     }
 }

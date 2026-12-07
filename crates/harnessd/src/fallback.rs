@@ -74,7 +74,8 @@ pub const PASS_MIN_HOLDOUT_S: f64 = 60.0;
 /// cheaper path (a time-budget fallback, a cached baseline) than the model the holdout scored.
 pub const PASS_RATIO: f64 = 0.15;
 
-/// Pure, any competition with a holdout. The kit runs the test pass first, so a warm-up or a
+/// Pure, any competition with a holdout predicted in two calls (a merged adapter run has one
+/// call and no per-pass timings: it can't have the gap). The kit runs the test pass first, so a warm-up or a
 /// cache fill lands on the test pass and can only make it slower: a test pass far faster per
 /// unit than the holdout pass means the two passes ran different code. Some(evidence) when so.
 pub fn pass_gap(hold_s: Option<f64>, n_hold: Option<u64>, test_s: Option<f64>, n_test: Option<u64>, batched: bool) -> Option<String> {

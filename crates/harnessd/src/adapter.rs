@@ -873,6 +873,19 @@ def perfect_preds(lab, uids): return [lab[u] for u in uids]
 def baseline_preds(lab, uids): return ["gpt" for _ in uids]
 "#;
 
+    /// kit/adapter_jobs.py merged_predict: one predict over holdout + test, split by position;
+    /// refused for a batch-dependent predict, unmixed ids, shared ids, no unit column.
+    #[test]
+    fn merged_predict_fixtures() {
+        if std::process::Command::new("python3").arg("-c").arg("import pandas, numpy").status().map(|s| !s.success()).unwrap_or(true) {
+            return;
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kit");
+        let o = std::process::Command::new("python3").arg(root.join("tests/test_adapter_merge.py")).arg(root.join("adapter_jobs.py")).output().unwrap();
+        let log = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(o.status.success() && log.contains("ALL OK"), "{log}");
+    }
+
     #[test]
     fn selftest_passes_a_sound_adapter_and_fails_a_broken_metric() {
         if std::process::Command::new("python3").arg("-c").arg("import pandas, numpy").status().map(|s| !s.success()).unwrap_or(true) {

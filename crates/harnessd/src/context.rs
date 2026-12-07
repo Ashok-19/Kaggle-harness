@@ -904,7 +904,7 @@ pub fn experimenter_brief(ws: &Ws, comp: &Comp, exp: &str, idea: &str, parent: O
 /// The brief's deliverable lines: the kit contract, or the adapter's for an adapter competition.
 fn deliverable(ws: &Ws, comp: &Comp, exp: &str) -> String {
     // Public notebook inputs mounted in this experiment's kernels (nbinputs.rs).
-    let inputs = crate::step::load_meta(ws, exp).map(|m| format!("{}{}{}", crate::nbinputs::brief_section(ws, &m), crate::xdata::brief_section(ws, &m), crate::prior_work::datasets_brief_section(&m))).unwrap_or_default();
+    let inputs = crate::step::load_meta(ws, exp).map(|m| format!("{}{}{}", crate::nbinputs::brief_section(ws, &m) + &crate::ops::load_comp(ws).map(|c| crate::nbinputs::allowed_section(&c, &m)).unwrap_or_default(), crate::xdata::brief_section(ws, &m), crate::prior_work::datasets_brief_section(&m))).unwrap_or_default();
     format!("{}{inputs}", deliverable_base(ws, comp, exp))
 }
 

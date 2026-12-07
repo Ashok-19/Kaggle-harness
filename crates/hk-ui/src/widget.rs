@@ -489,11 +489,15 @@ where
                         if let Some((_, cr)) = v.item.code_blocks().find(|(bi, _)| *bi == hbi) {
                             let br = copy_button(*cr, st.zoom) + iced::Vector::new(o.x, o.y);
                             let done = inner.copied == Some((inner.items[v.idx].id, hbi));
-                            quad(r, br, st.pill_bg, 6.0, None);
-                            let lbl = if done { &copied_lbl } else { &copy_lbl };
-                            let m = measure(lbl);
-                            let lp = Point::new(br.x + (br.width - m.width) / 2.0, br.y + (br.height - m.height) / 2.0);
-                            r.fill_raw(Raw { buffer: Arc::downgrade(lbl), position: lp, color: st.muted, clip_bounds: b });
+                            // Own layer: a layer's text is drawn after all its quads, so the
+                            // button would sit under the code text in the transcript layer.
+                            r.with_layer(b, |r| {
+                                quad(r, br, st.pill_bg, 6.0, None);
+                                let lbl = if done { &copied_lbl } else { &copy_lbl };
+                                let m = measure(lbl);
+                                let lp = Point::new(br.x + (br.width - m.width) / 2.0, br.y + (br.height - m.height) / 2.0);
+                                r.fill_raw(Raw { buffer: Arc::downgrade(lbl), position: lp, color: st.muted, clip_bounds: b });
+                            });
                         }
                     }
                 }
@@ -504,10 +508,13 @@ where
                 quad(r, thumb, c, 3.0, None);
             }
             if let Some((pr, lbl)) = &pill {
-                quad(r, *pr, st.pill_bg, pr.height / 2.0, Some((1.0, st.hairline)));
-                let m = measure(lbl);
-                let lp = Point::new(pr.x + (pr.width - m.width) / 2.0, pr.y + (pr.height - m.height) / 2.0);
-                r.fill_raw(Raw { buffer: Arc::downgrade(lbl), position: lp, color: st.text, clip_bounds: b });
+                // Own layer, above the transcript text (see the copy button).
+                r.with_layer(b, |r| {
+                    quad(r, *pr, st.pill_bg, pr.height / 2.0, Some((1.0, st.hairline)));
+                    let m = measure(lbl);
+                    let lp = Point::new(pr.x + (pr.width - m.width) / 2.0, pr.y + (pr.height - m.height) / 2.0);
+                    r.fill_raw(Raw { buffer: Arc::downgrade(lbl), position: lp, color: st.text, clip_bounds: b });
+                });
             }
         });
     }

@@ -206,7 +206,6 @@ fn line<'a>(app: &'a App, c: &'a hk_proto::CompSummary, open: bool) -> El<'a> {
         };
         r = r.push(num(tk, if lbl == "ended" { "· ended".to_string() } else { format!("· {lbl} left") }).size(tk.small).color(fg));
     }
-    r = r.push(spacer());
     if let Some(ch) = &c.champion {
         let (k, v) = match ch.lb {
             Some(lb) => ("LB", lb),
@@ -241,9 +240,9 @@ fn line<'a>(app: &'a App, c: &'a hk_proto::CompSummary, open: bool) -> El<'a> {
     } else {
         (crate::screens::needs::idle_secs(app, &c.slug).map(|s| format!("idle {}", fmt::span(s))).unwrap_or_default(), crate::screens::needs::idle_alert(app, c).is_some())
     };
-    if !state.is_empty() {
-        r = r.push(small(tk, state).color(if warn { tk.warn } else { tk.muted }));
-    }
+    // The state takes what is left (it replaces the spacer), one line and clipped, so a long
+    // waiting reason never squeezes the fold chevron out of the row.
+    r = r.push(container(small(tk, state).color(if warn { tk.warn } else { tk.muted }).wrapping(text::Wrapping::None)).align_right(Length::Fill).clip(true));
     let chev = button(container(chevron(app, if open { 90.0 } else { 0.0 }, 12.0, tk.muted)).center(Length::Fill)).width(24).height(24).padding(0).style(theme::ghost(tk, false)).on_press(crate::screens::g(crate::screens::GMsg::Card(c.slug.clone())));
     r.push(tip(tk, chev, if open { "Fold to one line".into() } else { "Show the whole card".into() }, iced::widget::tooltip::Position::Bottom)).into()
 }

@@ -22,7 +22,7 @@ pub mod table;
 use crate::app::{App, Msg};
 pub use crate::icons::Icon;
 use crate::theme::{self, Tokens};
-use iced::widget::{button, container, mouse_area, pin, row, stack, text, Space};
+use iced::widget::{button, container, mouse_area, opaque, pin, row, stack, text, Space};
 pub use iced::widget::tooltip;
 use iced::{mouse, window, Color, Element, Length, Padding};
 
@@ -384,8 +384,9 @@ fn activity_sheet(app: &App) -> Option<El<'_>> {
     let body = scroll(tk, container(compute_view::activity(app)).padding(pad(0.0, 12.0, 24.0, 0.0))).height(Length::Fill);
     let panel = container(iced::widget::column![head, hairline(tk), body].spacing(12)).padding(18).width(Length::Fixed(560.0f32.min((app.size.width - 80.0).max(320.0)))).height(Length::Fill).style(theme::floating(tk));
     let side = if app.layout.sidebar_visible && app.size.width >= shell::SIDEBAR_OVERLAY_BELOW { app.layout.sidebar_width + 7.0 } else { 0.0 };
-    let scrim = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(Msg::Activity(false));
-    Some(container(row![Space::new().width(side), panel, scrim]).width(Length::Fill).height(Length::Fill).padding(pad(theme::space::TITLE_BAR + 1.0, 0.0, 0.0, 0.0)).into())
+    // `opaque` so hover and clicks stop at the sheet; the strip left of it stays live (sidebar).
+    let scrim = opaque(mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(Msg::Activity(false)));
+    Some(container(row![Space::new().width(side), opaque(panel), scrim]).width(Length::Fill).height(Length::Fill).padding(pad(theme::space::TITLE_BAR + 1.0, 0.0, 0.0, 0.0)).into())
 }
 
 /// Invisible strips on the window edges for resizing (the window is frameless).

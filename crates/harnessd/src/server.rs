@@ -171,6 +171,7 @@ fn all_defs() -> Vec<Value> {
                 "outcome": {"type": "string", "enum": ["candidate", "refuted", "blocked"], "default": "candidate", "description": "candidate: solution.py changes the circuits (it is built and verified). refuted: you measured that the idea cannot work (recorded as a dead end; no build). blocked: you cannot measure or build it without something you lack (say what)."},
                 "evidence": {"type": "string", "maxLength": 1500, "description": "Exact-objective competitions: the Step-1 number you measured and how (required for every outcome; a copy of the champion is not a candidate)."},
                 "claim": {"type": "string", "maxLength": 300, "description": "For refuted: the claim your evidence falsifies, in one sentence."},
+                "inputs": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 200}, "description": "Public inputs your solution reads (e.g. \"dataset:owner/slug\", \"model:owner/slug\", \"kernel:owner/slug\"): any of the competition's allowed sources (listed in your brief). The harness attaches them to your kernels and the lint accepts their mount paths."},
                 "share": {"type": "array", "maxItems": 3, "description": "Reusable modules from your experiment folder to keep for later workers (importable as `from lib import <name>`).", "items": {"type": "object", "properties": {
                     "path": {"type": "string", "maxLength": 200, "description": "e.g. e0060/kmb.py"},
                     "about": {"type": "string", "maxLength": 160, "description": "What it does, one line."}
@@ -1022,6 +1023,25 @@ fn experiment_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
             return Ok((false, msg));
         }
     }
+    // Declared public inputs: any source the user allowed joins this experiment's mounted inputs
+    // (before the lint, so their paths are accepted); anything else is refused with the list.
+    let mut inputs_msg = String::new();
+    if let Some(arr) = args.get("inputs").and_then(|v| v.as_array()) {
+        let refs: Vec<String> = arr.iter().filter_map(|v| v.as_str()).map(String::from).collect();
+        if !refs.is_empty() {
+            let mut meta = crate::step::load_meta(&ctx.ws, &ctx.exp)?;
+            match crate::nbinputs::declare(&ctx.comp, &mut meta, &refs) {
+                Ok(added) => {
+                    if !added.is_empty() {
+                        crate::step::save_meta_pub(&ctx.ws, &meta)?;
+                        crate::ops::event(&ctx.ws, "inputs_declared", json!({"exp": ctx.exp, "inputs": added}))?;
+                        inputs_msg = format!(" Attached: {}.", added.join(", "));
+                    }
+                }
+                Err(e) => return Ok((false, format!("rejected: {}", trunc(&e, 1500)))),
+            }
+        }
+    }
     let report = lint::lint_solution(&ctx.ws.exp_dir(&ctx.exp).join("solution.py"));
     if !report.ok {
         let mut out = String::from("rejected: fix these problems and call experiment_submit again:");
@@ -1032,7 +1052,7 @@ fn experiment_submit(ctx: &ServerCtx, args: &Value) -> Result<(bool, String)> {
         return Ok((false, out));
     }
     *ctx.submitted.lock().unwrap_or_else(|e| e.into_inner()) = Some(notes);
-    Ok((true, format!("accepted: the harness will run a smoke kernel, then the full run. You can stop now.{shared_msg}")))
+    Ok((true, format!("accepted: the harness will run a smoke kernel, then the full run. You can stop now.{inputs_msg}{shared_msg}")))
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -8,7 +8,7 @@
 use super::*;
 use crate::data::{Got, Key, RMsg, Tab};
 use crate::fmt;
-use iced::widget::{column, text_input};
+use iced::widget::{column, opaque, text_input};
 use iced::{Alignment, Length};
 use serde_json::Value;
 
@@ -895,14 +895,17 @@ pub fn drawer(app: &App) -> Option<El<'_>> {
         .height(Length::Fill)
         .style(theme::floating(tk));
     Some(
+        // `opaque` so hover and clicks stop at the drawer and its scrim.
         container(row![
-            iced::widget::mouse_area(
-                container(Space::new())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-            )
-            .on_press(r(RMsg::Drawer(None))),
-            panel
+            opaque(
+                iced::widget::mouse_area(
+                    container(Space::new())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                )
+                .on_press(r(RMsg::Drawer(None)))
+            ),
+            opaque(panel)
         ])
         .width(Length::Fill)
         .height(Length::Fill)

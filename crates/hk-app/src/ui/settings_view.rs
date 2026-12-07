@@ -166,11 +166,15 @@ fn row_view<'a>(app: &'a App, r: &'static Row, show_page: bool, cursor: bool) ->
     let tk = &app.tk;
     let a = app.sui.highlight.filter(|(k, _)| *k == r.key).map(|(_, t)| hit_alpha(t.elapsed())).unwrap_or(0.0);
     let mut lab = column![txt(tk, r.label)].spacing(2);
-    lab = lab.push(small(tk, if show_page { format!("{} · {}", r.page, r.help) } else { r.help.to_string() }));
+    // Rows have a fixed height (scroll_to depends on it): the help is one clipped line, the
+    // full text in a tooltip when it may not fit.
+    let help_s = if show_page { format!("{} · {}", r.page, r.help) } else { r.help.to_string() };
+    let help = container(small(tk, help_s.clone()).wrapping(iced::widget::text::Wrapping::None)).width(Length::Fill).clip(true);
+    lab = lab.push(if help_s.chars().count() > 60 { tip(tk, help, help_s, iced::widget::tooltip::Position::Bottom) } else { help.into() });
     let line = row![lab.width(Length::Fill), control(app, r)].spacing(16).align_y(Alignment::Center);
     let bgc = theme::alpha(tk.link, a);
     let bc = if cursor { tk.focus } else { iced::Color::TRANSPARENT };
-    let body = container(line).padding([0, 12]).height(ROW_H - 1.0).width(Length::Fill).align_y(Alignment::Center).style(move |_| iced::widget::container::Style { background: Some(iced::Background::Color(bgc)), border: iced::Border { color: bc, width: if cursor { 2.0 } else { 0.0 }, radius: theme::radius::BTN.into() }, ..Default::default() });
+    let body = container(line).padding([0, 12]).height(ROW_H - 1.0).width(Length::Fill).align_y(Alignment::Center).clip(true).style(move |_| iced::widget::container::Style { background: Some(iced::Background::Color(bgc)), border: iced::Border { color: bc, width: if cursor { 2.0 } else { 0.0 }, radius: theme::radius::BTN.into() }, ..Default::default() });
     column![body, hairline(tk)].into()
 }
 

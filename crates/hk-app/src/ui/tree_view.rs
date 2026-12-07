@@ -459,8 +459,10 @@ pub fn pane<'a>(app: &'a App, slug: &str) -> El<'a> {
         }
         None => t.nodes.iter().find(|n| n.exp == h).map(|n| tree::describe(n, &prec)),
     });
+    // Below the graph: the hover line and the legend differ in height, and above the graph
+    // the swap moved the graph under the pointer (hover flicker). One line, clipped.
     let foot: El<'a> = match hover {
-        Some(h) => small(tk, h).color(tk.text).into(),
+        Some(h) => container(meta(tk, h).color(tk.text)).width(Length::Fill).clip(true).into(),
         None => legend(app),
     };
     let body: El<'a> = if ui.table {
@@ -472,7 +474,7 @@ pub fn pane<'a>(app: &'a App, slug: &str) -> El<'a> {
     };
     // Panes scroll their content, so the graph gets a fixed viewport (it pans inside itself).
     let h = (app.size.height - 230.0).max(360.0);
-    column![head, foot, container(body).height(h).width(Length::Fill)].spacing(8).padding([8, 16]).into()
+    column![head, container(body).height(h).width(Length::Fill), foot].spacing(8).padding([8, 16]).into()
 }
 
 #[cfg(test)]

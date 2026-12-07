@@ -57,7 +57,7 @@ if OBJ:
             if not (a.args or a.posonlyargs or a.vararg):
                 add(n, "build() must take out_dir as its first argument: def build(out_dir, tasks=None)")
 else:
-    STR_BAD.insert(0, ("kaggle/input", "reads /kaggle/input (competition files are loaded by the harness)"))
+    STR_BAD.insert(0, ("kaggle/input", "reads /kaggle/input outside an attached input (competition files are loaded by the harness; to read an allowed public input, list it in experiment_submit `inputs`)"))
 NAME_BAD = {"HK_CONFIG": "references HK_CONFIG", "__import__": "uses __import__",
             "builtins": "uses builtins", "__builtins__": "uses __builtins__",
             "inspect": "uses inspect", "_hk_sc": "references the score cell",

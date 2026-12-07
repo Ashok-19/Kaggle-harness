@@ -121,6 +121,16 @@ pub fn declared_inputs(e: &CorpusEntry, competition: &str) -> Vec<(String, Sourc
 }
 
 /// The plain word for a source kind (gate cards, briefs).
+/// The `kind:` prefix `parse_ref` reads back. Pure.
+pub fn kind_tag(k: SourceKind) -> &'static str {
+    match k {
+        SourceKind::Dataset => "dataset",
+        SourceKind::Kernel => "kernel",
+        SourceKind::Model => "model",
+        SourceKind::Competition => "competition",
+    }
+}
+
 pub fn kind_word(k: SourceKind) -> &'static str {
     match k {
         SourceKind::Dataset => "dataset",
@@ -333,6 +343,75 @@ pub fn lint_prefixes(inputs: &[PublicInput]) -> Vec<String> {
         }
     }
     v
+}
+
+/// `kind:owner/slug` or `owner/slug` (a worker's declared input). Pure.
+pub fn parse_ref(s: &str) -> (Option<SourceKind>, String) {
+    let s = s.trim().trim_end_matches('/');
+    let s = s.strip_prefix("https://www.kaggle.com/").unwrap_or(s);
+    let (k, r) = match s.split_once(':') {
+        Some((k, r)) => (k.trim().to_ascii_lowercase(), r.trim()),
+        None => (String::new(), s),
+    };
+    let kind = match k.as_str() {
+        "dataset" | "datasets" => Some(SourceKind::Dataset),
+        "model" | "models" => Some(SourceKind::Model),
+        "kernel" | "notebook" | "code" => Some(SourceKind::Kernel),
+        "competition" | "competitions" => Some(SourceKind::Competition),
+        _ => None,
+    };
+    let r = r.strip_prefix("datasets/").or_else(|| r.strip_prefix("models/")).or_else(|| r.strip_prefix("code/")).unwrap_or(r);
+    (kind, r.to_string())
+}
+
+/// A worker's declared inputs (experiment_submit `inputs`): each must be one the user allowed
+/// (`Comp.allowed_sources`, any competition). Allowed ones join the experiment's
+/// `public_inputs` (mounted on every kernel, allowed by the lint, scanned by the leak guard).
+/// Err names the ones not allowed. Pure.
+pub fn declare(comp: &Comp, meta: &mut ExpMeta, refs: &[String]) -> std::result::Result<Vec<String>, String> {
+    let mut add: Vec<PublicInput> = vec![];
+    let mut bad: Vec<String> = vec![];
+    for r in refs {
+        let (kind, name) = parse_ref(r);
+        let hit = comp.allowed_sources.iter().find(|a| a.reference.eq_ignore_ascii_case(&name) && kind.map(|k| k == a.kind).unwrap_or(true));
+        match hit {
+            Some(a) => add.push(PublicInput { reference: a.reference.clone(), kind: a.kind, notebook: String::new() }),
+            None => bad.push(r.clone()),
+        }
+    }
+    if !bad.is_empty() {
+        return Err(format!(
+            "not on the competition's allowed sources (only the user can allow new ones): {}. Allowed: {}",
+            bad.join(", "),
+            if comp.allowed_sources.is_empty() { "none yet".to_string() } else { comp.allowed_sources.iter().map(|a| format!("{}:{}", kind_tag(a.kind), a.reference)).collect::<Vec<_>>().join(", ") }
+        ));
+    }
+    let mut added = vec![];
+    for i in add {
+        if !meta.public_inputs.iter().any(|o| o.reference == i.reference && o.kind == i.kind) {
+            added.push(i.reference.clone());
+            meta.public_inputs.push(i);
+        }
+    }
+    Ok(added)
+}
+
+/// The brief's list of allowed public inputs not attached yet: the worker may use any of them by
+/// listing it in experiment_submit `inputs`. Pure.
+pub fn allowed_section(comp: &Comp, meta: &ExpMeta) -> String {
+    let free: Vec<&crate::model::AllowedSource> = comp.allowed_sources.iter().filter(|a| !meta.public_inputs.iter().any(|i| i.reference == a.reference && i.kind == a.kind)).collect();
+    if free.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("\nALLOWED PUBLIC INPUTS (not attached yet)\nThe user allowed these for this competition. To use any of them, read it at its mount path below and list it in experiment_submit `inputs` (e.g. \"dataset:owner/slug\"): the harness then attaches it to your smoke and full kernels and the lint accepts its paths. The local `_sample` does not contain them: guard the reads. The leak guard scans every input you use; a run on an unscanned or train-derived input stays provisional.\n");
+    for a in free.iter().take(40) {
+        let p = mount_paths(&PublicInput { reference: a.reference.clone(), kind: a.kind, notebook: String::new() });
+        s.push_str(&format!("- {}:{} → `{}/` (older images: `{}/`)\n", kind_tag(a.kind), a.reference, p[0], p.get(1).cloned().unwrap_or_default()));
+    }
+    if free.len() > 40 {
+        s.push_str(&format!("- … and {} more (ask with the full ref)\n", free.len() - 40));
+    }
+    s
 }
 
 /// The worker brief's section on mounted public inputs (empty when there are none and nothing
@@ -788,4 +867,32 @@ mod tests {
         open_gates(&ws, &[a.clone()]).unwrap();
         assert_eq!(nb_gates(&ws).len(), 1);
     }
+
+    #[test]
+    fn workers_declare_any_allowed_input_and_nothing_else() {
+        let mut c = Comp::default();
+        c.allowed_sources = vec![
+            AllowedSource { reference: "alice/extlib".into(), kind: SourceKind::Dataset, licence: String::new(), note: String::new() },
+            AllowedSource { reference: "bob/weights".into(), kind: SourceKind::Model, licence: String::new(), note: String::new() },
+        ];
+        let mut m = ExpMeta::default();
+        assert_eq!(parse_ref("dataset:alice/extlib"), (Some(SourceKind::Dataset), "alice/extlib".into()));
+        assert_eq!(parse_ref("https://www.kaggle.com/datasets/alice/extlib"), (None, "alice/extlib".into()));
+        let added = declare(&c, &mut m, &["alice/extlib".into(), "model:bob/weights".into()]).unwrap();
+        assert_eq!(added, vec!["alice/extlib", "bob/weights"]);
+        assert_eq!(m.public_inputs.len(), 2);
+        // Declaring again adds nothing; the lint now allows their mount paths.
+        assert!(declare(&c, &mut m, &["alice/extlib".into()]).unwrap().is_empty());
+        assert!(lint_prefixes(&m.public_inputs).iter().any(|p| p.contains("extlib")));
+        // Not allowed by the user (or the wrong kind): refused, with the allowed list, nothing added.
+        let e = declare(&c, &mut m, &["eve/leak".into(), "model:alice/extlib".into()]).unwrap_err();
+        assert!(e.contains("eve/leak") && e.contains("dataset:alice/extlib"), "{e}");
+        assert_eq!(m.public_inputs.len(), 2);
+        // The brief lists what's allowed but not attached yet.
+        let mut fresh = ExpMeta::default();
+        assert!(allowed_section(&c, &fresh).contains("dataset:alice/extlib"));
+        declare(&c, &mut fresh, &["alice/extlib".into(), "bob/weights".into()]).unwrap();
+        assert!(allowed_section(&c, &fresh).is_empty());
+    }
+
 }

@@ -291,8 +291,8 @@ fn idea_row(app: &App, slug: &str, it: &p::Idea) -> El<'static> {
     }
     if ui.edit.as_ref().is_none_or(|e| e.0 != it.id) {
         if im::editable(it) {
-            acts = acts.push(tip(tk, icon_btn_sm(tk, Icon::ChevronUp, "Raise the priority".into(), im::nudge(it.draft.priority, true).filter(|_| can).map(|p| i(IMsg::Priority(it.id.clone(), p)))), "Raise the priority (P1 runs first)".into(), iced::widget::tooltip::Position::Top));
-            acts = acts.push(tip(tk, icon_btn_sm(tk, Icon::ChevronDown, "Lower the priority".into(), im::nudge(it.draft.priority, false).filter(|_| can).map(|p| i(IMsg::Priority(it.id.clone(), p)))), "Lower the priority".into(), iced::widget::tooltip::Position::Top));
+            acts = acts.push(icon_btn_sm(tk, Icon::ChevronUp, "Raise the priority (P1 runs first)".into(), im::nudge(it.draft.priority, true).filter(|_| can).map(|p| i(IMsg::Priority(it.id.clone(), p)))));
+            acts = acts.push(icon_btn_sm(tk, Icon::ChevronDown, "Lower the priority".into(), im::nudge(it.draft.priority, false).filter(|_| can).map(|p| i(IMsg::Priority(it.id.clone(), p)))));
             acts = acts.push(text_btn(tk, "Edit", can.then(|| i(IMsg::Edit(Some((it.id.clone(), it.draft.text.clone(), it.draft.priority.unwrap_or(2))))))));
         }
         if it.status == "queued" {

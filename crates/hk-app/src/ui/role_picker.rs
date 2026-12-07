@@ -51,7 +51,7 @@ pub fn roles_list<'a>(app: &'a App, scope: &str, rows: &'a [RoleRow], settings: 
         let btn_label = if reset { "Default (on save)".to_string() } else { format!("{} · {}", cat::display(&model), effort_word(&effort)) };
         let chev = if open { Icon::ChevronUp } else { Icon::ChevronDown };
         let pick_msg = can.then(|| r(RMsg::RolePick(if open { None } else { Some((scope.to_string(), role.to_string())) })));
-        let pick = button(row![txt(tk, btn_label).size(tk.size).wrapping(text::Wrapping::None), spacer(), icon_c(chev, 12.0, tk.muted)].spacing(6).align_y(Alignment::Center))
+        let pick = button(row![container(txt(tk, btn_label).size(tk.size).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true), icon_c(chev, 12.0, tk.muted)].spacing(6).align_y(Alignment::Center))
             .width(Length::Fill)
             .padding([4, 10])
             .style(theme::ghost(tk, open))

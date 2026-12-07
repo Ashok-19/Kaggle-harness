@@ -101,6 +101,17 @@ pub struct HkResult {
     /// The holdout was predicted in time-keyed batches (per-row time not comparable).
     #[serde(default)]
     pub predict_holdout_batched: Option<bool>,
+    /// Adapter full mode: holdout and test were predicted in ONE call over the units mixed
+    /// (kit/adapter_jobs.py merged_predict), so the holdout score describes the submission.
+    #[serde(default)]
+    pub merged: Option<bool>,
+    /// Why the passes were (not) merged.
+    #[serde(default)]
+    pub merge_note: Option<String>,
+    #[serde(default)]
+    pub predict_union_s: Option<f64>,
+    #[serde(default)]
+    pub merge_probe_agree: Option<f64>,
     #[serde(default)]
     pub peak_ram_mb: Option<f64>,
     #[serde(default)]

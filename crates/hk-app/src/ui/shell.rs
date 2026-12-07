@@ -150,8 +150,10 @@ fn titlebar(app: &App) -> El<'_> {
     let maxed = app.layout.window.maximized;
     let bar = row![
         left,
-        title,
-        spacer(),
+        // Fill and clip (not title + spacer): a long name with its phase/Paused/Archived marks
+        // gives way to Pause all and the window controls instead of pushing them to 0 px. The
+        // empty part still drags the window (the container has no cursor).
+        container(title).width(Length::Fill).clip(true),
         pause_all,
         // Well away from the window controls: a near miss must not pause everything.
         gap(24.0),
@@ -288,6 +290,20 @@ fn comp_row<'a>(app: &'a App, c: &'a hk_proto::CompSummary, idx: Option<usize>) 
         Some((s, v)) if *s == c.slug => text_input("display name", v).id(crate::app::RENAME_ID).on_input(Msg::RenameInput).on_submit(Msg::RenameCommit).font(tk.ui).size(tk.size).padding([3, 6]).style(theme::input(tk)).into(),
         _ => container(text(&c.name).font(tk.ui).size(tk.size).color(if c.meta.archived { tk.muted } else { tk.text }).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true).into(),
     };
+    // The row's tooltip sits on the name only: the status icon and the marks have their own
+    // tooltips, and one hover target never holds two.
+    let hint = idx.filter(|i| *i < 9).and_then(|i| app.keymap.hint(&format!("comp.{}", i + 1)));
+    let mut t = c.competition.clone();
+    if let Some(ch) = &c.champion {
+        t.push_str(&format!(" · champion {} ({}) · {}", ch.holdout, ch.exp, plural(c.experiments as usize, "experiment", "experiments")));
+    } else {
+        t.push_str(&format!(" · {}", plural(c.experiments as usize, "experiment", "experiments")));
+    }
+    if let Some(h) = hint {
+        t.push_str(&format!(" · {h}"));
+    }
+    t.push_str(" · Alt+↑/↓ move · F2 rename");
+    let name = tip(tk, name, t, iced::widget::tooltip::Position::Right);
     let mut line = row![tip(tk, status_icon(app, dot), dot.label().to_string(), iced::widget::tooltip::Position::Right), name].spacing(10).align_y(Alignment::Center);
     // Quiet marks, then the score right-aligned in muted tabular figures.
     if let Some(cd) = c.veto_due.as_deref().and_then(|d| fmt::countdown(d, now)).filter(|s| s != "due") {
@@ -331,19 +347,7 @@ fn comp_row<'a>(app: &'a App, c: &'a hk_proto::CompSummary, idx: Option<usize>) 
     if menu_open {
         col = col.push(container(super::overlays::comp_menu(app, &c.slug)).padding(pad(4.0, 0.0, 6.0, 12.0)));
     }
-    let hint = idx.filter(|i| *i < 9).and_then(|i| app.keymap.hint(&format!("comp.{}", i + 1)));
-    let b = mouse_area(button(col).width(Length::Fill).padding([0, 10]).style(theme::row_style(tk, sel, cursor)).on_press(Msg::Nav(Route::Comp(c.slug.clone())))).on_right_press(Msg::Menu(Some(Menu::Comp(c.slug.clone())))).on_double_click(Msg::RenameStart(c.slug.clone()));
-    let mut t = c.competition.clone();
-    if let Some(ch) = &c.champion {
-        t.push_str(&format!(" · champion {} ({}) · {}", ch.holdout, ch.exp, plural(c.experiments as usize, "experiment", "experiments")));
-    } else {
-        t.push_str(&format!(" · {}", plural(c.experiments as usize, "experiment", "experiments")));
-    }
-    if let Some(h) = hint {
-        t.push_str(&format!(" · {h}"));
-    }
-    t.push_str(" · Alt+↑/↓ move · F2 rename");
-    tip(tk, b, t, iced::widget::tooltip::Position::Right)
+    mouse_area(button(col).width(Length::Fill).padding([0, 10]).style(theme::row_style(tk, sel, cursor)).on_press(Msg::Nav(Route::Comp(c.slug.clone())))).on_right_press(Msg::Menu(Some(Menu::Comp(c.slug.clone())))).on_double_click(Msg::RenameStart(c.slug.clone())).into()
 }
 
 // ---------- account row ----------
@@ -410,11 +414,14 @@ fn account_row(app: &App) -> El<'_> {
     let meters = column![meter(tk, "5h", usage.and_then(|r| r.five_hour)), meter(tk, "7d", usage.and_then(|r| r.seven_day))].spacing(4);
     let quota_text = app.vm.quota.as_ref().and_then(|q| quota_line(&q.quota)).unwrap_or_else(|| "—".into());
     let quota_tip = if app.vm.quota.is_some() { format!("Kaggle GPU quota this week{}", if app.vm.service.mock { " (the mock's fixture)" } else { "" }) } else { "Kaggle GPU quota: not read yet".into() };
-    let quota = tip(tk, row![small(tk, "Kaggle GPU").width(76), num(tk, quota_text).size(tk.small).color(tk.muted)].spacing(8).align_y(Alignment::Center), quota_tip, iced::widget::tooltip::Position::Top);
-    let claude = tip(tk, row![small(tk, "Claude").width(76), meters].spacing(8).align_y(Alignment::Center), usage.map(|r| format!("Claude 5-hour and 7-day usage · {}", r.status)).unwrap_or_else(|| "Claude usage".into()), iced::widget::tooltip::Position::Top);
-    // The meters open the Activity sheet (live workers, occupancy, usage, tokens).
+    let quota = row![small(tk, "Kaggle GPU").width(76), num(tk, quota_text).size(tk.small).color(tk.muted)].spacing(8).align_y(Alignment::Center);
+    let claude = row![small(tk, "Claude").width(76), meters].spacing(8).align_y(Alignment::Center);
+    let claude_tip = usage.map(|r| format!("Claude 5-hour and 7-day usage · {}", r.status)).unwrap_or_else(|| "Claude usage".into());
+    // The meters open the Activity sheet (live workers, occupancy, usage, tokens). One
+    // tooltip for the whole button: both readings, then the action and its key.
     let usage_btn = button(column![claude, quota].spacing(8)).width(Length::Fill).padding([2, 0]).style(theme::ghost(tk, app.activity_open())).on_press(Msg::Activity(!app.activity_open()));
-    let usage_btn = tip(tk, usage_btn, app.keymap.tip("Activity: what runs now and what it costs", "nav.compute"), iced::widget::tooltip::Position::Top);
+    let usage_tip = format!("{claude_tip}\n{quota_tip}\n{}", app.keymap.tip("Activity: what runs now and what it costs", "nav.compute"));
+    let usage_btn = tip(tk, usage_btn, usage_tip, iced::widget::tooltip::Position::Top);
     let mut col = column![pill, usage_btn].spacing(8);
     // The adaptive controller's state ("Throttled: you're busy"), static text updated by
     // `limits.adaptive` events: no timer, no frames while idle.

@@ -254,6 +254,152 @@ def seed_all(seed):
             pass
 
 
+# ---------------------------------------------------------------- one predict over holdout + test
+# The holdout score must describe the submission. Predicting the holdout and the test in two
+# calls lets a solution spend its budget on one and fall back on the other. In full mode the kit
+# predicts both in ONE call over the units mixed together, so a slowdown or fallback hits both
+# sets alike. Competition-agnostic: the adapter's optional `merge_inputs` hook, or a column whose
+# sorted unique values are exactly the units on both sides (the canonical sorted form). Never by
+# guessing an order: a probe on a holdout subset must agree with a plain predict first.
+MERGE_MIX = 0.3       # test share in the first vs last half of the merged order may differ by this
+PROBE_UNITS = 40
+PROBE_AGREE = 0.9
+
+
+def _key_column(x, uids):
+    """A DataFrame column whose sorted unique values (as str) are exactly `uids`, in that order."""
+    if not hasattr(x, "columns"):
+        return None
+    want = [str(u) for u in uids]
+    if want != sorted(want):
+        return None
+    for c in x.columns:
+        try:
+            vals = sorted(set(x[c].astype(str)))
+        except Exception:  # noqa: BLE001
+            continue
+        if vals == want:
+            return c
+    return None
+
+
+def _sorted_merge(parts, col):
+    """parts: [(inputs, uids, tag)] -> (merged inputs sorted by col, [(uid, tag)] in predict order)."""
+    import pandas as pd
+    frames = []
+    for x, _, tag in parts:
+        f = x.copy()
+        f["__hk_tag"] = tag
+        frames.append(f)
+    m = pd.concat(frames, ignore_index=True)
+    m["__hk_key"] = m[col].astype(str)
+    m = m.sort_values("__hk_key", kind="stable").reset_index(drop=True)
+    order = m.drop_duplicates("__hk_key")[["__hk_key", "__hk_tag"]].values.tolist()
+    return m.drop(columns=["__hk_tag", "__hk_key"]), [(u, t) for u, t in order]
+
+
+def merge_plan(ad, hx, huids, tx, tids):
+    """(merge, subset) or (None, why). merge([(inputs, uids, tag), ...]) -> (inputs, [(uid, tag)]
+    per predict position); subset(inputs, uids) -> inputs of those units."""
+    hs, ts = [str(u) for u in huids], [str(u) for u in tids]
+    if set(hs) & set(ts):
+        return None, "holdout and test share unit ids"
+    if hasattr(ad, "merge_inputs"):
+        def merge(parts):
+            (a, ua, at), (b, ub, bt) = parts
+            x, order = ad.merge_inputs(a, [str(u) for u in ua], b, [str(u) for u in ub])
+            # The hook tags positions "a"/"b" (first/second part); map them to this call's tags.
+            tag = {"a": at, "b": bt}
+            return x, [(str(u), tag[t]) for u, t in order]
+        sub = getattr(ad, "subset_holdout", None)
+        return (merge, sub), "the adapter's merge_inputs"
+    ch, ct = _key_column(hx, hs), _key_column(tx, ts)
+    if ch is None or ch != ct or list(getattr(hx, "columns", [])) != list(getattr(tx, "columns", [])):
+        return None, "no merge_inputs hook and no unit column sorted the same way on both sides"
+    def merge(parts):
+        return _sorted_merge(parts, ch)
+    def sub(x, uids):
+        keep = set(str(u) for u in uids)
+        return x[x[ch].astype(str).isin(keep)].reset_index(drop=True)
+    return (merge, sub), "sorted by the unit column %r" % ch
+
+
+def mixed(tags):
+    """Holdout and test interleave: a time-out partway hits both alike."""
+    n = len(tags)
+    if n < 4:
+        return True
+    half = n // 2
+    share = lambda xs: sum(1 for t in xs if t == "t") / max(1, len(xs))
+    return abs(share(tags[:half]) - share(tags[half:])) <= MERGE_MIX
+
+
+def _canon(p):
+    return json.dumps(p, default=str, sort_keys=True)
+
+
+def merged_predict(sol, model, ad, hx, huids, tx, tids, seed, res):
+    """One predict over holdout + test. Returns (p_hold, p_test) or None (then two calls)."""
+    plan, why = merge_plan(ad, hx, huids, tx, tids)
+    res["merge_note"] = why
+    if plan is None:
+        return None
+    merge, sub = plan
+    hs = [str(u) for u in huids]
+    # Probe: a holdout subset predicted alone vs merged as two halves. A wrong unit order or a
+    # predict that depends on the batch disagrees; then the kit keeps two calls.
+    if sub is not None and len(hs) >= 4:
+        probe = sorted(random.Random(7).sample(hs, min(PROBE_UNITS, len(hs))))
+        half = random.Random(8).sample(probe, len(probe) // 2)
+        rest = [u for u in probe if u not in set(half)]
+        # Each half alone vs both halves merged: the batches differ, so a predict that depends
+        # on the batch (normalisation, kNN within it) disagrees too.
+        half, rest = sorted(half), sorted(rest)
+        try:
+            seed_all(seed)
+            pa = list(sol.predict(model, sub(hx, half)))
+            seed_all(seed)
+            pb = list(sol.predict(model, sub(hx, rest)))
+            mx, mt = merge([(sub(hx, half), half, "h"), (sub(hx, rest), rest, "t")])
+            seed_all(seed)
+            both = list(sol.predict(model, mx))
+        except Exception as e:  # noqa: BLE001
+            res["merge_note"] = "probe failed: %s" % str(e)[:200]
+            return None
+        if len(pa) != len(half) or len(pb) != len(rest) or len(both) != len(mt):
+            res["merge_note"] = "probe: predict returned %d+%d/%d predictions for %d units" % (len(pa), len(pb), len(both), len(probe))
+            return None
+        a = dict(zip(half + rest, map(_canon, pa + pb)))
+        b = dict(zip([u for u, _ in mt], map(_canon, both)))
+        agree = sum(a[u] == b.get(u) for u in probe) / len(probe)
+        res["merge_probe_agree"] = round(agree, 3)
+        if agree < PROBE_AGREE:
+            res["merge_note"] = "probe: %.0f%% of %d units agree between a plain and a merged predict" % (agree * 100, len(probe))
+            return None
+    x, order = merge([(hx, hs, "h"), (tx, [str(u) for u in tids], "t")])
+    tags = [t for _, t in order]
+    if sorted(u for u, t in order if t == "h") != sorted(hs) or sorted(u for u, t in order if t == "t") != sorted(str(u) for u in tids):
+        res["merge_note"] = "the merged order does not cover each unit once"
+        return None
+    if not mixed(tags):
+        res["merge_note"] = "holdout and test units would sit in separate blocks"
+        return None
+    seed_all(seed)
+    t0 = time.time()
+    p = sol.predict(model, x)
+    res["predict_union_s"] = round(time.time() - t0, 2)
+    res["predict_s"] = res["predict_union_s"]
+    p = list(p) if not isinstance(p, list) else p
+    if len(p) != len(order):
+        raise ValueError("expected %d predictions for the merged holdout + test, got %d" % (len(order), len(p)))
+    # Split by position (each position carries its tag), never by id.
+    hp = {u: q for (u, t), q in zip(order, p) if t == "h"}
+    tp = [q for (u, t), q in zip(order, p) if t == "t"]
+    tpos = {u: i for i, (u, t) in enumerate([o for o in order if o[1] == "t"])}
+    res["merged"] = True
+    return [hp[u] for u in hs], [tp[tpos[str(u)]] for u in tids]
+
+
 def run_experiment(ad):
     sol = types.ModuleType("solution")
     exec(compile(SOLUTION_SRC, "solution.py", "exec"), sol.__dict__)  # noqa: F821
@@ -280,24 +426,32 @@ def run_experiment(ad):
     t0 = time.time()
     model = sol.fit(train, hx)
     res["fit_s"] = round(time.time() - t0, 2)
-    # The test pass runs first: a solution that runs out of time (or warms up a cache) then
-    # starves the holdout, which is scored and fails honestly, instead of submitting a cheap
-    # fallback under the holdout score of its full pipeline. Both passes are timed; the harness
-    # flags a test pass far faster per unit than the holdout pass.
-    if not smoke:
-        t1 = time.time()
-        p_test = sol.predict(model, tx)
-        res["predict_test_s"] = round(time.time() - t1, 2)
-        p_test = list(p_test) if not isinstance(p_test, list) else p_test
+    # Full mode: one predict over holdout + test (merged_predict). Otherwise, or when merging
+    # isn't safe, two calls with the test pass first: a solution that runs out of time or warms
+    # up a cache then starves the holdout, which is scored and fails honestly. Both passes are
+    # timed; the harness flags a test pass far faster per unit than the holdout pass.
+    seed = int(CFG.get("seed", 0)) + int(CFG.get("seed_offset", 0) or 0)
+    res["merged"] = False
+    both = None if smoke else merged_predict(sol, model, ad, hx, huids, tx, tids, seed, res)
+    if both is not None:
+        p_hold, p_test = both
+    else:
+        p_test = None
+        if not smoke:
+            t1 = time.time()
+            p_test = sol.predict(model, tx)
+            res["predict_test_s"] = round(time.time() - t1, 2)
+            p_test = list(p_test) if not isinstance(p_test, list) else p_test
+        t2 = time.time()
+        p_hold = sol.predict(model, hx)
+        res["predict_holdout_s"] = round(time.time() - t2, 2)
+        p_hold = list(p_hold) if not isinstance(p_hold, list) else p_hold
+    if p_test is not None:
         ad.check_preds(p_test, list(map(str, tids)))
         # The raw test predictions too: adapter blends (kit/adapter_blend.py) combine them.
         ad.save_preds(p_test, list(map(str, tids)), os.path.join(WORK, "hk_test_preds.csv"))
         ad.to_submission(p_test, tids, d, WORK)
         res["n_test"] = len(tids)
-    t2 = time.time()
-    p_hold = sol.predict(model, hx)
-    res["predict_holdout_s"] = round(time.time() - t2, 2)
-    p_hold = list(p_hold) if not isinstance(p_hold, list) else p_hold
     ad.check_preds(p_hold, huids)
     out = os.path.join(WORK, "hk_holdout_preds.csv")
     ad.save_preds(p_hold, huids, out)
