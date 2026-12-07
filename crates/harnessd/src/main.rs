@@ -2,6 +2,7 @@
 
 mod accept;
 mod fallback;
+mod leakscan;
 mod selfaudit;
 #[cfg(test)]
 mod testenv;

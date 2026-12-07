@@ -639,7 +639,7 @@ async fn used_today(ws: &Ws, comp: &Comp, kg: Option<&Kaggle>) -> Result<usize> 
     Ok(mine.max(theirs))
 }
 
-fn submit_gate_data(ws: &Ws, exp: &str) -> Result<(String, Value)> {
+pub(crate) fn submit_gate_data(ws: &Ws, exp: &str) -> Result<(String, Value)> {
     let rows: Vec<LedgerRow> = store::read_jsonl(&ws.ledger())?;
     let row = rows.iter().rev().find(|r| r.exp == exp).with_context(|| format!("{exp} not in ledger"))?;
     if row.status != ExpStatus::Scored {
@@ -1073,6 +1073,12 @@ pub fn record_lb(ws: &Ws, exp: &str, holdout: Option<f64>, lb: f64) -> Result<()
     if holdout.is_some() {
         if let Err(e) = crate::transfer::on_lb(ws, exp) {
             event(ws, "transfer_error", json!({"exp": exp, "error": format!("{e:#}")}))?;
+        }
+    }
+    // A provisional run's probe settles whether its holdout can be trusted (leakscan.rs).
+    if let Some(h) = holdout {
+        if let Err(e) = crate::leakscan::on_lb(ws, exp, h, lb) {
+            event(ws, "leakscan_error", json!({"exp": exp, "error": format!("{e:#}")}))?;
         }
     }
     fire(ws, &Happening::LbScore { exp: exp.into(), holdout, lb });

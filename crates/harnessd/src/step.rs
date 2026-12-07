@@ -1523,6 +1523,17 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
     // Rows aren't independent under a time or group scheme: bootstrap by block.
     let blocks = if crate::cv::spec_of(comp).scheme.structured() { holdout_blocks(ws) } else { None };
 
+    // Public inputs that saw the holdout (leakscan.rs): the units they contain leave acceptance
+    // (the champion's tainted units too); a run whose inputs can't be checked or masked is
+    // provisional: banked, never champion, until an LB probe settles it.
+    let leak = if status == ExpStatus::Scored && reseed.is_none() { crate::leakscan::for_exp(ws, exp) } else { crate::leakscan::RunLeak::default() };
+    let mut masked = leak.masked.clone();
+    if let Some(c) = &champ {
+        masked.extend(crate::leakscan::for_exp(ws, &c.exp).masked);
+    }
+    let mut provisional = leak.provisional.clone();
+    let mut masked_note = String::new();
+
     // Acceptance rule (§8.3): paired bootstrap on holdout rows, or relative gain for
     // deterministic scorers. The first scored run becomes champion. A reseed is compared with
     // nothing.
@@ -1566,7 +1577,17 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
                 let load = |e: &str| store::load_json::<std::collections::BTreeMap<String, f64>>(&ws.jobs_dir().join(e).join("full").join("out").join("hk_unit_scores.json")).ok();
                 let groups: Option<std::collections::HashMap<String, String>> = load_split(ws).ok().and_then(|s| s.extra.get("holdout_groups").and_then(|g| serde_json::from_value(g.clone()).ok()));
                 match (load(&meta.exp), load(&c.exp)) {
-                    (Some(cu), Some(hu)) => match accept::paired_bootstrap_units_sv(&cu, &hu, groups.as_ref(), comp.direction, context::MIN_EFFECT, min_p, accept::BOOTSTRAP_B, comp.seed, seed_var) {
+                    (Some(mut cu), Some(mut hu)) => {
+                    if !masked.is_empty() {
+                        let total = cu.len();
+                        cu.retain(|u, _| !masked.contains(u));
+                        hu.retain(|u, _| !masked.contains(u));
+                        masked_note = format!("{} of {total} holdout units masked (in inputs that saw the competition's train set); judged on {}", total - cu.len(), cu.len());
+                        if crate::leakscan::too_few_clean(total, total - cu.len()) && provisional.is_none() {
+                            provisional = Some(format!("only {} of {total} holdout units are clean of leaked inputs", cu.len()));
+                        }
+                    }
+                    match accept::paired_bootstrap_units_sv(&cu, &hu, groups.as_ref(), comp.direction, context::MIN_EFFECT, min_p, accept::BOOTSTRAP_B, comp.seed, seed_var) {
                         // The holdout's stratum mix is not the test's: no stratum may regress, and a
                         // significant gain where the champion has the most headroom counts.
                         Ok(raw) => match crate::transfer::unit_strata(ws) {
@@ -1574,7 +1595,8 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
                             None => raw,
                         },
                         Err(e) => accept::Acceptance { accept: false, gain: comp.direction.gain(holdout, c.holdout), p_better: f64::NAN, ci_low: f64::NAN, ci_high: f64::NAN, detail: format!("unit bootstrap unavailable ({e}); not promoted") },
-                    },
+                    }
+                    }
                     // A non-decomposable adapter metric (docs/adaptive-validation.md): both runs
                     // scored on the same B fixed half-samples of the holdout groups, seeded per
                     // epoch; P(better) over the paired resamples against the same reuse-adjusted
@@ -1592,7 +1614,17 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
             _ => accept::deterministic(holdout, c.holdout, comp.direction, MIN_REL_EFFECT),
         }),
     };
+    // Would it have been promoted with trustworthy inputs? (the probe is opened only for those)
+    let would_promote = status == ExpStatus::Scored && spot_ok != Some(false) && !audit_failed && reseed.is_none() && match &acceptance {
+        None => champ.is_none(),
+        Some(a) => a.accept,
+    };
+    if let Some(why) = &provisional {
+        crate::leakscan::record_provisional(ws, &crate::leakscan::Provisional { ts: now(), exp: exp.into(), reason: why.clone(), compared_with: champ.as_ref().map(|c| c.exp.clone()), would_promote, state: "waiting".into(), note: String::new() })?;
+        ops::event(ws, "run_provisional", json!({"exp": exp, "why": why, "would_promote": would_promote}))?;
+    }
     let wants_champion = status == ExpStatus::Scored
+        && provisional.is_none()
         && spot_ok != Some(false)
         && !audit_failed
         && pa.twin_class() != Some("twin")
@@ -1691,6 +1723,9 @@ pub(crate) fn finish_with(ws: &Ws, comp: &Comp, meta: &ExpMeta, kr: KernelRun, r
         "debug_rounds": meta.debug_rounds,
         "log_tail": store::tail(&kr.log_tail, 1500),
     });
+    if leak != crate::leakscan::RunLeak::default() || !masked.is_empty() {
+        card["leak"] = json!({"inputs": leak.inputs, "masked": masked_note, "provisional": provisional});
+    }
     if let Some(m) = by_stratum {
         card["holdout_by_stratum"] = serde_json::Value::Object(m);
     }
@@ -2248,6 +2283,58 @@ esac
         let c = commit_row(&ws, r1.clone(), None).unwrap();
         assert!(!c.appended);
         assert_eq!(store::read_jsonl::<LedgerRow>(&ws.ledger()).unwrap().len(), 2);
+    }
+
+    /// A run mounting a public input nobody checked for the holdout is provisional: scored and
+    /// banked, never champion, never a final pick, and its LB probe is queued. Once the input is
+    /// scanned clean, the same input no longer blocks.
+    #[test]
+    fn an_unchecked_public_input_makes_a_run_provisional() {
+        use crate::twins::tests::{lcg, write};
+        let d = tempfile::tempdir().unwrap();
+        let ws = Ws { slug: "lk".into(), root: d.path().join("ws") };
+        for dd in [ws.split_dir(), ws.work_dir(), ws.raw_dir(), ws.jobs_dir(), ws.cards_dir(), ws.runs_dir()] {
+            std::fs::create_dir_all(dd).unwrap();
+        }
+        let comp = Comp { slug: "lk".into(), competition: "comp-x".into(), metric: "auc".into(), id_col: "id".into(), target_cols: vec!["y".into()], approved: true, ..Default::default() };
+        store::save_json(&ws.comp_json(), &comp).unwrap();
+        store::save_json(&ws.state_json(), &State { phase: "explore".into(), ..Default::default() }).unwrap();
+        let mut sd = 7u64;
+        let y: Vec<u8> = (0..600).map(|_| (lcg(&mut sd) > 0.5) as u8).collect();
+        let labels = ws.split_dir().join("holdout_labels.csv");
+        write(&labels, "id", "y", &y.iter().enumerate().map(|(i, l)| (format!("{i}"), format!("{l}"))).collect::<Vec<_>>());
+        let input = PublicInput { reference: "bob/full-train-features".into(), kind: SourceKind::Dataset, notebook: "bob/nb".into() };
+        let mut run = |exp: &str| -> LedgerRow {
+            let out = ws.jobs_dir().join(exp).join("full").join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            let hp = out.join("hk_holdout_preds.csv");
+            write(&hp, "id", "y", &y.iter().enumerate().map(|(i, &l)| (format!("{i}"), format!("{}", l as f64 * 3.0 + lcg(&mut sd)))).collect::<Vec<_>>());
+            write(&out.join("submission.csv"), "id", "y", &[("9000".to_string(), "0.5".to_string())]);
+            let holdout = crate::rescore::rescore("auc", "id", &comp.target_cols, &hp, &labels).unwrap();
+            let res: kernel::HkResult = serde_json::from_value(json!({"exp": exp, "mode": "full", "ok": true, "holdout_score": holdout, "pred_hash": store::sha256_hex(&std::fs::read(&hp).unwrap())})).unwrap();
+            let kr = KernelRun { ok: true, result: None, error: String::new(), log_tail: String::new(), log_text: String::new(), kernel_ref: format!("u/{exp}"), out_dir: out, elapsed_s: 0.0 };
+            let meta = ExpMeta { exp: exp.into(), idea: format!("idea {exp}"), started: Some(now()), public_inputs: vec![input.clone()], ..Default::default() };
+            std::fs::create_dir_all(ws.exp_dir(exp)).unwrap();
+            save_meta(&ws, &meta).unwrap();
+            let row = finish(&ws, &comp, &meta, kr, res, holdout).unwrap();
+            commit_row(&ws, row, None).unwrap().row
+        };
+        let r1 = run("e0001");
+        assert_eq!(r1.status, ExpStatus::Scored);
+        assert!(!r1.champion, "an unchecked input: never champion on its holdout");
+        assert!(context::load_state(&ws).unwrap().champion.is_none());
+        let p = crate::leakscan::provisional_all(&ws)["e0001"].clone();
+        assert!(p.would_promote && p.state == "waiting" && p.reason.contains("not scanned"), "{p:?}");
+        assert!(crate::leakscan::blocks_final(&ws, "e0001"));
+        let card: serde_json::Value = store::load_json(&ws.cards_dir().join("e0001.json")).unwrap();
+        assert!(card["leak"]["provisional"].as_str().unwrap().contains("bob/full-train-features"), "{card}");
+        // Scanned clean: the input no longer blocks.
+        let mut recs = std::collections::BTreeMap::new();
+        recs.insert(input.reference.clone(), crate::leakscan::Rec { reference: input.reference.clone(), kind: SourceKind::Dataset, status: "done".into(), kref: "u/scan".into(), pushed_at: None, tries: 1, error: None, verdict: Some(crate::leakscan::Verdict::Clean), why: "no sign".into(), hits: vec![], opaque_share: 0.0, split_sha: None, provenance: None, provenance_checked: true });
+        store::save_json(&ws.root.join("leakscan.json"), &recs).unwrap();
+        let r2 = run("e0002");
+        assert!(r2.champion, "a clean input: promoted as usual");
+        assert!(!crate::leakscan::blocks_final(&ws, "e0002"));
     }
 
     /// Integration: synthetic workspace + fake public corpus. A copied solution is refused by the

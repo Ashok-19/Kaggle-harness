@@ -967,7 +967,7 @@ fn adapter_finals(ws: &Ws, comp: &Comp) -> Result<Option<(String, Option<String>
         .into_iter()
         .collect();
     let uids: Vec<String> = split.holdout_ids.iter().filter(|u| !vault.contains(*u)).cloned().collect();
-    let cands: Vec<BankRec> = kept(ws)?.into_iter().filter(|c| !crate::twins::is_twin(ws, &c.exp) && crate::cv::in_current_epoch(ws, &c.exp)).collect();
+    let cands: Vec<BankRec> = kept(ws)?.into_iter().filter(|c| !crate::twins::is_twin(ws, &c.exp) && crate::cv::in_current_epoch(ws, &c.exp) && !crate::leakscan::blocks_final(ws, &c.exp)).collect();
     let units = |e: &str| store::load_json::<BTreeMap<String, f64>>(&out_dir(ws, e).join("hk_unit_scores.json")).ok();
     let by_units = !cands.is_empty() && cands.iter().all(|c| units(&c.exp).is_some());
     let mut out = vec![];
@@ -1008,7 +1008,7 @@ pub fn default_finals(ws: &Ws, comp: &Comp) -> Result<Option<(String, Option<Str
     let mut cands = vec![];
     let ids = ids_of(&labels, &comp.id_col).map(|x| x.0);
     for c in kept(ws)? {
-        if !Path::new(&c.test_preds).exists() || crate::twins::is_twin(ws, &c.exp) || !crate::cv::in_current_epoch(ws, &c.exp) {
+        if !Path::new(&c.test_preds).exists() || crate::twins::is_twin(ws, &c.exp) || !crate::cv::in_current_epoch(ws, &c.exp) || crate::leakscan::blocks_final(ws, &c.exp) {
             continue;
         }
         let preds = match &ids {

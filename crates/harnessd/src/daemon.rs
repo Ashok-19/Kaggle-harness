@@ -2012,6 +2012,17 @@ pub async fn tick(ws: &Ws) -> Result<u64> {
             Err(e) => println!("external data: {e:#}"),
         }
     }
+    // Public inputs: scan each for the holdout's answers, and open the LB probes of provisional
+    // runs (leakscan.rs). Nothing to do without experiments that mount inputs.
+    match crate::kjobs::Kaggle::new() {
+        Ok(kg) => {
+            if let Err(e) = crate::leakscan::advance(ws, &kg).await {
+                println!("leak scan: {e:#}");
+                ops::event(ws, "leakscan_error", json!({"error": format!("{e:#}")}))?;
+            }
+        }
+        Err(e) => println!("leak scan: {e:#}"),
+    }
     // No new worker while a kernel came back public or the data kernel is stopped: it could
     // not push, so it would only spend Claude and fail.
     if let Some(why) = dispatch_hold(ws, &comp) {
