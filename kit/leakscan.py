@@ -65,22 +65,34 @@ def header(path):
 
 
 def norm(df):
-    """Comparable strings per cell: numbers rounded to 6 decimals, text stripped."""
+    """Comparable strings per cell: numbers rounded to 6 decimals, text stripped. Vectorised."""
     import pandas as pd
     out = {}
     for c in df.columns:
         s = df[c]
         num = pd.to_numeric(s, errors="coerce")
         if num.notna().mean() > 0.95:
-            out[c] = num.round(6).map(lambda v: "" if v != v else repr(float(v)))
+            out[c] = num.round(6).astype("float64").astype(str)
         else:
             out[c] = s.astype(str).str.strip()
     return pd.DataFrame(out)
 
 
 def prints(df, cols):
-    n = norm(df[cols])
-    return n.apply(lambda r: hashlib.sha1("\x1f".join(r.values).encode()).hexdigest()[:16], axis=1)
+    """One 64-bit fingerprint per row over `cols` (vectorised; the same function on both sides)."""
+    import pandas as pd
+    return pd.util.hash_pandas_object(norm(df[cols]), index=False).to_numpy()
+
+
+_COMP_PRINTS = {}
+
+
+def comp_prints(shared):
+    """The holdout's {fingerprint: id} and the test's fingerprints on these columns, once per set."""
+    k = tuple(shared)
+    if k not in _COMP_PRINTS:
+        _COMP_PRINTS[k] = (dict(zip(prints(train, shared), train[ID].astype(str))), set(prints(test, shared)))
+    return _COMP_PRINTS[k]
 
 
 try:
@@ -175,8 +187,7 @@ def scan_rows(path, row_hits, row_test):
         return False
     df = read_table(path, cols=[by_low[f.lower()] for f in shared])
     df.columns = shared
-    hold = dict(zip(prints(train, shared), train[ID].astype(str)))
-    tset = set(prints(test, shared))
+    hold, tset = comp_prints(shared)
     for h in set(prints(df, shared)):
         if h in hold:
             row_hits.add(hold[h])
