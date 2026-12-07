@@ -994,7 +994,7 @@ pub fn strategist_brief_mode(ws: &Ws, comp: &Comp, reason: &str, mode: &str) -> 
         drift = blank_or(crate::drift::brief_block(ws)),
         prereg = if prereg.is_empty() { String::new() } else { format!("{prereg}\n\n") },
         facts = crate::facts::brief_section_ranked(ws, 15),
-        reads = format!("{}{}{}", crate::reads::brief_section(ws, 12), crate::discussions::brief_section(ws, 12), crate::prior_work::brief_section(ws, "strategist", 200)) + &crate::xdata::planner_section(ws) + &crate::prior_work::datasets_planner_section(ws),
+        reads = format!("{}{}{}", crate::reads::brief_section(ws, 12), crate::discussions::brief_section(ws), crate::prior_work::brief_section(ws, "strategist", 200)) + &crate::xdata::planner_section(ws) + &crate::prior_work::datasets_planner_section(ws),
         research = research_section(ws, &st),
     ))
 }
@@ -1101,7 +1101,7 @@ pub fn researcher_brief(ws: &Ws, comp: &Comp, q: &crate::research::memory::Quest
         memory = crate::research::memory::brief_section(ws, fam.as_deref(), st.deadline_phase.as_deref()),
         tombs = tombstones_text(ws, 8)?,
         facts = crate::facts::brief_section(ws, &[], 10),
-        reads = format!("{}{}{}", crate::reads::brief_section(ws, 8), crate::discussions::brief_section(ws, 8), crate::prior_work::brief_section(ws, "researcher", 200)) + &crate::xdata::planner_section(ws) + &crate::prior_work::datasets_planner_section(ws),
+        reads = format!("{}{}{}", crate::reads::brief_section(ws, 8), crate::discussions::brief_section(ws), crate::prior_work::brief_section(ws, "researcher", 200)) + &crate::xdata::planner_section(ws) + &crate::prior_work::datasets_planner_section(ws),
     ))
 }
 
