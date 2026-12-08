@@ -394,6 +394,7 @@ pub async fn advance(ws: &Ws, kg: &Kaggle) -> Result<()> {
             break;
         }
     }
+    recheck_waiting(ws, &comp)?;
     request_probes(ws, &comp)?;
     Ok(())
 }
@@ -633,7 +634,7 @@ pub struct Provisional {
     /// Its acceptance would have promoted it.
     #[serde(default)]
     pub would_promote: bool,
-    /// waiting | probe_requested | passed | leaked | undecided
+    /// waiting | probe_requested | passed | leaked | undecided | cleared
     pub state: String,
     #[serde(default)]
     pub note: String,
@@ -655,6 +656,64 @@ pub fn blocks_final(ws: &Ws, exp: &str) -> bool {
 
 /// Open the LB probe of each provisional run that would have been promoted: always your submit
 /// gate (a probe is a submission). Code competitions go through a package job (rehearsed first).
+/// What a waiting provisional run's inputs say now that more scans have finished. Pure.
+#[derive(Debug, PartialEq)]
+pub enum Recheck {
+    /// Every input scanned clean, nothing to mask: the holdout can be trusted as it is.
+    Cleared,
+    /// Still unjudgeable (a scan pending, an unknown input, unmaskable taint); the new reason.
+    Still(String),
+    /// Scans finished but some holdout units must be masked: the LB probe still decides.
+    Masked,
+}
+
+pub fn recheck(leak: &RunLeak) -> Recheck {
+    match (&leak.provisional, leak.masked.is_empty()) {
+        (Some(why), _) => Recheck::Still(why.clone()),
+        (None, true) => Recheck::Cleared,
+        (None, false) => Recheck::Masked,
+    }
+}
+
+/// Waiting provisional runs whose scans have since finished clean are cleared without an LB
+/// probe (no submit, no gate); one that would have promoted is promoted on the same terms as a
+/// passed probe (the champion it was compared with still holds, and it scores better).
+fn recheck_waiting(ws: &Ws, comp: &crate::model::Comp) -> Result<()> {
+    let waiting: Vec<Provisional> = provisional_all(ws).into_values().filter(|p| p.state == "waiting").collect();
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let rows: BTreeMap<String, crate::model::LedgerRow> = store::read_jsonl::<crate::model::LedgerRow>(&ws.ledger()).unwrap_or_default().into_iter().map(|r| (r.exp.clone(), r)).collect();
+    for p in waiting {
+        match recheck(&for_exp(ws, &p.exp)) {
+            Recheck::Still(why) if why != p.reason => record_provisional(ws, &Provisional { ts: Utc::now(), reason: why, ..p.clone() })?,
+            Recheck::Still(_) | Recheck::Masked => {}
+            Recheck::Cleared => {
+                let holdout = rows.get(&p.exp).and_then(|r| r.holdout);
+                let promoted = match holdout.filter(|_| p.would_promote) {
+                    Some(h) => crate::context::update_state(ws, |s| {
+                        let same = s.champion.as_ref().map(|c| c.exp.clone()) == p.compared_with;
+                        let better = s.champion.as_ref().map(|c| comp.direction.better(h, c.holdout)).unwrap_or(true);
+                        if same && better {
+                            s.prev_champion = s.champion.clone();
+                            s.champion = Some(crate::model::Champion { exp: p.exp.clone(), holdout: h, lb: None });
+                            s.champion_changed = true;
+                            s.stall = 0;
+                            true
+                        } else {
+                            false
+                        }
+                    })?,
+                    None => false,
+                };
+                record_provisional(ws, &Provisional { ts: Utc::now(), state: "cleared".into(), note: format!("every input scanned clean{}", if promoted { "; promoted" } else { "" }), ..p.clone() })?;
+                ops::event(ws, "provisional_cleared", json!({"exp": p.exp, "promoted": promoted}))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn request_probes(ws: &Ws, comp: &crate::model::Comp) -> Result<()> {
     for p in provisional_all(ws).into_values().filter(|p| p.state == "waiting" && p.would_promote) {
         let opened = if comp.code.is_some() {
@@ -885,5 +944,22 @@ mod tests {
         assert_eq!(scan_timeout(1), Duration::from_secs(crate::kernel::FULL_TIMEOUT_S));
         assert_eq!(scan_timeout(4), SCAN_TIMEOUT);
         assert!(next_batch(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_run_waiting_on_scans_that_come_back_clean_needs_no_probe() {
+        let rec = |r: &str, status: &str, v: Option<Verdict>, hits: &[&str]| Rec { reference: r.into(), kind: SourceKind::Dataset, status: status.into(), kref: String::new(), pushed_at: None, tries: 1, error: None, verdict: v, why: "w".into(), hits: hits.iter().map(|s| s.to_string()).collect(), opaque_share: 0.0, split_sha: None, provenance: None, provenance_checked: false, version: SCAN_VERSION };
+        let inp = |r: &str| PublicInput { reference: r.into(), kind: SourceKind::Dataset, notebook: String::new() };
+        let ins = vec![inp("a/wheel"), inp("a/lib")];
+        let mut recs = BTreeMap::new();
+        recs.insert("a/wheel".to_string(), rec("a/wheel", "scanning", None, &[]));
+        recs.insert("a/lib".to_string(), rec("a/lib", "done", Some(Verdict::Clean), &[]));
+        assert!(matches!(recheck(&run_leak(&ins, &recs)), Recheck::Still(w) if w.contains("pending")));
+        recs.insert("a/wheel".to_string(), rec("a/wheel", "done", Some(Verdict::Clean), &[]));
+        assert_eq!(recheck(&run_leak(&ins, &recs)), Recheck::Cleared);
+        recs.insert("a/wheel".to_string(), rec("a/wheel", "done", Some(Verdict::Tainted), &["m1"]));
+        assert_eq!(recheck(&run_leak(&ins, &recs)), Recheck::Masked, "masking needs the probe");
+        recs.insert("a/wheel".to_string(), rec("a/wheel", "done", Some(Verdict::Unknown), &[]));
+        assert!(matches!(recheck(&run_leak(&ins, &recs)), Recheck::Still(_)), "unknown stays provisional");
     }
 }
