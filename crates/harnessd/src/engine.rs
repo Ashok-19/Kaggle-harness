@@ -530,7 +530,17 @@ fn claude_args(spec: &WorkerSpec, session_id: &str, a: &mut Vec<String>) {
         Some(id) => a.extend(["--resume".into(), id.clone()]),
         None => a.extend(["--session-id".into(), session_id.to_string()]),
     }
-    a.push(spec.prompt.clone());
+    // The prompt goes on stdin (see [`prompt_stdin`]), never argv: one argument is capped at
+    // 128 KiB by the kernel (E2BIG), and a brief can be larger.
+}
+
+/// The run's first message, written to `prompt.md` in the run dir and handed to `claude -p` as
+/// stdin. Linux caps a single argv string at 128 KiB (MAX_ARG_STRLEN); a long brief passed as
+/// an argument fails the spawn with "Argument list too long" and the role never starts.
+pub fn prompt_stdin(run_dir: &std::path::Path, prompt: &str) -> Result<Stdio> {
+    let p = run_dir.join("prompt.md");
+    std::fs::write(&p, prompt).with_context(|| format!("write {}", p.display()))?;
+    Ok(Stdio::from(std::fs::File::open(&p).with_context(|| format!("open {}", p.display()))?))
 }
 
 /// Shell-pasteable rendering of [`build_command`] (for `hk debug`).
@@ -907,7 +917,7 @@ async fn run_worker_inner(spec: &WorkerSpec) -> Result<WorkerOutcome> {
     cmd.args(&args)
         .env_clear()
         .envs(worker_env())
-        .stdin(Stdio::null())
+        .stdin(prompt_stdin(&spec.run_dir, &spec.prompt)?)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
@@ -1225,13 +1235,24 @@ mod tests {
         assert!(ci.contains("--session-id SID"));
         assert!(!ci.contains("--resume"));
         assert!(!ci.contains("--bare") && !ci.contains("--safe-mode"));
-        assert_eq!(c.last().unwrap(), "hello world");
+        // The prompt is never an argument (E2BIG past 128 KiB); it goes on stdin.
+        assert!(!c.iter().any(|x| x == "hello world"));
 
         let mut r = s.clone();
         r.resume = Some("OLD".into());
         let (_, a) = build_command(&r, "SID");
         let j = a.join(" ");
         assert!(j.contains("--resume OLD") && !j.contains("--session-id"));
+
+        // 0.1.70: a 200 KB brief (past the kernel's 128 KiB per-argument cap) still spawns:
+        // no argument carries it, and prompt_stdin hands it over whole.
+        let mut big = s.clone();
+        big.prompt = "x".repeat(200_000);
+        let (_, a) = build_command(&big, "SID");
+        assert!(a.iter().all(|x| x.len() < 128 * 1024));
+        let d = tempfile::tempdir().unwrap();
+        drop(prompt_stdin(d.path(), &big.prompt).unwrap());
+        assert_eq!(std::fs::read_to_string(d.path().join("prompt.md")).unwrap().len(), 200_000);
     }
 
     /// Own engine: a role whose cwd is its run dir under the hidden home (strategist, adapter

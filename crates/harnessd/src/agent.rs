@@ -621,7 +621,8 @@ pub fn bridge_mcp_json(spec: &WorkerSpec, sock: &Path) -> Value {
 }
 
 /// `claude`'s command after the jail's `--`.
-pub fn claude_args(spec: &WorkerSpec, sid: &str, prompt: &str) -> Vec<String> {
+/// The prompt is not here: it goes on stdin ([`crate::engine::prompt_stdin`]).
+pub fn claude_args(spec: &WorkerSpec, sid: &str) -> Vec<String> {
     let rd = |f: &str| spec.run_dir.join(f).to_string_lossy().into_owned();
     let mut a: Vec<String> = vec![
         "claude".into(), "-p".into(), "--output-format".into(), "stream-json".into(), "--verbose".into(),
@@ -637,7 +638,6 @@ pub fn claude_args(spec: &WorkerSpec, sid: &str, prompt: &str) -> Vec<String> {
         Some(id) => a.extend(["--resume".into(), id.clone()]),
         None => a.extend(["--session-id".into(), sid.to_string()]),
     }
-    a.push(prompt.to_string());
     a
 }
 
@@ -732,13 +732,13 @@ async fn session_in(spec: &WorkerSpec, ctx: Option<Arc<ServerCtx>>, be: &mut dyn
     let tfile = Arc::new(Mutex::new(std::fs::File::create(spec.run_dir.join("transcript.jsonl"))?));
     let run = Run { spec, ctx: ctx.clone(), sid: sid.clone(), reads: HashMap::new(), transcript: tfile.clone(), call_n: 0, code_mode };
     let mut a = crate::engine::jail_args(spec, false);
-    a.extend(claude_args(spec, &sid, &prompt));
+    a.extend(claude_args(spec, &sid));
     let (prog, args) = crate::limits::wrap(unit, lim, "bwrap", &a);
     let mut child = tokio::process::Command::new(&prog)
         .args(&args)
         .env_clear()
         .envs(crate::engine::worker_env())
-        .stdin(Stdio::null())
+        .stdin(crate::engine::prompt_stdin(&spec.run_dir, &prompt)?)
         .stdout(Stdio::piped())
         .stderr(Stdio::from(std::fs::File::create(spec.run_dir.join("claude.log"))?))
         .process_group(0)
