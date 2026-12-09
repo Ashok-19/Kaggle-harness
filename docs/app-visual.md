@@ -260,14 +260,10 @@ Data sources are cited as `file:line`. "New" marks a field or method this design
 
 The reference image applied to a competition: the goal on the left, idea families branching out, experiments chained by parent, pivots and debug rounds as waypoints, outcomes as end nodes, and the target as the green "what we wanted" node on a dotted line.
 
-```
-                       ┌─ ■ e0004 ─────── ■ e0006            (green path: the champion line)
- ┌──────────────┐  ◇ rule-based WCG ──□ e0005
- │ titanic:     │──◇ gbdt ──□ e0001 ──▫──▫── ⊠ e0009 "refuted: target encoding"
- │ top-3 private│  ◇ knn ── ⊟ e0011 "blocked"
- └──────────────┘  ◇ [ensembles · 23 runs ▮▮▮▯▯] (collapsed)
-        ·····················································  ● 0.8436 → target 0.86 ("what we wanted")
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="app-screenshots/152-tree-forest-dark.png">
+  <img alt="Trajectory tree: idea families branching into experiments, the champion line and the target" src="app-screenshots/151-tree-forest-light.png">
+</picture>
 
 **Layout.**
 - **Columns by depth:** the goal at x = 0, family hubs at x = 160, then experiments at 120 px per depth step. An experiment is the child of its parent when the parent is in the same family. Otherwise it is a child of its family hub, and a faint dotted secondary edge shows "built on e00xx" across families.
@@ -326,13 +322,10 @@ Sources:
 
 The talk's session timeline across concurrent experiments: one row per experiment, stage segments over time, and the stage where each stopped marked, with why.
 
-```
-          Local          │ On Kaggle                                  │ Decision
-e0012  ▓▓worker▓▓|lint|  ░build░░░░░ ░verify░░░ ═shard 1═ ═shard 2═    ◆accept ■
-e0013      ▓▓▓worker▓▓▓▓▓|lint ✕  "lint: hard-coded .cuda()"
-e0014        ▓▓worker▓▓ ⊠ refuted (pivot 1 of 3) ▓▓worker▓▓ |lint| ░build░ …   (running)
-       ├────────┼────────┼────────┼────────┼────────┼─────── 14:00 … 20:00
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="app-screenshots/156-funnel-forest-dark.png">
+  <img alt="Where experiments stop: how many runs reach each stage, above the CV vs LB chart" src="app-screenshots/155-funnel-forest-light.png">
+</picture>
 
 - **Rows:** experiments overlapping the time window, ordered by start and virtualised (the ledger table's approach, `ui/table.rs`).
 - **Segments:**
@@ -437,12 +430,10 @@ For time before the log existed, the service backfills from `jobs.jsonl` (`JobRe
 
 The talk's stopping-point diagram for one candidate: two parallel paths (the candidate and, under it, the champion it was measured against) across three bands. The failing check is highlighted with its numbers.
 
-```
-            Local              │ On Kaggle                          │ Decision
-candidate   ■ worker ── ■ lint ─┼─ ■ build ── ■ smoke ── ■ full ── ■■■■■■□■ salts ─┼─ ⊠ acceptance
-                                │   0:42      41.9      41.6      7/8 passed        │  salt 6 failed: error
-champion    ■ ────────── ■ ─────┼─ ■ ──────── ■ 41.5 ── ■ 41.5 ── ■■■■■■■■ 8/8 ──┼─ ■ champion since Sat
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="app-screenshots/83-objective-bank-dark.png">
+  <img alt="Objective bank: per-task candidates and champions with salts passed and their sources" src="app-screenshots/118-objective-bank-light.png">
+</picture>
 
 - **Nodes are checks.** Each has a state (pass, fail, skip, pending, running) and, where there is one, a number and a threshold: "smoke 41.9 ≤ 1.02 × 41.5 = 42.3 ✓", "P(better) 0.50 < 0.80 required".
 - **The failing check** is drawn in its status colour with a 2 px outline, and its sentence sits under it in primary text. Checks after it are dashed and faint ("not reached").
@@ -501,15 +492,7 @@ Cards and a timeline, with pinned (host) items marked.
 
 One planning session fanning out to the work it dispatched, and what came back.
 
-```
- strategist 06:08 (stall)  ●──┬── i0010 queued  ┄
-  "6 proposed · 4 ran ·      ├── i0011 ──── ■ e0012 promoted
-   1 promoted · 2 refuted"   ├── i0012 ──── ⊠ e0013 refuted
-                              ├── i0013 ──── ◇ e0014 failed: lint
-                              └── ⚑ plan change (applied 07:08)
- fresh-eyes 02:00            ●──── i0009 ──── □ e0010 no gain
- researcher 01:12 (ask)      ●──── i0008 rejected: duplicate of t0002
-```
+![The strategist's latest run in the Live tab: plan change, ideas and the queue order it dispatched](app-screenshots/128-run-picker-strategist-dark.png)
 
 - **Left column:** the planning runs (strategist, fresh-eyes strategist, researcher), newest at the top, each with its reason and mode.
 - **Middle column:** the ideas each run proposed. **Right column:** the experiments those ideas became, with their outcome glyphs. A plan change the run proposed is a flag node.
@@ -717,22 +700,7 @@ Fast mode is `--settings '{"fastMode": true}'`. On a subscription it bills usage
 
 It opens from a role row (Settings › Models for global defaults; a competition's Settings tab for overrides; the composer's pickers for the current competition's experimenter):
 
-```
-┌──────────────────────────────────────┐
-│ Opus 5.5                          ✓  │
-│ Fable 5.2                            │
-│ Sonnet 5.5 (default)                 │
-│ Haiku 5.5                            │
-│ More models                        ▸ │──┐ Fable 5.1, Haiku 4.5, Sonnet 5, Opus 5,
-├──────────────────────────────────────┤  │ Fable 5, Opus 4.8, Opus 4.7, Opus 4.6, Sonnet 4.6
-│ Effort                       High  ▸ │──── Low · Medium · High · Extra high · Max
-│ Enable fast mode               ○     │  (unsupported efforts disabled, with the reason)
-│   Bills usage credits (extra spend)  │
-├──────────────────────────────────────┤
-│ Max turns                     40     │
-│ Reset to global default              │
-└──────────────────────────────────────┘
-```
+![Model picker for a role: models, More models, effort levels and fast mode](app-screenshots/138-settings-models-effort-light.png)
 
 - **Role rows** read "Strategist · Opus 5.5 · high · 40 turns", with a source tag (Built-in / Global / This competition) and the raise-confirmation rule.
 - **Fast mode** is disabled with a reason tooltip when the model can't use it ("Fast mode: Fable 5.2, Opus 5.5 or Opus 5 only") or when the global switch is off ("Allow fast mode in Settings › Models first").

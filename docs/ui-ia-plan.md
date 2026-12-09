@@ -201,20 +201,10 @@ These stay, with the noted changes:
 
 ## 2. The new navigation model
 
-```
-Sidebar (always)                 Main area (one screen at a time)
-─────────────────                ─────────────────────────────────────────────
-● Needs you   [n]          →     Needs you            (all decisions, J/K A/R)
-▦ Overview                 →     Overview (default)   (strip + one card per comp)
-Competitions ⌄                   Competition: tabs
-  ⟳ titanic                →       Progress │ Ideas & Plan │ Live │ More
-  ◌ s5e3                           └ drawer (right slide-over): experiment / prompt
-Finished › / Archived ›
-+ New competition          →     Kickoff
-─────────────────
-◉ Running ⌄           ⚙    →     ⚙ Settings (incl. the new Compute page)
-5h ▬▬▭ 76%  7d ▬▭ 61%  ›   →     Activity sheet (slides over main from the sidebar edge)
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="app-screenshots/ia/ia-overview-dark.png">
+  <img alt="Sidebar and main area: Needs you, Overview, competitions, and the service footer" src="app-screenshots/ia/ia-overview-light.png">
+</picture>
 
 - **Levels.** There are two levels only: a sidebar destination, then a competition tab. Within a tab there is at most one mode switch (Progress: Ledger/Tree/Objective) or one section list (More).
 - **Transient layers.** There are two: the **drawer** (detail of one thing, right side) and the **Activity sheet** (live machine state). Esc or Ctrl+W closes the top layer. A transcript link to an experiment, or Detail › on a gate, opens the drawer **over the current tab**, without switching tabs. This keeps "watch Live and glance at a result" possible without the old side panes.
@@ -229,92 +219,35 @@ All at 1600×960 logical, dark. The sidebar is 300 px.
 
 ### 3.1 Shell
 
-```
-┌──────────────────────┬─────────────────────────────────────────────────────────────────┐
-│ ⌘  ▢  ‹  ›           │ titanic · Explore ⌄                          ⏸ Pause all  ─ □ ✕ │
-├──────────────────────┼─────────────────────────────────────────────────────────────────┤
-│ ● Needs you       3  │                                                                 │
-│ ▦ Overview           │                                                                 │
-│                      │                                                                 │
-│ Competitions ⌄       │                       (one screen)                              │
-│  ⟳ titanic  2 0.8436 │                                                                 │
-│  ◌ s5e3     • 0.9120 │                                                                 │
-│ Finished ›           │                                                                 │
-│ + New competition •1 │                                                                 │
-│                      │                                                                 │
-│──────────────────────│                                                                 │
-│ ◉ Running ⌄       ⚙  │                                                                 │
-│ 5h ▬▬▬▭ 76% 7d ▬▬▭ 61%›                                                                │
-│ GPU 7.5 / 30 h       │                                                                 │
-│ Throttled: you're busy (only when adaptive)                                            │
-└──────────────────────┴─────────────────────────────────────────────────────────────────┘
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="app-screenshots/ia/ia-comp-progress-dark.png">
+  <img alt="The shell: title bar, sidebar and one screen in the main area" src="app-screenshots/ia/ia-comp-progress-light.png">
+</picture>
 
 **Title bar: ~9 persistent targets (≈20 today).** Off a competition screen, the title shows the screen name with no ⌄.
 
 ### 3.2 Overview (default)
 
-```
-Overview                                       2 competitions · 1 running
-(overage callout, only when stopped)
-┌ Needs your decision · 3 ───────────────────────────────────────────────────┐   ← only if n > 0
-│ Final picks · titanic · deadline in 2d 19h                    Review ›      │
-│ Plan change · titanic · applies in 3h 11m           [Veto]  [Apply now]     │
-│ Kickoff · house-prices · interview waiting                    Open ›        │
-│                                                   See all in Needs you ›    │
-└─────────────────────────────────────────────────────────────────────────────┘
-┌ ⟳ titanic · Explore · 12 d left ───────────────────── accuracy · higher ↑ ┐
-│ Champion 0.8436   LB 0.8014   Gap to top 3 0.1986   Last 24 h 3          │
-│ ╱‾‾‾‾‾╱‾‾‾  best so far · top 3 1.0000     ■□□■□□  last 6: 2 promoted …   │
-│ ⁘ smoke kernel on Kaggle · 2m 14s                                        │
-│ Since you last looked: 2 experiments, 1 gate                             │
-└───────────────────────────────────────────────────────────────────────────┘
-┌ ◌ s5e3 · Onboard ── … ───────────────────────────────────────────────────┐
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="app-screenshots/ia/ia-overview-decisions-dark.png">
+  <img alt="Overview with decisions waiting and one card per competition" src="app-screenshots/ia/ia-overview-decisions-light.png">
+</picture>
 
 - Clicking a card opens the competition on its remembered tab.
 - A one-click strip row (Veto, Apply now) uses the same `GMsg` as today. Irreversible kinds (submit, final picks) never get one-click buttons in the strip: they show only "Review ›", which opens Needs you on that card.
 
 ### 3.3 Needs you
 
-```
-Needs you                                   3 waiting          [All competitions ⌄]
-(read-only callout when mock or disconnected)
-(overage stop callout + "Clear overage stop", when set)
-Kickoffs waiting on you
-  house-prices · interview round 2 · 3 questions                         Open ›
-Decisions
-┌ Final picks · titanic · 20h ago · Irreversible           🕑 Deadline in 2d 19h ┐
-│ Rule: best holdout + least-correlated strong candidate …                      │
-│ Pick 1 e0004 │ Pick 2 e0006   (side by side, Detail › opens the drawer)       │
-│ Submit these as your final picks?                     [Reject]  [Approve]     │
-└───────────────────────────────────────────────────────────────────────────────┘
-┌ Plan change · titanic · 3h ago                           🕑 Applies in 3h 11m ┐
-│ … Open the plan ›  (→ titanic › Ideas & Plan)                                 │
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="app-screenshots/ia/ia-needs-you-dark.png">
+  <img alt="Needs you: kickoffs and decisions waiting across competitions" src="app-screenshots/ia/ia-needs-you-light.png">
+</picture>
 
 The keys are unchanged: J/K, A/R, Enter, Ctrl+Z.
 
 ### 3.4 Competition › Progress
 
-```
- Progress   Ideas & Plan   Live ⁘   More        Champion 0.8436 (e0004) · LB 0.8014 · 6 experiments
- ────────
-┌ 1 decision · Plan change · applies in 3h 11m · "Make WCG+gender rules the base…"  [Veto] [Apply now] ┐
- [Ledger │ Tree │ Objective*]                                          24h  7d  All   Display ⌄
- ┌ CV vs LB chart, full width, 260 px ───────────────────────────────────────────────────────────┐
- └────────────────────────────────────────────────────────────────────────────────────────────────┘
- 151 runs · 120 scored · 9 promoted · 16 refuted …      (funnel)
- Filter: exp, idea, notes…   6 rows                                  Filter ⌄  ▥  ⋯  ⟳
- Exp     Time       Status   Holdout   Δ champion   LB       Family        Idea
- e0006   Sat 14:57  Scored   0.8436    ±0           —        gbdt/7454…    Keep WCG+gender …
- e0004 ♛ Sat 11:40  Scored   0.8436    Champion     0.8014   —             Replace the GBM …
-                                                        ┌ e0006 · Not accepted ─────────── ⤢ ✕ ┐
-                                                        │ Summary  Diff  Solution  Transcript │
-                                                        │ holdout 0.8436 · ±0 · P(better) 0.50│
-                                                        │ …                                   │
-                                                        └─────────────────────────────────────┘
-```
+![Progress tab with an experiment open in the drawer](app-screenshots/ia/ia-progress-drawer-dark.png)
 
 - **Tree mode** is today's Trajectories graph/table, full width.
 - **Objective mode** shows only for exact-objective competitions.
@@ -322,25 +255,10 @@ The keys are unchanged: J/K, A/R, Enter, Ctrl+Z.
 
 ### 3.5 Competition › Ideas & Plan
 
-```
- Progress   Ideas & Plan   Live   More
- (decision strip)
- Plan ─────────────────────────────────────────────────────────────── v7 · 21h ago · History ›
- Bet: Make WCG+gender rules (e0004) the base; only touch residual passengers …
- Kill criterion: …
- Pending change · applies in 3h 11m: "Keep WCG as the base and fit a small GBM …"  [Veto] [Apply now]
- Directions · 3 ⌄                                                                   + Add
-   No external data · hard · enforced by lint
-   …
- Ideas ────────────────────────────────────────────────────────────────────────────────────
- [ A new idea for the queue (what to change, and why it should help)…   P2 ⌄ ]  [Add]
- Queued 7 · Running 1 · Done 3 · Rejected 3 · Dead ends 4      Source: All ⌄   Search…
- P1  i0010 · strategist · 51m    Residual GBM on adult males and solo females …   Edit  Withdraw
- P2  i0001 · you · 1d            Try a soft-voting ensemble of …                  Edit  Withdraw
- ⟳   i0014 · auditor · 13m       Rerun e0004 under a group split …                       e0007 ›
- ─────────────────────────────────────────────────────────────────────────────────────────
- Research lane ›   3 questions open · 12 papers · payoff +0.004      (opens the Research sub-view)
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="app-screenshots/ia/ia-comp-ideas-dark.png">
+  <img alt="Ideas & Plan tab" src="app-screenshots/ia/ia-comp-ideas-light.png">
+</picture>
 
 - **The list.** Status chips filter the list; more than one chip can be on, and the default is Queued + Running. Each chip shows its count, which replaces the kanban's column counts.
 - **Rows.** A row is one line; clicking it expands the "Why" and "Reason" lines.
@@ -349,54 +267,24 @@ The keys are unchanged: J/K, A/R, Enter, Ctrl+Z.
 
 ### 3.6 Competition › Live
 
-```
- Progress   Ideas & Plan   Live ⁘   More            Live ⌄   🔍  ↓  ⧉  Normal ⌄
- Since you last looked: 1 gate waiting
- (decision strip)
-            transcript (centred column, unchanged)
-            ┌ ✓ Worker ✓ Lint ⟳ Smoke ○ Full ○ Score ○ Audit        Detail › ┐
-            ⁘ smoke kernel on Kaggle · 2m 14s
-            workers…
-            ┌ +  Try a k-NN on the WCG residual set                        ↑ ┐
-              Idea   Message strategist
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="app-screenshots/ia/ia-comp-live-dark.png">
+  <img alt="Live tab: the transcript of the latest run" src="app-screenshots/ia/ia-comp-live-light.png">
+</picture>
 
 - **The ⁘ dot on the tab.** It marks a live run, using the same rule as `activity_line`. It is static text, ticking only with the existing 1 s clock.
 - **The composer.** It exists only on this tab. Ideas & Plan has its own Add field.
 
 ### 3.7 Competition › More
 
-```
- Progress   Ideas & Plan   Live   More
- ┌────────────────┬──────────────────────────────────────────────────────────────┐
- │ Jobs & quota   │  (section body in the 760 px page column)                     │
- │ Audits         │                                                              │
- │ CV & package   │  Records: Digest · Event log · Facts · Git · Sources          │
- │ Records        │                                                              │
- │ Settings       │  (Settings = competition settings editor + notes)            │
- │ ────────────── │                                                              │
- │ Inspect prompt │  → opens the drawer                                          │
- │ Open on Kaggle │                                                              │
- └────────────────┴──────────────────────────────────────────────────────────────┘
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="app-screenshots/ia/ia-comp-more-dark.png">
+  <img alt="More tab: records, jobs and prompts" src="app-screenshots/ia/ia-comp-more-light.png">
+</picture>
 
 ### 3.8 Activity sheet (from the footer meters)
 
-```
-┌ Activity ──────────────────────────────────────────── ✕ ┐  slides in over main, 520 px,
-│ Claude   5h 76% (cap 90%) · 7d 61% (curve allows 58%)    │  anchored at the sidebar edge
-│          New work waits: above the 7-day curve           │
-│ Kaggle   GPU 7.5 / 30 h this week · on pace              │
-│          GPU ledger ⌄                                    │
-│ In force default · 4 CPU · 8 GB · override until 18:00 [End now]
-│          Throttled: you're busy (adaptive)               │
-│ Workers  titanic · experimenter  ▬▬▭ 2.1 CPU · 3.2 GB    │
-│ Occupancy (2 h) — Claude slots / Kaggle / Colab lanes    │
-│ Operations  Service checks ⟳ 12s            [Cancel]     │
-│ Tokens by role  [titanic ⌄]  …                           │
-│                       Limits and schedules: Settings › Compute ›
-└──────────────────────────────────────────────────────────┘
-```
+![Activity sheet: limits in force, Claude usage, Kaggle GPU, live workers and occupancy](app-screenshots/ia/ia-activity-dark.png)
 
 The 2 s polling of occupancy and limits status runs **only while the sheet is open**. Today it runs while the Compute route or pane is open.
 

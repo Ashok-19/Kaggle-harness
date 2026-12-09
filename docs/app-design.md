@@ -6,25 +6,10 @@ The harness app is modelled on the Claude Code desktop app's look and feel. This
 
 ### Layout
 
-```
-┌──────────────┬──────────────────────────────────────────────┬────────────────────┐
-│ ≡ ▢ ‹ ›  [💬|</>] │ Title ▾                  ☰ >_ ± 🌐 📁 ⋯  Share  ○ ○ ○ │  (title bar, ~60 px)
-├──────────────┼──────────────────────────────────────────────┼────────────────────┤
-│ Nav items    │ ≡ (chapters)                                  │ ‹ Pane title  ■ ⤢ ✕ │
-│              │   assistant text, unboxed                     │ condensed live      │
-│ Pinned ▾     │                     ┌───── user bubble ─────┐ │ transcript of a     │
-│  ● item      │                     └───────────────────────┘ │ subagent / pane     │
-│ Group ▾      │   Ran 3 commands, … ›   (muted, one line)     │ content             │
-│  item  ⋯     │   ┌ task list card ───────────────────────┐   │ +161 (green)        │
-│ Group ▾      │   │ ◌ step  ○ step  ○ step                │   │                     │
-│              │   └───────────────────────────────────────┘   │                     │
-│              │   ⁘ Doing something…  1m 1s ›  (live line)    │                     │
-│              │  ┌ composer ─────────────────────────────┐    │                     │
-│ (account)  ▾ │  │ +  text…                       ↵  🎙  │    │                     │
-│              │  └───────────────────────────────────────┘    │                     │
-│              │        Model  Effort   Permission mode  ◌     │                     │
-└──────────────┴──────────────────────────────────────────────┴────────────────────┘
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="app-screenshots/ia/ia-live-rail-dark.png">
+  <img alt="The app's layout: sidebar, competition transcript, and the live run rail on the right" src="app-screenshots/ia/ia-live-rail-light.png">
+</picture>
 
 | Region | What it is (observed unless marked) |
 |---|---|
