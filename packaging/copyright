@@ -1,11 +1,13 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: kaggle-harness
-Source: local build
+Source: https://github.com/Ashok-19/Kaggle-harness
 
 Files: *
-Copyright: 2026 the kaggle-harness author
-License: proprietary
- All rights reserved. Built locally for personal use; not for redistribution.
+Copyright: 2026 Ashok (https://github.com/Ashok-19)
+License: Apache-2.0
+ On Debian systems, the full text of the Apache License 2.0 is in
+ /usr/share/common-licenses/Apache-2.0. Redistributions must keep the NOTICE
+ file, which credits https://github.com/Ashok-19/Kaggle-harness.
 
 Files: fonts embedded in usr/bin/hk-app (Inter, Inter Tab, JetBrains Mono, Lucide)
 Copyright: 2016 The Inter Project Authors; 2020 The JetBrains Mono Project Authors; Lucide Contributors

@@ -55,6 +55,7 @@ find "$STAGE/usr/share/icons" -type d -exec chmod 0755 {} + ; find "$STAGE/usr/s
 install -m 0644 packaging/systemd/hk.service packaging/systemd/hk-alert.service "$STAGE/usr/lib/systemd/user/"
 install -m 0644 docs/install.md "$STAGE/usr/share/doc/$PKG/install.md"
 install -m 0644 packaging/copyright "$STAGE/usr/share/doc/$PKG/copyright"
+install -m 0644 NOTICE "$STAGE/usr/share/doc/$PKG/NOTICE"
 # hk-app embeds Inter, Inter Tab, JetBrains Mono (OFL 1.1) and Lucide (ISC): ship their notices.
 install -d "$STAGE/usr/share/doc/$PKG/fonts"
 install -m 0644 crates/hk-app/assets/fonts/SOURCES.md crates/hk-app/assets/fonts/*-OFL.txt crates/hk-app/assets/fonts/Lucide-LICENSE.txt "$STAGE/usr/share/doc/$PKG/fonts/"
