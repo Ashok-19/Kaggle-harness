@@ -42,24 +42,7 @@ Non-goals:
 
 ## 3. System overview
 
-```
- hk CLI (M1)                     Desktop app (native Rust, M2)
-     \                                   /
-      core API (Rust library) ── M2: JSON-RPC over Unix socket
-                          |
- ┌──────────────────── harnessd (Rust, tokio) ─────────────────────┐
- │ orchestrator (per competition): phases + step cycle             │
- │ scheduler  : concurrency caps, sleep-on-limit, loop clock       │
- │ engine     : spawns/streams `claude -p` workers, builds context │
- │ kjobs      : typed Kaggle job runner; poller = wake-up source   │
- │ scoring    : harness-appended score cell + local re-scoring     │
- │ store      : JSONL files (truth) + one SQLite index             │
- └─────────────────────────────────────────────────────────────────┘
-        | `harnessd mcp` (stdio, per worker)   | kaggle CLI (token from keyring)
-   the ONLY way workers read/write state       private kernels/datasets, submissions
-        |
-  claude -p workers (fresh context per task; same session resumed only to debug)
-```
+![System overview: the hk CLI and the desktop app talk JSON-RPC to harnessd (orchestrator, scheduler, engine, kjobs, scoring, store), which runs claude -p workers through MCP and Kaggle through the kaggle CLI](diagrams/system-overview.svg)
 
 Three properties are non-negotiable:
 1. The harness, not the worker, holds the goal and re-injects it.

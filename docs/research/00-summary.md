@@ -130,26 +130,7 @@ Caveat: this comes from git history only. Whether a pivot was agent drift or you
 
 ## Converged design (draft, for the architecture doc)
 
-```
-            Desktop UI (thin client)          CLI (same protocol)
-                      \                        /
-                JSON-RPC over Unix socket (Thread/Turn/Item + push events)
-                                   |
-                     harnessd (Rust daemon, headless)
-   ┌────────────────────────────────────────────────────────────────────┐
-   │ Per competition: Orchestrator loop (code, not an LLM) owns         │
-   │   mission.md (immutable) · state.json · ledger.jsonl · ideas queue │
-   │   tombstones · claims · phase summaries · lessons                  │
-   │ Scheduler/governors: subscription usage, GPU quota, submissions    │
-   │ Kaggle runner: typed jobs, private-only, poll→wake, result cards   │
-   │ Frozen scorer + guard suite (runs in kernels/locally, not by LLM)  │
-   │ Event log (append-only) → UI, audit, replay                        │
-   └────────────────────────────────────────────────────────────────────┘
-                                   |
-         spawns short-lived `claude -p` workers (stream-json), fresh context:
-   strategist (Opus, high) · researcher/intel (Sonnet) · experimenter (Sonnet/Opus low)
-   auditor/critic (fresh context, Opus) · ensembler (mostly code, not LLM)
-```
+![Converged design: a desktop UI and CLI over JSON-RPC to a headless harnessd daemon that owns the orchestrator loop, governors, Kaggle runner, frozen scorer and event log, and spawns short-lived claude -p workers](../diagrams/converged-design.svg)
 
 All of this is my own synthesis. The principles behind it:
 
